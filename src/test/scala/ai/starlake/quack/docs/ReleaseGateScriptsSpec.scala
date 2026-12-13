@@ -388,6 +388,13 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       withClue(cml)(include should be >= 0)
       withClue(cml)(project.exists(include < _) shouldBe true)
     }
+    // The scripts that need the value read it through macos-floor.sh, never a copy of their own.
+    Seq("native/qod-node/cmake/build-arrow-flight.sh", "scripts/release/qod-node-build-info.sh")
+      .foreach { script =>
+        val text = Files.readString(Paths.get(script))
+        withClue(script)(text should include("macos-floor.sh\""))
+        withClue(script)("(?m)^[A-Z_]*MACOS[A-Z_]*=[0-9]".r.findFirstIn(text) shouldBe None)
+      }
   }
 
   // ---- qod-node ----------------------------------------------------------------------------
@@ -475,10 +482,12 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     out should include("linux-x86_64/qod-node needs glibc 2.34")
   }
 
-  it should "refuse a macOS binary needing a macOS past 11.0" in {
+  it should "refuse a macOS binary needing a macOS past the deployment target" in {
     val (code, out) = verifyNodes(nodeTree(tooNew = Set("osx-aarch64")))
     code shouldBe 1
-    out should include("osx-aarch64/qod-node needs macOS 15.0; qod-node must run on macOS 11.0")
+    out should include(
+      s"osx-aarch64/qod-node needs macOS 15.0; qod-node must run on macOS $MacTarget"
+    )
   }
 
   it should "refuse a macOS binary that names no macOS minimum" in {
@@ -598,7 +607,7 @@ class ReleaseGateScriptsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     StagedTrees.foreach(tree => Files.exists(root.resolve(tree)) shouldBe false)
   }
 
-  it should "place nothing when a macOS binary needs a macOS past 11.0" in {
+  it should "place nothing when a macOS binary needs a macOS past the deployment target" in {
     val root        = stageTree()
     val (code, out) = stage(root, artifacts(tooNew = Set("osx-aarch64")))
     code shouldBe 1

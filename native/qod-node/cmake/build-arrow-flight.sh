@@ -33,10 +33,11 @@ ARROW_VERSION=26.0.1
 ARROW_SHA256=1dd1b6701d9de58a4ed82b107539682f46ef6b9e22747e18e03204125c05a987
 OPENSSL_VERSION=3.5.10
 OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-# The minimum macOS of qod-node, which CMakeLists.txt sets too: 11.0 is the official libduckdb's own. Once
-# native/cmake/macos-deployment-target.cmake reaches this branch (the fix on main that sets the target for
-# every native), read it with scripts/release/macos-floor.sh here and drop this constant.
-MACOS_TARGET=11.0
+# The minimum macOS of qod-node, the deployment target of native/cmake/macos-deployment-target.cmake, which
+# CMakeLists.txt reads too: scripts/release/macos-floor.sh reads it here.
+# shellcheck source=SCRIPTDIR/../../../scripts/release/macos-floor.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/scripts/release/macos-floor.sh"
+MACOS_TARGET="$(macos_floor)"
 section_flags="-ffunction-sections -fdata-sections"
 
 if ! perl -MIPC::Cmd -MTime::Piece -e 1 2> /dev/null; then

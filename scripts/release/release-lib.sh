@@ -159,8 +159,8 @@ verify_quackwire_binaries() {
 # The qod-node binaries a build bundles, which CI builds and git does not track: every Linux and macOS
 # platform present under <root> (default native/qod-node/binaries, where stage-qod-node-binaries.sh
 # places them), its build marker on the pin and serving the exchange, the Linux ones within the glibc
-# floor, the macOS ones running on QOD_NODE_MACOS_TARGET, and one DuckDB source id for the whole set. Run
-# by stage-qod-node-binaries.sh before it places anything.
+# floor, the macOS ones running on the deployment target (macos_floor), and one DuckDB source id for the
+# whole set. Run by stage-qod-node-binaries.sh before it places anything.
 verify_qod_node_binaries() {
   local root="${1:-native/qod-node/binaries}" plat f id ids=() missing=()
   for plat in "${QOD_NODE_UNIX_PLATFORMS[@]}"; do
