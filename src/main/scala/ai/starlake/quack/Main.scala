@@ -211,9 +211,21 @@ object Main extends IOApp with LazyLogging:
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
       case "demo" :: rest =>
-        onSupportedHost()(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest))
+        onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
       case _ =>
-        onSupportedHost()(normalManagerRun)
+        onSupportedHost()(exitOnRefusal(normalManagerRun))
+
+  /** A boot refusal whose message `bootManager` has already printed. The boot runs inside the
+    * IOApp's main fiber, where `System.exit` deadlocks: cats-effect's shutdown hook waits, with no
+    * bound, for that very fiber to cancel. So a refusal ends the boot with this error, which
+    * [[exitOnRefusal]] answers with exit code 1 and no stack trace.
+    */
+  private[quack] final class BootRefused(message: String)
+      extends RuntimeException(message, null, false, false)
+
+  /** Runs `boot`, answering a [[BootRefused]] with exit code 1. */
+  private[quack] def exitOnRefusal(boot: => IO[ExitCode]): IO[ExitCode] =
+    IO.defer(boot).recover { case _: BootRefused => ExitCode.Error }
 
   /** Starts the manager or the demo only on a host that can run it. An Intel Mac (or an x86_64 JVM
     * under Rosetta) is refused here, before the demo's or the embedded control plane's Postgres
@@ -482,7 +494,7 @@ object Main extends IOApp with LazyLogging:
     Banner.postgresPreflight(mgrCfg0.defaultMetastore.asMap, tls = pgTls) match
       case Left(message) =>
         println(message)
-        sys.exit(1)
+        throw BootRefused(message)
       case Right(()) => ()
 
     // The release gate (#221, #222): refuse a jump past this release's min_from_version, and a
@@ -492,7 +504,7 @@ object Main extends IOApp with LazyLogging:
     releaseGate.check() match
       case Left(message) =>
         println(message)
-        sys.exit(1)
+        throw BootRefused(message)
       case Right(notes) => notes.foreach(System.err.println)
     LiquibaseRunner.fromDefaultMetastore(mgrCfg0.defaultMetastore.asMap, tls = pgTls).run()
     releaseGate.record()
