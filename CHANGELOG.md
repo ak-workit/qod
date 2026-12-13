@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.17.1
+
+### Upgrading
+
+- **From 0.17.0, replace the manager and nothing else.** No schema change, no configuration change
+  and no node restart. From an earlier release, follow the steps of 0.17.0 first.
+
+### Fixed
+
+- **A manager that refuses to boot exits again.** In 0.17.0, a manager whose control-plane Postgres
+  was unreachable, or that the release gate refused, printed its refusal and kept running: it held
+  its pid file (and, under `qod serve`, the embedded Postgres), ignored SIGTERM, and stopped only on
+  a SIGKILL. The refusal now ends the process with exit code 1, as it did in 0.16.1, and stops the
+  embedded Postgres first (#477).
+
 ## 0.17.0
 
 ### Upgrading
@@ -157,7 +172,6 @@
   waits for, have not completed) and `qod_ha_leader_term` (how many times it has won the leader
   lock since it started, 0 while it follows, 1 on a single manager; not comparable across
   replicas), so a reconcile held back after a leader change shows without INFO or WARN logging.
-- Signal received.
 - **The Nodes page shows nodes busy with a distributed run.** A node running a task of a
   distributed query has no statement of its own in flight, so it looked idle; it now carries a
   "run" badge beside its in-flight count, and a Busy nodes metric counts nodes with a statement in
