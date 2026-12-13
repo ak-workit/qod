@@ -1,4 +1,4 @@
-export type ToolId = 'claude-code' | 'claude-desktop' | 'cursor' | 'mcp' | 'python' | 'jdbc' | 'dbt' | 'cli';
+export type ToolId = 'claude-code' | 'claude-desktop' | 'cursor' | 'mcp' | 'python' | 'jdbc' | 'odbc' | 'duckdb' | 'dbt' | 'cli';
 
 export interface Tool { id: ToolId; label: string; group: 'AI assistants (MCP)' | 'SQL and code' }
 
@@ -9,6 +9,8 @@ export const TOOLS: Tool[] = [
   { id: 'mcp', label: 'Other MCP client', group: 'AI assistants (MCP)' },
   { id: 'python', label: 'Python / notebook', group: 'SQL and code' },
   { id: 'jdbc', label: 'DBeaver / JDBC', group: 'SQL and code' },
+  { id: 'odbc', label: 'ODBC', group: 'SQL and code' },
+  { id: 'duckdb', label: 'DuckDB', group: 'SQL and code' },
   { id: 'dbt', label: 'dbt', group: 'SQL and code' },
   { id: 'cli', label: 'qod CLI', group: 'SQL and code' },
 ];

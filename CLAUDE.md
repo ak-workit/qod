@@ -1995,7 +1995,14 @@ list (`createdEntry`) without reading the list again and clears the name. Changi
 the access or the token pick hides the new token; changing the pool only updates the setups
 (`ConnectTabs` with a fixed `pool`, and the dbt read-only note), and drops a pick the new pool
 does not allow. A "Manage
-access tokens" link opens Profile > Access tokens.
+access tokens" link opens Profile > Access tokens. Beside the MCP, Python, JDBC, dbt and CLI tabs,
+ODBC carries the token as the password of the user `token`, and DuckDB (shown only while the native
+front door is on) takes the user's name and password, as the front door refuses personal access
+tokens. `useQuickConnect` holds the page's state. A pool page's Connections tab (`PoolConnectPanel`)
+shows only how to connect to that pool, its database and pool fixed, and creates nothing: a tenant
+admin gets every tab with `<YOUR_TOKEN>` in place of the token and the "Manage access tokens" link;
+a superuser, whose token FlightSQL refuses, gets the Python, JDBC and ODBC setups, and DuckDB while
+the front door is on, with `<user>` / `<password>` and `superuser=true`.
 
 ### Account lockout, SMTP, and self-service password reset
 

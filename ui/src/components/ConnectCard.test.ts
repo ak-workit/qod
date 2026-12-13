@@ -85,7 +85,7 @@ describe('ConnectCard', () => {
     expect(html).toMatch(/<option value="pat-ci" selected="">ci \(read only\)<\/option>/);
     expect(html).toContain('The secret of <strong>ci</strong> was shown only once');
     expect(html).toContain('&lt;YOUR_TOKEN&gt;');
-    expect(html.match(/role="tab"/g)).toHaveLength(8);
+    expect(html.match(/role="tab"/g)).toHaveLength(9);
     expect(html).not.toMatch(/>Create token</);
     expect(html).not.toContain('<legend>Access</legend>');
     expect(html).not.toMatch(/>Name<input/);
@@ -117,7 +117,7 @@ describe('ConnectCard', () => {
     const html = render({ token: 'qod_pat_NEW' });
     expect(html).toContain('Copy your token now: it won&#x27;t be shown again.');
     expect(html).toMatch(/<code>qod_pat_NEW<\/code>/);
-    expect(html.match(/role="tab"/g)).toHaveLength(8);
+    expect(html.match(/role="tab"/g)).toHaveLength(9);
     expect(html).toContain('claude mcp add');
     // The pool is chosen above: the setups do not offer another pool select.
     expect(options(html, 'Pool')).toEqual(['default', 'etl']);

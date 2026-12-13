@@ -1,33 +1,36 @@
 import { useState } from 'react';
-import type { ClientConfigResponse, PatScope, ProfilePool } from '../api/types';
-import { flightSqlUrlFor, poolChoices, setupToolsFor } from '../connect/access';
-import { dbtNote } from '../connect/quickConnect';
-import { setupFor } from '../connect/setups';
+import type { PatScope, ProfilePool } from '../api/types';
+import { flightSqlUrlFor, poolChoices, quackFor, setupToolsFor, type ConnectConfig } from '../connect/access';
+import { dbtNote, duckdbNote } from '../connect/quickConnect';
+import { setupFor, type Credential } from '../connect/setups';
 import { isMcp, labelOf, type ToolId } from '../connect/tools';
 import CopyButton from './CopyButton';
 
 interface Props {
-  token: string;
+  /** What every setup signs in with: a token, or the user's name and password. */
+  cred: Credential;
   tenant: string;
   origin: string;
   pools: ProfilePool[];
   /** The new token's restrictions, narrowing the pool choices. */
   scope: Pick<PatScope, 'pools' | 'databases'>;
-  clientConfig: Pick<ClientConfigResponse, 'flightSqlHost' | 'flightSqlPort' | 'flightSqlTls'> | null;
+  clientConfig: ConnectConfig | null;
   who: { superuser: boolean; staff: boolean };
   /** The pool the setups use, chosen by the caller (Quick Connect): no pool select is offered. */
   pool?: string;
   /** Whether the token is read only, for the notes a tool's setup carries. */
   readOnly?: boolean;
-  /** The tab selected first; Claude Code when absent. */
+  /** The tab selected first; Claude Code when absent, else the first tab offered. */
   initialTool?: ToolId;
 }
 
-/** One tab per tool, each a finished connection setup using the just-created token. */
+/** One tab per tool, each a finished connection setup signed in with `cred`. */
 export default function ConnectTabs({
-  token, tenant, origin, pools, scope, clientConfig, who, pool: fixedPool, readOnly = false, initialTool,
+  cred, tenant, origin, pools, scope, clientConfig, who, pool: fixedPool, readOnly = false, initialTool,
 }: Props) {
-  const tools = setupToolsFor(who);
+  const pageHost = typeof window === 'undefined' ? 'localhost' : window.location.hostname;
+  const quack = clientConfig ? quackFor(clientConfig, pageHost) : null;
+  const tools = setupToolsFor(who, cred.kind, quack != null);
   const [selected, setSelected] = useState<ToolId>(initialTool ?? 'claude-code');
   const [poolPick, setPoolPick] = useState('');
   const [skipVerify, setSkipVerify] = useState(true);
@@ -39,12 +42,10 @@ export default function ConnectTabs({
   const tls = clientConfig?.flightSqlTls === true;
   const current = tools.includes(selected) ? selected : tools[0];
   const sql = !isMcp(current);
-  const note = dbtNote(current, readOnly);
-  const flightSqlUrl = clientConfig
-    ? flightSqlUrlFor(clientConfig, typeof window === 'undefined' ? 'localhost' : window.location.hostname)
-    : 'grpc://localhost:31338';
+  const note = dbtNote(current, readOnly) ?? duckdbNote(current, cred.kind);
+  const flightSqlUrl = clientConfig ? flightSqlUrlFor(clientConfig, pageHost) : 'grpc://localhost:31338';
   const snips = sql && !pool ? [] : setupFor(current, {
-    origin, flightSqlUrl, tenant, pool, token, tlsVerify: !(tls && skipVerify),
+    origin, flightSqlUrl, tenant, pool, cred, tlsVerify: !(tls && skipVerify), quack,
   });
 
   return (
