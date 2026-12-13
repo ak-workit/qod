@@ -60,6 +60,7 @@ object ManagerServerHarness:
     healthCheckIntervalSec = 30,
     reconcileIntervalSec = 0,
     sessionIdleTtlSec = 28800,
+    sessionBrowserIdleSec = 1800,
     defaultMetastore = DefaultMetastoreConfig(
       pgHost = "localhost",
       pgPort = "5432",

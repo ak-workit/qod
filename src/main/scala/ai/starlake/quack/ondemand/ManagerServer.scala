@@ -958,6 +958,7 @@ final class ManagerServer(
       AuthEndpoints.login.serverLogic(auth.login(_, _)),
       AuthEndpoints.changePassword.serverLogic(auth.changePassword),
       AuthEndpoints.logout.serverLogic(auth.logout(_, _, _)),
+      AuthEndpoints.refresh.serverLogic(auth.refresh(_, _)),
       AuthEndpoints.whoami.serverLogic(token => auth.whoami(token, None)),
       AuthEndpoints.authMode.serverLogic(auth.authMode),
       // Self-scoped: identity comes from the token, never from a request param.
@@ -1403,6 +1404,8 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
   private[quack] val ProfileApiPaths: Set[String] = Set(
     "/api/auth/whoami",
     "/api/auth/logout",
+    // The console's renewal of its own session cookie (the idle timeout).
+    "/api/auth/refresh",
     "/api/profile/usage",
     "/api/profile/statements",
     "/api/profile/pools",
@@ -1427,14 +1430,16 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     "/api/auth/pat/tools"
   )
 
-  /** The profile routes a staff caller reaches (issue #274): who it is, signing out and its own
-    * personal access tokens. Staff have no data plane, so none of the S3, pool, usage, statement or
-    * undrop routes, and no Starlake grant, so no Starlake SSO ticket. An explicit list, never
-    * `ProfileApiPaths` minus some: a profile path added later stays closed to staff.
+  /** The profile routes a staff caller reaches (issue #274): who it is, signing out, renewing its
+    * console session and its own personal access tokens. Staff have no data plane, so none of the
+    * S3, pool, usage, statement or undrop routes, and no Starlake grant, so no Starlake SSO ticket.
+    * An explicit list, never `ProfileApiPaths` minus some: a profile path added later stays closed
+    * to staff.
     */
   val StaffProfilePaths: Set[String] = Set(
     "/api/auth/whoami",
     "/api/auth/logout",
+    "/api/auth/refresh",
     "/api/auth/pat/create",
     "/api/auth/pat/list",
     "/api/auth/pat/revoke",

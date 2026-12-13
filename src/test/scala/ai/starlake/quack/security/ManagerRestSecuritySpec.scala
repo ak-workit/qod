@@ -655,6 +655,65 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
+  it should "give a tenant user a browser-session cookie it renews at /api/auth/refresh" in {
+    val fix = SecurityFixtures.freshStore()
+    val h   = ManagerServerHarness.boot(fix.store)
+    try
+      val login = java.net.http.HttpRequest
+        .newBuilder(java.net.URI.create(s"${h.baseUrl}/api/auth/login"))
+        .timeout(RequestTimeout)
+        .header("Content-Type", "application/json")
+        .POST(
+          java.net.http.HttpRequest.BodyPublishers.ofString(
+            s"""{"username":"${SecurityFixtures.BobUsername}","password":"${SecurityFixtures.BobPassword}","tenant":"${SecurityFixtures.TenantId}"}"""
+          )
+        )
+        .build()
+      val loggedIn = h.httpClient.send(login, java.net.http.HttpResponse.BodyHandlers.ofString())
+      loggedIn.statusCode() shouldBe 200
+      def sessionCookieOf(r: java.net.http.HttpResponse[String]): String =
+        val header = r
+          .headers()
+          .allValues("Set-Cookie")
+          .toArray
+          .toList
+          .map(_.toString)
+          .find(_.startsWith("qod_session="))
+          .getOrElse(fail(s"no qod_session cookie in ${r.headers()}"))
+        withClue(s"Set-Cookie: $header") {
+          header.toLowerCase should not include "max-age"
+          header.toLowerCase should not include "expires"
+          header.toLowerCase should include("httponly")
+        }
+        header.stripPrefix("qod_session=").takeWhile(_ != ';')
+      val cookie = sessionCookieOf(loggedIn)
+
+      def refresh(cookie: Option[String], apiKey: Option[String]) =
+        val req = java.net.http.HttpRequest
+          .newBuilder(java.net.URI.create(s"${h.baseUrl}/api/auth/refresh"))
+          .timeout(RequestTimeout)
+          .POST(java.net.http.HttpRequest.BodyPublishers.noBody())
+        cookie.foreach(c => req.header("Cookie", s"qod_session=$c"))
+        apiKey.foreach(k => req.header("X-API-Key", k))
+        h.httpClient.send(req.build(), java.net.http.HttpResponse.BodyHandlers.ofString())
+
+      val renewed = refresh(Some(cookie), None)
+      withClue(s"POST /api/auth/refresh body: ${renewed.body()}") {
+        renewed.statusCode() shouldBe 200
+        val left = parse(renewed.body()).toOption.get.hcursor.get[Long]("expiresInSec")
+        left.toOption.get should (be > 0L and be <= 1800L)
+      }
+      sessionCookieOf(renewed) should not be empty
+
+      // The CLI's token, sent as X-API-Key, has no cookie to renew.
+      val headerOnly = refresh(None, Some(bobOf(h)))
+      withClue(s"POST /api/auth/refresh (header only) body: ${headerOnly.body()}") {
+        headerOnly.statusCode() shouldBe 400
+        errorCode(headerOnly.body()) should contain("cookie_required")
+      }
+    finally h.shutdown()
+  }
+
   it should "match the profile allowlist exactly, never by prefix" in {
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(fix.store)

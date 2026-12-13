@@ -921,7 +921,13 @@ export interface WhoamiResponse {
   manageableTenants?: string[];
   staff?: boolean;
   permissions?: string[];
+  // Seconds until the presented session token expires (the console's idle deadline); absent for a
+  // personal access token.
+  expiresInSec?: number | null;
 }
+
+/** POST /api/auth/refresh: seconds until the renewed console session expires. */
+export interface RefreshResponse { expiresInSec: number }
 
 // ----- Console pages and platform roles (issue #274) -----
 export interface ConsolePageView { module: string; id: string; label: string; path: string; bundle: string }

@@ -1011,6 +1011,9 @@ object Main extends IOApp with LazyLogging:
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,
       maxLifetime = scala.concurrent.duration.DurationInt(mgrCfg.sessionIdleTtlSec).seconds,
+      browserIdle = Option
+        .when(mgrCfg.sessionBrowserIdleSec > 0)(mgrCfg.sessionBrowserIdleSec)
+        .map(scala.concurrent.duration.DurationInt(_).seconds),
       onRevoke = (jti, exp) =>
         // Best-effort: a Postgres blip during logout must never throw out of
         // revoke(); the local in-process denylist stays authoritative.

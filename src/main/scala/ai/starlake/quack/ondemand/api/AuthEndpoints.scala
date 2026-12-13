@@ -99,6 +99,22 @@ object AuthEndpoints:
       .in(header[Option[String]]("X-Forwarded-Proto"))
       .out(setCookie(SessionTokenStore.CookieName))
 
+  // The console renews its session cookie while its user is active (the idle timeout,
+  // `QOD_SESSION_BROWSER_IDLE_SEC`). Cookie only: the CLI's token has nothing to renew. The same
+  // `X-Forwarded-Proto` gate as `login`, so the renewed cookie keeps the attributes it was set with.
+  val refresh: PublicEndpoint[
+    (Option[String], Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    (sttp.model.headers.CookieValueWithMeta, RefreshResponse),
+    Any
+  ] =
+    base.post
+      .in("auth" / "refresh")
+      .in(cookie[Option[String]](SessionTokenStore.CookieName))
+      .in(header[Option[String]]("X-Forwarded-Proto"))
+      .out(setCookie(SessionTokenStore.CookieName))
+      .out(jsonBody[RefreshResponse])
+
   val whoami: PublicEndpoint[
     Option[String],
     (sttp.model.StatusCode, ErrorResponse),

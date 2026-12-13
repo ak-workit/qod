@@ -5135,6 +5135,47 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/auth/refresh:
+    post:
+      operationId: postApiAuthRefresh
+      parameters:
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      - name: X-Forwarded-Proto
+        in: header
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          headers:
+            Set-Cookie:
+              required: false
+              schema:
+                type: array
+                items:
+                  type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshResponse'
+        '400':
+          description: 'Invalid value for: cookie qod_session, Invalid value for:
+            header X-Forwarded-Proto'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/auth/reset-password:
     post:
       operationId: postApiAuthReset-password
@@ -11457,6 +11498,15 @@ components:
         tableId:
           type: integer
           format: int64
+    RefreshResponse:
+      title: RefreshResponse
+      type: object
+      required:
+      - expiresInSec
+      properties:
+        expiresInSec:
+          type: integer
+          format: int64
     RemoveTenantLocationRequest:
       title: RemoveTenantLocationRequest
       type: object
@@ -12949,6 +12999,9 @@ components:
           type: array
           items:
             type: string
+        expiresInSec:
+          type: integer
+          format: int64
   securitySchemes:
     restEdgePat:
       type: http

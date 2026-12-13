@@ -935,8 +935,15 @@ final case class WhoamiResponse(
     // A platform staff session (issue #274) and its live platform permissions, sorted; empty for
     // any other session.
     staff: Boolean = false,
-    permissions: List[String] = Nil
+    permissions: List[String] = Nil,
+    /** Seconds until the presented session token expires (the console's idle deadline when it is
+      * the browser's cookie); None for a personal access token.
+      */
+    expiresInSec: Option[Long] = None
 )
+
+/** `POST /api/auth/refresh`'s answer: seconds until the renewed browser session expires. */
+final case class RefreshResponse(expiresInSec: Long)
 
 /** Resolved admin-UI login mode for a scope, returned by the unauthenticated `GET /api/auth/mode`.
   * The SPA reads this per the tenant in the URL to decide whether to render the password form
@@ -2168,6 +2175,7 @@ object Dtos:
   given Codec[AuthModeResponse]      = ConfiguredCodec.derived
 
   given Codec[SsoTicketResponse] = deriveCodec
+  given Codec[RefreshResponse]   = deriveCodec
   given Codec[SsoRedeemRequest]  = deriveCodec
   given Codec[SsoRedeemResponse] = deriveCodec
 
