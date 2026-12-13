@@ -884,8 +884,10 @@ it is given, not the commit its run names); a `QOD_NODE_CI_RUN` naming another i
 those inputs has binaries once qod-node.yml ran on it. `QOD_VERSION=BUILD ./scripts/run-jar.sh`
 builds and stages the host's binary alone with cmake (Arrow included). A jar built with nothing
 staged bundles no qod-node, and its manager boots only with `QOD_NODE_BIN`.
-Both natives build for macOS 11.0 (libduckdb's own minimum), set once in
-`native/cmake/macos-deployment-target.cmake`, which qod-node's CMakeLists.txt includes. The qod-node gate
+Both natives build for macOS 15.0 (never below 11.0, libduckdb's own minimum), set once in
+`native/cmake/macos-deployment-target.cmake`, which both natives' CMakeLists.txt include and
+`scripts/release/macos-floor.sh` reads for every script that needs the value (`build-arrow-flight.sh`
+builds Arrow and OpenSSL for it, and qod-node.yml's Arrow cache key hashes the file). The qod-node gate
 checks a macOS binary against it on any host (`qod_node_macos_floor_check`, which reads the load
 commands itself), and `scripts/release/macos-floor.sh` holds libquackwire to it in its refresh script,
 the macOS CI legs and the release gate (skipped off macOS).

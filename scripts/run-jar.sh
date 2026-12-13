@@ -524,9 +524,11 @@ rebuild_qod_node_locally() {
   ensure_duckdb_headers "$duckdb_version" "$duckdb_home"
   local arrow_home="${QOD_ARROW_HOME:-$REPO_DIR/.arrow-flight/$host_platform}"
   local arrow_script="$REPO_DIR/native/qod-node/cmake/build-arrow-flight.sh" arrow_stamp
-  arrow_stamp="$(sha256_of "$arrow_script")"
+  # The script builds for the macOS deployment target the cmake file names, so a change of either
+  # rebuilds Arrow (as qod-node.yml's cache key does).
+  arrow_stamp="$(sha256_of "$arrow_script") $(sha256_of "$REPO_DIR/native/cmake/macos-deployment-target.cmake")"
   if [[ "$(cat "$arrow_home/BUILD_SCRIPT_SHA256" 2>/dev/null || true)" != "$arrow_stamp" ]]; then
-    echo "building Arrow with Flight into $arrow_home (once per build script)..."
+    echo "building Arrow with Flight into $arrow_home (once per build script and macOS target)..."
     "$arrow_script" "$arrow_home"
     echo "$arrow_stamp" > "$arrow_home/BUILD_SCRIPT_SHA256"
   fi

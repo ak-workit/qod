@@ -65,18 +65,20 @@ qod_node_check_marker() {
   echo "${BASH_REMATCH[3]}"
 }
 
-# The oldest macOS a qod-node runs on: the official libduckdb's own minimum, the deployment target
-# native/qod-node/CMakeLists.txt and cmake/build-arrow-flight.sh build qod-node, Arrow and OpenSSL for.
-# Once native/cmake/macos-deployment-target.cmake (starlake-ai/qod#404, on main) reaches this branch, read
-# the target with scripts/release/macos-floor.sh's macos_floor instead of this constant.
-QOD_NODE_MACOS_TARGET=11.0
+# The oldest macOS a qod-node runs on is the deployment target of native/cmake/macos-deployment-target.cmake,
+# which native/qod-node/CMakeLists.txt and cmake/build-arrow-flight.sh build qod-node, Arrow and OpenSSL
+# for, and which macos_floor reads.
+# shellcheck source=SCRIPTDIR/macos-floor.sh
+source "$(dirname "${BASH_SOURCE[0]}")/macos-floor.sh"
 
 # qod_node_macos_floor_check <file> - silent when no slice of the Mach-O <file> needs a macOS newer than
-# QOD_NODE_MACOS_TARGET, else says why on stderr and returns 1. It reads the load commands itself
-# (LC_BUILD_VERSION's minos for macOS, LC_VERSION_MIN_MACOSX's version) rather than with otool, which
-# only macOS has, so it binds on the Linux runners that stage the binaries too.
+# the deployment target (macos_floor), else says why on stderr and returns 1. It reads the load commands
+# itself (LC_BUILD_VERSION's minos for macOS, LC_VERSION_MIN_MACOSX's version) rather than with otool,
+# which only macOS has, so it binds on the Linux runners that stage the binaries too.
 qod_node_macos_floor_check() {
-  python3 -I - "$1" "$QOD_NODE_MACOS_TARGET" <<'PY'
+  local target
+  target="$(macos_floor)" || return 1
+  python3 -I - "$1" "$target" <<'PY'
 import struct, sys
 
 path, target = sys.argv[1], sys.argv[2]
@@ -123,6 +125,6 @@ text = f"{newest >> 16}.{(newest >> 8) & 0xFF}" + (f".{newest & 0xFF}" if newest
 limit = tuple(int(p) for p in target.split(".")) + (0, 0)
 if (newest >> 16, (newest >> 8) & 0xFF, newest & 0xFF) > limit[:3]:
     sys.exit(f"{path} needs macOS {text}; qod-node must run on macOS {target}: build it for that deployment "
-             f"target (native/qod-node/CMakeLists.txt, native/qod-node/cmake/build-arrow-flight.sh).")
+             f"target (native/cmake/macos-deployment-target.cmake).")
 PY
 }

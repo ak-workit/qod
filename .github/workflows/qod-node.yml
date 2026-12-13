@@ -6,13 +6,14 @@ name: qod-node
 #
 #   - Linux and macOS link the shared libduckdb and serve the distributed engine's Flight exchange
 #     (QOD_NODE_EXCHANGE: Arrow C++ with Flight, static, built by native/qod-node/cmake/build-arrow-flight.sh
-#     and cached per platform and script; on Linux inside the manylinux_2_28 container, like the binary).
+#     and cached per platform, script and macOS deployment target; on Linux inside the manylinux_2_28
+#     container, like the binary).
 #     A development build runs ctest (statement
 #     splitting, the serve statement, and the process tests with the release CLI as quack client): on
 #     macOS with the exchange; on Linux without it on the runner (the path a build without the exchange
 #     takes), then the exchange tests with it inside the container;
 #     the shipped build (QOD_NODE_RELATIVE_RPATH: libduckdb only in ../lib; QOD_NODE_STRIP: no unreached
-#     code, local symbol or debug information; on macOS, checked to run on macOS 11.0) then runs the process
+#     code, local symbol or debug information; on macOS, checked to run on macOS 15.0) then runs the process
 #     tests again from a {bin,lib} layout like the one the manager installs, and is the artifact
 #     the jar, the qod wheel and both images bundle. Git tracks no qod-node binary: every workflow
 #     that builds one of those calls this workflow in its own run and stages that run's artifacts
@@ -161,7 +162,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.ARROW_HOME }}
-          key: arrow-flight-${{ matrix.platform }}-${{ matrix.manylinux_image || matrix.runner }}-${{ hashFiles('native/qod-node/cmake/build-arrow-flight.sh') }}
+          key: arrow-flight-${{ matrix.platform }}-${{ matrix.manylinux_image || matrix.runner }}-${{ hashFiles('native/qod-node/cmake/build-arrow-flight.sh', 'native/cmake/macos-deployment-target.cmake') }}
 
       - name: Build Arrow with Flight
         if: steps.arrow.outputs.cache-hit != 'true'
@@ -261,7 +262,7 @@ jobs:
           source scripts/release/qod-node-build-info.sh
           qod_node_check_marker native/qod-node/build-release/qod-node true
           if [[ "$RUNNER_OS" == macOS ]]; then
-            # The oldest macOS it runs on (QOD_NODE_MACOS_TARGET), which the stage script checks again.
+            # The oldest macOS it runs on (macos_floor), which the stage script checks again.
             qod_node_macos_floor_check native/qod-node/build-release/qod-node
           fi
 
