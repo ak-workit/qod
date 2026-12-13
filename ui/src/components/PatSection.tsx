@@ -264,7 +264,7 @@ export function PatSection() {
             <button type="button" onClick={copyMinted}>{copied ? 'Copied' : 'Copy'}</button>
             <button type="button" className="secondary" onClick={() => setMinted(null)}>Done</button>
           </div>
-          <ConnectTabs token={minted.token} tenant={tenant ?? ''} origin={window.location.origin}
+          <ConnectTabs cred={{ kind: 'token', token: minted.token }} tenant={tenant ?? ''} origin={window.location.origin}
             pools={profilePools} scope={minted.scope} clientConfig={clientConfig}
             who={{ superuser, staff }} />
         </div>

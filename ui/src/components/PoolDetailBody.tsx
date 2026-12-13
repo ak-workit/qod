@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError, api, errorMessage } from '../api/client';
-import type { ClientConfigResponse, NodeInfo, PoolResponse } from '../api/types';
+import type { NodeInfo, PoolResponse } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { DeleteIcon } from './Icons';
 import { CpuLimitSlider, MemLimitSlider } from './LimitSlider';
 import { Modal } from './Modal';
 import { NodeHealthBadge } from './NodeHealthBadge';
+import PoolConnectPanel from './PoolConnectPanel';
 import Tabs from './Tabs';
 import { dashboardPath, poolsPath } from '../nav/links';
 import { initSqlToSend } from '../api/initSql';
@@ -34,7 +35,6 @@ export default function PoolDetailBody({
   const { superuser: isSuperuser } = useAuth();
   const navigate = useNavigate();
   const [data, setData] = useState<PoolResponse | null>(null);
-  const [cfg, setCfg]   = useState<ClientConfigResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [suspendErr, setSuspendErr] = useState<string | null>(null);
@@ -95,10 +95,6 @@ export default function PoolDetailBody({
   // Raw stored values kept for verbatim preservation on untouched dimensions.
   const [rawCpu, setRawCpu]       = useState('');
   const [rawMemory, setRawMemory] = useState('');
-
-  useEffect(() => {
-    api.clientConfig().then(setCfg).catch(e => setError(String(e)));
-  }, []);
 
   useEffect(() => {
     if (!tenant || !tenantDb || !pool) return;
@@ -203,16 +199,6 @@ export default function PoolDetailBody({
     } finally {
       setSplitSaving(false);
     }
-  }
-
-  /** Build the host the user's clients should target. Substitutes the
-    * browser hostname when the server-advertised host is a bind-address
-    * like 0.0.0.0. */
-  function effectiveHost(host: string): string {
-    if (!host || host === '0.0.0.0' || host === '::' || host === '0:0:0:0:0:0:0:0') {
-      return typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-    }
-    return host;
   }
 
   if (error) return <p style={{ color: 'red' }}>Error: {error}</p>;
@@ -570,111 +556,13 @@ export default function PoolDetailBody({
   );
 
   const connectionsTab = (
-    <div className="card">
-      <div className="card-title">Client connection</div>
-      {!cfg ? (
-        <p className="subtle">Loading client config…</p>
-      ) : (() => {
-        // System-realm users (qodstate_user.tenant IS NULL) must additionally
-        // pass `superuser=true` on every FlightSQL connection. The flag picks
-        // the realm; the tenant and pool params still drive query routing.
-        // When the operator viewing this page is a superuser themselves, the
-        // recipes below pre-fill superuser=true so the copy/paste URL works.
-        const host = effectiveHost(cfg.flightSqlHost);
-        const port = cfg.flightSqlPort;
-        const scheme = 'arrow-flight-sql';
-        const tlsQuery = cfg.flightSqlTls
-          ? 'useEncryption=true&disableCertificateVerification=true'
-          : 'useEncryption=false';
-        const superuserQuery = isSuperuser ? '&superuser=true' : '';
-        const jdbc =
-          `jdbc:${scheme}://${host}:${port}?${tlsQuery}` +
-          `&tenant=${encodeURIComponent(tenant)}` +
-          `&pool=${encodeURIComponent(pool)}` +
-          superuserQuery +
-          `&user=<user>&password=<password>`;
-        const adbcScheme = cfg.flightSqlTls ? 'grpc+tls' : 'grpc';
-        const adbcUri = `${adbcScheme}://${host}:${port}`;
-        const odbcSuperuser = isSuperuser ? ';superuser=true' : '';
-        const odbc =
-          `Driver={Arrow Flight SQL ODBC Driver};Host=${host};Port=${port}` +
-          `;UseEncryption=${cfg.flightSqlTls ? '1' : '0'}` +
-          `;tenant=${tenant};pool=${pool}${odbcSuperuser};UID=<user>;PWD=<password>`;
-        const tlsKwarg = cfg.flightSqlTls
-          ? `, "adbc.flight.sql.client_option.tls_skip_verify": "true"`
-          : '';
-        const adbcSuperuserKwarg = isSuperuser
-          ? `, "adbc.flight.sql.rpc.call_header.superuser": "true"`
-          : '';
-        const adbcSnippet =
-          `adbc_driver_flightsql.connect(uri="${adbcUri}", db_kwargs={` +
-          `"username": "<user>", "password": "<password>", ` +
-          `"adbc.flight.sql.rpc.call_header.tenant": "${tenant}", ` +
-          `"adbc.flight.sql.rpc.call_header.pool": "${pool}"${adbcSuperuserKwarg}${tlsKwarg}})`;
-        // Native Quack front door: the token string is the same query string the JDBC URL
-        // takes after `?`. The DuckDB client speaks plain HTTP to loopback hosts and TLS to
-        // every other host, so a plain-HTTP listener on a remote host needs DISABLE_SSL.
-        const quackHost = effectiveHost(cfg.quackHost ?? '');
-        const quackLoopback = quackHost === 'localhost' || quackHost === '127.0.0.1' || quackHost === '::1';
-        const quackToken =
-          `tenant=${encodeURIComponent(tenant)}&pool=${encodeURIComponent(pool)}` +
-          `${isSuperuser ? '&superuser=true' : ''}&user=<user>&password=<password>`;
-        const quackSslOpt = cfg.quackTls || quackLoopback ? '' : ', DISABLE_SSL true';
-        const quackSslArg = cfg.quackTls || quackLoopback ? '' : ', disable_ssl := true';
-        const quackAttach =
-          `ATTACH 'quack:${quackHost}:${cfg.quackPort}' AS qod (TYPE quack, TOKEN '${quackToken}'${quackSslOpt});`;
-        const quackQuery =
-          `SELECT * FROM quack_query('quack:${quackHost}:${cfg.quackPort}', 'SELECT 1', token := '${quackToken}'${quackSslArg});`;
-        return (
-          <>
-            <p style={{ color: '#888', marginTop: 0 }}>
-              Route clients through the FlightSQL edge for capacity-aware,
-              role-respecting load balancing. Pass the target as
-              {' '}<code>?tenant=…&amp;pool=…</code> URL params; the owning
-              database is resolved server-side (pool names are unique per
-              tenant). System-realm superusers add
-              {' '}<code>&amp;superuser=true</code> alongside {' '}<code>tenant</code>
-              {' '}and {' '}<code>pool</code> (the tenant/pool params still
-              drive query routing; the flag only picks which realm validates
-              the credential and bypasses the per-statement ACL gate). The
-              recipes below pre-fill the flag when the operator viewing this
-              page is a superuser. You can also bypass the edge and talk to
-              one specific Quack node - see "Direct node URIs" below.
-            </p>
-            <table>
-              <tbody>
-                <tr><th align="left">JDBC</th><td><code>{jdbc}</code></td></tr>
-                <tr><th align="left">ODBC</th><td><code>{odbc}</code></td></tr>
-                <tr><th align="left">ADBC (Python)</th><td><code>{adbcSnippet}</code></td></tr>
-                {cfg.quackEnabled && cfg.quackPort ? (
-                  <>
-                    <tr><th align="left">DuckDB (ATTACH)</th><td><code>{quackAttach}</code></td></tr>
-                    <tr><th align="left">DuckDB (one shot)</th><td><code>{quackQuery}</code></td></tr>
-                  </>
-                ) : null}
-              </tbody>
-            </table>
-            {cfg.quackEnabled && cfg.quackPort ? (
-              <p style={{ color: '#888' }}>
-                The DuckDB rows use the native Quack protocol front door: any DuckDB with the
-                {' '}<code>quack</code> extension (CLI, Python, embedded) connects directly, joins
-                the attached catalog with its local tables, and gets the same routing, ACL,
-                column and row policies and audit as the FlightSQL edge.
-              </p>
-            ) : null}
-            <h4 style={{ marginBottom: 4 }}>Direct node URIs (DuckDB <code>quack</code> extension)</h4>
-            <ul style={{ marginTop: 0 }}>
-              {data.nodes.map(n => (
-                <li key={n.nodeId}>
-                  <code>ATTACH 'quack:{n.host}:{n.port}' AS remote (TYPE quack, TOKEN '&lt;token&gt;');</code>
-                  {' - token visible in '}<code>state/quack-on-demand-state.json</code>
-                </li>
-              ))}
-            </ul>
-          </>
-        );
-      })()}
-    </div>
+    <>
+      <p className="subtle" style={{ marginTop: 0 }}>
+        Clients reach this pool through the FlightSQL edge or the DuckDB front door, which route each
+        statement to one of its nodes.
+      </p>
+      <PoolConnectPanel key={`${tenant}/${tenantDb}/${pool}`} tenant={tenant} tenantDb={tenantDb} pool={pool} />
+    </>
   );
 
   const placementTab = (

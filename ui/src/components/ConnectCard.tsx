@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
-import type { ClientConfigResponse, PatEntry } from '../api/types';
+import type { PatEntry } from '../api/types';
+import type { ConnectConfig } from '../connect/access';
 import {
   TOKEN_PLACEHOLDER, dbLabel, poolsOf, tokenLabel, tokenReadOnly, type ConnectDb,
 } from '../connect/quickConnect';
@@ -29,7 +30,7 @@ export interface ConnectCardProps {
   busy: boolean;
   tenant: string;
   origin: string;
-  clientConfig: Pick<ClientConfigResponse, 'flightSqlHost' | 'flightSqlPort' | 'flightSqlTls'> | null;
+  clientConfig: ConnectConfig | null;
   onDb: (db: string) => void;
   onPool: (pool: string) => void;
   onToken: (id: string) => void;
@@ -76,7 +77,7 @@ export default function ConnectCard(p: ConnectCardProps) {
                 The secret of <strong>{existing.name}</strong> was shown only once, when it was created:
                 replace <code>{TOKEN_PLACEHOLDER}</code> below with it.
               </div>
-              <ConnectTabs key={existing.id} token={TOKEN_PLACEHOLDER} tenant={p.tenant} origin={p.origin}
+              <ConnectTabs key={existing.id} cred={{ kind: 'token', token: TOKEN_PLACEHOLDER }} tenant={p.tenant} origin={p.origin}
                 pools={[]} scope={{ databases: [p.db], pools: [p.pool] }} pool={p.pool}
                 readOnly={tokenReadOnly(existing)} clientConfig={p.clientConfig}
                 who={{ superuser: false, staff: false }} />
@@ -123,7 +124,7 @@ export default function ConnectCard(p: ConnectCardProps) {
                 <div className="cred-minted quick-connect-row">
                   <div className="token-warning">Copy your token now: it won't be shown again.</div>
                   <div className="token-field"><code>{p.token}</code><CopyButton key={p.token} text={p.token} label="Copy token" /></div>
-                  <ConnectTabs token={p.token} tenant={p.tenant} origin={p.origin}
+                  <ConnectTabs cred={{ kind: 'token', token: p.token }} tenant={p.tenant} origin={p.origin}
                     pools={[]} scope={{ databases: [p.db], pools: [p.pool] }} pool={p.pool}
                     readOnly={p.readOnly} clientConfig={p.clientConfig}
                     who={{ superuser: false, staff: false }} />

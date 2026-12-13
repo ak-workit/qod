@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { PatEntry } from '../api/types';
 import {
-  QUICK_TOKEN_DAYS, connectDbs, createdEntry, dbLabel, dbtNote, loadConnectDbs, poolAfterDbChange,
+  QUICK_TOKEN_DAYS, connectDbs, createdEntry, dbLabel, dbtNote, duckdbNote, loadConnectDbs, poolAfterDbChange,
   poolsOf, quickTokenRequest, selectedPool, selectedToken, tokenLabel, tokenNameTaken, tokenReadOnly,
   usableTokens,
 } from './quickConnect';
@@ -172,6 +172,14 @@ describe('dbtNote', () => {
     expect(dbtNote('dbt', true)).toBe('This token is read-only: dbt models and loads need a read-and-write token.');
     expect(dbtNote('dbt', false)).toBeNull();
     expect(dbtNote('cursor', true)).toBeNull();
+  });
+});
+
+describe('duckdbNote', () => {
+  it('says on DuckDB that the front door takes a password, when the other setups use a token', () => {
+    expect(duckdbNote('duckdb', 'token')).toBe('The DuckDB front door takes your user name and password, not a token.');
+    expect(duckdbNote('duckdb', 'password')).toBeNull();
+    expect(duckdbNote('jdbc', 'token')).toBeNull();
   });
 });
 

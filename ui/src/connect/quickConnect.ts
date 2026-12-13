@@ -141,3 +141,11 @@ export function dbtNote(tool: ToolId, readOnly: boolean): string | null {
     ? 'This token is read-only: dbt models and loads need a read-and-write token.'
     : null;
 }
+
+/** The note a DuckDB setup carries when the other setups use a token: the front door takes the
+ *  user's name and password, as it refuses personal access tokens. */
+export function duckdbNote(tool: ToolId, mode: 'token' | 'password'): string | null {
+  return tool === 'duckdb' && mode === 'token'
+    ? 'The DuckDB front door takes your user name and password, not a token.'
+    : null;
+}
