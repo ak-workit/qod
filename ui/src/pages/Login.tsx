@@ -9,6 +9,9 @@ import { ApiError, api, errorMessage } from '../api/client';
 // branch this message on the outcome - see api.forgotPassword.
 const FORGOT_PASSWORD_NOTICE = 'If that account exists, a reset link has been emailed.';
 
+// Shown when the console signed out on its own: the session went unused for the idle timeout.
+const SESSION_ENDED_NOTICE = 'Your session ended after a period of inactivity. Sign in again.';
+
 // Tenant prefill: remember the tenant of the last successful sign-in so the
 // field comes back filled on the next visit. localStorage can throw (private
 // browsing, storage disabled), so both sides are guarded - losing the prefill
@@ -32,7 +35,7 @@ function saveTenant(tenant: string) {
 }
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, sessionEnded } = useAuth();
   const location = useLocation();
   const [username, setUsername] = useState('admin@localhost.local');
   const [password, setPassword] = useState('');
@@ -42,7 +45,8 @@ export default function Login() {
   // password change whose automatic re-login attempt failed, or after
   // navigating back here from a successful password reset.
   const [notice, setNotice]     = useState<string | null>(
-    () => (location.state as { notice?: string } | null)?.notice ?? null
+    () => (location.state as { notice?: string } | null)?.notice
+      ?? (sessionEnded ? SESSION_ENDED_NOTICE : null)
   );
   const [busy, setBusy]         = useState(false);
 

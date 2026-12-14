@@ -802,13 +802,25 @@ final case class ManagerConfig(
     )
     tenantDeleteEnabled: Boolean = true,
     @field @ConfigField(
-      envVar = "QOD_SESSION_IDLE_TTL_SEC",
+      envVar = "QOD_SESSION_MAX_LIFETIME_SEC",
       description =
-        "UI session idle TTL in seconds. A session unused for this long is dropped on the next " +
-          "access; each successful access slides the window. Manager restart still invalidates " +
-          "everything (sessions are heap-only)."
+        "Absolute lifetime of a management session, in seconds from its login, whatever its " +
+          "activity (the console's idle timeout is QOD_SESSION_BROWSER_IDLE_SEC). A `qod login` " +
+          "session lasts exactly this long; a console session at most this long. Formerly " +
+          "QOD_SESSION_IDLE_TTL_SEC, which now refuses boot."
     )
-    sessionIdleTtlSec: Int,
+    sessionMaxLifetimeSec: Int,
+    @field @ConfigField(
+      envVar = "QOD_SESSION_BROWSER_IDLE_SEC",
+      description =
+        "Idle timeout of a console session, in seconds: the browser's session cookie ends this " +
+          "long after its user last used the console (pointer, keyboard, scrolling; requests a " +
+          "page makes by itself do not count), never later than QOD_SESSION_MAX_LIFETIME_SEC after " +
+          "its login. 0 turns the idle timeout off. The cookie itself has no Max-Age, so closing " +
+          "the browser drops it unless the browser restores its session. Not applied to the " +
+          "token `qod login` keeps."
+    )
+    sessionBrowserIdleSec: Int,
     embeddedPostgres: EmbeddedPostgresConfig = EmbeddedPostgresConfig(),
     defaultMetastore: DefaultMetastoreConfig,
     admin: AdminConfig,

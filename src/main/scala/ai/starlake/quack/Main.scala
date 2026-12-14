@@ -352,7 +352,8 @@ object Main extends IOApp with LazyLogging:
   ): IO[ExitCode] =
     // The retired settings first, at the top of bootManager, before it opens any socket: they read
     // the configuration alone. One asking for what the manager cannot do (QOD_ACL_ENABLED or
-    // QOD_NODE_LOCKDOWN set to off, QOD_ACL_FILTERED_METADATA, QOD_ACL_DIALECT) refuses boot before
+    // QOD_NODE_LOCKDOWN set to off, QOD_ACL_FILTERED_METADATA, QOD_ACL_DIALECT, the session
+    // lifetime under its old name QOD_SESSION_IDLE_TTL_SEC) refuses boot before
     // HA validation; the ignored ones (QOD_API_KEY, QOD_ADMIN_ROLE, the switches set to on) are
     // warned on stderr, which the default ERROR log level cannot swallow.
     BootPreflight.checkRetiredSettings(env, rawConfig) match
@@ -1010,7 +1011,10 @@ object Main extends IOApp with LazyLogging:
 
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,
-      maxLifetime = scala.concurrent.duration.DurationInt(mgrCfg.sessionIdleTtlSec).seconds,
+      maxLifetime = scala.concurrent.duration.DurationInt(mgrCfg.sessionMaxLifetimeSec).seconds,
+      browserIdle = Option
+        .when(mgrCfg.sessionBrowserIdleSec > 0)(mgrCfg.sessionBrowserIdleSec)
+        .map(scala.concurrent.duration.DurationInt(_).seconds),
       onRevoke = (jti, exp) =>
         // Best-effort: a Postgres blip during logout must never throw out of
         // revoke(); the local in-process denylist stays authoritative.

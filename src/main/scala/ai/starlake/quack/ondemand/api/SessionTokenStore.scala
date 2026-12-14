@@ -8,6 +8,7 @@ import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.{Base64, Date, UUID}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -18,15 +19,21 @@ import scala.jdk.CollectionConverters._
   * replica that shares the secret can verify any token, and a pinned secret across deploys means
   * sessions survive restart.
   *
-  * **Lifetime.** JWT `exp` is absolute: a session is good for exactly `maxLifetime` after
-  * `mintWithScope`, regardless of activity. Revocation works while the manager process still holds
-  * the `jti` in the denylist; the denylist sweeps entries past their own `exp` and is lost on
+  * **Lifetime.** A session is good for at most `maxLifetime` after its login (the `auth_time`
+  * claim), regardless of activity. [[mintWithScope]] answers the session's canonical token, whose
+  * `exp` is that absolute deadline: the token the login body carries for the CLI and the one the
+  * Starlake handoff carries. The browser holds another form of the same session, [[browserToken]]:
+  * same claims and jti, `exp` at most `browserIdle` away, which the console renews (`POST
+  * /api/auth/refresh`) while its user is active, never past the absolute deadline. [[canonical]]
+  * maps any form back to the canonical token. Revocation names the jti, so it ends every form; the
+  * denylist keeps a jti until the session's absolute deadline, is swept past it, and is lost on
   * restart. For an absolute kill-all-sessions, rotate `secret`: change `QOD_SESSION_JWT_SECRET`,
   * or, when it is unset, delete the control plane's stored one (`SessionSecretStore`) and restart.
   *
   * **Transport.** [[ManagerServer]] admits requests via `X-API-Key` header OR a `qod_session`
-  * cookie carrying the same JWT. [[AuthHandlers.login]] sets the cookie HttpOnly + SameSite=Lax;
-  * CLI callers stay header-only.
+  * cookie. [[AuthHandlers.login]] sets the cookie, holding the browser form, HttpOnly +
+  * SameSite=Lax and with no `Max-Age`, so the browser drops it when it closes; CLI callers stay
+  * header-only, with the canonical token.
   *
   * The constructor argument `secret` is the raw HMAC key. HS256 requires >= 32 bytes; a shorter key
   * throws at construction. Use [[SessionTokenStore.randomSecret]] for an in-process default.
@@ -41,6 +48,17 @@ object SessionTokenStore:
   val CookieName: String = "qod_session"
 
   val DefaultMaxLifetime: FiniteDuration = 8.hours
+
+  /** How long the browser's form of a session lives without a renewal, unless configured
+    * (`QOD_SESSION_BROWSER_IDLE_SEC`).
+    */
+  val DefaultBrowserIdle: FiniteDuration = 30.minutes
+
+  /** The login time of the session a token belongs to (epoch seconds), which every form of the
+    * session carries unchanged. A token minted before this claim existed has none; its `iat` is its
+    * login time then, as such a token was never renewed.
+    */
+  val AuthTimeClaim: String = "auth_time"
 
   /** Bundle of the claims a verified session token carries. Lives on the companion so the
     * [[LookupResult]] ADT can name it without a path-dependent type.
@@ -83,17 +101,15 @@ object SessionTokenStore:
 
 final class SessionTokenStore(
     secret: String = SessionTokenStore.randomSecret(),
-    maxLifetime: FiniteDuration = SessionTokenStore.DefaultMaxLifetime,
+    /** The session's absolute lifetime from its login (`QOD_SESSION_MAX_LIFETIME_SEC`). */
+    val maxLifetime: FiniteDuration = SessionTokenStore.DefaultMaxLifetime,
     clock: () => Instant = () => Instant.now(),
-    onRevoke: (String, Instant) => Unit = (_, _) => ()
+    onRevoke: (String, Instant) => Unit = (_, _) => (),
+    /** How long [[browserToken]]'s form lives without a renewal; None leaves it the session's
+      * absolute deadline.
+      */
+    browserIdle: Option[FiniteDuration] = Some(SessionTokenStore.DefaultBrowserIdle)
 ):
-
-  // Absolute max session age from mint. Exposed under the `idleTtl` field
-  // name because that's how external callers read it.
-  val idleTtl: FiniteDuration = maxLifetime
-
-  /** Cookie-friendly Max-Age (seconds, signed Long matches Tapir's CookieValueWithMeta API). */
-  val maxAgeSeconds: Long = maxLifetime.toSeconds
 
   private val signer   = new MACSigner(secret)
   private val verifier = new MACVerifier(secret)
@@ -108,27 +124,66 @@ final class SessionTokenStore(
     */
   type Session = SessionTokenStore.Session
 
-  /** Mint a JWT carrying the profile + scope. Returns the compact serialization, ready to drop into
-    * `X-API-Key` or `Set-Cookie: qod_session=...`.
+  /** Mint a session carrying the profile + scope and answer its canonical token: `iat` and
+    * `auth_time` now, `exp` the absolute deadline. Returns the compact serialization, ready to drop
+    * into `X-API-Key`; the browser's cookie takes [[browserToken]] of it.
     */
   def mintWithScope(profile: AuthenticatedProfile, scope: SessionScope): String =
-    val now    = clock()
-    val exp    = now.plusSeconds(maxAgeSeconds)
-    val jti    = UUID.randomUUID().toString
-    val claims = new JWTClaimsSet.Builder()
-      .subject(profile.username)
-      .issueTime(Date.from(now))
-      .expirationTime(Date.from(exp))
-      .jwtID(jti)
-      .claim("tenant", profile.tenant.orNull)
-      .claim(SessionTokenStore.KindClaim, profile.role)
-      .claim("authMethod", profile.authMethod)
-      .claim("superuser", scope.superuser)
-      .claim("manageableTenants", scope.manageableTenants.toList.sorted.asJava)
-      .build()
-    val signed = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims)
-    signed.sign(signer)
-    signed.serialize()
+    val now = clock().truncatedTo(ChronoUnit.SECONDS)
+    sign(
+      SessionClaims(
+        username = profile.username,
+        jti = UUID.randomUUID().toString,
+        authTime = now,
+        tenant = profile.tenant,
+        kind = profile.role,
+        authMethod = profile.authMethod,
+        superuser = scope.superuser,
+        manageableTenants = scope.manageableTenants.toList.sorted
+      ),
+      issuedAt = now,
+      expiresAt = deadlineOf(now)
+    )
+
+  /** The browser's form of a live session: the same claims and jti, issued now, expiring after
+    * `browserIdle` and never past the session's absolute deadline. None when `token` is not a live
+    * session (malformed, foreign, expired or revoked), so a lapsed form cannot be renewed.
+    */
+  def browserToken(token: String): Option[String] =
+    lookupResult(token) match
+      case SessionTokenStore.LookupResult.Ok(_) =>
+        parse(token).flatMap((claims, _) => SessionClaims.of(claims)).map { c =>
+          val now      = clock().truncatedTo(ChronoUnit.SECONDS)
+          val deadline = deadlineOf(c.authTime)
+          val idleEnd  = browserIdle.map(d => now.plusSeconds(d.toSeconds)).getOrElse(deadline)
+          sign(
+            c,
+            issuedAt = now,
+            expiresAt = if idleEnd.isBefore(deadline) then idleEnd else deadline
+          )
+        }
+      case _ => None
+
+  /** The canonical token of the session `token` belongs to, the one [[mintWithScope]] answered:
+    * issued at the login, expiring at the absolute deadline. Signature only, so a revoked or
+    * expired form maps too (logout names the session after revoking it). A token this store cannot
+    * verify, or one minted before `auth_time` existed (always canonical then), is answered as it
+    * is.
+    */
+  def canonical(token: String): String =
+    parse(token)
+      .filter((claims, _) => claims.getClaim(SessionTokenStore.AuthTimeClaim) != null)
+      .flatMap((claims, _) => SessionClaims.of(claims))
+      .map(c => sign(c, issuedAt = c.authTime, expiresAt = deadlineOf(c.authTime)))
+      .getOrElse(token)
+
+  /** The `exp` of a token this store can verify, live or not; None otherwise. */
+  def expiresAt(token: String): Option[Instant] =
+    parse(token).flatMap((claims, _) => Option(claims.getExpirationTime).map(_.toInstant))
+
+  /** Whole seconds until [[expiresAt]], 0 once it passed. */
+  def secondsLeft(token: String): Option[Long] =
+    expiresAt(token).map(exp => math.max(0L, exp.getEpochSecond - clock().getEpochSecond))
 
   /** Resolve a token: verify the HMAC signature, check `exp`, check the denylist. Collapses every
     * failure reason to `None`; callers that need to tell them apart (e.g. `AuthHandlers.whoami`)
@@ -167,10 +222,14 @@ final class SessionTokenStore(
     */
   def revoke(token: String): Unit =
     parse(token).foreach { case (claims, jti) =>
-      val exp = Option(claims.getExpirationTime).map(_.toInstant).getOrElse(clock())
-      denylist.put(jti, exp)
+      // Until the session's absolute deadline, not this form's own `exp`: a browser form expires
+      // long before the canonical token of the same jti does.
+      val exp      = Option(claims.getExpirationTime).map(_.toInstant).getOrElse(clock())
+      val deadline = SessionClaims.of(claims).map(c => deadlineOf(c.authTime)).getOrElse(exp)
+      val until    = if deadline.isAfter(exp) then deadline else exp
+      denylist.put(jti, until)
       sweepDenylist()
-      onRevoke(jti, exp)
+      onRevoke(jti, until)
     }
 
   /** Denylist a jti learned from a peer replica or the revocation table. Does NOT fire onRevoke:
@@ -246,9 +305,77 @@ final class SessionTokenStore(
           .map(_.asScala.toSet)
           .getOrElse(Set.empty)
       )
-      val createdAt = Option(claims.getIssueTime).map(_.toInstant).getOrElse(clock())
+      val createdAt = SessionClaims.authTimeOf(claims).getOrElse(clock())
       SessionTokenStore.Session(profile, scope, createdAt)
     }
+
+  /** The session's absolute deadline, from its login time. */
+  private def deadlineOf(authTime: Instant): Instant = authTime.plusSeconds(maxLifetime.toSeconds)
+
+  /** Everything a session's tokens carry but `iat` and `exp`, which differ between its forms. */
+  private final case class SessionClaims(
+      username: String,
+      jti: String,
+      authTime: Instant,
+      tenant: Option[String],
+      kind: String,
+      authMethod: String,
+      superuser: Boolean,
+      manageableTenants: List[String]
+  )
+
+  private object SessionClaims:
+
+    /** The login time: `auth_time`, else `iat` for a token minted before `auth_time` existed. */
+    def authTimeOf(claims: JWTClaimsSet): Option[Instant] =
+      scala.util
+        .Try(Option(claims.getDateClaim(SessionTokenStore.AuthTimeClaim)))
+        .toOption
+        .flatten
+        .orElse(Option(claims.getIssueTime))
+        .map(_.toInstant)
+
+    /** The claims of a session token, or None when one it needs is missing: a kind (see
+      * [[reconstruct]]) and a login time.
+      */
+    def of(claims: JWTClaimsSet): Option[SessionClaims] =
+      for
+        jti      <- Option(claims.getJWTID).filter(_.nonEmpty)
+        kind     <- Option(claims.getStringClaim(SessionTokenStore.KindClaim)).filter(_.nonEmpty)
+        authTime <- authTimeOf(claims)
+      yield SessionClaims(
+        username = Option(claims.getSubject).getOrElse(""),
+        jti = jti,
+        authTime = authTime,
+        tenant = Option(claims.getStringClaim("tenant")),
+        kind = kind,
+        authMethod = Option(claims.getStringClaim("authMethod")).getOrElse("unknown"),
+        superuser = Option(claims.getBooleanClaim("superuser")).exists(_.booleanValue),
+        manageableTenants = Option(claims.getStringListClaim("manageableTenants"))
+          .map(_.asScala.toList)
+          .getOrElse(Nil)
+      )
+
+  /** Sign one form of a session. One builder, claims always in this order, so that the canonical
+    * form [[canonical]] rebuilds is byte for byte the token [[mintWithScope]] answered (HS256 is
+    * deterministic).
+    */
+  private def sign(c: SessionClaims, issuedAt: Instant, expiresAt: Instant): String =
+    val claims = new JWTClaimsSet.Builder()
+      .subject(c.username)
+      .issueTime(Date.from(issuedAt))
+      .expirationTime(Date.from(expiresAt))
+      .jwtID(c.jti)
+      .claim("tenant", c.tenant.orNull)
+      .claim(SessionTokenStore.KindClaim, c.kind)
+      .claim("authMethod", c.authMethod)
+      .claim("superuser", c.superuser)
+      .claim("manageableTenants", c.manageableTenants.asJava)
+      .claim(SessionTokenStore.AuthTimeClaim, Date.from(c.authTime))
+      .build()
+    val signed = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims)
+    signed.sign(signer)
+    signed.serialize()
 
   private def sweepDenylist(): Unit =
     val now = clock()

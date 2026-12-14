@@ -90,7 +90,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       }
     }
 
-  it should "reach whoami, its own PATs and /api/console/pages, then logout" in withHarness() { h =>
+  it should "reach whoami, refresh, its PATs, /api/console/pages, logout" in withHarness() { h =>
     val staff  = h.staffSession(StaffName, StaffPerms)
     val whoami = get(h.httpClient, s"${h.baseUrl}/api/auth/whoami", apiKey = Some(staff))
     withClue(s"GET /api/auth/whoami: ${describe(whoami)}") {
@@ -125,6 +125,19 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       post(h.httpClient, s"${h.baseUrl}${ManagerServer.ConsolePagesPath}", "{}", Some(staff))
     withClue(s"POST ${ManagerServer.ConsolePagesPath}: ${describe(pagesPost)}") {
       adminRequired(pagesPost) shouldBe true
+    }
+    // The console renews a staff session's cookie too.
+    val refresh = h.httpClient.send(
+      java.net.http.HttpRequest
+        .newBuilder(java.net.URI.create(s"${h.baseUrl}/api/auth/refresh"))
+        .timeout(RequestTimeout)
+        .header("Cookie", s"qod_session=$staff")
+        .POST(java.net.http.HttpRequest.BodyPublishers.noBody())
+        .build(),
+      java.net.http.HttpResponse.BodyHandlers.ofString()
+    )
+    withClue(s"POST /api/auth/refresh: ${describe(refresh)}") {
+      refresh.statusCode() shouldBe 200
     }
     val logout = post(h.httpClient, s"${h.baseUrl}/api/auth/logout", "", apiKey = Some(staff))
     withClue(s"POST /api/auth/logout: ${describe(logout)}") {
@@ -212,10 +225,11 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
   }
 
   "ManagerServer.StaffProfilePaths" should
-    "be exactly whoami, logout and the caller's own PATs" in {
+    "be exactly whoami, logout, the session's renewal and the caller's own PATs" in {
       ManagerServer.StaffProfilePaths shouldBe Set(
         "/api/auth/whoami",
         "/api/auth/logout",
+        "/api/auth/refresh",
         "/api/auth/pat/create",
         "/api/auth/pat/list",
         "/api/auth/pat/revoke",

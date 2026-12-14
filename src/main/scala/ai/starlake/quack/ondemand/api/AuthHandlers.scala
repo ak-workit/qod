@@ -184,17 +184,18 @@ final class AuthHandlers(
   /** All qod cookies share the same hardened attributes (HttpOnly, SameSite=Lax, per-request Secure
     * derivation from X-Forwarded-Proto); only value, lifetime and path vary. The cookie NAME is
     * bound at the endpoint's setCookie output, so the two clear-variants stay distinct defs purely
-    * for call-site readability.
+    * for call-site readability. A `maxAge` of None makes a browser-session cookie, which the
+    * browser drops when it closes.
     */
   private def cookie(
       value: String,
-      maxAge: Long,
+      maxAge: Option[Long],
       forwardedProto: Option[String],
       path: String = cookiePath
   ): CookieValueWithMeta =
     CookieValueWithMeta.unsafeApply(
       value = value,
-      maxAge = Some(maxAge),
+      maxAge = maxAge,
       path = Some(path),
       domain = None,
       secure = deriveSecure(forwardedProto),
@@ -204,11 +205,18 @@ final class AuthHandlers(
       otherDirectives = Map.empty
     )
 
-  private def sessionCookie(token: String, forwardedProto: Option[String]): CookieValueWithMeta =
-    cookie(token, tokens.maxAgeSeconds, forwardedProto)
+  /** The session cookie: the browser's form of the session ([[SessionTokenStore.browserToken]]),
+    * with no `Max-Age`, so closing the browser drops it, and the token itself ends after the idle
+    * timeout unless the console renews it ([[refresh]]).
+    */
+  private def sessionCookie(
+      browserToken: String,
+      forwardedProto: Option[String]
+  ): CookieValueWithMeta =
+    cookie(browserToken, None, forwardedProto)
 
   private def clearCookie(forwardedProto: Option[String]): CookieValueWithMeta =
-    cookie("", 0L, forwardedProto)
+    cookie("", Some(0L), forwardedProto)
 
   /** Best-effort Starlake logout callback, started as a detached fiber so QoD's own logout never
     * blocks -- or fails -- on Starlake's availability. `starlakeNotifier` is
@@ -219,20 +227,22 @@ final class AuthHandlers(
   private def dispatchStarlakeLogout(tokenOpt: Option[String]): IO[Unit] =
     tokenOpt match
       case Some(raw) =>
-        IO.blocking(starlakeNotifier.notifyLogout(StarlakeNotifier.sha256Hex(raw)))
-          .flatMap {
-            case Left(err) => IO(logger.warn(s"starlake logout callback failed: $err"))
-            case Right(_)  => IO.unit
-          }
-          .start
+        // Starlake holds the session's canonical token (ssoTicket hands that form), so the hash
+        // names it, whichever form the logout presented.
+        IO.blocking(
+          starlakeNotifier.notifyLogout(StarlakeNotifier.sha256Hex(tokens.canonical(raw)))
+        ).flatMap {
+          case Left(err) => IO(logger.warn(s"starlake logout callback failed: $err"))
+          case Right(_)  => IO.unit
+        }.start
           .void
       case None => IO.unit
 
   private def stateCookie(value: String, forwardedProto: Option[String]): CookieValueWithMeta =
-    cookie(value, 600L, forwardedProto)
+    cookie(value, Some(600L), forwardedProto)
 
   private def clearStateCookie(forwardedProto: Option[String]): CookieValueWithMeta =
-    cookie("", 0L, forwardedProto)
+    cookie("", Some(0L), forwardedProto)
 
   /** A tenant's SSO is served only while the tenant itself signs in through its IdP. A tenant
     * switched to `db` without clearing its auth config (or one whose sign-in is incomplete) keeps
@@ -396,7 +406,7 @@ final class AuthHandlers(
       forwardedProto: Option[String],
       maxAge: Long
   ): CookieValueWithMeta =
-    cookie(value, maxAge, forwardedProto, path = sqlTokenStatePath)
+    cookie(value, Some(maxAge), forwardedProto, path = sqlTokenStatePath)
 
   def sqlTokenStart(
       forwardedProto: Option[String]
@@ -979,7 +989,10 @@ final class AuthHandlers(
         admin = isAdminPrincipal,
         staff = staff
       )
-      Right((sessionCookie(token, forwardedProto), resp))
+      // The body keeps the canonical token (the CLI's, good for the session's whole lifetime); the
+      // cookie gets the browser's form, which ends after the idle timeout without a refresh. A
+      // token minted a moment ago is live, so the fallback never applies.
+      Right((sessionCookie(tokens.browserToken(token).getOrElse(token), forwardedProto), resp))
 
   /** Logout. Accepts the token via X-API-Key header OR qod_session cookie -- the UI uses the cookie
     * (JS can't read HttpOnly cookies); CLI uses the header. The response always emits a
@@ -999,6 +1012,39 @@ final class AuthHandlers(
       audit.restAs(actor, realm, "auth", AuditActions.AuthLogout, "ok")
     }.flatTap(_ => dispatchStarlakeLogout(tok))
       .as(Right(clearCookie(forwardedProto)))
+
+  /** Renew the browser's session cookie: the console calls it while its user is active, so a
+    * session nobody uses ends after the idle timeout. Cookie only (the CLI's canonical token has
+    * nothing to renew: `400 cookie_required`), and only for a live session, through
+    * [[enrichSession]] like [[whoami]], so a staff session whose row no longer qualifies is
+    * refused. Never past the session's absolute deadline. Not audited: it fires about once a minute
+    * per active console.
+    */
+  def refresh(
+      cookie: Option[String],
+      forwardedProto: Option[String]
+  ): Out[(CookieValueWithMeta, RefreshResponse)] =
+    IO.blocking {
+      cookie.filter(_.nonEmpty) match
+        // The guard admitted the caller on its X-API-Key (a `qod login` token, a PAT), which has no
+        // cookie to renew: a request this route does not serve, not an unauthenticated one.
+        case None =>
+          Left(
+            (
+              StatusCode.BadRequest,
+              ErrorResponse("cookie_required", "only the console's session cookie is renewed")
+            )
+          )
+        case Some(token) =>
+          tokens.lookupResult(token) match
+            case SessionTokenStore.LookupResult.Ok(s) =>
+              enrichSession(s).flatMap(_ => tokens.browserToken(token)) match
+                case Some(renewed) =>
+                  val left = tokens.secondsLeft(renewed).getOrElse(0L)
+                  Right((sessionCookie(renewed, forwardedProto), RefreshResponse(left)))
+                case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+            case failure => Left(sessionFailure(failure))
+    }
 
   /** Whoami. Same input shape as logout: header OR cookie, whichever carries the live JWT, or a
     * live personal access token, answered with its owner's identity and the token's own scope
@@ -1022,19 +1068,20 @@ final class AuthHandlers(
     IO.blocking {
       val token = apiKey.orElse(cookie).getOrElse("")
       tokens.lookupResult(token) match
-        case SessionTokenStore.LookupResult.Ok(s) => whoamiOf(s)
+        case SessionTokenStore.LookupResult.Ok(s) => whoamiOf(s, tokens.secondsLeft(token))
         // No PAT is ever a JWT: a value without the PAT prefix costs no store call.
         case failure =>
           patSessionOf(token) match
-            case Some(s) => whoamiOf(s)
-            case None    => whoamiAnswer(failure)
+            case Some(s) => whoamiOf(s, None)
+            case None    => Left(sessionFailure(failure))
     }
 
   /** Whoami's answer for a session, through [[enrichSession]]: a staff session whose row no longer
     * qualifies gets the 401 a revoked session gets.
     */
   private def whoamiOf(
-      raw: SessionTokenStore.Session
+      raw: SessionTokenStore.Session,
+      expiresInSec: Option[Long]
   ): Either[(StatusCode, ErrorResponse), WhoamiResponse] =
     enrichSession(raw) match
       case Some(s) =>
@@ -1047,33 +1094,26 @@ final class AuthHandlers(
             manageableTenants = s.scope.manageableTenants.toList.sorted,
             staff =
               s.profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff),
-            permissions = s.scope.platformPermissions.toList.sorted
+            permissions = s.scope.platformPermissions.toList.sorted,
+            expiresInSec = expiresInSec
           )
         )
-      case None => whoamiAnswer(SessionTokenStore.LookupResult.Revoked)
+      case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
 
-  /** Whoami's answer for a session lookup: the identity, or why there is none. */
-  private def whoamiAnswer(
-      lookup: SessionTokenStore.LookupResult
-  ): Either[(StatusCode, ErrorResponse), WhoamiResponse] =
+  /** Why a session lookup found no session ([[whoami]], [[refresh]]). An `Ok` lookup reaches here
+    * only when the session was refused after it (a staff row that no longer qualifies), which reads
+    * as revoked.
+    */
+  private def sessionFailure(lookup: SessionTokenStore.LookupResult): (StatusCode, ErrorResponse) =
     lookup match
-      case SessionTokenStore.LookupResult.Ok(s)     => whoamiOf(s)
       case SessionTokenStore.LookupResult.NoSession =>
-        Left(
-          (StatusCode.Unauthorized, ErrorResponse("no_session", "no session token presented"))
-        )
+        (StatusCode.Unauthorized, ErrorResponse("no_session", "no session token presented"))
       case SessionTokenStore.LookupResult.Invalid =>
-        Left(
-          (StatusCode.Unauthorized, ErrorResponse("invalid", "session token is invalid"))
-        )
+        (StatusCode.Unauthorized, ErrorResponse("invalid", "session token is invalid"))
       case SessionTokenStore.LookupResult.Expired =>
-        Left(
-          (StatusCode.Unauthorized, ErrorResponse("expired", "session token has expired"))
-        )
-      case SessionTokenStore.LookupResult.Revoked =>
-        Left(
-          (StatusCode.Unauthorized, ErrorResponse("revoked", "session token has been revoked"))
-        )
+        (StatusCode.Unauthorized, ErrorResponse("expired", "session token has expired"))
+      case SessionTokenStore.LookupResult.Revoked | SessionTokenStore.LookupResult.Ok(_) =>
+        (StatusCode.Unauthorized, ErrorResponse("revoked", "session token has been revoked"))
 
   /** Mint a single-use Starlake SSO ticket carrying the caller's session grant. Session-authed
     * (token via header or cookie, [[Endpoints.authToken]]); any valid session may call this, admin
@@ -1088,7 +1128,9 @@ final class AuthHandlers(
     tokens.lookupResult(t) match
       case SessionTokenStore.LookupResult.Ok(session) =>
         val grant = SsoGrant(
-          sessionToken = t,
+          // The canonical form: Starlake keeps it for the session's whole lifetime, past the
+          // browser form's idle deadline, and the back-channel logout names it by its hash.
+          sessionToken = tokens.canonical(t),
           username = session.profile.username,
           tenant = session.profile.tenant,
           // Same derivation as SessionTokenStore.isAdmin: role, not scope.superuser.

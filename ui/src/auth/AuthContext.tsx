@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import type { ClientConfigResponse, ConsoleLinkView } from '../api/types';
 import { parseScope } from '../nav/scope';
+import { ACTIVITY_EVENTS, onReportedActivity, startIdleSession } from './idleSession';
 
 interface AuthState {
   username: string | null;
@@ -27,6 +28,9 @@ interface AuthState {
   consoleLinks: ConsoleLinkView[];
   // The client config loaded at startup (FlightSQL endpoint etc.); null until loaded.
   clientConfig: ClientConfigResponse | null;
+  // True once the session ended for inactivity (the idle timeout), until the next sign-in: the
+  // login form says why it is back.
+  sessionEnded: boolean;
   login: (username: string, password: string, tenant?: string) => Promise<void>;
   logout: () => Promise<void>;
   // Redirect the browser to the OIDC start endpoint (oidc mode only).
@@ -62,6 +66,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [fleetEnabled, setFleetEnabled] = useState(false);
   const [consoleLinks, setConsoleLinks] = useState<ConsoleLinkView[]>([]);
   const [clientConfig, setClientConfig] = useState<ClientConfigResponse | null>(null);
+  // Seconds the session had left when this page learned of it (whoami); null while signed out or
+  // for a session the server names no deadline for. The idle watcher below starts from it.
+  const [expiresInSec, setExpiresInSec] = useState<number | null>(null);
+  const [sessionEnded, setSessionEnded] = useState(false);
+
+  function clearIdentity() {
+    setUsername(null);
+    setRole(null);
+    setTenant(null);
+    setSuperuser(false);
+    setManageableTenants([]);
+    setStaff(false);
+    setPermissions([]);
+    setExpiresInSec(null);
+  }
+
+  // The idle timeout: renew the session cookie while the user is active, sign out once the server
+  // says the session ended (auth/idleSession.ts). Restarted at each sign-in.
+  useEffect(() => {
+    if (!username || expiresInSec === null) return;
+    const session = startIdleSession(expiresInSec, {
+      now: () => Date.now(),
+      refresh: async () => (await api.refresh()).expiresInSec,
+      secondsLeft: async () => (await api.whoami()).expiresInSec ?? null,
+      isGone: e => e instanceof ApiError && e.status === 401,
+      onExpired: () => { clearIdentity(); setSessionEnded(true); },
+      setTimer: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimer: h => window.clearTimeout(h as number),
+    });
+    const onActivity = () => session.activity();
+    const onVisible = () => { if (document.visibilityState === 'visible') session.resumed(); };
+    const opts = { capture: true, passive: true };
+    ACTIVITY_EVENTS.forEach(e => window.addEventListener(e, onActivity, opts));
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    const unsubscribe = onReportedActivity(onActivity);
+    return () => {
+      ACTIVITY_EVENTS.forEach(e => window.removeEventListener(e, onActivity, opts));
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      unsubscribe();
+      session.stop();
+    };
+  }, [username, expiresInSec]);
 
   // On mount:
   //   1. Read the client config (open endpoint, no token).
@@ -113,6 +161,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setManageableTenants(w.manageableTenants ?? []);
         setStaff(w.staff ?? false);
         setPermissions(w.permissions ?? []);
+        setExpiresInSec(w.expiresInSec ?? null);
       } catch {
         /* no live session; render login */
       } finally {
@@ -125,6 +174,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Server sets the HttpOnly qod_session cookie on a successful response;
     // the JS-visible `token` field in the body is for CLI callers, not us.
     const r = await api.login({ username: u, password: p, tenant: t?.trim() || undefined });
+    setSessionEnded(false);
     setUsername(r.username);
     setTenant(r.tenant ?? null);
     setSuperuser(r.superuser ?? false);
@@ -144,6 +194,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setManageableTenants(w.manageableTenants ?? []);
       setStaff(w.staff ?? false);
       setPermissions(w.permissions ?? []);
+      setExpiresInSec(w.expiresInSec ?? null);
     } catch {
       setRole(r.admin === false ? 'user' : 'admin');
     }
@@ -169,17 +220,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // jti for the remaining lifetime. JS can't clear an HttpOnly cookie,
     // so this hop is required.
     try { await api.logout(); } catch { /* best effort */ }
-    setUsername(null);
-    setRole(null);
-    setTenant(null);
-    setSuperuser(false);
-    setManageableTenants([]);
-    setStaff(false);
-    setPermissions([]);
+    clearIdentity();
   }
 
   return (
-    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, login, logout, ssoLogin }}>
+    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, sessionEnded, login, logout, ssoLogin }}>
       {children}
     </AuthContext.Provider>
   );

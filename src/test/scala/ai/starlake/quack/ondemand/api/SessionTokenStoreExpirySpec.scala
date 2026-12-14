@@ -142,5 +142,5 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   "default constructor" should "use an 8-hour max lifetime" in {
     val s = new SessionTokenStore()
-    s.idleTtl shouldBe 8.hours
+    s.maxLifetime shouldBe 8.hours
   }

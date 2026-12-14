@@ -45,6 +45,7 @@ import type {
   AuthModeResponse,
   LoginRequest,
   LoginResponse,
+  RefreshResponse,
   WhoamiResponse,
   ForgotPasswordRequest,
   ResetPasswordRequest,
@@ -213,6 +214,8 @@ export const api = {
   // Auth
   login:   (req: LoginRequest) => post<LoginResponse>('/auth/login', req),
   logout:  () => post<void>('/auth/logout'),
+  // Renews the session cookie for another idle period (the idle timeout, auth/idleSession.ts).
+  refresh: () => post<RefreshResponse>('/auth/refresh'),
   // Mints a single-use ticket for the Starlake SSO handoff; the session
   // cookie rides along via FETCH_OPTS (same-origin). Callers redeem it by
   // navigating top-level to `${starlakeUrl}/api/v1/auth/qod/sso?ticket=...`.

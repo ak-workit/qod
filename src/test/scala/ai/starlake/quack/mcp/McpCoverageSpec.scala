@@ -134,6 +134,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/auth/forgot-password",
     "POST /api/auth/login",
     "POST /api/auth/logout",
+    "POST /api/auth/refresh", // the console renews its own session cookie
     "POST /api/auth/reset-password",
     "POST /api/auth/sso/",
     "POST /api/auth/oidc/",

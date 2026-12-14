@@ -1786,3 +1786,135 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
 
     r.superuser shouldBe true
   }
+
+  // ----- the browser session: a session cookie with an idle timeout -----
+
+  private val idleT0 = java.time.Instant.parse("2026-12-13T10:00:00Z")
+
+  /** A store with a clock the test moves: an absolute lifetime of 60 min, an idle timeout of 30. */
+  private def idleStore() =
+    val now = new java.util.concurrent.atomic.AtomicReference[java.time.Instant](idleT0)
+    val s   = new SessionTokenStore(
+      secret = "spec-secret-padding-padding-padding-padding=",
+      maxLifetime = scala.concurrent.duration.DurationInt(60).minutes,
+      clock = () => now.get(),
+      browserIdle = Some(scala.concurrent.duration.DurationInt(30).minutes)
+    )
+    (s, now)
+
+  private def advanceMin(
+      now: java.util.concurrent.atomic.AtomicReference[java.time.Instant],
+      m: Int
+  ) =
+    now.set(now.get().plusSeconds(m * 60L))
+
+  "login cookie" should "be a browser-session cookie holding the idle-limited form of the body's token" in {
+    val (store, now) = idleStore()
+    val calls        = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h            = makeHandlers(Right(testProfile), calls, tokens = store)
+    val (cookie, r)  = h.login(testReq).unsafeRunSync().toOption.get
+
+    cookie.maxAge shouldBe None
+    cookie.expires shouldBe None
+    cookie.httpOnly shouldBe true
+    store.canonical(cookie.value) shouldBe r.token
+    store.expiresAt(r.token) shouldBe Some(idleT0.plusSeconds(60 * 60L))
+    store.expiresAt(cookie.value) shouldBe Some(idleT0.plusSeconds(30 * 60L))
+
+    advanceMin(now, 31)
+    store.get(cookie.value) shouldBe None
+    store.get(r.token) shouldBe defined
+  }
+
+  "refresh" should "renew the cookie for another idle period" in {
+    val (store, now) = idleStore()
+    val calls        = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h            = makeHandlers(Right(testProfile), calls, tokens = store)
+    val (cookie, _)  = h.login(testReq).unsafeRunSync().toOption.get
+
+    advanceMin(now, 20)
+    val (renewed, body) =
+      h.refresh(Some(cookie.value), Some("https")).unsafeRunSync().toOption.get
+    body.expiresInSec shouldBe 30 * 60L
+    renewed.maxAge shouldBe None
+    renewed.secure shouldBe true
+    renewed.httpOnly shouldBe true
+
+    advanceMin(now, 20)
+    store.get(cookie.value) shouldBe None
+    store.get(renewed.value) shouldBe defined
+  }
+
+  it should "never renew past the session's absolute lifetime" in {
+    val (store, now) = idleStore()
+    val calls        = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h            = makeHandlers(Right(testProfile), calls, tokens = store)
+    val (cookie, _)  = h.login(testReq).unsafeRunSync().toOption.get
+
+    advanceMin(now, 25)
+    val (second, _) = h.refresh(Some(cookie.value), None).unsafeRunSync().toOption.get
+    advanceMin(now, 25)
+    val (_, body) = h.refresh(Some(second.value), None).unsafeRunSync().toOption.get
+    body.expiresInSec shouldBe 10 * 60L
+  }
+
+  it should "refuse a request with no cookie, which the guard admitted on a header credential" in {
+    val calls = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h     = makeHandlers(Right(testProfile), calls)
+    h.refresh(None, None).unsafeRunSync().left.map(e => (e._1, e._2.error)) shouldBe
+      Left((StatusCode.BadRequest, "cookie_required"))
+    h.refresh(Some(""), None).unsafeRunSync().left.map(e => (e._1, e._2.error)) shouldBe
+      Left((StatusCode.BadRequest, "cookie_required"))
+  }
+
+  it should "refuse an expired, revoked or invalid cookie with whoami's codes" in {
+    val (store, now) = idleStore()
+    val calls        = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h            = makeHandlers(Right(testProfile), calls, tokens = store)
+
+    h.refresh(Some("not-a-jwt"), None).unsafeRunSync() shouldBe
+      Left((StatusCode.Unauthorized, ErrorResponse("invalid", "session token is invalid")))
+
+    val (revokedCookie, _) = h.login(testReq).unsafeRunSync().toOption.get
+    store.revoke(revokedCookie.value)
+    h.refresh(Some(revokedCookie.value), None).unsafeRunSync().left.map(_._2.error) shouldBe
+      Left("revoked")
+
+    val (cookie, _) = h.login(testReq).unsafeRunSync().toOption.get
+    advanceMin(now, 31)
+    h.refresh(Some(cookie.value), None).unsafeRunSync().left.map(_._2.error) shouldBe
+      Left("expired")
+  }
+
+  it should "refuse a session the live check no longer admits" in {
+    val (store, _) = idleStore()
+    val calls      = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h = makeHandlers(Right(testProfile), calls, tokens = store, enrichSession = _ => None)
+    val (cookie, _) = h.login(testReq).unsafeRunSync().toOption.get
+    h.refresh(Some(cookie.value), None).unsafeRunSync().left.map(_._2.error) shouldBe
+      Left("revoked")
+  }
+
+  "whoami" should "say how long the presented session token has left" in {
+    val (store, now) = idleStore()
+    val calls        = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h            = makeHandlers(Right(testProfile), calls, tokens = store)
+    val (cookie, r)  = h.login(testReq).unsafeRunSync().toOption.get
+
+    advanceMin(now, 10)
+    h.whoami(None, Some(cookie.value)).unsafeRunSync().toOption.get.expiresInSec shouldBe
+      Some(20 * 60L)
+    h.whoami(Some(r.token), None).unsafeRunSync().toOption.get.expiresInSec shouldBe
+      Some(50 * 60L)
+  }
+
+  it should "leave it out for a personal access token" in {
+    val calls = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val pat   = SessionTokenStore.Session(
+      testProfile,
+      SessionScope(superuser = false, manageableTenants = Set.empty),
+      java.time.Instant.EPOCH
+    )
+    val h = makeHandlers(Right(testProfile), calls, patSessionOf = _ => Some(pat))
+    h.whoami(Some("qod_pat_x"), None).unsafeRunSync().toOption.get.expiresInSec shouldBe None
+  }
