@@ -101,7 +101,8 @@ object SessionTokenStore:
 
 final class SessionTokenStore(
     secret: String = SessionTokenStore.randomSecret(),
-    maxLifetime: FiniteDuration = SessionTokenStore.DefaultMaxLifetime,
+    /** The session's absolute lifetime from its login (`QOD_SESSION_MAX_LIFETIME_SEC`). */
+    val maxLifetime: FiniteDuration = SessionTokenStore.DefaultMaxLifetime,
     clock: () => Instant = () => Instant.now(),
     onRevoke: (String, Instant) => Unit = (_, _) => (),
     /** How long [[browserToken]]'s form lives without a renewal; None leaves it the session's
@@ -109,13 +110,6 @@ final class SessionTokenStore(
       */
     browserIdle: Option[FiniteDuration] = Some(SessionTokenStore.DefaultBrowserIdle)
 ):
-
-  // Absolute max session age from mint. Exposed under the `idleTtl` field
-  // name because that's how external callers read it.
-  val idleTtl: FiniteDuration = maxLifetime
-
-  /** Cookie-friendly Max-Age (seconds, signed Long matches Tapir's CookieValueWithMeta API). */
-  val maxAgeSeconds: Long = maxLifetime.toSeconds
 
   private val signer   = new MACSigner(secret)
   private val verifier = new MACVerifier(secret)
@@ -316,7 +310,7 @@ final class SessionTokenStore(
     }
 
   /** The session's absolute deadline, from its login time. */
-  private def deadlineOf(authTime: Instant): Instant = authTime.plusSeconds(maxAgeSeconds)
+  private def deadlineOf(authTime: Instant): Instant = authTime.plusSeconds(maxLifetime.toSeconds)
 
   /** Everything a session's tokens carry but `iat` and `exp`, which differ between its forms. */
   private final case class SessionClaims(

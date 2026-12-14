@@ -21,9 +21,9 @@ import pureconfig.ConfigSource
 /** The boot gates around removed settings and authentication:
   *   - the retired settings (`BootPreflight.checkRetiredSettings`): a switch set to off that the
   *     node now enforces always (`QOD_ACL_ENABLED`, `QOD_NODE_LOCKDOWN`) and a removed knob
-  *     (`QOD_ACL_FILTERED_METADATA`, `QOD_ACL_DIALECT`) stop the boot before HA validation; the
-  *     ignored ones (`QOD_API_KEY`, `QOD_ADMIN_ROLE`, the switches set to anything but off) boot
-  *     with a warning;
+  *     (`QOD_ACL_FILTERED_METADATA`, `QOD_ACL_DIALECT`) and the session lifetime under its old name
+  *     (`QOD_SESSION_IDLE_TTL_SEC`) stop the boot before HA validation; the ignored ones
+  *     (`QOD_API_KEY`, `QOD_ADMIN_ROLE`, the switches set to anything but off) boot with a warning;
   *   - a FlightSQL edge with no authenticator at all (the handshake would refuse every client)
   *     stops the boot, also before HA validation;
   *   - a manager nobody can sign in to (no password provider and no system-scope OIDC sign-in, as
@@ -552,6 +552,28 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
     BootPreflight.checkRetiredSettings(
       switchEnv("QOD_ADMIN_KIND", "admin"),
       ConfigFactory.parseString("quack-on-demand.admin.kind = admin")
+    ) shouldBe Right(Nil)
+  }
+
+  it should "refuse a non-blank QOD_SESSION_IDLE_TTL_SEC or quack-on-demand.sessionIdleTtlSec, and accept its new name" in {
+    for v <- List("3600", "28800", "0", "x") do
+      withClue(s"QOD_SESSION_IDLE_TTL_SEC='$v' ")(
+        BootPreflight.checkRetiredSettings(
+          switchEnv("QOD_SESSION_IDLE_TTL_SEC", v),
+          ConfigFactory.empty()
+        ) shouldBe Left(BootPreflight.RenamedSessionIdleTtlMessage)
+      )
+    BootPreflight.checkRetiredSettings(
+      noEnv,
+      ConfigFactory.parseString("quack-on-demand.sessionIdleTtlSec = 3600")
+    ) shouldBe Left(BootPreflight.RenamedSessionIdleTtlMessage)
+    BootPreflight.checkRetiredSettings(
+      switchEnv("QOD_SESSION_IDLE_TTL_SEC", " "),
+      ConfigFactory.empty()
+    ) shouldBe Right(Nil)
+    BootPreflight.checkRetiredSettings(
+      switchEnv("QOD_SESSION_MAX_LIFETIME_SEC", "3600"),
+      ConfigFactory.parseString("quack-on-demand.sessionMaxLifetimeSec = 3600")
     ) shouldBe Right(Nil)
   }
 

@@ -77,6 +77,15 @@ object BootPreflight extends LazyLogging:
       "(quack-on-demand.admin.kind) and is ignored. It only sets the account kind of an admin " +
       "created on first boot. Set QOD_ADMIN_KIND instead and unset QOD_ADMIN_ROLE."
 
+  /** The refusal for the session lifetime under its old name, verbatim in the boot error. */
+  val RenamedSessionIdleTtlMessage: String =
+    "QOD_SESSION_IDLE_TTL_SEC (quack-on-demand.sessionIdleTtlSec) was renamed " +
+      "QOD_SESSION_MAX_LIFETIME_SEC (quack-on-demand.sessionMaxLifetimeSec): it is the absolute " +
+      "lifetime of a management session, not an idle timeout (the console's idle timeout is " +
+      "QOD_SESSION_BROWSER_IDLE_SEC). The manager does not start rather than ignore it, since " +
+      "ignoring a shortened lifetime would lengthen every session. Set " +
+      "QOD_SESSION_MAX_LIFETIME_SEC to the same value and unset QOD_SESSION_IDLE_TTL_SEC."
+
   /** How a value of a retired switch reads: HOCON's spellings of false. */
   private val Off: Set[String] = Set("false", "no", "off")
 
@@ -102,6 +111,10 @@ object BootPreflight extends LazyLogging:
     */
   private def warnedIfNonBlank(message: String): String => Either[String, Option[String]] =
     v => Right(Option.when(v.trim.nonEmpty)(message))
+
+  /** Refused when set to a non-blank value: an empty one is tolerated silently. */
+  private def refusedIfNonBlank(message: String): String => Either[String, Option[String]] =
+    v => if v.trim.nonEmpty then Left(message) else Right(None)
 
   /** Refused when the setting asks for enforcement off; any other value is ignored, warned. */
   private def refusedWhenOff(
@@ -139,6 +152,11 @@ object BootPreflight extends LazyLogging:
       "QOD_ADMIN_ROLE",
       List("quack-on-demand.admin.role"),
       warnedIfNonBlank(IgnoredAdminRoleWarning)
+    ),
+    Retired(
+      "QOD_SESSION_IDLE_TTL_SEC",
+      List("quack-on-demand.sessionIdleTtlSec"),
+      refusedIfNonBlank(RenamedSessionIdleTtlMessage)
     )
   )
 
@@ -156,12 +174,13 @@ object BootPreflight extends LazyLogging:
     }
 
   /** Pure gate over the settings a release removed or renamed (the static API key, the enforcement
-    * switches the node made obsolete, the admin kind's old name). Each is read from its environment
-    * variable when that is set at all (it overrides the configuration, as `${?VAR}` did), else from
-    * its configuration path (an operator's own config file, or a `-D` system property): with the
-    * fields gone pureconfig would ignore either silently. Left(refusal) for the first setting that
-    * asks for something the manager cannot do (enforcement off, a listing filter or dialect knob
-    * that no longer exists), else Right(warnings), in list order, for the ones it ignores.
+    * switches the node made obsolete, the admin kind's and the session lifetime's old names). Each
+    * is read from its environment variable when that is set at all (it overrides the configuration,
+    * as `${?VAR}` did), else from its configuration path (an operator's own config file, or a `-D`
+    * system property): with the fields gone pureconfig would ignore either silently. Left(refusal)
+    * for the first setting that asks for something the manager cannot do (enforcement off, a
+    * listing filter or dialect knob that no longer exists) or that it must not ignore (a session
+    * lifetime under its old name), else Right(warnings), in list order, for the ones it ignores.
     * `Main.bootManager` runs it first, before any I/O, and prints each warning to stderr: the
     * default log level is ERROR, so the logger would swallow them.
     */

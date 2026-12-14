@@ -59,7 +59,7 @@ object ManagerServerHarness:
     poolDrainTimeoutSec = 5,
     healthCheckIntervalSec = 30,
     reconcileIntervalSec = 0,
-    sessionIdleTtlSec = 28800,
+    sessionMaxLifetimeSec = 28800,
     sessionBrowserIdleSec = 1800,
     defaultMetastore = DefaultMetastoreConfig(
       pgHost = "localhost",
