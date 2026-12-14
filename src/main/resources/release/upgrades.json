@@ -262,8 +262,11 @@
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
-      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.17.2/CHANGELOG.md",
-      "steps": []
+      "notes": "https://github.com/starlake-ai/qod/blob/v0.17.2/CHANGELOG.md#upgrading",
+      "steps": [
+        { "when": "before", "boot_refuses_until_done": true, "text": "Rename QOD_SESSION_IDLE_TTL_SEC to QOD_SESSION_MAX_LIFETIME_SEC (in a configuration file, quack-on-demand.sessionIdleTtlSec to sessionMaxLifetimeSec), keeping its value: a manager that finds the old name set refuses to start." },
+        { "when": "before", "boot_refuses_until_done": true, "text": "On a Mac that runs nodes, run macOS 15 or later: the bundled qod-node is built for macOS 15.0, so on macOS 11 to 14 a manager that starts its nodes there (qod start, qod serve) refuses to boot and qod fleet join cannot start a node." }
+      ]
     }
   ]
 }

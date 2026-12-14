@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.17.2
+
+### Upgrading
+
+- **Rename `QOD_SESSION_IDLE_TTL_SEC` to `QOD_SESSION_MAX_LIFETIME_SEC` before upgrading** (in a
+  configuration file, `quack-on-demand.sessionIdleTtlSec` to `sessionMaxLifetimeSec`). The value
+  means what it did: the absolute lifetime of a management session from its login, 8 hours by
+  default. A manager that finds the old name set to a non-blank value refuses to start and names
+  the new one, since ignoring it would silently lengthen every session an operator shortened.
+- **Nodes on a Mac need macOS 15 or later.** The bundled qod-node is now built for macOS 15.0, so a
+  Mac on macOS 11 to 14 cannot run it: a manager that starts its nodes there (the local runtime,
+  which `qod start` and `qod serve` use) refuses to boot, and `qod fleet join` cannot start a node.
+  Linux and Windows are unaffected.
+- **Otherwise, replace the manager.** No schema change, and no node restart. Console sessions open
+  at the upgrade keep working; the idle timeout applies to each from its first renewal. During an
+  HA rolling upgrade, a console whose requests reach a replica of 0.17.1 can sign out at its idle
+  deadline even while in use: sign in again once the rollout ends.
+
+### Breaking
+
+- **`QOD_SESSION_IDLE_TTL_SEC` is now `QOD_SESSION_MAX_LIFETIME_SEC`**, and the old name refuses
+  boot (see Upgrading). It has been an absolute lifetime, not an idle timeout, since sessions became
+  signed tokens; the console's idle timeout is the new `QOD_SESSION_BROWSER_IDLE_SEC` (#480).
+- **qod-node and libquackwire build for macOS 15.0** instead of 11.0, set once in
+  `native/cmake/macos-deployment-target.cmake` and checked by the release gate, the refresh scripts
+  and the macOS CI legs (#476). The vendored libquackwire stays built for 11.0 until its next
+  refresh.
+
+### Added
+
+- **The console signs out after 30 minutes without input.** Leaving the browser and coming back
+  used to find the console still signed in for up to 8 hours. The session cookie now has no
+  `Max-Age`, so closing the browser drops it, and a session the browser restores ends
+  `QOD_SESSION_BROWSER_IDLE_SEC` (default 1800, `0` turns it off) after the user's last input,
+  never later than `QOD_SESSION_MAX_LIFETIME_SEC` after the login. Only the user's own pointer,
+  keyboard, wheel, touch and scroll input counts, so a page refreshing itself (pools, nodes,
+  servers) keeps no unattended session alive. The login form then says the session ended after a
+  period of inactivity. The console renews the cookie through the new `POST /api/auth/refresh`
+  (cookie only: a CLI token or personal access token gets `400 cookie_required`), and
+  `GET /api/auth/whoami` reports a session's `expiresInSec`. Tokens from `qod login` and personal
+  access tokens have no idle timeout. A console that signs in through an identity provider sends
+  the user back to it, whose own session may sign them straight in (#480).
+- **ODBC and DuckDB setups in Quick Connect and on the Access tokens page.** ODBC carries the token
+  as the password of the user `token`; DuckDB (Attach and One query) shows while the native front
+  door is on and takes the user's name and password, since the front door refuses tokens (#479).
+
+### Changed
+
+- **A pool's Connections tab shows how to connect, and creates nothing.** It uses the same setups
+  as Quick Connect with the pool's database and pool fixed: a tenant admin gets every setup with
+  `<YOUR_TOKEN>` and a link to Access tokens, a superuser gets Python, JDBC, ODBC and DuckDB with
+  `<user>` / `<password>` and `superuser=true`. Its hand-built connection strings and the direct
+  node URIs, which nodes refuse, are gone (#479).
+
 ## 0.17.1
 
 ### Upgrading
