@@ -10,7 +10,9 @@ import csv
 import io
 import json
 import sys
+from pathlib import Path
 
+from . import workload
 from .config import Settings
 
 PAT_PREFIX = "qod_pat_"
@@ -48,20 +50,36 @@ class SqlClient:
         scheme = "grpc+tls" if settings.edge_tls else "grpc"
         uri = f"{scheme}://{settings.edge_host}:{settings.edge_port}"
         hdr = DatabaseOptions.RPC_CALL_HEADER_PREFIX.value
-        user, password = credentials(settings)
         db_kwargs = {
-            "username": user,
-            "password": password,
             hdr + "tenant": settings.tenant,
             hdr + "pool": settings.pool,
         }
-        if settings.superuser:
-            db_kwargs[hdr + "superuser"] = "true"
+        if settings.workload:
+            if not settings.edge_tls:
+                raise ValueError("workload identity needs Flight SQL over TLS")
+            if settings.superuser:
+                raise ValueError("workload identity signs in as a tenant user, never a superuser")
+            if not settings.tenant or not settings.pool:
+                raise ValueError("workload identity needs a tenant and a pool")
+            db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = workload.authorization(
+                settings.workload,
+                audience=settings.workload_audience or settings.edge_host,
+                aws_region=settings.workload_aws_region,
+            )
+        else:
+            db_kwargs["username"], db_kwargs["password"] = credentials(settings)
+            if settings.superuser:
+                db_kwargs[hdr + "superuser"] = "true"
         if getattr(settings, "branch", ""):
             # Branch targeting (Epic 1): authorization runs against the parent pool above; the
             # session is bound to the branch's own pool.
             db_kwargs[hdr + "branch"] = settings.branch
-        if settings.edge_tls and not settings.edge_tls_verify:
+        if settings.edge_tls and settings.edge_tls_ca_file:
+            db_kwargs[DatabaseOptions.TLS_ROOT_CERTS.value] = Path(
+                settings.edge_tls_ca_file
+            ).read_text(encoding="utf-8")
+        elif settings.edge_tls and not settings.workload and not settings.edge_tls_verify:
+            # A proof is never sent to an edge whose certificate is not verified.
             db_kwargs[DatabaseOptions.TLS_SKIP_VERIFY.value] = "true"
         conn = flight_sql.connect(uri=uri, db_kwargs=db_kwargs, autocommit=True)
         return cls(conn)

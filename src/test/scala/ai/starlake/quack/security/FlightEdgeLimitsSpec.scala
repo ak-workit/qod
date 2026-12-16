@@ -572,7 +572,14 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       val key = h.supervisor
         .findPoolKeyByTenantAndPoolName(SecurityFixtures.TenantName, SecurityFixtures.PoolName)
         .get
-      ConnectionContext.bind(peer, key, UUID.randomUUID().toString, "alice", grants = None)
+      ConnectionContext.bind(
+        peer,
+        key,
+        UUID.randomUUID().toString,
+        "alice",
+        grants = None,
+        workloadMappingId = None
+      )
       client.open("GetFlightInfo", Seq("authorization" -> s"Bearer $peer"))
       client.await(10000)(client.lifted) shouldBe true
     finally

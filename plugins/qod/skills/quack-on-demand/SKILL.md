@@ -1249,6 +1249,57 @@ what the later Execute actually delivers.
   username 404s. A resolved user holding no grants lists as an empty result,
   not an error.
 
+### Workload identities (cloud roles sign in to Flight SQL with no password)
+
+A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center) signs in with its
+own temporary credentials, as the tenant user its role is mapped to. Flight SQL over TLS only; the
+native Quack front door does not take it.
+
+```bash
+# The deployment, once (same value on every replica): an audience unique to it.
+export QOD_WORKLOAD_AUDIENCE=warehouse.example.com
+# A tenant admin: trust a partition's regions (one issuer per AWS partition), map a role to a tenant user.
+qod tenant workload issuer add acme corp-aws --kind aws --region us-east-1
+qod tenant workload mapping add acme corp-aws arn:aws:iam::123456789012:role/Loader --user loader
+qod tenant workload mapping list acme
+# On the workload (pip install 'qod[aws]'):
+qod sql --workload aws --tenant acme --pool bi 'SELECT 1'
+```
+
+The client signs for `QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host it connects to, in
+`QOD_WORKLOAD_AWS_REGION`, else `AWS_REGION`, else the AWS profile's region. `--workload ""` (or
+`QOD_WORKLOAD=`) turns a profile's `workload` off. Removing a mapping or disabling its user refuses
+the open sessions at their next statement.
+A workload session, opened from one proof, runs until the edge's session lifetime ends
+(`QOD_SESSION_TTL_SEC`, default 3600 s); revoking the role's sessions in AWS (an
+`aws:TokenIssueTime` deny, deleting the role, changing its trust policy) ends no open QoD session:
+remove the mapping or the issuer, disable the user or revoke its grants, which applies at the
+session's next statement.
+
+Typical failures:
+
+- `invalid, expired or unmapped workload identity proof` (`UNAUTHENTICATED`): the reason is withheld
+  from the caller. A tenant admin runs `qod tenant workload check acme --workload aws` where the AWS
+  credentials are (or pipes a proof on stdin), or pastes a proof in the console's Tenant > Workload
+  identities, and reads it: no mapping for the role, a region the issuer does not list, an expired
+  proof (check the client's clock), no audience, a proof STS refuses (most often one signed for
+  another audience than the manager's). The check sends the proof to the manager, so it needs an
+  `https://` manager URL (or one on the manager's own host); the console's card likewise needs the
+  console open over HTTPS.
+- `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
+  cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it; open egress, retry.
+- `permission denied: ...` (`UNAUTHORIZED`): the proof signed in, but the mapped user is disabled or
+  holds no grant on the pool.
+- `workload identity sign-in needs Flight SQL over TLS`, `... drop the superuser header`, `no
+  tenant named` / `no pool named`: the request, not the proof. `qod sql --workload` refuses these
+  before it sends anything: `workload identity needs Flight SQL over TLS`, `workload identity signs
+  in as a tenant user, never a superuser`, `workload identity needs a tenant and a pool`.
+- A TLS error on the client: workload sign-in always verifies the edge certificate; set
+  `QOD_TLS_CA_FILE` for a private CA.
+- An IAM user's keys never sign in: only roles do.
+- `audience_required` when adding an issuer: set `QOD_WORKLOAD_AUDIENCE` on the manager, or pass
+  `--audience`.
+
 ### Recover a dropped table (UNDROP TABLE, self-service)
 
 Any signed-in user can recover a dropped DuckLake table, as themselves, through SQL on either door

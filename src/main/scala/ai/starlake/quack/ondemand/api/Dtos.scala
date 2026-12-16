@@ -630,6 +630,104 @@ final case class RemoveTenantLocationRequest(tenant: String, id: String)
 /** The location added or removed. A local folder needs nothing pushed to running nodes. */
 final case class TenantLocationChangeResponse(location: TenantLocationDto)
 
+// ---- Workload identity (POST /api/tenant/workload/...) ----
+
+/** One of a tenant's workload issuers. `config` is the kind's own settings (an `aws` issuer's
+  * `{"regions": [...]}`); `issuerKey` is the identity space it covers, unique per tenant. Times are
+  * epoch milliseconds.
+  */
+final case class WorkloadIssuerDto(
+    name: String,
+    kind: String,
+    config: io.circe.Json,
+    issuerKey: String,
+    audience: Option[String],
+    /** The audience proofs must be signed for: the issuer's, else the deployment's; None refuses
+      * every sign-in through the issuer.
+      */
+    effectiveAudience: Option[String],
+    createdAt: Long,
+    updatedAt: Long
+)
+
+/** An issuer the console offers ready-made (`quack-flightsql.workloadIdentity.presets`). */
+final case class WorkloadPresetDto(
+    name: String,
+    kind: String,
+    config: io.circe.Json,
+    audience: Option[String]
+)
+
+/** What the deployment brings to a new issuer: whether sign-in is on, its audience, the AWS regions
+  * the console suggests, the operator's presets and the kinds this release verifies.
+  */
+final case class WorkloadDefaultsDto(
+    enabled: Boolean,
+    audience: Option[String],
+    awsRegions: List[String],
+    presets: List[WorkloadPresetDto],
+    kinds: List[String]
+)
+final case class WorkloadIssuerListRequest(tenant: String)
+final case class WorkloadIssuerListResponse(
+    issuers: List[WorkloadIssuerDto],
+    defaults: WorkloadDefaultsDto
+)
+final case class WorkloadIssuerCreateRequest(
+    tenant: String,
+    name: String,
+    kind: String,
+    config: io.circe.Json,
+    audience: Option[String] = None
+)
+final case class WorkloadIssuerUpdateRequest(
+    tenant: String,
+    name: String,
+    config: Option[io.circe.Json] = None,
+    /** None keeps the audience, an empty value clears it. */
+    audience: Option[String] = None
+)
+final case class WorkloadIssuerDeleteRequest(tenant: String, name: String)
+final case class WorkloadIssuerResponse(issuer: WorkloadIssuerDto)
+
+/** One identity of an issuer, signed in as `user` of the issuer's tenant. */
+final case class WorkloadMappingDto(
+    id: String,
+    issuer: String,
+    subject: String,
+    user: String,
+    createdAt: Long
+)
+final case class WorkloadMappingListRequest(tenant: String, issuer: Option[String] = None)
+final case class WorkloadMappingListResponse(mappings: List[WorkloadMappingDto])
+final case class WorkloadMappingCreateRequest(
+    tenant: String,
+    issuer: String,
+    subject: String,
+    user: String
+)
+final case class WorkloadMappingDeleteRequest(tenant: String, issuer: String, subject: String)
+final case class WorkloadMappingResponse(mapping: WorkloadMappingDto)
+
+/** A dry run of a workload proof (`proof`, with or without `Bearer `) for `tenant`. The proof signs
+  * in until it expires, so `toString` redacts it.
+  */
+final case class WorkloadCheckRequest(tenant: String, proof: String):
+  override def toString: String =
+    s"WorkloadCheckRequest(tenant=$tenant,proof=${ai.starlake.quack.model.FederatedSecret.RedactedMarker})"
+
+/** What the proof resolves to, or why it fails (`reason`, a `WorkloadCategory`, explained). */
+final case class WorkloadCheckResponse(
+    ok: Boolean,
+    reason: Option[String],
+    explanation: Option[String],
+    issuer: Option[String],
+    subject: Option[String],
+    caller: Option[String],
+    user: Option[String],
+    mappingId: Option[String]
+)
+
 /** One of a user's own S3 credentials (`POST /api/profile/s3/{list,add,remove}`,
   * `POST /api/user/s3/{list,remove}`). Never the secret or the session token: `secretSet` is always
   * true (a credential without a secret is never stored), `sessionTokenSet` says whether a token is.
@@ -2140,6 +2238,23 @@ object Dtos:
   given Codec[AddTenantLocationRequest]     = ConfiguredCodec.derived
   given Codec[RemoveTenantLocationRequest]  = deriveCodec
   given Codec[TenantLocationChangeResponse] = deriveCodec
+  given Codec[WorkloadIssuerDto]            = deriveCodec
+  given Codec[WorkloadPresetDto]            = deriveCodec
+  given Codec[WorkloadDefaultsDto]          = deriveCodec
+  given Codec[WorkloadIssuerListRequest]    = deriveCodec
+  given Codec[WorkloadIssuerListResponse]   = deriveCodec
+  given Codec[WorkloadIssuerCreateRequest]  = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerUpdateRequest]  = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerDeleteRequest]  = deriveCodec
+  given Codec[WorkloadIssuerResponse]       = deriveCodec
+  given Codec[WorkloadMappingDto]           = deriveCodec
+  given Codec[WorkloadMappingListRequest]   = ConfiguredCodec.derived
+  given Codec[WorkloadMappingListResponse]  = deriveCodec
+  given Codec[WorkloadMappingCreateRequest] = deriveCodec
+  given Codec[WorkloadMappingDeleteRequest] = deriveCodec
+  given Codec[WorkloadMappingResponse]      = deriveCodec
+  given Codec[WorkloadCheckRequest]         = deriveCodec
+  given Codec[WorkloadCheckResponse]        = deriveCodec
   given Codec[S3CredentialDto]              = deriveCodec
   given Codec[S3CredentialListResponse]     = deriveCodec
   given Codec[ProfileS3ListRequest]         = deriveCodec

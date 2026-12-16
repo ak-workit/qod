@@ -1,0 +1,96 @@
+package ai.starlake.quack.edge.config
+
+import com.typesafe.config.{ConfigFactory, ConfigResolveOptions}
+import io.circe.Json
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import pureconfig.ConfigSource
+
+class WorkloadIdentityConfigSpec extends AnyFlatSpec with Matchers:
+
+  private def load(overlay: String): Either[String, WorkloadIdentityConfig] =
+    val conf = ConfigFactory
+      .parseString(overlay)
+      .withFallback(ConfigFactory.parseResources("application.conf"))
+      .resolve(ConfigResolveOptions.noSystem())
+    ConfigSource
+      .fromConfig(conf)
+      .at("quack-flightsql.workloadIdentity")
+      .load[WorkloadIdentityConfig]
+      .left
+      .map(_.prettyPrint())
+      .flatMap(WorkloadIdentityConfig.validate)
+
+  "the shipped block" should "be on, with no audience, no regions and no presets" in {
+    val c = load("").toOption.get
+    c shouldBe WorkloadIdentityConfig.default
+    (c.enabled, c.deploymentAudience, c.awsRegionList, c.presets) shouldBe ((true, None, Nil, Nil))
+  }
+
+  it should "read the audience and the region list" in {
+    val c = load(
+      """quack-flightsql.workloadIdentity { audience = " warehouse.example.com ", awsRegions = "us-east-1, eu-west-3,," }"""
+    ).toOption.get
+    c.deploymentAudience shouldBe Some("warehouse.example.com")
+    c.awsRegionList shouldBe List("us-east-1", "eu-west-3")
+  }
+
+  it should "read presets and render their config as JSON" in {
+    val c = load(
+      """quack-flightsql.workloadIdentity.presets = [
+        |  { name = "corp-aws", kind = "aws", config { regions = ["us-east-1"] } }
+        |]""".stripMargin
+    ).toOption.get
+    c.presets.map(p => (p.name, p.kind, p.configJson, p.audience)) shouldBe
+      List(("corp-aws", "aws", Json.obj("regions" -> Json.arr(Json.fromString("us-east-1"))), None))
+  }
+
+  it should "refuse a bad audience, an unknown region and a bad preset, naming the setting" in {
+    load("""quack-flightsql.workloadIdentity.audience = "a b"""").left.toOption.get should include(
+      "QOD_WORKLOAD_AUDIENCE"
+    )
+    load(
+      """quack-flightsql.workloadIdentity.awsRegions = "us-iso-east-1""""
+    ).left.toOption.get should include(
+      "QOD_WORKLOAD_AWS_REGIONS"
+    )
+    load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "1x", kind = "aws", config { regions = ["us-east-1"] } }]"""
+    ).left.toOption.get should include("presets[0]")
+    load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "x", kind = "aws", config { regions = ["nowhere-1"] } }]"""
+    ).left.toOption.get should include("presets[0]")
+  }
+
+  it should "hold the region list to the rule every aws issuer write applies, quoting no value" in {
+    def regions(list: String) = load(s"""quack-flightsql.workloadIdentity.awsRegions = "$list"""")
+    val many                  = (1 to 33).map(i => s"us-east-$i")
+    List(
+      "us-East-1"            -> "us-East-1",
+      "us-east-1,cn-north-1" -> "cn-north-1",
+      many.mkString(",")     -> "us-east-33",
+      "us-iso-east-1"        -> "us-iso-east-1"
+    ).foreach { case (list, value) =>
+      val refusal = regions(list).left.toOption.get
+      refusal should include("QOD_WORKLOAD_AWS_REGIONS")
+      refusal should not include value
+    }
+    regions("us-East-1") shouldBe Left(
+      "QOD_WORKLOAD_AWS_REGIONS (quack-flightsql.workloadIdentity.awsRegions) lists regions no " +
+        "AWS issuer accepts: lowercase region names of one supported partition, at most 32"
+    )
+    regions(many.take(32).mkString(",")).map(_.awsRegionList.size) shouldBe Right(32)
+  }
+
+  "the registry" should "document the three settings, under the block's root" in {
+    val entries = ai.starlake.quack.ondemand.api.ConfigRegistry.collect(
+      ai.starlake.quack.ondemand.api.ConfigRegistry
+        .rootsFor(classOf[Any], classOf[Any], classOf[Any], classOf[Any], classOf[Any])
+        .filter(_._1 == "quack-flightsql.workloadIdentity")
+    )
+    entries.map(e => (e.path, e.envVar)).toSet shouldBe Set(
+      ("quack-flightsql.workloadIdentity.enabled", "QOD_WORKLOAD_IDENTITY_ENABLED"),
+      ("quack-flightsql.workloadIdentity.audience", "QOD_WORKLOAD_AUDIENCE"),
+      ("quack-flightsql.workloadIdentity.awsRegions", "QOD_WORKLOAD_AWS_REGIONS")
+    )
+  }

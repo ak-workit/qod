@@ -249,9 +249,12 @@ class PolicyVersionTriggerSpec extends AnyFlatSpec with Matchers:
   "applying 0050 to a control plane that already holds tenants" should
     "give each existing tenant its own version, below the next one issued" in withDb { (c, _) =>
       // Undo 0050 on the populated database, then let Liquibase apply it again: the upgrade path.
-      // 0051's and 0052's tables carry triggers on 0050's function, so they go first and come back
-      // too (0052 also replaces the function, with its user_id arm).
+      // 0051's, 0052's and 0068's tables carry triggers on 0050's function, so they go first and
+      // come back too (0052 and 0068 also replace the function, each with one more arm).
       exec(c)(
+        "DROP TABLE qodstate_workload_mapping",
+        "DROP TABLE qodstate_workload_issuer",
+        "DELETE FROM databasechangelog WHERE id LIKE '0068-%'",
         "DROP TABLE qodstate_user_s3_credential",
         "DELETE FROM databasechangelog WHERE id LIKE '0052-%'",
         "DROP TABLE qodstate_tenant_location",
@@ -341,6 +344,75 @@ class PolicyVersionTriggerSpec extends AnyFlatSpec with Matchers:
       rs.getInt(1) shouldBe 0
     finally st.close()
   }
+
+  private val IssuerA = "a" * 32
+  private val IssuerG = "b" * 32
+
+  private def withIssuers(c: Connection): Unit =
+    exec(c)(
+      "INSERT INTO qodstate_workload_issuer (id, tenant_id, name, kind, config, issuer_key) VALUES " +
+        s"('$IssuerA', 'acme', 'corp-aws', 'aws', '{\"regions\":[\"us-east-1\"]}', 'aws:aws'), " +
+        s"('$IssuerG', 'globex', 'corp-aws', 'aws', '{\"regions\":[\"us-east-1\"]}', 'aws:aws')"
+    )
+
+  "a workload issuer write" should "bump its own tenant once" in withDb { (c, _) =>
+    delta(c)(
+      "INSERT INTO qodstate_workload_issuer (id, tenant_id, name, kind, config, issuer_key) VALUES " +
+        s"('$IssuerA', 'acme', 'corp-aws', 'aws', '{\"regions\":[\"us-east-1\"]}', 'aws:aws')"
+    ) shouldBe AcmeOnce
+    delta(c)(
+      s"UPDATE qodstate_workload_issuer SET audience = 'warehouse.example.com' WHERE id = '$IssuerA'"
+    ) shouldBe AcmeOnce
+    delta(c)(
+      s"UPDATE qodstate_workload_issuer SET audience = 'warehouse.example.com' WHERE id = '$IssuerA'"
+    ) shouldBe Nothing
+    delta(c)(s"DELETE FROM qodstate_workload_issuer WHERE id = '$IssuerA'") shouldBe AcmeOnce
+  }
+
+  "a workload mapping write" should "bump its issuer's tenant once" in withDb { (c, _) =>
+    withIssuers(c)
+    val m = "c" * 32
+    delta(c)(
+      "INSERT INTO qodstate_workload_mapping (id, issuer_id, user_id, subject) VALUES " +
+        s"('$m', '$IssuerA', 'u-a', 'arn:aws:iam::123456789012:role/loader')"
+    ) shouldBe AcmeOnce
+    delta(c)(s"DELETE FROM qodstate_workload_mapping WHERE id = '$m'") shouldBe AcmeOnce
+  }
+
+  it should "go with its issuer and with its user" in withDb { (c, _) =>
+    withIssuers(c)
+    exec(c)(
+      "INSERT INTO qodstate_workload_mapping (id, issuer_id, user_id, subject) VALUES " +
+        s"('${"c" * 32}', '$IssuerA', 'u-a', 'arn:aws:iam::123456789012:role/loader'), " +
+        s"('${"d" * 32}', '$IssuerG', 'u-g', 'arn:aws:iam::123456789012:role/loader')"
+    )
+    delta(c)(s"DELETE FROM qodstate_workload_issuer WHERE id = '$IssuerA'")._1 shouldBe Set("acme")
+    delta(c)("DELETE FROM qodstate_user WHERE id = 'u-g'")._1 shouldBe Set("globex")
+    val st = c.createStatement()
+    try
+      val rs = st.executeQuery("SELECT count(*) FROM qodstate_workload_mapping")
+      rs.next()
+      rs.getInt(1) shouldBe 0
+    finally st.close()
+  }
+
+  "the workload tables" should "refuse a second issuer of one name or one key in a tenant" in
+    withDb { (c, _) =>
+      withIssuers(c)
+      List(
+        s"('${"e" * 32}', 'acme', 'CORP-AWS', 'aws', '{}', 'aws:aws-cn')",
+        s"('${"f" * 32}', 'acme', 'other', 'aws', '{}', 'aws:aws')",
+        s"('${"0" * 32}', 'acme', 'other', 'iam', '{}', 'iam:x')",
+        s"('not-hex', 'acme', 'other2', 'aws', '{}', 'aws:aws-us-gov')"
+      ).foreach { values =>
+        withClue(values)(
+          a[java.sql.SQLException] should be thrownBy exec(c)(
+            "INSERT INTO qodstate_workload_issuer (id, tenant_id, name, kind, config, issuer_key) " +
+              s"VALUES $values"
+          )
+        )
+      }
+    }
 
   /** Runs `sql` and checks that every tenant's version moved above every version issued before. */
   private def bumpsEveryTenant(c: Connection)(sql: String): Unit =

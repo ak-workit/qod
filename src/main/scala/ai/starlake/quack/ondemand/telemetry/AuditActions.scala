@@ -33,17 +33,23 @@ object AuditActions:
   val AuthSsoTicketMint   = "auth.sso.ticket.mint"
   val AuthSsoTicketRedeem = "auth.sso.ticket.redeem"
   // tenant + database
-  val TenantCreate         = "tenant.create"
-  val TenantDelete         = "tenant.delete"
-  val TenantSetDisabled    = "tenant.setDisabled"
-  val TenantAuthUpdate     = "tenant.auth.update"
-  val TenantAclUpdate      = "tenant.acl.update"
-  val TenantOpaTest        = "tenant.opa.test"
-  val TenantLocationAdd    = "tenant.location.add"
-  val TenantLocationRemove = "tenant.location.remove"
-  val DatabaseCreate       = "database.create"
-  val DatabaseDelete       = "database.delete"
-  val DatabaseUpdate       = "database.update"
+  val TenantCreate                = "tenant.create"
+  val TenantDelete                = "tenant.delete"
+  val TenantSetDisabled           = "tenant.setDisabled"
+  val TenantAuthUpdate            = "tenant.auth.update"
+  val TenantAclUpdate             = "tenant.acl.update"
+  val TenantOpaTest               = "tenant.opa.test"
+  val TenantLocationAdd           = "tenant.location.add"
+  val TenantLocationRemove        = "tenant.location.remove"
+  val TenantWorkloadIssuerCreate  = "tenant.workload.issuer.create"
+  val TenantWorkloadIssuerUpdate  = "tenant.workload.issuer.update"
+  val TenantWorkloadIssuerDelete  = "tenant.workload.issuer.delete"
+  val TenantWorkloadMappingCreate = "tenant.workload.mapping.create"
+  val TenantWorkloadMappingDelete = "tenant.workload.mapping.delete"
+  val TenantWorkloadCheck         = "tenant.workload.check"
+  val DatabaseCreate              = "database.create"
+  val DatabaseDelete              = "database.delete"
+  val DatabaseUpdate              = "database.update"
   // pool
   val PoolCreate           = "pool.create"
   val PoolScale            = "pool.scale"
@@ -173,6 +179,12 @@ object AuditActions:
     TenantOpaTest,
     TenantLocationAdd,
     TenantLocationRemove,
+    TenantWorkloadIssuerCreate,
+    TenantWorkloadIssuerUpdate,
+    TenantWorkloadIssuerDelete,
+    TenantWorkloadMappingCreate,
+    TenantWorkloadMappingDelete,
+    TenantWorkloadCheck,
     DatabaseCreate,
     DatabaseDelete,
     DatabaseUpdate,

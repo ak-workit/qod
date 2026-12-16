@@ -12,6 +12,7 @@ object EndpointModules:
     PoolEndpoints,
     NodeEndpoints,
     TenantEndpoints,
+    WorkloadIdentityEndpoints,
     AuthEndpoints,
     PatEndpoints,
     ProfileEndpoints,

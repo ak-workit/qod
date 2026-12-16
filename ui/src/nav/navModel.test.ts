@@ -15,7 +15,7 @@ describe('visibleNav', () => {
   it('shows the full tree to a superuser with every feature on, in order', () => {
     expect(ids(superCtx)).toEqual([
       'dashboard', 'servers',
-      'tenant', 'databases', 'pools', 'maintenance', 'branches', 'auth-provider', 'access-control',
+      'tenant', 'databases', 'pools', 'maintenance', 'branches', 'auth-provider', 'workload-identities', 'access-control',
       'access', 'users', 'groups', 'roles',
       'audit', 'control-plane', 'statements', 'usage',
       'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-usage',

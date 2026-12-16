@@ -179,6 +179,22 @@ final case class ManifestTenantAcl(
   */
 final case class ManifestTenantLocation(location: String)
 
+/** One mapping of a workload issuer: the cloud identity (as `qod tenant workload mapping add` takes
+  * it) and the tenant user it signs in as. A manifest names no mapping id.
+  */
+final case class ManifestWorkloadMapping(subject: String, user: String)
+
+/** One workload identity issuer of a tenant (examples/python/WORKLOAD_IDENTITY.md), its config as
+  * `tenant/workload/issuer/create` takes it. No secret: an issuer holds none.
+  */
+final case class ManifestWorkloadIssuer(
+    name: String,
+    kind: String,
+    config: io.circe.Json = io.circe.Json.obj(),
+    audience: Option[String] = None,
+    mappings: List[ManifestWorkloadMapping] = Nil
+)
+
 final case class ManifestTenant(
     // The tenant slug key (e.g. "acme").
     name: String,
@@ -206,7 +222,11 @@ final case class ManifestTenant(
     // None: not in the manifest, the stored locations stay as they are. Some(list): the tenant's
     // locations become exactly `list` (Some(Nil) removes them all). Exported only when the tenant
     // has some.
-    locations: Option[List[ManifestTenantLocation]] = None
+    locations: Option[List[ManifestTenantLocation]] = None,
+    // None: not in the manifest, the stored issuers stay as they are. Some(list): the tenant's
+    // workload issuers and their mappings become exactly `list`. Exported only when the tenant
+    // has some.
+    workloadIssuers: Option[List[ManifestWorkloadIssuer]] = None
 ):
   /** Prints `clientSecret`, and the value of a `clientSecret` key inside `authConfig` (which the
     * importer refuses), as [[FederatedSecret.RedactedMarker]], the way
@@ -221,7 +241,8 @@ final case class ManifestTenant(
     s"ManifestTenant(name=$name,displayName=$displayName,disabled=$disabled," +
       s"authProvider=$authProvider,authConfig=$shownAuthConfig," +
       s"clientSecret=${clientSecret.map(_ => FederatedSecret.RedactedMarker)}," +
-      s"tenantDbs=$tenantDbs,pools=$pools,acl=$acl,locations=$locations)"
+      s"tenantDbs=$tenantDbs,pools=$pools,acl=$acl,locations=$locations," +
+      s"workloadIssuers=$workloadIssuers)"
 
 final case class ManifestTablePermission(
     catalog: String,
@@ -360,6 +381,8 @@ object ConfigManifest:
   given Codec[ManifestPool]             = ConfiguredCodec.derived
   given Codec[ManifestTenantAcl]        = ConfiguredCodec.derived
   given Codec[ManifestTenantLocation]   = ConfiguredCodec.derived
+  given Codec[ManifestWorkloadMapping]  = ConfiguredCodec.derived
+  given Codec[ManifestWorkloadIssuer]   = ConfiguredCodec.derived
   given Codec[ManifestTenant]           = ConfiguredCodec.derived
   given Codec[ManifestRole]             = ConfiguredCodec.derived
   given Codec[ManifestGroup]            = ConfiguredCodec.derived

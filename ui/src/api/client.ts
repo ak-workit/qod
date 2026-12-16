@@ -20,6 +20,14 @@ import type {
   RemoveTenantLocationRequest,
   TenantLocationChangeResponse,
   TenantLocationListResponse,
+  WorkloadCheckResponse,
+  WorkloadIssuerCreateRequest,
+  WorkloadIssuerListResponse,
+  WorkloadIssuerResponse,
+  WorkloadIssuerUpdateRequest,
+  WorkloadMappingCreateRequest,
+  WorkloadMappingListResponse,
+  WorkloadMappingResponse,
   ProfileS3AddRequest,
   S3Credential,
   S3CredentialListResponse,
@@ -338,6 +346,22 @@ export const api = {
     post<TenantLocationChangeResponse>('/tenant/location/add', req),
   removeTenantLocation: (req: RemoveTenantLocationRequest) =>
     post<TenantLocationChangeResponse>('/tenant/location/remove', req),
+  listWorkloadIssuers:   (tenant: string) =>
+    post<WorkloadIssuerListResponse>('/tenant/workload/issuer/list', { tenant }),
+  createWorkloadIssuer:  (req: WorkloadIssuerCreateRequest) =>
+    post<WorkloadIssuerResponse>('/tenant/workload/issuer/create', req),
+  updateWorkloadIssuer:  (req: WorkloadIssuerUpdateRequest) =>
+    post<WorkloadIssuerResponse>('/tenant/workload/issuer/update', req),
+  deleteWorkloadIssuer:  (tenant: string, name: string) =>
+    post<WorkloadIssuerResponse>('/tenant/workload/issuer/delete', { tenant, name }),
+  listWorkloadMappings:  (tenant: string) =>
+    post<WorkloadMappingListResponse>('/tenant/workload/mapping/list', { tenant }),
+  createWorkloadMapping: (req: WorkloadMappingCreateRequest) =>
+    post<WorkloadMappingResponse>('/tenant/workload/mapping/create', req),
+  deleteWorkloadMapping: (tenant: string, issuer: string, subject: string) =>
+    post<WorkloadMappingResponse>('/tenant/workload/mapping/delete', { tenant, issuer, subject }),
+  checkWorkloadProof:    (tenant: string, proof: string) =>
+    post<WorkloadCheckResponse>('/tenant/workload/check', { tenant, proof }),
 
   // Tenant databases
   listTenantDbs:  (tenant: string)       =>

@@ -424,7 +424,15 @@ invalid arguments, the Typer/Click default).
 with no statement argument opens an interactive REPL (statements end with
 `;`, `\q` or Ctrl-D exits, errors from one statement do not exit the REPL).
 
-Credentials for the FlightSQL edge are resolved in this order:
+`qod sql --workload aws` (or `workload = "aws"` in the active profile) signs in with the AWS
+credentials the workload already holds, as the tenant user its role is mapped to. Install the
+`qod[aws]` extra first; a tenant and a pool are required (`--tenant` and `--pool`, or the
+profile's), TLS too, and the edge certificate is always verified (`QOD_TLS_CA_FILE` for a private
+CA). `--workload ""` (or `QOD_WORKLOAD=`) turns a profile's workload off. Tenant admins manage
+issuers and mappings with `qod tenant workload ...`. See
+[Workload identity for Flight SQL](../examples/python/WORKLOAD_IDENTITY.md).
+
+For password connections, credentials are resolved in this order:
 
 1. `QOD_PASSWORD` environment variable
 2. `sql_password` in the active profile (opt-in; not written by `qod login`)

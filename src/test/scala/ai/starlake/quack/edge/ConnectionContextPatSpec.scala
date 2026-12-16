@@ -23,7 +23,8 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
       None,
       ttlSec = 3600,
       Some("pat-1"),
-      Some(soon)
+      Some(soon),
+      workloadMappingId = None
     )
     val e = ConnectionContext.entry("p1").get
     e.patId shouldBe Some("pat-1")
@@ -31,7 +32,17 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
   }
 
   it should "keep the TTL when the token expires later, or never" in {
-    ConnectionContext.bind("p2", poolKey, "c2", "alice", None, ttlSec = 60, Some("pat-2"), None)
+    ConnectionContext.bind(
+      "p2",
+      poolKey,
+      "c2",
+      "alice",
+      None,
+      ttlSec = 60,
+      Some("pat-2"),
+      None,
+      workloadMappingId = None
+    )
     ConnectionContext
       .entry("p2")
       .get
@@ -40,9 +51,25 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
   }
 
   "dropByPats" should "drop only the sessions of the named tokens" in {
-    ConnectionContext.bind("a", poolKey, "ca", "alice", None, patId = Some("pat-1"))
-    ConnectionContext.bind("b", poolKey, "cb", "alice", None, patId = Some("pat-2"))
-    ConnectionContext.bind("c", poolKey, "cc", "alice", None)
+    ConnectionContext.bind(
+      "a",
+      poolKey,
+      "ca",
+      "alice",
+      None,
+      patId = Some("pat-1"),
+      workloadMappingId = None
+    )
+    ConnectionContext.bind(
+      "b",
+      poolKey,
+      "cb",
+      "alice",
+      None,
+      patId = Some("pat-2"),
+      workloadMappingId = None
+    )
+    ConnectionContext.bind("c", poolKey, "cc", "alice", None, workloadMappingId = None)
     ConnectionContext.dropByPats(Set("pat-1")) shouldBe 1
     ConnectionContext.entry("a") shouldBe None
     ConnectionContext.entry("b").isDefined shouldBe true

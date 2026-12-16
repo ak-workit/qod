@@ -1,0 +1,9 @@
+{
+  "source": "botocore data/partitions.json (1.40.5), the aws-iso partitions left out",
+  "partitions": [
+    { "id": "aws", "regionRegex": "^(us|eu|ap|sa|ca|me|af|il|mx)\\-\\w+\\-\\d+$", "dnsSuffix": "amazonaws.com" },
+    { "id": "aws-cn", "regionRegex": "^cn\\-\\w+\\-\\d+$", "dnsSuffix": "amazonaws.com.cn" },
+    { "id": "aws-us-gov", "regionRegex": "^us\\-gov\\-\\w+\\-\\d+$", "dnsSuffix": "amazonaws.com" },
+    { "id": "aws-eusc", "regionRegex": "^eusc\\-(de)\\-\\w+\\-\\d+$", "dnsSuffix": "amazonaws.eu" }
+  ]
+}

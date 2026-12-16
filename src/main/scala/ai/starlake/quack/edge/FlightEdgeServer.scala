@@ -68,7 +68,9 @@ final class FlightEdgeServer(
     lookupBranch: (String, String, String) => Either[String, PoolKey] = (_, _, b) =>
       Left(s"branch '$b' not found (branching unavailable)"),
     /** Resolves a personal access token (`PatAuthenticator.resolve` in production). */
-    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None
+    patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
+    /** Workload identity sign-in (`WorkloadSignIn` in production). */
+    workload: Option[ai.starlake.quack.edge.workload.WorkloadSignIn] = None
 ) extends LazyLogging:
 
   private val allocator            = new RootAllocator()
@@ -85,7 +87,8 @@ final class FlightEdgeServer(
       sessionLookup,
       audit,
       edge = "flightsql",
-      patOf = patOf
+      patOf = patOf,
+      workload = workload
     )
 
   /** Sweeps expired [[ConnectionContext]] entries so a departed client's session state (the context
@@ -372,7 +375,8 @@ final class FlightEdgeServer(
                       grants = Some(bound.grants),
                       ttlSec = cfg.sessionTtlSec,
                       patId = bound.patId,
-                      notAfter = bound.notAfter
+                      notAfter = bound.notAfter,
+                      workloadMappingId = bound.workloadMappingId
                     )
                     peerId
                   bearer match

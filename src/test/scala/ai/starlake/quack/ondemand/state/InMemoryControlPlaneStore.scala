@@ -15,8 +15,12 @@ import ai.starlake.quack.model.{
   TenantAcl,
   TenantDb,
   TenantLocation,
-  UserS3Credential
+  UserS3Credential,
+  WorkloadIssuer,
+  WorkloadMapping,
+  WorkloadMappingView
 }
+import io.circe.Json
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
@@ -91,6 +95,89 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
 
   def listAllTenantLocations(): List[TenantLocation] =
     tenantLocations.values.toList.sortBy(l => (l.tenantId, l.location))
+
+  // Mirrors Postgres (Liquibase 0068): unique (tenant, lower(name)) and (tenant, issuer key) per
+  // issuer, unique (issuer, subject) per mapping, the cascades, and the policy-version bumps.
+  private val workloadIssuers  = TrieMap.empty[String, WorkloadIssuer]
+  private val workloadMappings = TrieMap.empty[String, WorkloadMapping]
+
+  private def issuerOrder(i: WorkloadIssuer) = (i.name.toLowerCase(java.util.Locale.ROOT), i.name)
+
+  def insertWorkloadIssuer(i: WorkloadIssuer): Boolean = synchronized {
+    val clash = workloadIssuers.values.exists(x =>
+      x.tenantId == i.tenantId &&
+        (x.name.equalsIgnoreCase(i.name) || x.issuerKey == i.issuerKey)
+    )
+    if clash || workloadIssuers.contains(i.id) then false
+    else
+      workloadIssuers.put(i.id, i)
+      bumpPolicyVersion(i.tenantId)
+      true
+  }
+
+  def updateWorkloadIssuer(
+      tenantId: String,
+      id: String,
+      config: Json,
+      audience: Option[String],
+      updatedAt: Long
+  ): Option[WorkloadIssuer] = synchronized {
+    workloadIssuers.get(id).filter(_.tenantId == tenantId).map { i =>
+      val next = i.copy(config = config, audience = audience, updatedAt = updatedAt)
+      workloadIssuers.put(id, next)
+      if next != i then bumpPolicyVersion(tenantId)
+      next
+    }
+  }
+
+  def deleteWorkloadIssuer(tenantId: String, id: String): Option[WorkloadIssuer] = synchronized {
+    workloadIssuers.get(id).filter(_.tenantId == tenantId).map { i =>
+      workloadIssuers.remove(id)
+      workloadMappings.values.filter(_.issuerId == id).foreach(m => workloadMappings.remove(m.id))
+      bumpPolicyVersion(tenantId)
+      i
+    }
+  }
+
+  def listWorkloadIssuers(tenantId: String): List[WorkloadIssuer] =
+    workloadIssuers.values.filter(_.tenantId == tenantId).toList.sortBy(issuerOrder)
+
+  def listAllWorkloadIssuers(): List[WorkloadIssuer] =
+    workloadIssuers.values.toList.sortBy(i => (i.tenantId, issuerOrder(i)))
+
+  def insertWorkloadMapping(m: WorkloadMapping): Boolean = synchronized {
+    if workloadMappings.values.exists(x => x.issuerId == m.issuerId && x.subject == m.subject)
+    then false
+    else
+      workloadMappings.put(m.id, m)
+      workloadIssuers.get(m.issuerId).foreach(i => bumpPolicyVersion(i.tenantId))
+      true
+  }
+
+  def deleteWorkloadMapping(issuerId: String, id: String): Option[WorkloadMapping] = synchronized {
+    workloadMappings.get(id).filter(_.issuerId == issuerId).map { m =>
+      workloadMappings.remove(id)
+      workloadIssuers.get(issuerId).foreach(i => bumpPolicyVersion(i.tenantId))
+      m
+    }
+  }
+
+  def listWorkloadMappings(tenantId: String): List[WorkloadMappingView] =
+    workloadMappings.values.toList
+      .flatMap(m =>
+        for
+          i <- workloadIssuers.get(m.issuerId).filter(_.tenantId == tenantId)
+          u <- users.get(m.userId)
+        yield WorkloadMappingView(m, i.name, u.username)
+      )
+      .sortBy(v =>
+        (v.issuerName.toLowerCase(java.util.Locale.ROOT), v.issuerName, v.mapping.subject)
+      )
+
+  def findWorkloadMapping(issuerId: String, subject: String): Option[WorkloadMapping] =
+    workloadMappings.values.find(m => m.issuerId == issuerId && m.subject == subject)
+
+  def getWorkloadMapping(id: String): Option[WorkloadMapping] = workloadMappings.get(id)
 
   // Mirrors Postgres: UNIQUE (user_id, scope) with a replace that keeps the id and moves
   // updatedAt strictly forward, a delete scoped to its user, the cascade of deleteUser, and the
@@ -222,6 +309,10 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     groups.values.filter(_.tenantId == id).foreach(g => deleteGroup(g.id))
     poolPermissions.values.filter(_.tenantId == id).foreach(p => poolPermissions.remove(p.id))
     tenantLocations.values.filter(_.tenantId == id).foreach(l => tenantLocations.remove(l.id))
+    workloadIssuers.values.filter(_.tenantId == id).foreach { i =>
+      workloadIssuers.remove(i.id)
+      workloadMappings.values.filter(_.issuerId == i.id).foreach(m => workloadMappings.remove(m.id))
+    }
 
   def upsertTenantDb(t: TenantDb): Unit               = tenantDbs.put(t.id, t)
   def listTenantDbs(tenantId: String): List[TenantDb] =
@@ -417,6 +508,7 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
 
   def deleteUser(id: String): Unit =
     users.remove(id)
+    workloadMappings.values.filter(_.userId == id).foreach(m => workloadMappings.remove(m.id))
     userS3.values.filter(_.userId == id).foreach(c => userS3.remove(c.id))
     passwordHashes.remove(id)
     userGroups.filterInPlace((u, _) => u != id)

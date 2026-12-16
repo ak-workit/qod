@@ -433,7 +433,10 @@ object ManagerServerHarness:
       slIntegration: Boolean = false,
       // Managed object storage (QOD_MANAGED_STORE_*), handed to the supervisor as Main hands it.
       // None, the default, is a boot with managed storage off.
-      managedStore: Option[ManagedObjectStoreConfig] = None
+      managedStore: Option[ManagedObjectStoreConfig] = None,
+      // Builds the workload identity handlers (tenant/workload/*) from this harness's own
+      // supervisor, the way Main builds them. None leaves those routes unmounted.
+      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None
   ): Harness =
     val baseCfg = minimalManagerConfig(port = 0).copy(restLimits = restLimits)
     val mgrCfg  =
@@ -888,6 +891,7 @@ object ManagerServerHarness:
       mcpRoutes = mcpRoutes,
       dataEdgeRoutes = dataEdgeRoutes,
       tenantLocations = Some(tenantLocationHandlers),
+      workloadIdentity = workloadIdentityOf.map(_(sup)),
       s3Credentials = Some(s3CredentialHandlers),
       staffPrincipal = sup.staffPrincipal,
       icebergCatalog = icebergSourcesOf.map { sourcesOf =>

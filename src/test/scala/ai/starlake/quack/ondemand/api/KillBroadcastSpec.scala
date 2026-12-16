@@ -75,10 +75,34 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
     val poolKey = ai.starlake.quack.model.PoolKey("acme", "acme_db", "bi")
     val peers   = List("kb-direct", "kb-wire", "kb-other", "kb-password")
     try
-      ConnectionContext.bind("kb-direct", poolKey, "c1", "agent", None, patId = Some("pat-direct"))
-      ConnectionContext.bind("kb-wire", poolKey, "c2", "agent", None, patId = Some("pat-wire"))
-      ConnectionContext.bind("kb-other", poolKey, "c3", "agent", None, patId = Some("pat-other"))
-      ConnectionContext.bind("kb-password", poolKey, "c4", "alice", None)
+      ConnectionContext.bind(
+        "kb-direct",
+        poolKey,
+        "c1",
+        "agent",
+        None,
+        patId = Some("pat-direct"),
+        workloadMappingId = None
+      )
+      ConnectionContext.bind(
+        "kb-wire",
+        poolKey,
+        "c2",
+        "agent",
+        None,
+        patId = Some("pat-wire"),
+        workloadMappingId = None
+      )
+      ConnectionContext.bind(
+        "kb-other",
+        poolKey,
+        "c3",
+        "agent",
+        None,
+        patId = Some("pat-other"),
+        workloadMappingId = None
+      )
+      ConnectionContext.bind("kb-password", poolKey, "c4", "alice", None, workloadMappingId = None)
       val h = freshHandlers(new ActiveStatementRegistry(), new StatementHistoryStore())
       h.killByPats(Set("pat-direct"))
       ConnectionContext.entry("kb-direct") shouldBe None

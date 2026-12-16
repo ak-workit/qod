@@ -138,7 +138,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       "alice",
-      grants = superuserEff.map(SessionGrants.fixed)
+      grants = superuserEff.map(SessionGrants.fixed),
+      workloadMappingId = None
     )
     (producer, sent, router, peer)
 
@@ -834,7 +835,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       "mallory",
-      grants = None
+      grants = None,
+      workloadMappingId = None
     )
     val listener = new RecordingStreamListener
     producer.getStreamPreparedStatement(command, fakeCallContext(otherPeer), listener)
@@ -873,7 +875,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       "mallory",
-      grants = None
+      grants = None,
+      workloadMappingId = None
     )
     val ack = new RecordingPutListener
     producer.acceptPutPreparedStatementUpdate(cmd, fakeCallContext(otherPeer), null, ack).run()
@@ -908,7 +911,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       "bob",
-      grants = None
+      grants = None,
+      workloadMappingId = None
     )
     val kept = prepareQueryHandle(producer, otherPeer, "SELECT b FROM t")
     producer.preparedCount shouldBe 2
@@ -1053,7 +1057,8 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       user,
-      grants = None
+      grants = None,
+      workloadMappingId = None
     )
     otherPeer
 
@@ -1149,7 +1154,14 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     val superuserSet = EffectiveSet(RbacUser("u1", None, "alice", "admin"), Nil, Nil, Nil, Nil)
     val connId       = ConnectionContext.connectionIdFor(peer).get
     def rebind(set: EffectiveSet): Unit =
-      ConnectionContext.bind(peer, poolKey, connId, "alice", Some(SessionGrants.fixed(set)))
+      ConnectionContext.bind(
+        peer,
+        poolKey,
+        connId,
+        "alice",
+        Some(SessionGrants.fixed(set)),
+        workloadMappingId = None
+      )
     rebind(superuserSet)
     // Unfiltered for a superuser; refused to a tenant user (system.information_schema lists
     // every catalog: the metadata filter's cross-catalog refusal).

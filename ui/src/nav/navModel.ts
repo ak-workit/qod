@@ -4,7 +4,7 @@ import { PROFILE_SECTIONS, profileSectionPath } from '../pages/profileSections';
 export type IconName =
   | 'dashboard' | 'server' | 'tenant' | 'database' | 'catalog' | 'pool' | 'maintenance'
   | 'branch' | 'key' | 'shield' | 'access' | 'user' | 'group' | 'role' | 'audit' | 'log'
-  | 'statements' | 'usage' | 'settings' | 'config' | 'profile' | 'link';
+  | 'statements' | 'usage' | 'settings' | 'config' | 'profile' | 'link' | 'cloud';
 
 /** Visibility rules; an entry shows only when every rule holds. `notStaff` and `notSuperuser`
  *  hide the Profile sections a staff or superuser session cannot load. */
@@ -44,6 +44,7 @@ export const NAV: NavItem[] = [
       { id: 'maintenance', label: 'Maintenance', icon: 'maintenance', section: 'maintenance', needsTenant: true },
       { id: 'branches', label: 'Branches', icon: 'branch', section: 'branches', needsTenant: true },
       { id: 'auth-provider', label: 'Authentication', icon: 'key', section: 'auth-provider', needsTenant: true },
+      { id: 'workload-identities', label: 'Workload identities', icon: 'cloud', section: 'workload-identities', needsTenant: true },
       { id: 'access-control', label: 'Authorization', icon: 'shield', section: 'access-control', needsTenant: true },
     ],
   },

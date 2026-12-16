@@ -195,6 +195,10 @@ location_app = typer.Typer(
 )
 app.add_typer(location_app, name="location")
 
+from . import tenant_workload  # noqa: E402
+
+app.add_typer(tenant_workload.app, name="workload")
+
 
 @location_app.command("list")
 @covers("POST", "/api/tenant/location/list", {"tenant": "TENANT"})

@@ -36,6 +36,10 @@ ENV_VARS = {
     "edge_port": "QOD_PORT",
     "edge_tls": "QOD_TLS",
     "edge_tls_verify": "QOD_TLS_VERIFY",
+    "edge_tls_ca_file": "QOD_TLS_CA_FILE",
+    "workload": "QOD_WORKLOAD",
+    "workload_audience": "QOD_WORKLOAD_AUDIENCE",
+    "workload_aws_region": "QOD_WORKLOAD_AWS_REGION",
     "tenant": "QOD_TENANT",
     "pool": "QOD_POOL",
     "branch": "QOD_BRANCH",
@@ -60,6 +64,12 @@ class Settings:
     edge_port: int = 31338
     edge_tls: bool = True
     edge_tls_verify: bool = False
+    edge_tls_ca_file: str = ""
+    # Workload identity (examples/python/WORKLOAD_IDENTITY.md): the kind ("aws"), the audience the
+    # proof is signed for (default: the edge host) and the AWS region to sign in.
+    workload: str = ""
+    workload_audience: str = ""
+    workload_aws_region: str = ""
     tenant: str = ""
     pool: str = ""
     # Branch targeting for `qod sql` (Epic 1): sent as the FlightSQL `branch` header when set.

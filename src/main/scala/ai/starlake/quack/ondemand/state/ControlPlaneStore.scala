@@ -15,8 +15,12 @@ import ai.starlake.quack.model.{
   TenantAcl,
   TenantDb,
   TenantLocation,
-  UserS3Credential
+  UserS3Credential,
+  WorkloadIssuer,
+  WorkloadMapping,
+  WorkloadMappingView
 }
+import io.circe.Json
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -186,6 +190,54 @@ trait ControlPlaneStore:
 
   /** Every tenant's locations, by tenant then location. */
   def listAllTenantLocations(): List[TenantLocation]
+
+  // ---------------- Workload identity (Liquibase 0068) ----------------
+
+  /** Insert `i`. False, with nothing written, when its tenant already holds an issuer of that name
+    * (ignoring case) or of that issuer key.
+    */
+  def insertWorkloadIssuer(i: WorkloadIssuer): Boolean
+
+  /** Set the config and the audience of issuer `id` of tenant `tenantId`; None when that tenant has
+    * no such issuer (nothing is written).
+    */
+  def updateWorkloadIssuer(
+      tenantId: String,
+      id: String,
+      config: Json,
+      audience: Option[String],
+      updatedAt: Long
+  ): Option[WorkloadIssuer]
+
+  /** Delete issuer `id` of tenant `tenantId`, its mappings with it, and return it; None when that
+    * tenant has no such issuer.
+    */
+  def deleteWorkloadIssuer(tenantId: String, id: String): Option[WorkloadIssuer]
+
+  /** `tenantId`'s issuers, by name ignoring case. */
+  def listWorkloadIssuers(tenantId: String): List[WorkloadIssuer]
+
+  /** Every tenant's issuers, by tenant then name ignoring case. */
+  def listAllWorkloadIssuers(): List[WorkloadIssuer]
+
+  /** Insert `m`. False, with nothing written, when its issuer already maps that subject. */
+  def insertWorkloadMapping(m: WorkloadMapping): Boolean
+
+  /** Delete mapping `id` of issuer `issuerId` and return it; None when that issuer has no such
+    * mapping.
+    */
+  def deleteWorkloadMapping(issuerId: String, id: String): Option[WorkloadMapping]
+
+  /** `tenantId`'s mappings with their issuer's and user's names, by issuer name ignoring case, then
+    * subject.
+    */
+  def listWorkloadMappings(tenantId: String): List[WorkloadMappingView]
+
+  /** The mapping of `subject` by issuer `issuerId`, if any. */
+  def findWorkloadMapping(issuerId: String, subject: String): Option[WorkloadMapping]
+
+  /** Mapping `id`, if it still exists. */
+  def getWorkloadMapping(id: String): Option[WorkloadMapping]
 
   // ---------------- Users' own S3 credentials (Liquibase 0052) ----------------
 

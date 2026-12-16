@@ -6,6 +6,7 @@ import DatabaseSection from '../components/DatabaseSection';
 import DuckLakeDbSection from '../components/DuckLakeDbSection';
 import MaintenancePanel from '../components/MaintenancePanel';
 import PoolSection from '../components/PoolSection';
+import { WorkloadIdentitiesSection } from '../components/WorkloadIdentitiesSection';
 import { useTenantScope } from '../nav/TenantScope';
 import { useTenants } from '../nav/TenantsContext';
 
@@ -78,6 +79,18 @@ export function AuthProviderPage() {
     <>
       <TenantHeader title="Auth Provider" />
       <AuthProviderSection key={tenant} tenantName={tenant} />
+    </>
+  );
+}
+
+/** Workload identities: cloud identities that sign in to Flight SQL as a tenant user. */
+export function WorkloadIdentitiesPage() {
+  const tenant = useScopedTenant();
+  // Keyed on the tenant: a half-typed mapping must never survive a change of tenant.
+  return (
+    <>
+      <TenantHeader title="Workload identities" />
+      <WorkloadIdentitiesSection key={tenant} tenant={tenant} />
     </>
   );
 }

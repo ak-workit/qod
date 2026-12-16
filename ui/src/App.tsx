@@ -71,6 +71,7 @@ import IcebergTableDetail from './pages/IcebergTableDetail';
 import UsersPage, { GroupsPage, RolesPage } from './pages/Users';
 import {
   AccessControlPage, AuthProviderPage, BranchesPage, DatabasesPage, MaintenancePage, PoolsPage,
+  WorkloadIdentitiesPage,
 } from './pages/TenantPages';
 import { ScopedLayout, usePrincipal } from './nav/TenantScope';
 import { TenantsProvider } from './nav/TenantsContext';
@@ -168,6 +169,7 @@ function scopedRoutes() {
       <Route path="maintenance" element={<MaintenancePage />} />
       <Route path="branches" element={<BranchesPage />} />
       <Route path="auth-provider" element={<AuthProviderPage />} />
+      <Route path="workload-identities" element={<WorkloadIdentitiesPage />} />
       <Route path="access-control" element={<AccessControlPage />} />
       <Route path="users" element={<UsersPage />} />
       <Route path="groups" element={<GroupsPage />} />
