@@ -12,6 +12,9 @@ object ReadOnlyCeilingRoutes:
     List("api", "auth", "pat", "list"),
     List("api", "profile", "s3", "list"),
     List("api", "tenant", "location", "list"),
+    // Not tenant/workload/check: it calls STS, as tenant/opaTest calls OPA.
+    List("api", "tenant", "workload", "issuer", "list"),
+    List("api", "tenant", "workload", "mapping", "list"),
     List("api", "user", "s3", "list")
   )
 

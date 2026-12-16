@@ -1,0 +1,128 @@
+"""`qod tenant workload check`: the proof comes from stdin or is signed here, and is never printed."""
+
+import json
+
+import httpx
+import respx
+
+from qod_cli.main import app
+
+BASE = "http://localhost:20900"
+ROUTE = f"{BASE}/api/tenant/workload/check"
+
+
+@respx.mock
+def test_check_reads_a_proof_from_stdin(runner):
+    route = respx.post(ROUTE).mock(return_value=httpx.Response(200, json={"ok": True}))
+    result = runner.invoke(app, ["--json", "tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
+    assert result.exit_code == 0, result.output
+    assert json.loads(route.calls.last.request.content) == {"tenant": "acme", "proof": "qod_wi_v1_aws_abc"}
+    assert "qod_wi_v1_aws_abc" not in result.output
+
+
+@respx.mock
+def test_check_signs_with_local_credentials(runner, monkeypatch):
+    from qod_cli import workload
+
+    seen = {}
+
+    def sign(kind, *, audience, aws_region):
+        seen.update(kind=kind, audience=audience, aws_region=aws_region)
+        return "Bearer qod_wi_v1_aws_signed"
+
+    monkeypatch.setattr(workload, "authorization", sign)
+    route = respx.post(ROUTE).mock(return_value=httpx.Response(200, json={"ok": True}))
+    result = runner.invoke(
+        app,
+        ["--json", "tenant", "workload", "check", "acme", "--workload", "aws", "--audience", "wh.example.com", "--region", "eu-west-3"],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == {"kind": "aws", "audience": "wh.example.com", "aws_region": "eu-west-3"}
+    assert json.loads(route.calls.last.request.content) == {"tenant": "acme", "proof": "Bearer qod_wi_v1_aws_signed"}
+    assert "qod_wi_v1_aws_signed" not in result.output
+
+
+@respx.mock
+def test_check_signs_for_the_configured_audience_and_region(runner, monkeypatch):
+    from qod_cli import workload
+
+    seen = {}
+
+    def sign(kind, *, audience, aws_region):
+        seen.update(kind=kind, audience=audience, aws_region=aws_region)
+        return "Bearer qod_wi_v1_aws_signed"
+
+    monkeypatch.setattr(workload, "authorization", sign)
+    monkeypatch.setenv("QOD_WORKLOAD_AUDIENCE", "configured.example.com")
+    monkeypatch.setenv("QOD_WORKLOAD_AWS_REGION", "ap-south-1")
+    respx.post(ROUTE).mock(return_value=httpx.Response(200, json={"ok": True}))
+    result = runner.invoke(app, ["--json", "tenant", "workload", "check", "acme", "--workload", "aws"])
+    assert result.exit_code == 0, result.output
+    assert seen == {"kind": "aws", "audience": "configured.example.com", "aws_region": "ap-south-1"}
+
+
+@respx.mock
+def test_a_refused_proof_is_answered_without_it(runner):
+    # The server's answer is printed as it is; the proof is never part of it nor of the CLI's text.
+    answer = {"ok": False, "reason": "no_mapping", "explanation": "no mapping for this identity"}
+    respx.post(ROUTE).mock(return_value=httpx.Response(200, json=answer))
+    result = runner.invoke(app, ["--json", "tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == answer
+    assert "qod_wi_v1_aws_abc" not in result.output
+
+
+@respx.mock
+def test_a_failing_signer_is_an_error_line_and_sends_nothing(runner, monkeypatch):
+    from qod_cli import workload
+
+    class ExpiredSso(Exception):
+        """Stands for a botocore error (an expired SSO session), which is neither ValueError nor
+        RuntimeError."""
+
+    def sign(kind, *, audience, aws_region):
+        raise ExpiredSso("the SSO session has expired")
+
+    monkeypatch.setattr(workload, "authorization", sign)
+    route = respx.post(ROUTE).mock(return_value=httpx.Response(200, json={"ok": True}))
+    result = runner.invoke(
+        app, ["tenant", "workload", "check", "acme", "--workload", "aws", "--audience", "a.example.com"]
+    )
+    assert result.exit_code == 1
+    assert "error: the SSO session has expired" in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert not route.called
+
+
+def test_check_without_a_proof_is_a_usage_error(runner):
+    result = runner.invoke(app, ["tenant", "workload", "check", "acme"], input="")
+    assert result.exit_code == 2
+    assert "--workload" in result.output
+
+
+@respx.mock
+def test_check_does_not_wait_on_a_terminal(runner, monkeypatch):
+    # With nothing piped and no --workload, reading the terminal would hang, and a proof typed
+    # there is echoed on the screen: the command refuses instead. (Typer's runner takes only text
+    # for stdin, so the terminal is the module's own test seam.)
+    from qod_cli.commands import tenant_workload
+
+    monkeypatch.setattr(tenant_workload, "_stdin_is_terminal", lambda: True)
+    route = respx.post(ROUTE).mock(return_value=httpx.Response(200, json={"ok": True}))
+    result = runner.invoke(app, ["tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
+    assert result.exit_code == 2
+    assert "--workload" in result.output
+    assert not route.called
+
+
+@respx.mock
+def test_update_refuses_an_audience_and_its_clearing_together(runner):
+    route = respx.post(f"{BASE}/api/tenant/workload/issuer/update").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    result = runner.invoke(
+        app, ["tenant", "workload", "issuer", "update", "acme", "corp-aws", "--audience", "a", "--clear-audience"]
+    )
+    assert result.exit_code == 2
+    assert "not both" in result.output
+    assert not route.called

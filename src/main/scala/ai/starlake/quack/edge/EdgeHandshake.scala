@@ -5,9 +5,9 @@ import ai.starlake.quack.edge.auth.{
   AuthScope,
   AuthenticatedProfile,
   AuthenticationService,
-  IamFlightAuthenticator,
   IdentityNaming
 }
+import ai.starlake.quack.edge.workload.{WorkloadRefusal, WorkloadSignIn}
 import ai.starlake.quack.model.{PoolKey, Tenant}
 import ai.starlake.quack.ondemand.api.SessionTokenStore
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, AuthzRequest, HandshakeDenial}
@@ -38,7 +38,9 @@ final case class HandshakeBound(
     /** The personal access token this session runs under, for audit and revocation. */
     patId: Option[String] = None,
     /** The session must not outlive this instant: the token's expiry. */
-    notAfter: Option[java.time.Instant] = None
+    notAfter: Option[java.time.Instant] = None,
+    /** The workload mapping this session signed in through ([[ConnectionContext.Entry]]). */
+    workloadMappingId: Option[String]
 )
 
 /** The credential-to-session handshake shared by every data-plane front door (Arrow FlightSQL,
@@ -99,7 +101,10 @@ final class EdgeHandshake(
       * personal access tokens.
       */
     patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
-    iamAuth: Option[IamFlightAuthenticator] = None
+    /** Workload identity sign-in. The FlightSQL edge passes it; the Quack front door passes
+      * nothing, so a workload proof is refused there.
+      */
+    workload: Option[WorkloadSignIn] = None
 ) extends LazyLogging:
 
   /** `client` is the address the connection came from (its host, no port), for the audit row of a
@@ -113,7 +118,7 @@ final class EdgeHandshake(
       superuser: Boolean,
       client: Option[String]
   ): Either[HandshakeFailure, HandshakeBound] =
-    decide(bearer, basicPair, poolHdr, tenantHdr, superuser) match
+    decide(bearer, basicPair, poolHdr, tenantHdr, superuser, client) match
       case Right(bound)                                                       => Right(bound)
       case Left(EdgeHandshake.Refused(f: HandshakeFailure.Unavailable, _, _)) => Left(f)
       case Left(EdgeHandshake.Refused(failure, reason, who))                  =>
@@ -135,17 +140,23 @@ final class EdgeHandshake(
         )
         Left(failure)
 
-  /** A personal access token takes its own path; any other credential the existing one. */
+  /** A workload proof and a personal access token each take their own path; any other credential
+    * the existing one.
+    */
   private def decide(
       bearer: Option[String],
       basicPair: Option[(String, String)],
       poolHdr: Option[String],
       tenantHdr: Option[String],
-      superuser: Boolean
+      superuser: Boolean,
+      client: Option[String]
   ): Either[EdgeHandshake.Refused, HandshakeBound] =
-    EdgeHandshake.patTokenOf(bearer, basicPair) match
-      case Some(token) => decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
-      case None        => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
+    EdgeHandshake.workloadProofOf(bearer) match
+      case Some(proof) => decideWorkload(proof, poolHdr, tenantHdr, superuser, client)
+      case None        =>
+        EdgeHandshake.patTokenOf(bearer, basicPair) match
+          case Some(token) => decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
+          case None        => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
 
   /** A tenant user's token: its owner, in its owner's tenant, on the named pool, attenuated by the
     * token's restriction (which reaches the node's decide step through the AuthzRequest).
@@ -259,9 +270,106 @@ final class EdgeHandshake(
                                   grants,
                                   Some(profile),
                                   patId = Some(p.patId),
-                                  notAfter = p.restriction.expiresAt
+                                  notAfter = p.restriction.expiresAt,
+                                  workloadMappingId = None
                                 )
                               )
+
+  /** A workload's cloud identity (spec section 6): the sign-in's checks, then the pool gate as for
+    * any tenant user and never as a superuser. The session's grants follow its mapping: once the
+    * mapping is removed, or names another user, its next statement is refused.
+    */
+  private def decideWorkload(
+      proof: String,
+      poolHdr: Option[String],
+      tenantHdr: Option[String],
+      superuser: Boolean,
+      client: Option[String]
+  ): Either[EdgeHandshake.Refused, HandshakeBound] =
+    import EdgeHandshake.{Refused, Who}
+    val asNamed =
+      Who(None, tenantHdr.map(_.trim).filter(_.nonEmpty), poolHdr.map(_.trim).filter(_.nonEmpty))
+    def refuse(f: HandshakeFailure, reason: String, who: Who) = Left(Refused(f, reason, who))
+    workload match
+      case None =>
+        refuse(
+          HandshakeFailure.Unauthenticated(EdgeHandshake.WorkloadUnavailableHere),
+          HandshakeAudit.InvalidCredentials,
+          asNamed
+        )
+      case Some(signIn) =>
+        signIn.signIn(proof, tenantHdr, poolHdr, superuser) match
+          case Left(WorkloadRefusal.Request(message, reason)) =>
+            refuse(HandshakeFailure.Unauthenticated(message), reason, asNamed)
+          case Left(WorkloadRefusal.Credential(_)) =>
+            refuse(
+              HandshakeFailure.Unauthenticated(WorkloadSignIn.Refused),
+              HandshakeAudit.InvalidCredentials,
+              asNamed
+            )
+          case Left(WorkloadRefusal.Unavailable(message)) =>
+            refuse(HandshakeFailure.Unavailable(message), "", asNamed)
+          case Right((id, pool)) =>
+            val tenantId = id.issuer.tenantId
+            val who      = Who(Some(id.user.username), Some(tenantId), Some(pool))
+            lookupPool(tenantId, pool) match
+              case Left(err) =>
+                refuse(HandshakeFailure.Unauthenticated(err), HandshakeAudit.UnknownTarget, who)
+              case Right(tenantDb) =>
+                val gates: AuthzRequest => Either[HandshakeDenial, AuthorizedHandshake] = request =>
+                  if !signIn.stillMaps(id.mapping.id, id.user.id) then
+                    Left(HandshakeDenial.Denied(EdgeHandshake.WorkloadUnmapped))
+                  else authorize(request)
+                SessionGrants.authorize(
+                  AuthzRequest(
+                    tenantId,
+                    pool,
+                    id.user.username,
+                    superuserAdmissible = false,
+                    edge = edge
+                  ),
+                  gates,
+                  versions
+                ) match
+                  case Left(HandshakeDenial.Denied(err)) =>
+                    refuse(
+                      HandshakeFailure.Unauthorized(s"permission denied: $err"),
+                      HandshakeAudit.NoPoolAccess,
+                      who
+                    )
+                  case Left(HandshakeDenial.Unavailable(err)) =>
+                    refuse(
+                      HandshakeFailure.Unavailable(s"authorization service unavailable: $err"),
+                      "",
+                      who
+                    )
+                  case Right((auth, _)) if auth.user.id != id.user.id =>
+                    refuse(
+                      HandshakeFailure.Unauthorized(
+                        s"permission denied: ${EdgeHandshake.WorkloadUnmapped}"
+                      ),
+                      HandshakeAudit.NoPoolAccess,
+                      who
+                    )
+                  case Right((_, grants)) =>
+                    signIn.opened(edge, id, pool, client)
+                    val profile = AuthenticatedProfile(
+                      id.user.username,
+                      id.user.kind,
+                      Set.empty,
+                      Map.empty,
+                      EdgeHandshake.WorkloadAuthMethod,
+                      Some(tenantId)
+                    )
+                    Right(
+                      HandshakeBound(
+                        PoolKey(tenantId, tenantDb, pool),
+                        id.user.username,
+                        grants,
+                        Some(profile),
+                        workloadMappingId = Some(id.mapping.id)
+                      )
+                    )
 
   /** The handshake proper: a bound principal, or the refusal with its audit reason. */
   private def decideCredential(
@@ -300,30 +408,8 @@ final class EdgeHandshake(
     // tenant-scoped authority. With no provider at all every connection is refused, superusers
     // included: nothing could check a credential. A booted manager never gets there, since
     // BootPreflight.checkEdgeAuthAvailable refuses an empty chain at boot.
-    val iamProof = bearer.filter(_.startsWith(IamFlightAuthenticator.Prefix))
     val validation: Either[Refused, (Option[AuthenticatedProfile], Boolean)] =
-      if iamProof.isDefined then
-        val iamIdentity = for
-          proof    <- iamProof
-          provider <- iamAuth
-          tenant   <- resolvedTenant if !superuser
-          _        <- poolHdr.filter(_.nonEmpty)
-        yield provider.authenticate(tenant.id, proof)
-        iamIdentity
-          .getOrElse(Left(AuthFailure.InvalidCredentials(IamFlightAuthenticator.Refused)))
-          .map(profile => (Some(profile), false))
-          .left
-          .map {
-            case AuthFailure.Unavailable =>
-              Refused(
-                HandshakeFailure.Unavailable("AWS STS verification unavailable; retry"),
-                "",
-                asNamed
-              )
-            case refused =>
-              unauthenticated(refused.message, HandshakeAudit.InvalidCredentials)
-          }
-      else if !authService.hasProviders then
+      if !authService.hasProviders then
         Left(unauthenticated(EdgeHandshake.NoAuthenticator, HandshakeAudit.NoAuthenticator))
       else
         (bearer, basicPair) match
@@ -389,8 +475,7 @@ final class EdgeHandshake(
             Left(unauthenticated("no credentials presented", HandshakeAudit.NoCredentials))
 
     // The bearer as a management session, when it is one this manager signed.
-    lazy val session =
-      bearer.filterNot(_.startsWith(IamFlightAuthenticator.Prefix)).map(sessionLookup)
+    lazy val session    = bearer.map(sessionLookup)
     lazy val ownSession = session.collect { case SessionTokenStore.LookupResult.Ok(s) => s }
 
     // The identity itself is refused, before any row is looked up or any JWT role or group is
@@ -490,7 +575,15 @@ final class EdgeHandshake(
                   )
                 )
               case Right((_, grants)) =>
-                Right(HandshakeBound(resolved.poolKey, resolved.user, grants, profileOpt))
+                Right(
+                  HandshakeBound(
+                    resolved.poolKey,
+                    resolved.user,
+                    grants,
+                    profileOpt,
+                    workloadMappingId = None
+                  )
+                )
           case Left(err) =>
             Left(
               unauthenticated(
@@ -520,6 +613,16 @@ object EdgeHandshake:
   val PatBasicUserRefusal: String =
     "with a token as the password, the user name must be 'token' or the token owner's"
   val PatAuthMethod: String = "pat"
+
+  /** The bearer when it is a workload identity proof (`qod_wi_v1_...`). */
+  def workloadProofOf(bearer: Option[String]): Option[String] =
+    bearer.filter(_.startsWith(WorkloadSignIn.ProofPrefix))
+
+  val WorkloadAuthMethod: String      = "workload"
+  val WorkloadUnavailableHere: String =
+    "workload identity proofs are not accepted on this front door"
+  val WorkloadUnmapped: String =
+    "this workload identity is no longer mapped to this user; reconnect"
 
   /** Who a refused handshake named, as far as it got: the user, the tenant id and the pool. */
   private final case class Who(user: Option[String], tenant: Option[String], pool: Option[String])

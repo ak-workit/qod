@@ -453,6 +453,86 @@ export interface TenantLocationChangeResponse {
   location: TenantLocation;
 }
 
+/** Workload identity (`/api/tenant/workload/*`): an issuer a tenant trusts. `effectiveAudience`
+  * null means no proof can sign in through it. Times are epoch milliseconds. */
+export interface WorkloadIssuer {
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  issuerKey: string;
+  audience?: string | null;
+  effectiveAudience?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkloadPreset {
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  audience?: string | null;
+}
+
+export interface WorkloadDefaults {
+  enabled: boolean;
+  audience?: string | null;
+  awsRegions: string[];
+  presets: WorkloadPreset[];
+  kinds: string[];
+}
+
+export interface WorkloadIssuerListResponse {
+  issuers: WorkloadIssuer[];
+  defaults: WorkloadDefaults;
+}
+
+export interface WorkloadIssuerCreateRequest {
+  tenant: string;
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  audience?: string;
+}
+
+export interface WorkloadIssuerUpdateRequest {
+  tenant: string;
+  name: string;
+  config?: Record<string, unknown>;
+  audience?: string;
+}
+
+export interface WorkloadIssuerResponse { issuer: WorkloadIssuer; }
+
+export interface WorkloadMapping {
+  id: string;
+  issuer: string;
+  subject: string;
+  user: string;
+  createdAt: number;
+}
+
+export interface WorkloadMappingListResponse { mappings: WorkloadMapping[]; }
+
+export interface WorkloadMappingCreateRequest {
+  tenant: string;
+  issuer: string;
+  subject: string;
+  user: string;
+}
+
+export interface WorkloadMappingResponse { mapping: WorkloadMapping; }
+
+export interface WorkloadCheckResponse {
+  ok: boolean;
+  reason?: string | null;
+  explanation?: string | null;
+  issuer?: string | null;
+  subject?: string | null;
+  caller?: string | null;
+  user?: string | null;
+  mappingId?: string | null;
+}
+
 /** One of a user's own S3 credentials (`/api/profile/s3/*`, `/api/user/s3/*`). The secret and the
   * session token never come back: `secretSet` is always true, `sessionTokenSet` says whether a
   * token is stored. `endpoint` null is AWS's own. Times are epoch milliseconds. */

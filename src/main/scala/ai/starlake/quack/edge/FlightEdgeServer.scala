@@ -69,10 +69,9 @@ final class FlightEdgeServer(
       Left(s"branch '$b' not found (branching unavailable)"),
     /** Resolves a personal access token (`PatAuthenticator.resolve` in production). */
     patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
-    iamAuth: Option[ai.starlake.quack.edge.auth.IamFlightAuthenticator] = None
+    /** Workload identity sign-in (`WorkloadSignIn` in production). */
+    workload: Option[ai.starlake.quack.edge.workload.WorkloadSignIn] = None
 ) extends LazyLogging:
-
-  require(iamAuth.isEmpty || cfg.tlsEnabled, "FlightSQL IAM authentication requires TLS")
 
   private val allocator            = new RootAllocator()
   private var server: FlightServer = null.asInstanceOf[FlightServer]
@@ -89,7 +88,7 @@ final class FlightEdgeServer(
       audit,
       edge = "flightsql",
       patOf = patOf,
-      iamAuth = iamAuth
+      workload = workload
     )
 
   /** Sweeps expired [[ConnectionContext]] entries so a departed client's session state (the context
@@ -209,8 +208,10 @@ final class FlightEdgeServer(
     server.start()
     val port = server.getPort
     namingPort = port
+    // A booted manager always has a provider (BootPreflight.checkEdgeAuthAvailable); with none the
+    // handshake refuses every client.
     val authMode =
-      if authService.hasProviders || iamAuth.nonEmpty then "providers configured"
+      if authService.hasProviders then "providers configured"
       else "none configured, every connection refused"
     logger.info(
       s"FlightSQL edge listening on ${cfg.host}:$port (TLS=${cfg.tlsEnabled}, auth: $authMode)"
@@ -374,7 +375,8 @@ final class FlightEdgeServer(
                       grants = Some(bound.grants),
                       ttlSec = cfg.sessionTtlSec,
                       patId = bound.patId,
-                      notAfter = bound.notAfter
+                      notAfter = bound.notAfter,
+                      workloadMappingId = bound.workloadMappingId
                     )
                     peerId
                   bearer match

@@ -84,6 +84,19 @@ QOD_HOST=127.0.0.1 QOD_SUPERUSER=false QOD_USER=alice QOD_PASSWORD=demo-alice \
   python query.py "SELECT count(*) FROM tpch1.customer"
 ```
 
+## Connecting with a workload identity
+
+`workload_client.py` signs in with the AWS IAM role the process runs under, as the tenant user a
+tenant admin mapped it to, with no password: see [WORKLOAD_IDENTITY.md](WORKLOAD_IDENTITY.md). It
+needs the qod CLI package and boto3, which `requirements.txt` does not list, so run it from the
+repository root through the CLI's project with its `aws` extra, naming a qod profile that sets
+the edge host, the tenant and the pool (the script signs as `aws` unless `--workload` says
+otherwise):
+
+```bash
+uv run --project cli --extra aws examples/python/workload_client.py --profile warehouse
+```
+
 ## Windows
 
 The example itself is cross-platform; only the way you set environment variables

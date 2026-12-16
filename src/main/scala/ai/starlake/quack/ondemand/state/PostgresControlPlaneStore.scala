@@ -26,7 +26,11 @@ import ai.starlake.quack.model.{
   TenantDb,
   TenantDbKind,
   TenantLocation,
-  UserS3Credential
+  UserS3Credential,
+  WorkloadIssuer,
+  WorkloadKind,
+  WorkloadMapping,
+  WorkloadMappingView
 }
 import com.typesafe.scalalogging.LazyLogging
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
@@ -3914,6 +3918,200 @@ final class PostgresControlPlaneStore(
       location = rs.getString("location"),
       createdAt = rs.getTimestamp("created_at").getTime,
       createdBy = Option(rs.getString("created_by"))
+    )
+
+  // ---------------- Workload identity ----------------
+
+  private val IssuerColumns: String =
+    "id, tenant_id, name, kind, config, issuer_key, audience, created_at, updated_at"
+
+  def insertWorkloadIssuer(i: WorkloadIssuer): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      s"""INSERT INTO qodstate_workload_issuer ($IssuerColumns)
+         |VALUES (?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)
+         |ON CONFLICT DO NOTHING""".stripMargin
+    )
+    try
+      ps.setString(1, i.id)
+      ps.setString(2, i.tenantId)
+      ps.setString(3, i.name)
+      ps.setString(4, i.kind.wire)
+      ps.setString(5, i.config.noSpaces)
+      ps.setString(6, i.issuerKey)
+      setNullable(ps, 7, i.audience)
+      ps.setTimestamp(8, new Timestamp(i.createdAt))
+      ps.setTimestamp(9, new Timestamp(i.updatedAt))
+      ps.executeUpdate() == 1
+    finally ps.close()
+  }
+
+  def updateWorkloadIssuer(
+      tenantId: String,
+      id: String,
+      config: Json,
+      audience: Option[String],
+      updatedAt: Long
+  ): Option[WorkloadIssuer] = withConn { c =>
+    val ps = c.prepareStatement(
+      s"""UPDATE qodstate_workload_issuer SET config = ?::jsonb, audience = ?, updated_at = ?
+         |WHERE tenant_id = ? AND id = ?
+         |RETURNING $IssuerColumns""".stripMargin
+    )
+    try
+      ps.setString(1, config.noSpaces)
+      setNullable(ps, 2, audience)
+      ps.setTimestamp(3, new Timestamp(updatedAt))
+      ps.setString(4, tenantId)
+      ps.setString(5, id)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(readWorkloadIssuer(rs)) else None
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def deleteWorkloadIssuer(tenantId: String, id: String): Option[WorkloadIssuer] = withConn { c =>
+    val ps = c.prepareStatement(
+      s"""DELETE FROM qodstate_workload_issuer WHERE tenant_id = ? AND id = ?
+         |RETURNING $IssuerColumns""".stripMargin
+    )
+    try
+      ps.setString(1, tenantId)
+      ps.setString(2, id)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(readWorkloadIssuer(rs)) else None
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def listWorkloadIssuers(tenantId: String): List[WorkloadIssuer] = withConn { c =>
+    val ps = c.prepareStatement(
+      s"SELECT $IssuerColumns FROM qodstate_workload_issuer WHERE tenant_id = ? " +
+        "ORDER BY lower(name), name"
+    )
+    try
+      ps.setString(1, tenantId)
+      val rs = ps.executeQuery()
+      try drain(rs)(readWorkloadIssuer)
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def listAllWorkloadIssuers(): List[WorkloadIssuer] = withConn { c =>
+    val rs = c
+      .createStatement()
+      .executeQuery(
+        s"SELECT $IssuerColumns FROM qodstate_workload_issuer ORDER BY tenant_id, lower(name), name"
+      )
+    try drain(rs)(readWorkloadIssuer)
+    finally rs.close()
+  }
+
+  private def readWorkloadIssuer(rs: ResultSet): WorkloadIssuer =
+    WorkloadIssuer(
+      id = rs.getString("id"),
+      tenantId = rs.getString("tenant_id"),
+      name = rs.getString("name"),
+      kind = WorkloadKind
+        .parse(rs.getString("kind"))
+        .getOrElse(
+          throw new java.sql.SQLException(s"unknown workload issuer kind: ${rs.getString("kind")}")
+        ),
+      config = io.circe.parser.parse(rs.getString("config")).getOrElse(Json.obj()),
+      issuerKey = rs.getString("issuer_key"),
+      audience = Option(rs.getString("audience")),
+      createdAt = rs.getTimestamp("created_at").getTime,
+      updatedAt = rs.getTimestamp("updated_at").getTime
+    )
+
+  private val MappingColumns: String = "id, issuer_id, user_id, subject, created_at"
+
+  def insertWorkloadMapping(m: WorkloadMapping): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      s"""INSERT INTO qodstate_workload_mapping ($MappingColumns)
+         |VALUES (?, ?, ?, ?, ?)
+         |ON CONFLICT (issuer_id, subject) DO NOTHING""".stripMargin
+    )
+    try
+      ps.setString(1, m.id)
+      ps.setString(2, m.issuerId)
+      ps.setString(3, m.userId)
+      ps.setString(4, m.subject)
+      ps.setTimestamp(5, new Timestamp(m.createdAt))
+      ps.executeUpdate() == 1
+    finally ps.close()
+  }
+
+  def deleteWorkloadMapping(issuerId: String, id: String): Option[WorkloadMapping] = withConn { c =>
+    val ps = c.prepareStatement(
+      s"""DELETE FROM qodstate_workload_mapping WHERE issuer_id = ? AND id = ?
+         |RETURNING $MappingColumns""".stripMargin
+    )
+    try
+      ps.setString(1, issuerId)
+      ps.setString(2, id)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(readWorkloadMapping(rs)) else None
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def listWorkloadMappings(tenantId: String): List[WorkloadMappingView] = withConn { c =>
+    val ps = c.prepareStatement(
+      """SELECT m.id, m.issuer_id, m.user_id, m.subject, m.created_at,
+        |       i.name AS issuer_name, u.username
+        |FROM qodstate_workload_mapping m
+        |JOIN qodstate_workload_issuer i ON i.id = m.issuer_id
+        |JOIN qodstate_user u ON u.id = m.user_id
+        |WHERE i.tenant_id = ?
+        |ORDER BY lower(i.name), i.name, m.subject""".stripMargin
+    )
+    try
+      ps.setString(1, tenantId)
+      val rs = ps.executeQuery()
+      try
+        drain(rs)(r =>
+          WorkloadMappingView(
+            readWorkloadMapping(r),
+            r.getString("issuer_name"),
+            r.getString("username")
+          )
+        )
+      finally rs.close()
+    finally ps.close()
+  }
+
+  def findWorkloadMapping(issuerId: String, subject: String): Option[WorkloadMapping] = withConn {
+    c =>
+      val ps = c.prepareStatement(
+        s"SELECT $MappingColumns FROM qodstate_workload_mapping WHERE issuer_id = ? AND subject = ?"
+      )
+      try
+        ps.setString(1, issuerId)
+        ps.setString(2, subject)
+        val rs = ps.executeQuery()
+        try if rs.next() then Some(readWorkloadMapping(rs)) else None
+        finally rs.close()
+      finally ps.close()
+  }
+
+  def getWorkloadMapping(id: String): Option[WorkloadMapping] = withConn { c =>
+    val ps =
+      c.prepareStatement(s"SELECT $MappingColumns FROM qodstate_workload_mapping WHERE id = ?")
+    try
+      ps.setString(1, id)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(readWorkloadMapping(rs)) else None
+      finally rs.close()
+    finally ps.close()
+  }
+
+  private def readWorkloadMapping(rs: ResultSet): WorkloadMapping =
+    WorkloadMapping(
+      id = rs.getString("id"),
+      issuerId = rs.getString("issuer_id"),
+      userId = rs.getString("user_id"),
+      subject = rs.getString("subject"),
+      createdAt = rs.getTimestamp("created_at").getTime
     )
 
   // ---------------- Users' own S3 credentials ----------------

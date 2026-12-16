@@ -142,8 +142,9 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     // Branch merge is human-gated by design (Epic 1): the approver must be a different
     // principal than the proposing agent, and no agent tool may perform it.
     "POST /api/branch/merge",
-    "POST /api/tenant/opaTest", // dry-run diagnostic for policy authors; CLI/REST only
-    "POST /api/fleet/",         // fleet servers are operator infrastructure, no agent tool
+    "POST /api/tenant/opaTest",   // dry-run diagnostic for policy authors; CLI/REST only
+    "POST /api/tenant/workload/", // workload identity: REST, CLI and console only (spec 2026-12-15)
+    "POST /api/fleet/",           // fleet servers are operator infrastructure, no agent tool
     "POST /api/internal/",      // node-to-manager calls (CredentialsRoute, DecideRoute), never REST
     "POST /api/platform/",      // platform staff roles: REST, CLI and the console only (issue #274)
     "POST /api/profile/s3/add", // a secret must not pass through an agent (decision 23)

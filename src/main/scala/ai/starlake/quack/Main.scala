@@ -3,7 +3,7 @@ package ai.starlake.quack
 import java.util.Locale
 import ai.starlake.quack.edge._
 import ai.starlake.quack.edge.adapter._
-import ai.starlake.quack.edge.auth.{AuthenticationService, IamFlightAuthenticator}
+import ai.starlake.quack.edge.auth.AuthenticationService
 import ai.starlake.quack.edge.config.{
   AuthenticationConfig,
   AwsAuthConfig,
@@ -12,7 +12,8 @@ import ai.starlake.quack.edge.config.{
   GoogleAuthConfig,
   JwtAuthConfig,
   KeycloakAuthConfig,
-  OpaConfig
+  OpaConfig,
+  WorkloadIdentityConfig
 }
 import ai.starlake.quack.boot.{
   BootFactories,
@@ -120,8 +121,6 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[McpConfig]                 = ProductHint[McpConfig](camelMapping)
   given ProductHint[PatConfig]                 = ProductHint[PatConfig](camelMapping)
   given ProductHint[ManagerConfig]             = ProductHint[ManagerConfig](camelMapping)
-  given ProductHint[FlightIamMapping]          = ProductHint[FlightIamMapping](camelMapping)
-  given ProductHint[FlightIamConfig]           = ProductHint[FlightIamConfig](camelMapping)
   given ProductHint[FlightConfig]              = ProductHint[FlightConfig](camelMapping)
   given ProductHint[QuackNativeConfig]         = ProductHint[QuackNativeConfig](camelMapping)
   given ProductHint[RestEdgeConfig]            = ProductHint[RestEdgeConfig](camelMapping)
@@ -164,8 +163,6 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[McpConfig]                = deriveReader[McpConfig]
   given ConfigReader[PatConfig]                = deriveReader[PatConfig]
   given ConfigReader[ManagerConfig]            = deriveReader[ManagerConfig]
-  given ConfigReader[FlightIamMapping]         = deriveReader[FlightIamMapping]
-  given ConfigReader[FlightIamConfig]          = deriveReader[FlightIamConfig]
   given ConfigReader[FlightConfig]             = deriveReader[FlightConfig]
   given ConfigReader[QuackNativeConfig]        = deriveReader[QuackNativeConfig]
   given ConfigReader[RestEdgeConfig]           = deriveReader[RestEdgeConfig]
@@ -346,6 +343,10 @@ object Main extends IOApp with LazyLogging:
       /** The REST data edge block; loaded from `quack-data-edge` when the caller does not pass one.
         */
       restCfg: Option[RestEdgeConfig] = None,
+      /** The `quack-flightsql.workloadIdentity` block; loaded from there when the caller does not
+        * pass one, and validated (`WorkloadIdentityConfig.validate`) either way.
+        */
+      workloadCfg: Option[WorkloadIdentityConfig] = None,
       /** What the retired-setting gate reads (`BootPreflight.checkRetiredSettings`): the process
         * environment and the raw configuration. Tests pass their own.
         */
@@ -407,6 +408,13 @@ object Main extends IOApp with LazyLogging:
       quackCfg.getOrElse(ConfigSource.default.at("quack-native").loadOrThrow[QuackNativeConfig])
     val restCfgResolved: RestEdgeConfig =
       restCfg.getOrElse(ConfigSource.default.at("quack-data-edge").loadOrThrow[RestEdgeConfig])
+    val workloadCfgResolved: WorkloadIdentityConfig =
+      workloadCfg.getOrElse(
+        ConfigSource.default
+          .at("quack-flightsql.workloadIdentity")
+          .loadOrThrow[WorkloadIdentityConfig]
+      )
+    WorkloadIdentityConfig.validate(workloadCfgResolved).left.foreach(msg => sys.error(msg))
     HaPreconditions
       .validate(
         mgrCfg0.ha.enabled,
@@ -541,7 +549,8 @@ object Main extends IOApp with LazyLogging:
       qodNodeBin,
       internalHost,
       internalPort,
-      demoControlPlane
+      demoControlPlane,
+      workloadCfgResolved
     )
 
   /** The boot after the Liquibase apply and the session secret's resolution: `mgrCfg` carries the
@@ -560,7 +569,8 @@ object Main extends IOApp with LazyLogging:
       qodNodeBin: Option[java.nio.file.Path],
       internalHost: String,
       internalPort: Int,
-      demoControlPlane: Boolean
+      demoControlPlane: Boolean,
+      workloadCfgResolved: WorkloadIdentityConfig
   ): IO[ExitCode] =
 
     val pgTls = PgTls.fromConfig(mgrCfg.defaultMetastore)
@@ -1665,6 +1675,23 @@ object Main extends IOApp with LazyLogging:
           onDrop = journalDropped,
           onStatementDrop = journalStatementDropped
         )
+      // Workload identity sign-in on the FlightSQL edge (the Quack front door offers none). The
+      // verifier holds the STS exchange pool, so it is built once, here.
+      val workloadSignIn = new ai.starlake.quack.edge.workload.WorkloadSignIn(
+        workloadCfgResolved,
+        ai.starlake.quack.edge.workload.WorkloadDirectory(sup),
+        ai.starlake.quack.edge.workload.AwsWorkloadVerifier(),
+        tlsEnabled = edgeCfg.tlsEnabled,
+        audit = ai.starlake.quack.ondemand.telemetry.WorkloadAudit.toJournal(eventJournal)
+      )
+      // POST /api/tenant/workload/...: a tenant's issuers and mappings, and the proof dry run
+      // through the same sign-in (and so the same STS exchange pool).
+      val workloadIdentityHandlers = new ai.starlake.quack.ondemand.api.WorkloadIdentityHandlers(
+        sup,
+        workloadCfgResolved,
+        workloadSignIn,
+        auditRecorder
+      )
       auditRecorder.onDropCounter(journalDropped)
       stdoutSink.foreach(_.onDropCounter { n =>
         metricsReg.composite
@@ -1943,7 +1970,7 @@ object Main extends IOApp with LazyLogging:
             // Branch targeting (Epic 1): the `branch` connection header.
             lookupBranch = (tenant, parentDb, branch) => branchLookup(tenant, parentDb, branch),
             patOf = patAuthenticator.resolve,
-            iamAuth = edgeCfg.iam.map(IamFlightAuthenticator.apply)
+            workload = Some(workloadSignIn)
           )
           srv.start()
           srv
@@ -2614,6 +2641,7 @@ object Main extends IOApp with LazyLogging:
         quackCfg = Some(quackCfgResolved),
         icebergCatalog = icebergCatalogHandlers,
         tenantLocations = Some(tenantLocationHandlers),
+        workloadIdentity = Some(workloadIdentityHandlers),
         s3Credentials = Some(s3CredentialHandlers),
         staffPrincipal = sup.staffPrincipal
       )

@@ -16,8 +16,24 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
   "ConnectionContext" should "report expired entries to the eviction hook when swept" in:
     val evicted = ArrayBuffer.empty[String]
     ConnectionContext.onEvict(id => evicted.synchronized { evicted += id; () })
-    ConnectionContext.bind("peer-sweep-a", poolKey, "conn-sweep-a", "alice", None, ttlSec = 0)
-    ConnectionContext.bind("peer-sweep-b", poolKey, "conn-sweep-b", "bob", None, ttlSec = 3600)
+    ConnectionContext.bind(
+      "peer-sweep-a",
+      poolKey,
+      "conn-sweep-a",
+      "alice",
+      None,
+      ttlSec = 0,
+      workloadMappingId = None
+    )
+    ConnectionContext.bind(
+      "peer-sweep-b",
+      poolKey,
+      "conn-sweep-b",
+      "bob",
+      None,
+      ttlSec = 3600,
+      workloadMappingId = None
+    )
     ConnectionContext.evictExpired() should be >= 1
     evicted.synchronized(evicted.toList) should contain("conn-sweep-a")
     evicted.synchronized(evicted.toList) should not contain "conn-sweep-b"
@@ -27,8 +43,24 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
   it should "report an entry evicted lazily on access, and one unbound explicitly" in:
     val evicted = ArrayBuffer.empty[String]
     ConnectionContext.onEvict(id => evicted.synchronized { evicted += id; () })
-    ConnectionContext.bind("peer-lazy", poolKey, "conn-lazy", "alice", None, ttlSec = 0)
+    ConnectionContext.bind(
+      "peer-lazy",
+      poolKey,
+      "conn-lazy",
+      "alice",
+      None,
+      ttlSec = 0,
+      workloadMappingId = None
+    )
     ConnectionContext.entry("peer-lazy") shouldBe None
-    ConnectionContext.bind("peer-unbind", poolKey, "conn-unbind", "alice", None, ttlSec = 3600)
+    ConnectionContext.bind(
+      "peer-unbind",
+      poolKey,
+      "conn-unbind",
+      "alice",
+      None,
+      ttlSec = 3600,
+      workloadMappingId = None
+    )
     ConnectionContext.unbind("peer-unbind")
     evicted.synchronized(evicted.toList) should contain allOf ("conn-lazy", "conn-unbind")

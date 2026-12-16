@@ -1,12 +1,16 @@
 // src/test/scala/ai/starlake/quack/security/ReadOnlyCeilingTokenSpec.scala
 package ai.starlake.quack.security
 
+import ai.starlake.quack.edge.config.WorkloadIdentityConfig
+import ai.starlake.quack.edge.workload.{AwsWorkloadVerifier, WorkloadDirectory, WorkloadSignIn}
 import ai.starlake.quack.mcp.McpRoutes
+import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.api.WorkloadIdentityHandlers
 import ai.starlake.quack.ondemand.auth.{PatAuthenticator, TokenRestriction}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, UserGrant, UserStore}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
-import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditQuery, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditQuery, AuditRecorder, WorkloadAudit}
 import io.circe.parser.parse
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -15,6 +19,7 @@ import org.scalatest.matchers.should.Matchers
 import java.net.URI
 import java.net.http.{HttpRequest, HttpResponse}
 import java.nio.charset.StandardCharsets
+import java.time.Clock
 
 /** `verbCeiling: RO` means read-only everywhere: SQL as before, and now the admin REST routes and
   * the MCP tools too. Reads stay open; every write is refused, whatever its spelling.
@@ -60,7 +65,8 @@ class ReadOnlyCeilingTokenSpec
     pats.mint(uid, s"ceil-${System.nanoTime()}", restriction, None, 0)._2
 
   private def withHarness(
-      telemetry: RecordingTelemetryStore = new RecordingTelemetryStore
+      telemetry: RecordingTelemetryStore = new RecordingTelemetryStore,
+      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None
   )(body: ManagerServerHarness.Harness => Unit): Unit =
     TestPostgres.ensureReachable()
     val fix = SecurityFixtures.freshStore()
@@ -72,22 +78,42 @@ class ReadOnlyCeilingTokenSpec
       patUserOf =
         Some((tenant, username) => users.userIdOf(tenant, username).flatMap(users.userById)),
       patAuth = Some(patAuth),
-      mcpEnabled = true
+      mcpEnabled = true,
+      workloadIdentityOf = workloadIdentityOf
     )
     try body(h)
     finally h.shutdown()
+
+  /** The workload identity routes, as Main mounts them; the proof check never reaches STS. */
+  private val workloadIdentity: Option[PoolSupervisor => WorkloadIdentityHandlers] =
+    Some { sup =>
+      val cfg = WorkloadIdentityConfig.default.copy(audience = "warehouse.example.com")
+      new WorkloadIdentityHandlers(
+        sup,
+        cfg,
+        new WorkloadSignIn(
+          cfg,
+          WorkloadDirectory(sup),
+          new AwsWorkloadVerifier(Clock.systemUTC(), _ => Left("no STS in this spec")),
+          tlsEnabled = true,
+          WorkloadAudit.noop
+        ),
+        AuditRecorder.noop
+      )
+    }
 
   private def send(
       h: ManagerServerHarness.Harness,
       method: String,
       path: String,
-      token: String
+      token: String,
+      body: String = "{}"
   ): HttpResponse[String] =
     val request = HttpRequest
       .newBuilder(URI.create(s"${h.baseUrl}$path"))
       .header("Content-Type", "application/json")
       .header("X-API-Key", token)
-      .method(method, HttpRequest.BodyPublishers.ofString("{}", StandardCharsets.UTF_8))
+      .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
       .timeout(RequestTimeout)
       .build()
     h.httpClient.send(request, HttpResponse.BodyHandlers.ofString())
@@ -162,6 +188,22 @@ class ReadOnlyCeilingTokenSpec
       assertNotRefused(send(h, method, path, mint(ceiling("RO"))))
     }
   }
+
+  it should "list workload issuers and mappings, yet be refused an issuer create and a check" in
+    withHarness(workloadIdentityOf = workloadIdentity) { h =>
+      val token  = mint(ceiling("RO"))
+      val tenant = s"""{"tenant":"${SecurityFixtures.TenantId}"}"""
+      List("issuer/list", "mapping/list").foreach { route =>
+        val resp = send(h, "POST", s"/api/tenant/workload/$route", token, tenant)
+        withClue(s"$route: ${resp.body()}")(resp.statusCode() shouldBe 200)
+      }
+      val create =
+        s"""{"tenant":"${SecurityFixtures.TenantId}","name":"corp-aws","kind":"aws",""" +
+          """"config":{"regions":["us-east-1"]}}"""
+      assertRefused(send(h, "POST", "/api/tenant/workload/issuer/create", token, create))
+      val check = s"""{"tenant":"${SecurityFixtures.TenantId}","proof":"qod_wi_v1_aws_x"}"""
+      assertRefused(send(h, "POST", "/api/tenant/workload/check", token, check))
+    }
 
   it should "be refused on an encoded spelling of a write" in withHarness() { h =>
     assertRefused(send(h, "POST", "/%61pi/manifest/import", mint(ceiling("RO"))))

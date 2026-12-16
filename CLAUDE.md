@@ -1904,6 +1904,66 @@ Tenant admins configure their own tenant's sign-in (`tenant/setAuth`, MCP `set_t
 
 `0048` parked every reference stored before it under `clientSecretRefUnconfirmed`, which nothing reads (that tenant's sign-in is misconfigured: `GET /api/auth/mode` answers `tenant_oidc_misconfigured`, the SSO start `oidc_not_configured`, and its password login `400 tenant_oidc_misconfigured` once the password verifies), so after the upgrade every tenant whose sign-in used a reference stays misconfigured until a superuser restores it (its admins can store the secret themselves only with a PAT or a session they already hold). Under an HA rolling upgrade a 0.10.x replica still serving writes stores a tenant admin's reference without the superuser rule and the migration, which already ran, does not park it: finish the rollout before tenant admins edit sign-in settings, or review the references afterwards. Boot logs one ERROR line per parked tenant (`ParkedSecretRefs`): the tenant, the reference, a request to confirm that its `issuerUrl` is the tenant's own identity provider, and the restore command. The reference is shown only when it starts with a known prefix (`env:`, `aws-sm:`, `gcp-sm:`, `azure-kv:`, `vault:`) and goes into the command only when it is made of `[A-Za-z0-9_:./=-]` (else the command shows `clientSecretRef=...`, and the full value is in `qod --json tenant list`); any other parked value prints as `<not a secret reference, not shown>` and the line advises setting a secret source (the tenant's own client secret, or a reference) instead of restoring it. `TenantSignInWrite.settleParkedKey` is the one rule for the key, shared with the manifest import: a save keeps it only when it carries it unchanged, keeps `issuerUrl` and holds no secret source; any other save drops it (a secret value or a reference, a moved issuer, a key the request adds, changes or leaves out), whatever the client (REST, MCP, CLI, UI, manifest), which ends the error line while the sign-in stays misconfigured until a secret source is set. Manifests export `clientSecret` as `***REDACTED***`; import keeps the stored value only for the marker with an unchanged issuer (`TenantSignInWrite.issuerOf`), refuses the marker otherwise, a whitespace-only value (an empty string means no secret), a `clientSecret` key in `authConfig` and a secret together with a reference, and an absent `clientSecret` clears a stored one; a `clientSecretRef` imports as written, so an export taken before 0.11.0 re-activates its references without the parked review. `TenantOidcRegistry` (FlightSQL bearer validation) reads no secret: a tenant's public fields alone (`google`: `clientId`; `keycloak`: `baseUrl`, `realm`, `clientId`; `azure`: `tenantId`, `clientId`; `aws`: `region`, `userPoolId`, `clientId`) give it its own authenticator, so a tenant admin can turn it on, and its tokens must carry that client id as audience. Design: docs/superpowers/specs/2026-10-24-tenant-signin-isolation-design.md.
 
+### Workload identity sign-in (Flight SQL, ADBC)
+
+A tenant's workloads sign in to the Flight SQL edge with a cloud identity and no password
+(examples/python/WORKLOAD_IDENTITY.md; design: docs/superpowers/specs/2026-12-15-workload-identity-design.md).
+The client sends `authorization: Bearer <proof>`, the proof being `qod_wi_v1_aws_<base64url query>`
+(at most 12288 characters, counted from `qod_wi_v1_`), a presigned STS `GetCallerIdentity` query
+(SigV4, `X-Amz-Expires` 1 to 60, signing exactly `host` and `x-qod-workload-audience`), with the
+`tenant` and `pool` headers. `EdgeHandshake.decideWorkload`
+takes any bearer starting `qod_wi_v1_` (`EdgeHandshake.workloadProofOf`, ahead of a PAT and the
+provider chain) and calls `WorkloadSignIn.signIn` (`edge/workload/`), in order: the request
+(`QOD_WORKLOAD_IDENTITY_ENABLED`, `quack-flightsql.workloadIdentity`; the edge's TLS; no
+`superuser` header; a tenant and a pool), each refused with its own text; the proof read with no
+network call (`AwsWorkloadVerifier.readProof`: its shape, signed at most 300 s ahead of this clock
+and not expired, its region's partition through `AwsPartitions` over
+`src/main/resources/workload/aws-partitions.json`, which the CLI ships byte for byte: `aws`,
+`aws-cn`, `aws-us-gov`, `aws-eusc`, never `aws-iso*`); the tenant's issuer for that partition
+(`qodstate_workload_issuer`, Liquibase `0068`, cached by `PoolSupervisor` and reloaded by
+`restore()`: kind `aws`, `config.regions` 1 to 32 regions of one partition, issuer key
+`aws:<partition>` unique per tenant); the proof's region among the issuer's; an effective audience,
+the issuer's own, else `QOD_WORKLOAD_AUDIENCE` (an issuer create or update with neither is `400
+audience_required`; one left with neither, the deployment's removed later or a manifest import,
+refuses every proof and logs one WARN). Only then does `AwsWorkloadVerifier.verify` send the query
+to that region's STS through `BoundedHttp` (32 exchanges, 8 KiB, 5 s), read the assumed-role ARN as
+`arn:<p>:iam::<account>:role/<name lowercased>` (`WorkloadRules.awsRoleSubject`, the subject
+mappings are stored under) and look it up in `qodstate_workload_mapping` (read from the store after
+STS answered, never cached), which must name a user of the issuer's tenant. Only roles sign in (an
+IAM user or root is `not_a_role`). Every credential failure answers one text,
+`WorkloadSignIn.Refused` (`UNAUTHENTICATED`), its category (`WorkloadCategory`) at DEBUG. STS
+unreachable, a 429 or 5xx, or a 400 naming a throttling code (`AwsWorkloadVerifier`'s
+`ThrottlingCodes`, botocore's list) is `UNAVAILABLE` and a WARN (a full exchange pool,
+`BoundedHttp.Busy`, at DEBUG); any other STS refusal is `rejected_by_sts`. Then the pool gate as for
+any tenant user (`superuserAdmissible = false`): no grant or a disabled user is `UNAUTHORIZED`. A
+proof is verified once per connection: the session rides the Flight bearer,
+`HandshakeBound.workloadMappingId` and `ConnectionContext.Entry.workloadMappingId` record the
+mapping, and `SessionGrants` re-runs the gates with `WorkloadSignIn.stillMaps` whenever the
+tenant's policy version or the replica's policy generation moves (both tables move it: `0068` gives
+`qod_bump_policy_version()` an `issuer_id` arm), so a removed mapping or issuer or a disabled user
+is refused at the next statement. A workload session never runs the SQL admin dialect
+(`Entry.adminDialect`, false for a PAT's session too). One `auth.login` audit row (method
+`workload`) a minute per edge, tenant, issuer, role, pool and client address (`WorkloadAudit`,
+naming the caller ARN). The Quack front door refuses proofs (`EdgeHandshake.WorkloadUnavailableHere`),
+and the feature never satisfies `BootPreflight.checkEdgeAuthAvailable`. Management: `POST
+/api/tenant/workload/{issuer,mapping}/...` and `/api/tenant/workload/check` (a dry run naming the
+issuer, role, mapping and user a proof resolves to, or the category it fails on, with
+`WorkloadCategory.explain`; it opens nothing and reads no pool: tenant admins debug there, since
+sign-in errors stay generic), superusers and the tenant's admins only (`TenantScopeCheck` first),
+audited, no MCP tool; `qod tenant workload ...`; the console's Tenant > Workload identities
+(`QOD_WORKLOAD_AWS_REGIONS` and `quack-flightsql.workloadIdentity.presets` only fill its form; boot
+refuses values no issuer could take); manifest `tenants[].workloadIssuers` (a listed set replaces
+the tenant's issuers). Client: `qod_cli.workload.authorization`, `qod sql --workload aws` (extra
+`qod[aws]`, verified TLS only). Residuals, documented in the guide: `readProof` checks shape, date
+and region but no signature (only STS can), so a forged but well-formed proof naming a tenant with a
+matching issuer makes the manager call STS, and a flood of them (32 exchanges in flight, 16 to one
+regional STS host) can slow genuine AWS sign-ins or get them throttled (`UNAVAILABLE`) while it
+lasts; a proof is a bearer for its window, up to 60 s after its signing time, which may be up to
+5 minutes ahead of the manager's clock; and with a forged well-formed proof, no AWS credentials
+needed, answer time or an `UNAVAILABLE` during an STS outage tells an anonymous caller whether a
+tenant has an AWS issuer accepting the proof's region with an audience. Azure, Google Cloud and the
+`oidc` kind (Kubernetes service accounts) come in later releases.
+
 ### SCIM 2.0 provisioning (`/api/scim/v2/{tenant}`)
 
 `ScimEndpoints` / `ScimHandlers` (in `ondemand/api/`) serve RFC 7643/7644 Users and Groups

@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from .aws_iam import aws_iam_authorization
+from . import workload
 from .config import Settings
 
 PAT_PREFIX = "qod_pat_"
@@ -54,16 +54,17 @@ class SqlClient:
             hdr + "tenant": settings.tenant,
             hdr + "pool": settings.pool,
         }
-        if settings.aws_iam:
+        if settings.workload:
             if not settings.edge_tls:
-                raise ValueError("AWS IAM requires Flight SQL over TLS")
+                raise ValueError("workload identity needs Flight SQL over TLS")
             if settings.superuser:
-                raise ValueError("AWS IAM requires a tenant session")
+                raise ValueError("workload identity signs in as a tenant user, never a superuser")
             if not settings.tenant or not settings.pool:
-                raise ValueError("Set the tenant and pool for AWS IAM authentication")
-            db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = aws_iam_authorization(
-                region=settings.aws_iam_region,
-                audience=settings.aws_iam_audience or settings.edge_host,
+                raise ValueError("workload identity needs a tenant and a pool")
+            db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = workload.authorization(
+                settings.workload,
+                audience=settings.workload_audience or settings.edge_host,
+                aws_region=settings.workload_aws_region,
             )
         else:
             db_kwargs["username"], db_kwargs["password"] = credentials(settings)
@@ -77,7 +78,8 @@ class SqlClient:
             db_kwargs[DatabaseOptions.TLS_ROOT_CERTS.value] = Path(
                 settings.edge_tls_ca_file
             ).read_text(encoding="utf-8")
-        elif settings.edge_tls and not settings.aws_iam and not settings.edge_tls_verify:
+        elif settings.edge_tls and not settings.workload and not settings.edge_tls_verify:
+            # A proof is never sent to an edge whose certificate is not verified.
             db_kwargs[DatabaseOptions.TLS_SKIP_VERIFY.value] = "true"
         conn = flight_sql.connect(uri=uri, db_kwargs=db_kwargs, autocommit=True)
         return cls(conn)

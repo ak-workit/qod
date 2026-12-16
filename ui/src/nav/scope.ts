@@ -13,7 +13,7 @@ export const SCOPE_CATCH_ALL = '../dashboard';
 /** Sections (first segment after the scope prefix) that only make sense for one tenant. */
 const TENANT_ONLY = new Set([
   'databases', 'catalog', 'pools', 'maintenance', 'branches',
-  'auth-provider', 'access-control', 'groups', 'roles',
+  'auth-provider', 'workload-identities', 'access-control', 'groups', 'roles',
 ]);
 
 export function scopePrefix(scope: Scope): string {

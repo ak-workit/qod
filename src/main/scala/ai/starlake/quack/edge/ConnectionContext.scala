@@ -35,9 +35,17 @@ object ConnectionContext:
       grants: Option[SessionGrants],
       expiresAt: Instant,
       /** The personal access token the session was opened with, if any. */
-      patId: Option[String] = None
+      patId: Option[String],
+      /** The workload mapping the session was opened through, if any. */
+      workloadMappingId: Option[String]
   ):
     def expired(now: Instant = Instant.now()): Boolean = !now.isBefore(expiresAt)
+
+    /** Whether a claimed admin statement (CREATE USER, GRANT, ...) may run as the SQL admin
+      * dialect: only on a password or session handshake. A token's or a workload's session sends it
+      * to the node like any statement.
+      */
+    def adminDialect: Boolean = patId.isEmpty && workloadMappingId.isEmpty
 
     /** The effective set the session's next statement runs under ([[SessionGrants.current]]); None
       * when no handshake state is attached. Left: the session's grants now refuse it, or could not
@@ -69,6 +77,8 @@ object ConnectionContext:
   /** `grants` is required: the FlightSQL handshake binds the [[SessionGrants]] it resolved, which
     * follow the tenant's policy version; None binds a session without handshake state, whose
     * statements bind no principal, so no session handle is minted and no node runs them.
+    * `workloadMappingId` is required too: a caller that forgot it would bind a workload's session
+    * that the SQL admin dialect accepts ([[Entry.adminDialect]]).
     */
   def bind(
       peer: String,
@@ -78,11 +88,12 @@ object ConnectionContext:
       grants: Option[SessionGrants],
       ttlSec: Long = DefaultTtlSec,
       patId: Option[String] = None,
-      notAfter: Option[Instant] = None
+      notAfter: Option[Instant] = None,
+      workloadMappingId: Option[String]
   ): Unit =
     val ttlEnd = Instant.now().plusSeconds(ttlSec)
     val exp    = notAfter.filter(_.isBefore(ttlEnd)).getOrElse(ttlEnd)
-    byPeer.put(peer, Entry(key, connectionId, user, grants, exp, patId)); ()
+    byPeer.put(peer, Entry(key, connectionId, user, grants, exp, patId, workloadMappingId)); ()
 
   /** Return the entry if present AND not expired. Expired entries are evicted lazily on access so a
     * long-idle peerId doesn't accumulate.

@@ -37,16 +37,18 @@ object ConfigRegistry:
       metricsCls: Class[?],
       quackCls: Class[?] = classOf[ai.starlake.quack.QuackNativeConfig],
       opaCls: Class[?] = classOf[ai.starlake.quack.edge.config.OpaConfig],
-      restCls: Class[?] = classOf[ai.starlake.quack.RestEdgeConfig]
+      restCls: Class[?] = classOf[ai.starlake.quack.RestEdgeConfig],
+      workloadCls: Class[?] = classOf[ai.starlake.quack.edge.config.WorkloadIdentityConfig]
   ): List[(String, Class[?])] = List(
-    "quack-on-demand"            -> managerCls,
-    "quack-on-demand.metrics"    -> metricsCls,
-    "quack-flightsql"            -> flightCls,
-    "quack-flightsql.auth"       -> authCls,
-    "quack-flightsql.validation" -> validationCls,
-    "quack-flightsql.opa"        -> opaCls,
-    "quack-native"               -> quackCls,
-    "quack-data-edge"            -> restCls
+    "quack-on-demand"                  -> managerCls,
+    "quack-on-demand.metrics"          -> metricsCls,
+    "quack-flightsql"                  -> flightCls,
+    "quack-flightsql.auth"             -> authCls,
+    "quack-flightsql.validation"       -> validationCls,
+    "quack-flightsql.opa"              -> opaCls,
+    "quack-flightsql.workloadIdentity" -> workloadCls,
+    "quack-native"                     -> quackCls,
+    "quack-data-edge"                  -> restCls
   )
 
   /** Build the full registry by reflecting through `roots`. */

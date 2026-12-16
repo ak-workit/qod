@@ -115,6 +115,10 @@ final class ManagerServer(
     // A tenant's authorized locations (tenant/location/*). None leaves the routes unmounted; Main
     // always wires it. Session-gated per request via TenantScopeCheck inside the handler.
     tenantLocations: Option[TenantLocationHandlers] = None,
+    // A tenant's workload identity issuers and mappings, and the proof dry run
+    // (tenant/workload/*). None leaves the routes unmounted; Main always wires it. Session-gated
+    // per request via TenantScopeCheck inside the handler.
+    workloadIdentity: Option[WorkloadIdentityHandlers] = None,
     // Users' own S3 credentials (profile/s3/*, self-scoped, on the profile allowlist; user/s3/*,
     // TenantScopeCheck inside the handler). None leaves the routes unmounted; Main always wires it.
     s3Credentials: Option[UserS3CredentialHandlers] = None,
@@ -885,6 +889,20 @@ final class ManagerServer(
         )
       }
 
+    val workloadIdentityEndpoints: List[ServerEndpoint[Any, IO]] =
+      workloadIdentity.toList.flatMap { h =>
+        List[ServerEndpoint[Any, IO]](
+          WorkloadIdentityEndpoints.listIssuers.scoped(h.listIssuers(_, _)),
+          WorkloadIdentityEndpoints.createIssuer.scoped(h.createIssuer(_, _)),
+          WorkloadIdentityEndpoints.updateIssuer.scoped(h.updateIssuer(_, _)),
+          WorkloadIdentityEndpoints.deleteIssuer.scoped(h.deleteIssuer(_, _)),
+          WorkloadIdentityEndpoints.listMappings.scoped(h.listMappings(_, _)),
+          WorkloadIdentityEndpoints.createMapping.scoped(h.createMapping(_, _)),
+          WorkloadIdentityEndpoints.deleteMapping.scoped(h.deleteMapping(_, _)),
+          WorkloadIdentityEndpoints.check.scoped(h.check(_, _))
+        )
+      }
+
     val s3CredentialEndpoints: List[ServerEndpoint[Any, IO]] =
       s3Credentials.toList.flatMap { h =>
         List[ServerEndpoint[Any, IO]](
@@ -1200,7 +1218,7 @@ final class ManagerServer(
       },
       NodeEndpoints.activeStatements.scoped(activeStmts.list(_)),
       NodeEndpoints.killStatement.scoped(activeStmts.kill(_, _))
-    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ s3CredentialEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
+    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ workloadIdentityEndpoints ++ s3CredentialEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
 
     val collisions = ai.starlake.quack.ondemand.module.RouteCollisions.check(endpoints)
     if collisions.nonEmpty then

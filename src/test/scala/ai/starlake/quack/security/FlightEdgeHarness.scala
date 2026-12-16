@@ -3,7 +3,7 @@ package ai.starlake.quack.security
 
 import ai.starlake.quack.edge._
 import ai.starlake.quack.edge.adapter._
-import ai.starlake.quack.edge.auth.{AuthenticationService, IamFlightAuthenticator}
+import ai.starlake.quack.edge.auth.AuthenticationService
 import ai.starlake.quack.edge.policy.ProtectedWriteGuard
 import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.observability.metrics.StatementInstruments
@@ -173,7 +173,10 @@ object FlightEdgeHarness:
       audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit =
         ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop,
       patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
-      iamAuth: Option[IamFlightAuthenticator] = None
+      /** The workload identity sign-in the edge offers, built over the harness's supervisor; None
+        * (the default) offers none, as the Quack front door does.
+        */
+      workload: PoolSupervisor => Option[ai.starlake.quack.edge.workload.WorkloadSignIn] = _ => None
   ): Harness =
     val host = "127.0.0.1"
 
@@ -256,7 +259,7 @@ object FlightEdgeHarness:
       _ => ai.starlake.quack.ondemand.api.SessionTokenStore.LookupResult.Invalid,
       audit,
       patOf = patOf,
-      iamAuth = iamAuth
+      workload = workload(sup)
     )
     srv.start()
 

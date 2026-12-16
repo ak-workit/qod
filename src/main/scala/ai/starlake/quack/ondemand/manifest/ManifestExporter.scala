@@ -96,7 +96,9 @@ object ManifestExporter extends LazyLogging:
     val dbsByTenant = snap.tenantDbs.groupBy(_.tenantId)
     // Authorized locations are not part of the snapshot.
     val locationsByTenant = store.listAllTenantLocations().groupBy(_.tenantId)
-    val poolsByDb         = snap.pools.groupBy(_.tenantDbId)
+    // Workload issuers and mappings are not part of the snapshot either.
+    val issuersByTenant = store.listAllWorkloadIssuers().groupBy(_.tenantId)
+    val poolsByDb       = snap.pools.groupBy(_.tenantDbId)
     // Global pool -> (owning tenant addressing-name, pool name) index, used to
     // resolve pool grants regardless of which tenant loop iteration is
     // running. Pool carries its own tenantId directly (denormalized from its
@@ -369,7 +371,25 @@ object ManifestExporter extends LazyLogging:
           // Local folders only: S3 access is per user (decision 23) and never in a manifest.
           locations = locationsByTenant
             .get(t.id)
-            .map(_.sortBy(_.location).map(l => ManifestTenantLocation(l.location)))
+            .map(_.sortBy(_.location).map(l => ManifestTenantLocation(l.location))),
+          // Written as stored: name, kind, config, audience and each mapping's subject and user
+          // name. No kind this release stores holds a secret (an aws config is its regions); a
+          // kind whose config holds one must redact it here, as clientSecret and opaToken are.
+          workloadIssuers = issuersByTenant.get(t.id).map { issuers =>
+            val mappings = store.listWorkloadMappings(t.id)
+            issuers.sortBy(_.name.toLowerCase(java.util.Locale.ROOT)).map { i =>
+              ManifestWorkloadIssuer(
+                name = i.name,
+                kind = i.kind.wire,
+                config = i.config,
+                audience = i.audience,
+                mappings = mappings
+                  .filter(_.mapping.issuerId == i.id)
+                  .sortBy(_.mapping.subject)
+                  .map(v => ManifestWorkloadMapping(v.mapping.subject, v.username))
+              )
+            }
+          }
         ),
         manifestRoles,
         manifestGroups,

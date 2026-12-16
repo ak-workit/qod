@@ -371,6 +371,38 @@ object ManifestImporter extends LazyLogging:
       )
     }
 
+    // Workload issuers: the REST rules (WorkloadRules), before apply() writes a single row. A
+    // mapping names a user of the issuer's own tenant, stored or created by this manifest; a user
+    // of another tenant and a tenant-less row (a superuser, staff) are refused, as
+    // tenant/workload/mapping/create refuses them: the store does not tie a mapping's user to its
+    // issuer's tenant.
+    m.tenants.foreach { t =>
+      t.workloadIssuers.foreach { wis =>
+        val tenantId = tenantKey(t.name)
+        val resolved = wis.map(wi => resolveWorkloadIssuer(t.name, wi))
+        resolved.foreach(_.left.foreach(errs += _))
+        val ok = resolved.collect { case Right(r) => r }
+        dup(ok, _.name.toLowerCase(Locale.ROOT), s"workload issuer within ${t.name}")
+        dup(ok, _.issuerKey, s"workload issuer key within ${t.name}")
+        def manifestUser(name: String) =
+          m.users.exists(u => u.username == name && u.tenant.exists(n => tenantKey(n) == tenantId))
+        def storedUser(name: String) =
+          storedTenants.exists(_.id == tenantId) &&
+            store.findUser(Some(tenantId), name).exists(_.tenant.contains(tenantId))
+        ok.foreach { r =>
+          dup(
+            r.mappings.map(_._1),
+            identity,
+            s"workload mapping subject within ${t.name}/${r.name}"
+          )
+          r.mappings.foreach { (subject, user) =>
+            if !manifestUser(user) && !storedUser(user) then
+              errs += notTenantUser(t.name, r.name, subject, user)
+          }
+        }
+      }
+    }
+
     if errs.isEmpty then Right(()) else Left(errs.toList)
 
   /** The manifest's platform roles and staff users (issue #274), as the platform role endpoints and
@@ -1450,6 +1482,15 @@ object ManifestImporter extends LazyLogging:
                 }
       }
 
+      // 6. Workload issuers and their mappings, after the users they name.
+      m.tenants.foreach { mt =>
+        mt.workloadIssuers.foreach { wis =>
+          tenantIdFor(store, mt.name) match
+            case None => errs += s"tenant '${mt.name}': not found for its workload issuers"
+            case Some(tenantId) => applyWorkloadIssuers(store, mt.name, tenantId, wis, errs)
+        }
+      }
+
       if errs.isEmpty then Right(()) else Left(errs.toList)
     }
 
@@ -1502,6 +1543,118 @@ object ManifestImporter extends LazyLogging:
       .validate(tenantId, ml.location, filesRoot)
       .left
       .map((code, msg) => s"tenant '$tenantName' location '${ml.location.trim}': $code: $msg")
+
+  /** A manifest issuer as `tenant/workload/issuer/create` would store it, its mappings' subjects in
+    * their stored form beside their user names.
+    */
+  private final case class ResolvedWorkloadIssuer(
+      name: String,
+      kind: ai.starlake.quack.model.WorkloadKind,
+      config: io.circe.Json,
+      issuerKey: String,
+      audience: Option[String],
+      mappings: List[(String, String)]
+  )
+
+  /** `wi` through the checks of the REST path ([[ai.starlake.quack.model.WorkloadRules]]): name,
+    * kind (one this release verifies), config, audience and each mapping's subject.
+    */
+  private def resolveWorkloadIssuer(
+      tenantName: String,
+      wi: ManifestWorkloadIssuer
+  ): Either[String, ResolvedWorkloadIssuer] =
+    import ai.starlake.quack.model.WorkloadRules
+    val resolved = for
+      name     <- WorkloadRules.name(wi.name)
+      kind     <- WorkloadRules.kind(wi.kind)
+      stored   <- WorkloadRules.config(kind, wi.config)
+      audience <- WorkloadRules.audience(wi.audience)
+      mappings <- wi.mappings.foldLeft[Either[String, List[(String, String)]]](Right(Nil)) {
+        (acc, mm) =>
+          for
+            done    <- acc
+            subject <- WorkloadRules.subject(kind, stored._2, mm.subject)
+          yield done :+ (subject -> mm.user.trim)
+      }
+    yield ResolvedWorkloadIssuer(name, kind, stored._1, stored._2, audience, mappings)
+    resolved.left.map(msg => s"tenant '$tenantName' workload issuer '${wi.name.trim}': $msg")
+
+  private def notTenantUser(tenant: String, issuer: String, subject: String, user: String) =
+    s"tenant '$tenant' workload issuer '$issuer' subject '$subject': user '$user' is not a user " +
+      "of the tenant"
+
+  /** Make `tenantId`'s workload issuers equal `incoming` (validated by validate()). A stored issuer
+    * of the same name (ignoring case), kind and issuer key keeps its id and is updated only when
+    * its config or audience differ; any other stored issuer is deleted, its mappings with it (the
+    * foreign key), before a new one is inserted, so the `(tenant, issuer key)` unique constraint
+    * never sees two. Each kept issuer's mappings become exactly the listed ones: a mapping whose
+    * subject and user are unchanged keeps its id. So an export imported again writes nothing and
+    * moves no policy version. A mapping's user is looked up in the issuer's own tenant only.
+    */
+  private def applyWorkloadIssuers(
+      store: ControlPlaneStore,
+      tenantName: String,
+      tenantId: String,
+      incoming: List[ManifestWorkloadIssuer],
+      errs: scala.collection.mutable.ListBuffer[String]
+  ): Unit =
+    import ai.starlake.quack.model.{WorkloadIssuer, WorkloadMapping, WorkloadRules}
+    val wanted = incoming.flatMap { wi =>
+      resolveWorkloadIssuer(tenantName, wi) match
+        case Left(err) =>
+          errs += err
+          None
+        case Right(r) => Some(r)
+    }
+    def sameIssuer(s: WorkloadIssuer, r: ResolvedWorkloadIssuer) =
+      s.name.equalsIgnoreCase(r.name) && s.kind == r.kind && s.issuerKey == r.issuerKey
+    val stored          = store.listWorkloadIssuers(tenantId)
+    val (kept, dropped) = stored.partition(s => wanted.exists(sameIssuer(s, _)))
+    dropped.foreach(s => store.deleteWorkloadIssuer(tenantId, s.id))
+    val now                                  = System.currentTimeMillis()
+    val mappings                             = store.listWorkloadMappings(tenantId)
+    def userId(name: String): Option[String] =
+      store.findUser(Some(tenantId), name).filter(_.tenant.contains(tenantId)).map(_.id)
+    wanted.foreach { r =>
+      val issuer: Option[WorkloadIssuer] = kept.find(sameIssuer(_, r)) match
+        case Some(s) if s.config == r.config && s.audience == r.audience => Some(s)
+        case Some(s) => store.updateWorkloadIssuer(tenantId, s.id, r.config, r.audience, now)
+        case None    =>
+          val created = WorkloadIssuer(
+            WorkloadRules.newId(),
+            tenantId,
+            r.name,
+            r.kind,
+            r.config,
+            r.issuerKey,
+            r.audience,
+            now,
+            now
+          )
+          Option.when(store.insertWorkloadIssuer(created))(created)
+      issuer match
+        case None =>
+          errs += s"tenant '$tenantName' workload issuer '${r.name}': not written: the tenant's " +
+            "issuers changed while importing; import again"
+        case Some(i) =>
+          val wantedPairs = r.mappings.flatMap { (subject, user) =>
+            userId(user) match
+              case None =>
+                errs += notTenantUser(tenantName, r.name, subject, user)
+                None
+              case Some(id) => Some(subject -> id)
+          }
+          val current       = mappings.filter(_.mapping.issuerId == i.id).map(_.mapping)
+          val (same, stale) = current.partition(c => wantedPairs.contains(c.subject -> c.userId))
+          stale.foreach(c => store.deleteWorkloadMapping(i.id, c.id))
+          val sameSubjects = same.map(_.subject).toSet
+          wantedPairs.filterNot((s, _) => sameSubjects(s)).foreach { (subject, uid) =>
+            val row = WorkloadMapping(WorkloadRules.newId(), i.id, uid, subject, now)
+            if !store.insertWorkloadMapping(row) then
+              errs += s"tenant '$tenantName' workload issuer '${r.name}' subject '$subject': " +
+                "not written: the issuer already maps it"
+          }
+    }
 
   /** Make `tenantId`'s stored locations equal `incoming` (validated by validate()): a stored
     * location the manifest no longer lists is deleted, a listed one not stored is inserted under a

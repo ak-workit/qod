@@ -8225,6 +8225,326 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/check:
+    post:
+      operationId: postApiTenantWorkloadCheck
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadCheckRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadCheckResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/issuer/create:
+    post:
+      operationId: postApiTenantWorkloadIssuerCreate
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadIssuerCreateRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadIssuerResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/issuer/delete:
+    post:
+      operationId: postApiTenantWorkloadIssuerDelete
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadIssuerDeleteRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadIssuerResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/issuer/list:
+    post:
+      operationId: postApiTenantWorkloadIssuerList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadIssuerListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadIssuerListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/issuer/update:
+    post:
+      operationId: postApiTenantWorkloadIssuerUpdate
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadIssuerUpdateRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadIssuerResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/mapping/create:
+    post:
+      operationId: postApiTenantWorkloadMappingCreate
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadMappingCreateRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadMappingResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/mapping/delete:
+    post:
+      operationId: postApiTenantWorkloadMappingDelete
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadMappingDeleteRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadMappingResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/workload/mapping/list:
+    post:
+      operationId: postApiTenantWorkloadMappingList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkloadMappingListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadMappingListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/user/create:
     post:
       operationId: postApiUserCreate
@@ -13002,6 +13322,253 @@ components:
         expiresInSec:
           type: integer
           format: int64
+    WorkloadCheckRequest:
+      title: WorkloadCheckRequest
+      type: object
+      required:
+      - tenant
+      - proof
+      properties:
+        tenant:
+          type: string
+        proof:
+          type: string
+    WorkloadCheckResponse:
+      title: WorkloadCheckResponse
+      type: object
+      required:
+      - ok
+      properties:
+        ok:
+          type: boolean
+        reason:
+          type: string
+        explanation:
+          type: string
+        issuer:
+          type: string
+        subject:
+          type: string
+        caller:
+          type: string
+        user:
+          type: string
+        mappingId:
+          type: string
+    WorkloadDefaultsDto:
+      title: WorkloadDefaultsDto
+      type: object
+      required:
+      - enabled
+      properties:
+        enabled:
+          type: boolean
+        audience:
+          type: string
+        awsRegions:
+          type: array
+          items:
+            type: string
+        presets:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkloadPresetDto'
+        kinds:
+          type: array
+          items:
+            type: string
+    WorkloadIssuerCreateRequest:
+      title: WorkloadIssuerCreateRequest
+      type: object
+      required:
+      - tenant
+      - name
+      - kind
+      - config
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+        kind:
+          type: string
+        config: {}
+        audience:
+          type: string
+    WorkloadIssuerDeleteRequest:
+      title: WorkloadIssuerDeleteRequest
+      type: object
+      required:
+      - tenant
+      - name
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+    WorkloadIssuerDto:
+      title: WorkloadIssuerDto
+      type: object
+      required:
+      - name
+      - kind
+      - config
+      - issuerKey
+      - createdAt
+      - updatedAt
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+        config: {}
+        issuerKey:
+          type: string
+        audience:
+          type: string
+        effectiveAudience:
+          type: string
+        createdAt:
+          type: integer
+          format: int64
+        updatedAt:
+          type: integer
+          format: int64
+    WorkloadIssuerListRequest:
+      title: WorkloadIssuerListRequest
+      type: object
+      required:
+      - tenant
+      properties:
+        tenant:
+          type: string
+    WorkloadIssuerListResponse:
+      title: WorkloadIssuerListResponse
+      type: object
+      required:
+      - defaults
+      properties:
+        issuers:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkloadIssuerDto'
+        defaults:
+          $ref: '#/components/schemas/WorkloadDefaultsDto'
+    WorkloadIssuerResponse:
+      title: WorkloadIssuerResponse
+      type: object
+      required:
+      - issuer
+      properties:
+        issuer:
+          $ref: '#/components/schemas/WorkloadIssuerDto'
+    WorkloadIssuerUpdateRequest:
+      title: WorkloadIssuerUpdateRequest
+      type: object
+      required:
+      - tenant
+      - name
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+        config: {}
+        audience:
+          type: string
+    WorkloadMappingCreateRequest:
+      title: WorkloadMappingCreateRequest
+      type: object
+      required:
+      - tenant
+      - issuer
+      - subject
+      - user
+      properties:
+        tenant:
+          type: string
+        issuer:
+          type: string
+        subject:
+          type: string
+        user:
+          type: string
+    WorkloadMappingDeleteRequest:
+      title: WorkloadMappingDeleteRequest
+      type: object
+      required:
+      - tenant
+      - issuer
+      - subject
+      properties:
+        tenant:
+          type: string
+        issuer:
+          type: string
+        subject:
+          type: string
+    WorkloadMappingDto:
+      title: WorkloadMappingDto
+      type: object
+      required:
+      - id
+      - issuer
+      - subject
+      - user
+      - createdAt
+      properties:
+        id:
+          type: string
+        issuer:
+          type: string
+        subject:
+          type: string
+        user:
+          type: string
+        createdAt:
+          type: integer
+          format: int64
+    WorkloadMappingListRequest:
+      title: WorkloadMappingListRequest
+      type: object
+      required:
+      - tenant
+      properties:
+        tenant:
+          type: string
+        issuer:
+          type: string
+    WorkloadMappingListResponse:
+      title: WorkloadMappingListResponse
+      type: object
+      properties:
+        mappings:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkloadMappingDto'
+    WorkloadMappingResponse:
+      title: WorkloadMappingResponse
+      type: object
+      required:
+      - mapping
+      properties:
+        mapping:
+          $ref: '#/components/schemas/WorkloadMappingDto'
+    WorkloadPresetDto:
+      title: WorkloadPresetDto
+      type: object
+      required:
+      - name
+      - kind
+      - config
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+        config: {}
+        audience:
+          type: string
   securitySchemes:
     restEdgePat:
       type: http

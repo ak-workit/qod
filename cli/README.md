@@ -424,10 +424,13 @@ invalid arguments, the Typer/Click default).
 with no statement argument opens an interactive REPL (statements end with
 `;`, `\q` or Ctrl-D exits, errors from one statement do not exit the REPL).
 
-Use `qod sql --aws-iam` or set `aws_iam = true` in the active profile to use AWS
-credentials. Install the `qod[aws-iam]` extra first. The client uses the AWS SDK credential chain
-and verifies the edge certificate. See [AWS IAM for Flight SQL](../examples/python/IAM.md) for the
-profile settings and private CA support.
+`qod sql --workload aws` (or `workload = "aws"` in the active profile) signs in with the AWS
+credentials the workload already holds, as the tenant user its role is mapped to. Install the
+`qod[aws]` extra first; a tenant and a pool are required (`--tenant` and `--pool`, or the
+profile's), TLS too, and the edge certificate is always verified (`QOD_TLS_CA_FILE` for a private
+CA). `--workload ""` (or `QOD_WORKLOAD=`) turns a profile's workload off. Tenant admins manage
+issuers and mappings with `qod tenant workload ...`. See
+[Workload identity for Flight SQL](../examples/python/WORKLOAD_IDENTITY.md).
 
 For password connections, credentials are resolved in this order:
 

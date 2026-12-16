@@ -41,7 +41,7 @@ describe('parseScope', () => {
 describe('sectionNeedsTenant / sectionRoot', () => {
   it('flags tenant-only sections by their first segment', () => {
     for (const s of ['databases', 'catalog/db/s/t', 'pools', 'maintenance', 'branches',
-      'auth-provider', 'access-control', 'groups', 'roles']) {
+      'auth-provider', 'workload-identities', 'access-control', 'groups', 'roles']) {
       expect(sectionNeedsTenant(s)).toBe(true);
     }
     for (const s of ['dashboard', 'users', 'audit/statements', '']) {

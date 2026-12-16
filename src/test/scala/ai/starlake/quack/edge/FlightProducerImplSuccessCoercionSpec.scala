@@ -112,7 +112,8 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
       poolKey,
       s"conn-${java.util.UUID.randomUUID()}",
       "alice",
-      grants = None
+      grants = None,
+      workloadMappingId = None
     )
     (producer, peer)
 

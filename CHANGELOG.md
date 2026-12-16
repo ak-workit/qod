@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.17.3
+
+### Upgrading
+
+- **Replace the manager; nodes need no restart.** Liquibase `0068` adds the tables
+  `qodstate_workload_issuer` and `qodstate_workload_mapping` and teaches the policy-version
+  function about them.
+
+### Added
+
+- **Workload identity for Flight SQL (ADBC), AWS first.** A pipeline running under an AWS IAM role
+  signs in with the temporary credentials it already holds instead of a stored password: the client
+  sends a presigned STS `GetCallerIdentity` request, the manager has STS verify it and opens a
+  session as the tenant user the role is mapped to, whose grants apply. Tenant admins trust a
+  partition's regions (an issuer) and map roles to users in the console (Tenant > Workload
+  identities), with `qod tenant workload ...` or over REST, and see why a proof is refused with
+  `qod tenant workload check`. `qod sql --workload aws` and `qod_cli.workload` sign proofs
+  (`pip install 'qod[aws]'`). Issuers take the regions of the AWS partitions with a public STS
+  (`aws`, `aws-cn`, `aws-us-gov`, `aws-eusc`). Sign-in needs Flight SQL over TLS; set
+  `QOD_WORKLOAD_AUDIENCE` to a value unique to the deployment. Manifests carry
+  `tenants[].workloadIssuers`. Built on Daniel Zurawski's AWS IAM sign-in (#482).
+  See examples/python/WORKLOAD_IDENTITY.md.
+
 ## 0.17.2
 
 ### Upgrading

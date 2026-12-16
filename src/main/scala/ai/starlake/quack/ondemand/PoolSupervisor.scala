@@ -23,7 +23,11 @@ import ai.starlake.quack.model.{
   TenantLocation,
   TenantLocationRules,
   UserS3Credential,
-  UserS3CredentialRules
+  UserS3CredentialRules,
+  WorkloadIssuer,
+  WorkloadMapping,
+  WorkloadMappingView,
+  WorkloadRules
 }
 import ai.starlake.quack.ondemand.rbac.{RbacResolver, UserMemberships}
 import ai.starlake.quack.ondemand.fleet.{MissingSlots, PendingDetail}
@@ -55,6 +59,7 @@ import cats.effect.{IO, Outcome, Poll, Ref}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all._
 import com.typesafe.scalalogging.LazyLogging
+import io.circe.Json
 
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.DurationInt
@@ -710,6 +715,282 @@ final class PoolSupervisor(
               locationCache.put(t.id, store.listTenantLocations(t.id))
               invalidateEffectiveCache()
               Right(row)
+    }
+  }
+
+  // ---------- Workload identity (Liquibase 0068) ----------
+
+  /** tenant id -> its workload issuers, by name ignoring case. Rebuilt by [[restore]] (peer NOTIFYs
+    * included), updated in place by this replica's own writes. The sign-in reads it before any
+    * network call; mappings are read from the store once a proof verified, so a mapping is never
+    * stale.
+    */
+  private val workloadIssuerCache = TrieMap.empty[String, List[WorkloadIssuer]]
+
+  /** `tenantId`'s issuers, as this replica last read them. */
+  def workloadIssuers(tenantId: String): List[WorkloadIssuer] =
+    workloadIssuerCache.getOrElse(tenantId, Nil)
+
+  /** The mapping of `subject` by issuer `issuerId`, read from the store. */
+  def findWorkloadMapping(issuerId: String, subject: String): Option[WorkloadMapping] =
+    store.findWorkloadMapping(issuerId, subject)
+
+  /** Whether mapping `mappingId` still exists and still signs in as user `userId`. */
+  def workloadMappingLive(mappingId: String, userId: String): Boolean =
+    store.getWorkloadMapping(mappingId).exists(_.userId == userId)
+
+  /** Tenant `tenant`'s stored issuers, read from the store so a peer's fresh change is listed. */
+  def listWorkloadIssuers(tenant: String): Either[SupervisorError, List[WorkloadIssuer]] =
+    getTenant(tenant) match
+      case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+      case Some(t) => Right(store.listWorkloadIssuers(t.id))
+
+  private val WorkloadAudienceRequired =
+    "audience_required: the deployment sets no workload audience (QOD_WORKLOAD_AUDIENCE), " +
+      "so this issuer needs one"
+
+  /** Whether an issuer has an effective audience: its own, else the deployment's. A blank
+    * deployment audience (the setting's empty default) is none.
+    */
+  private def workloadAudienceSet(own: Option[String], deploymentAudience: Option[String]) =
+    own.isDefined || deploymentAudience.exists(_.trim.nonEmpty)
+
+  /** Issuer `name` of tenant `tenantId`, ignoring case, read from the store: an issuer of another
+    * tenant is never found, so no mapping write reaches another tenant's issuer.
+    */
+  private def issuerNamed(tenantId: String, name: String): Option[WorkloadIssuer] =
+    store.listWorkloadIssuers(tenantId).find(_.name.equalsIgnoreCase(name.trim))
+
+  private def issuerNotFound(tenantId: String, name: String) =
+    SupervisorError.NotFound(
+      s"issuer_not_found: tenant '$tenantId' has no issuer named ${name.trim}"
+    )
+
+  /** A write of this replica: the cache, then every replica's effective sets (the store's trigger
+    * moved the tenant's policy version; the rbac NOTIFY has peers restore(), which reloads the
+    * issuers). The read and the put are one step, so the put that lands last holds the latest read:
+    * two writes to one tenant on this replica each hold only a permit of the versions lock, and an
+    * older read put last would keep a narrowed issuer's old regions or audience until the next
+    * restore (restore() holds every permit and needs no more).
+    */
+  private def workloadWritten(tenantId: String): Unit =
+    workloadIssuerCache.synchronized {
+      workloadIssuerCache.put(tenantId, store.listWorkloadIssuers(tenantId)): Unit
+    }
+    invalidateEffectiveCache()
+
+  /** Register an issuer for tenant `tenant`. An issuer with no audience of its own needs the
+    * deployment's (`deploymentAudience`, `QOD_WORKLOAD_AUDIENCE`).
+    */
+  def createWorkloadIssuer(
+      tenant: String,
+      name: String,
+      kind: String,
+      config: Json,
+      audience: Option[String],
+      deploymentAudience: Option[String]
+  ): IO[Either[SupervisorError, WorkloadIssuer]] = IO.blocking {
+    withCacheRecovery("createWorkloadIssuer") {
+      getTenant(tenant) match
+        case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+        case Some(t) =>
+          val checked = for
+            n      <- WorkloadRules.name(name)
+            k      <- WorkloadRules.kind(kind)
+            stored <- WorkloadRules.config(k, config)
+            aud    <- WorkloadRules.audience(audience)
+            _      <- Either.cond(
+              workloadAudienceSet(aud, deploymentAudience),
+              (),
+              WorkloadAudienceRequired
+            )
+          yield (n, k, stored._1, stored._2, aud)
+          checked match
+            case Left(e)                      => Left(SupervisorError.InvalidArgument(e))
+            case Right((n, k, cfg, key, aud)) =>
+              val existing = store.listWorkloadIssuers(t.id)
+              if existing.exists(_.name.equalsIgnoreCase(n)) then
+                Left(
+                  SupervisorError.AlreadyExists(
+                    s"issuer_exists: tenant '${t.id}' already has an issuer named $n"
+                  )
+                )
+              else
+                existing.find(_.issuerKey == key) match
+                  case Some(other) =>
+                    Left(
+                      SupervisorError.Conflict(
+                        s"issuer_key_taken: issuer '${other.name}' of this tenant already covers $key; " +
+                          "change its config instead"
+                      )
+                    )
+                  case None =>
+                    val now = System.currentTimeMillis()
+                    val row =
+                      WorkloadIssuer(WorkloadRules.newId(), t.id, n, k, cfg, key, aud, now, now)
+                    if store.insertWorkloadIssuer(row) then
+                      workloadWritten(t.id)
+                      Right(row)
+                    else
+                      Left(
+                        SupervisorError.AlreadyExists(
+                          s"issuer_exists: tenant '${t.id}' gained an issuer of that name or key meanwhile"
+                        )
+                      )
+    }
+  }
+
+  /** Change issuer `name`'s config (None keeps it) or audience (None keeps it, a blank value clears
+    * it). The config stays in the issuer's identity space (its key).
+    */
+  def updateWorkloadIssuer(
+      tenant: String,
+      name: String,
+      config: Option[Json],
+      audience: Option[String],
+      deploymentAudience: Option[String]
+  ): IO[Either[SupervisorError, WorkloadIssuer]] = IO.blocking {
+    withCacheRecovery("updateWorkloadIssuer") {
+      getTenant(tenant) match
+        case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+        case Some(t) =>
+          issuerNamed(t.id, name) match
+            case None    => Left(issuerNotFound(t.id, name))
+            case Some(i) =>
+              val checked = for
+                stored <- config.fold[Either[String, (Json, String)]](
+                  Right((i.config, i.issuerKey))
+                )(WorkloadRules.config(i.kind, _))
+                _ <- Either.cond(
+                  stored._2 == i.issuerKey,
+                  (),
+                  s"issuer_key_fixed: the config would move the issuer from ${i.issuerKey} to " +
+                    s"${stored._2}; register another issuer for it"
+                )
+                aud <- audience.fold[Either[String, Option[String]]](Right(i.audience))(a =>
+                  WorkloadRules.audience(Some(a))
+                )
+                _ <- Either.cond(
+                  workloadAudienceSet(aud, deploymentAudience),
+                  (),
+                  WorkloadAudienceRequired
+                )
+              yield (stored._1, aud)
+              checked match
+                case Left(e)           => Left(SupervisorError.InvalidArgument(e))
+                case Right((cfg, aud)) =>
+                  store.updateWorkloadIssuer(t.id, i.id, cfg, aud, System.currentTimeMillis()) match
+                    case None      => Left(issuerNotFound(t.id, name))
+                    case Some(row) =>
+                      workloadWritten(t.id)
+                      Right(row)
+    }
+  }
+
+  /** Delete issuer `name` of tenant `tenant`, its mappings with it; their open sessions are refused
+    * at their next statement.
+    */
+  def deleteWorkloadIssuer(
+      tenant: String,
+      name: String
+  ): IO[Either[SupervisorError, WorkloadIssuer]] = IO.blocking {
+    withCacheRecovery("deleteWorkloadIssuer") {
+      getTenant(tenant) match
+        case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+        case Some(t) =>
+          issuerNamed(t.id, name).flatMap(i => store.deleteWorkloadIssuer(t.id, i.id)) match
+            case None      => Left(issuerNotFound(t.id, name))
+            case Some(row) =>
+              workloadWritten(t.id)
+              Right(row)
+    }
+  }
+
+  /** Tenant `tenant`'s mappings with their issuer's and user's names, read from the store. */
+  def listWorkloadMappings(tenant: String): Either[SupervisorError, List[WorkloadMappingView]] =
+    getTenant(tenant) match
+      case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+      case Some(t) => Right(store.listWorkloadMappings(t.id))
+
+  /** Map `subject` of issuer `issuer` to user `username` of the same tenant. A user of another
+    * tenant and a tenant-less user (a superuser, staff) are not found: the store keys mappings by
+    * issuer and does not tie a mapping's user to its issuer's tenant, so this is the check.
+    */
+  def createWorkloadMapping(
+      tenant: String,
+      issuer: String,
+      subject: String,
+      username: String
+  ): IO[Either[SupervisorError, WorkloadMappingView]] = IO.blocking {
+    withCacheRecovery("createWorkloadMapping") {
+      getTenant(tenant) match
+        case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+        case Some(t) =>
+          issuerNamed(t.id, issuer) match
+            case None    => Left(issuerNotFound(t.id, issuer))
+            case Some(i) =>
+              WorkloadRules.subject(i.kind, i.issuerKey, subject) match
+                case Left(e)  => Left(SupervisorError.InvalidArgument(e))
+                case Right(s) =>
+                  store.findUser(Some(t.id), username.trim).filter(_.tenant.contains(t.id)) match
+                    case None =>
+                      Left(
+                        SupervisorError.NotFound(
+                          s"user_not_found: tenant '${t.id}' has no user named ${username.trim}"
+                        )
+                      )
+                    case Some(u) =>
+                      val row =
+                        WorkloadMapping(
+                          WorkloadRules.newId(),
+                          i.id,
+                          u.id,
+                          s,
+                          System.currentTimeMillis()
+                        )
+                      if store.insertWorkloadMapping(row) then
+                        invalidateEffectiveCache()
+                        Right(WorkloadMappingView(row, i.name, u.username))
+                      else
+                        Left(
+                          SupervisorError.AlreadyExists(
+                            s"mapping_exists: issuer '${i.name}' already maps $s"
+                          )
+                        )
+    }
+  }
+
+  /** Remove the mapping of `subject` by issuer `issuer`; its open sessions are refused at their
+    * next statement.
+    */
+  def deleteWorkloadMapping(
+      tenant: String,
+      issuer: String,
+      subject: String
+  ): IO[Either[SupervisorError, WorkloadMappingView]] = IO.blocking {
+    withCacheRecovery("deleteWorkloadMapping") {
+      getTenant(tenant) match
+        case None    => Left(SupervisorError.NotFound(s"tenant not found: $tenant"))
+        case Some(t) =>
+          issuerNamed(t.id, issuer) match
+            case None    => Left(issuerNotFound(t.id, issuer))
+            case Some(i) =>
+              WorkloadRules.subject(i.kind, i.issuerKey, subject) match
+                case Left(e)  => Left(SupervisorError.InvalidArgument(e))
+                case Right(s) =>
+                  store
+                    .findWorkloadMapping(i.id, s)
+                    .flatMap(m => store.deleteWorkloadMapping(i.id, m.id)) match
+                    case None =>
+                      Left(
+                        SupervisorError.NotFound(
+                          s"mapping_not_found: issuer '${i.name}' does not map $s"
+                        )
+                      )
+                    case Some(m) =>
+                      invalidateEffectiveCache()
+                      val username = store.getUserById(m.userId).map(_.username).getOrElse("")
+                      Right(WorkloadMappingView(m, i.name, username))
     }
   }
 
@@ -1538,6 +1819,12 @@ final class PoolSupervisor(
     val locationsByTenant = store.listAllTenantLocations().groupBy(_.tenantId)
     locationCache.keys.toList.filterNot(locationsByTenant.contains).foreach(locationCache.remove)
     locationsByTenant.foreach((t, ls) => locationCache.put(t, ls.sortBy(_.location)))
+    // Workload issuers, the same way.
+    val issuersByTenant = store.listAllWorkloadIssuers().groupBy(_.tenantId)
+    workloadIssuerCache.keys.toList
+      .filterNot(issuersByTenant.contains)
+      .foreach(workloadIssuerCache.remove)
+    issuersByTenant.foreach((t, is) => workloadIssuerCache.put(t, is))
     // Local-only: restore() is called by peer-notification handlers; broadcasting here
     // would cause infinite echo across replicas.
     invalidateEffectiveCacheLocal(versions, credentials)
@@ -3585,8 +3872,9 @@ final class PoolSupervisor(
             store.deleteTenant(t.id)
             invalidateEffectiveCache()
             tenants.remove(t.id)
-            // The store cascaded the tenant's locations away.
+            // The store cascaded the tenant's locations away, and its workload issuers.
             locationCache.remove(t.id)
+            workloadIssuerCache.remove(t.id)
             publish.topologyChanged()
             events.emit(ManagerEvent.TenantDeleted(name))
             Right(())

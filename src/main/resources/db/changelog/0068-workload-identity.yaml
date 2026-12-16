@@ -1,0 +1,111 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0068-workload-identity
+      author: qod
+      changes:
+        # Workload identity (docs: examples/python/WORKLOAD_IDENTITY.md): an issuer a tenant trusts
+        # for sign-in over Flight SQL, and the identities of that issuer each signed in as one user
+        # of the tenant. config holds the kind's own settings (aws: {"regions": [...]});
+        # issuer_key is what a verified identity resolves through (aws: aws:<partition>), unique
+        # per tenant so one identity never reaches two issuers of a tenant; audience NULL means
+        # the deployment's (QOD_WORKLOAD_AUDIENCE). subject is normalized per kind
+        # (WorkloadRules.subject). A mapping goes with its issuer and with its user.
+        - createTable:
+            tableName: qodstate_workload_issuer
+            columns:
+              - column: { name: id,         type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: tenant_id,  type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_workload_issuer_tenant, references: 'qodstate_tenant(id)', deleteCascade: true } }
+              - column: { name: name,       type: TEXT, constraints: { nullable: false } }
+              - column: { name: kind,       type: TEXT, constraints: { nullable: false } }
+              - column: { name: config,     type: JSONB, constraints: { nullable: false } }
+              - column: { name: issuer_key, type: TEXT, constraints: { nullable: false } }
+              - column: { name: audience,   type: TEXT }
+              - column: { name: created_at, type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: updated_at, type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+        - sql:
+            sql: "ALTER TABLE qodstate_workload_issuer ADD CONSTRAINT qodstate_workload_issuer_id_check CHECK (id ~ '^[0-9a-f]{32}$')"
+        - sql:
+            sql: "ALTER TABLE qodstate_workload_issuer ADD CONSTRAINT qodstate_workload_issuer_kind_check CHECK (kind IN ('aws', 'azure', 'gcp', 'oidc'))"
+        - sql:
+            sql: "CREATE UNIQUE INDEX qodstate_workload_issuer_name_unique ON qodstate_workload_issuer (tenant_id, lower(name))"
+        - addUniqueConstraint:
+            tableName:      qodstate_workload_issuer
+            columnNames:    tenant_id, issuer_key
+            constraintName: qodstate_workload_issuer_key_unique
+        - createTable:
+            tableName: qodstate_workload_mapping
+            columns:
+              - column: { name: id,         type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: issuer_id,  type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_workload_mapping_issuer, references: 'qodstate_workload_issuer(id)', deleteCascade: true } }
+              - column: { name: user_id,    type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_workload_mapping_user, references: 'qodstate_user(id)', deleteCascade: true } }
+              - column: { name: subject,    type: TEXT, constraints: { nullable: false } }
+              - column: { name: created_at, type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+        - sql:
+            sql: "ALTER TABLE qodstate_workload_mapping ADD CONSTRAINT qodstate_workload_mapping_id_check CHECK (id ~ '^[0-9a-f]{32}$')"
+        - addUniqueConstraint:
+            tableName:      qodstate_workload_mapping
+            columnNames:    issuer_id, subject
+            constraintName: qodstate_workload_mapping_subject_unique
+        - createIndex:
+            tableName: qodstate_workload_mapping
+            indexName: qodstate_workload_mapping_user_idx
+            columns:
+              - column: { name: user_id }
+  - changeSet:
+      id: 0068-workload-identity-policy-version
+      author: qod
+      changes:
+        # An issuer or mapping change moves its tenant's policy version, so an open workload
+        # session checks its mapping again on its next statement (SessionGrants). The function
+        # learns one more way to reach a tenant, through a mapping's issuer; the cascade of a
+        # deleted issuer finds no issuer row by then and bumps nothing, the issuer's own delete
+        # having bumped the tenant.
+        - sql:
+            splitStatements: false
+            sql: |
+              CREATE OR REPLACE FUNCTION qod_bump_policy_version() RETURNS trigger
+              LANGUAGE plpgsql AS $$
+              DECLARE
+                images JSONB[] := '{}';
+                image JSONB;
+                tenants TEXT[] := '{}';
+                t TEXT;
+              BEGIN
+                IF TG_OP IN ('UPDATE', 'DELETE') THEN
+                  images := array_append(images, to_jsonb(OLD));
+                END IF;
+                IF TG_OP IN ('INSERT', 'UPDATE') THEN
+                  images := array_append(images, to_jsonb(NEW));
+                END IF;
+                FOREACH image IN ARRAY images LOOP
+                  CASE TG_ARGV[0]
+                    WHEN 'tenant_id' THEN
+                      t := image ->> 'tenant_id';
+                    WHEN 'tenant' THEN
+                      t := image ->> 'tenant';
+                    WHEN 'role_id' THEN
+                      SELECT tenant_id INTO t FROM qodstate_role WHERE id = image ->> 'role_id';
+                    WHEN 'group_id' THEN
+                      SELECT tenant_id INTO t FROM qodstate_group WHERE id = image ->> 'group_id';
+                    WHEN 'user_id' THEN
+                      SELECT tenant INTO t FROM qodstate_user WHERE id = image ->> 'user_id';
+                    WHEN 'issuer_id' THEN
+                      SELECT tenant_id INTO t FROM qodstate_workload_issuer WHERE id = image ->> 'issuer_id';
+                  END CASE;
+                  IF t IS NOT NULL THEN
+                    tenants := array_append(tenants, t);
+                  END IF;
+                END LOOP;
+                UPDATE qodstate_tenant SET policy_version = nextval('qodstate_policy_version_seq')
+                WHERE id = ANY(tenants);
+                RETURN NULL;
+              END;
+              $$
+        - sql:
+            sql: CREATE TRIGGER qod_policy_version_ins_del AFTER INSERT OR DELETE ON qodstate_workload_issuer FOR EACH ROW EXECUTE FUNCTION qod_bump_policy_version('tenant_id')
+        - sql:
+            sql: CREATE TRIGGER qod_policy_version_upd AFTER UPDATE ON qodstate_workload_issuer FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION qod_bump_policy_version('tenant_id')
+        - sql:
+            sql: CREATE TRIGGER qod_policy_version_ins_del AFTER INSERT OR DELETE ON qodstate_workload_mapping FOR EACH ROW EXECUTE FUNCTION qod_bump_policy_version('issuer_id')
+        - sql:
+            sql: CREATE TRIGGER qod_policy_version_upd AFTER UPDATE ON qodstate_workload_mapping FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION qod_bump_policy_version('issuer_id')
