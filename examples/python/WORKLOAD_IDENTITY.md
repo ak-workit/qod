@@ -193,6 +193,9 @@ For a client in another language (the ADBC Flight SQL driver of Go and R takes t
    A proof is a credential for its window: never log it.
 3. The manager answers with a Flight SQL session bearer, which the driver sends on every later call.
 
-The partition domains are in the qod package's `aws-partitions.json`. Live checks so far: STS's
-error answer to an expired proof (`sts.us-east-1`); no sign-in has yet succeeded against a live STS
-on this release, and `aws-cn`, `aws-us-gov` and `aws-eusc` have not been tried.
+The partition domains are in the qod package's `aws-partitions.json`. Checked live against
+`sts.us-east-1` in the `aws` partition: sign-in from a role assumed with an IAM user's keys and from
+an EC2 instance profile; a session still running statements 90 s after its proof; a refusal at the
+session's next statement once its mapping is removed; and the refusals of an account root, a proof
+signed for another audience, a region the issuer does not list and an expired proof. An IAM Identity
+Center session and the `aws-cn`, `aws-us-gov` and `aws-eusc` partitions have not been tried.
