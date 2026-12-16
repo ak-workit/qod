@@ -1,6 +1,5 @@
 package ai.starlake.quack.ondemand.api
 
-import java.util.Locale
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.rbac.{EffectiveSet, UserMemberships}
@@ -94,12 +93,18 @@ final class UserHandlers(
 
   /** Tenant-scope semantics: `req.tenant = None` creates a superuser, which only a superuser (a
     * session or a personal access token) may do. `Some(t)` requires the caller to manage `t`. The
-    * `req.tenant` value here is a display name OR id (the supervisor normalizes).
+    * `req.tenant` value here is an id or a display name, resolved once to the id the scope is
+    * checked on and the user is created in (an id first: one tenant's display name can be another's
+    * id).
     */
   def createUser(req: UserCreateRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[UserResponse] =
-    val scopeGate: Option[(StatusCode, ErrorResponse)] = req.tenant match
+    // The tenant the scope is checked on and the user created in; an unknown name goes on as
+    // written, for the supervisor's `not_found`.
+    val known  = req.tenant.flatMap(HandlerResolvers.resolveTenantId(sup, _))
+    val target = req.tenant.map(raw => known.getOrElse(raw))
+    val scopeGate: Option[(StatusCode, ErrorResponse)] = target match
       case None =>
         // Creating a superuser: only a superuser session may do this.
         if scopeOf(apiKey).superuser then None
@@ -110,36 +115,21 @@ final class UserHandlers(
               "only a superuser session may create a superuser account"
             )
           )
-      case Some(raw) =>
-        // Map raw (display-name or id) onto the canonical tenant id so the
-        // check matches `manageableTenants`.
-        val canonical = sup
-          .listTenants()
-          .find(t => t.id == raw || t.displayName == raw.toLowerCase(Locale.ROOT))
-          .map(_.id)
-          .getOrElse(raw)
-        TenantScopeCheck.reject(apiKey, canonical)(scopeOf)
+      case Some(id) => TenantScopeCheck.reject(apiKey, id)(scopeOf)
     scopeGate match
       case Some(err) =>
-        // Record denied with tenant from the resolved canonical if available.
-        val deniedTenant = req.tenant.flatMap(raw =>
-          sup
-            .listTenants()
-            .find(t => t.id == raw || t.displayName == raw.toLowerCase(Locale.ROOT))
-            .map(_.id)
-        )
         audit.rest(
           apiKey,
           "control-plane",
           AuditActions.UserCreate,
           "denied",
-          tenant = deniedTenant
+          tenant = known
         )
         IO.pure(Left(err))
       case None =>
         sup
           .createUser(
-            req.tenant,
+            target,
             req.username,
             req.password,
             req.kind,
@@ -420,32 +410,34 @@ final class UserHandlers(
     * former `"__forbidden__"` sentinel string threaded through `sup.listUsers`.
     */
   private enum UserListPlan:
-    /** Query the store for this tenant (or all tenants when `None`); no further filtering. */
-    case Query(tenant: Option[String])
+    /** Query the store for this tenant id (or all tenants when `None`); no further filtering. */
+    case Query(tenantId: Option[String])
 
     /** Query for all tenants, then filter rows down to `allowed` after the mapper runs. */
     case QueryAllFilterTo(allowed: Set[String])
 
-    /** The caller asked for a specific tenant it cannot manage: always empty, no store round-trip
-      * needed.
+    /** The caller asked for a tenant that does not exist or that it cannot manage: always empty, no
+      * store round-trip needed.
       */
     case Empty
 
+  /** A requested tenant (an id or a display name) resolves once, an id first, and the scope is
+    * checked on the id the listing then reads: one tenant's display name can be another's id.
+    */
   private def planListUsers(tenant: Option[String], scope: SessionScope): UserListPlan =
-    if scope.superuser then UserListPlan.Query(tenant)
-    else
-      tenant match
-        case Some(t) if scope.manageableTenants.contains(t) => UserListPlan.Query(Some(t))
-        case Some(_)                                        => UserListPlan.Empty
-        case None => UserListPlan.QueryAllFilterTo(scope.manageableTenants)
+    tenant.map(HandlerResolvers.resolveTenantId(sup, _)) match
+      case None if scope.superuser => UserListPlan.Query(None)
+      case None                    => UserListPlan.QueryAllFilterTo(scope.manageableTenants)
+      case Some(Some(id)) if scope.superuser || scope.manageableTenants.contains(id) =>
+        UserListPlan.Query(Some(id))
+      case Some(_) => UserListPlan.Empty
 
   def listUsers(tenant: Option[String], apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[UserListResponse] = IO.blocking {
-    // Superuser: honour the query param. Anyone else: clamp to the requested tenant if it is in
-    // `manageableTenants`, otherwise constrain the listing to the union of manageable tenants
-    // (none for a caller with no resolvable credential), collected after the listUsers call
-    // below.
+    // Superuser: honour the query param. Anyone else: the requested tenant if they manage the id
+    // it resolves to, else nothing; with none requested, the union of manageable tenants (none for
+    // a caller with no resolvable credential), collected after the listUsers call below.
     val plan      = planListUsers(tenant, scopeOf(apiKey))
     val tenantMap = tenantNameMap
 
