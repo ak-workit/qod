@@ -1,7 +1,8 @@
 """Workload identity proofs for the Flight SQL edge (examples/python/WORKLOAD_IDENTITY.md).
 
 A proof is the value of ADBC's authorization option: `Bearer qod_wi_v1_<kind>_<token>`. The
-provider SDKs are optional extras, imported only for their kind (`pip install 'qod[aws]'`).
+provider SDKs are optional extras, imported only for their kind (`pip install 'qod[aws]'` or
+`'qod[azure]'`).
 
 A proof holds the caller's session token and a signature: anyone holding it signs in as that
 workload until it expires. Nothing here prints, logs or quotes one, and no error names a key.
@@ -18,8 +19,8 @@ from .aws_partitions import for_region
 
 PREFIX = "qod_wi_v1_"
 AUDIENCE_HEADER = "x-qod-workload-audience"
-KINDS = ("aws",)
 EXPIRES_SEC = 60
+MAX_JWT_PROOF_CHARS = 16384  # the server's JwtWorkloadVerifier.MaxProofChars, prefix included
 
 
 def may_carry_proofs(url: str) -> bool:
@@ -44,13 +45,32 @@ def may_carry_proofs(url: str) -> bool:
         return False
 
 
-def authorization(kind: str, *, audience: str, aws_region: str = "", session=None) -> str:
+def audience_for(kind: str, configured: str, edge_host: str) -> str:
+    """The audience a proof of `kind` names: the configured one, else for AWS the Flight SQL host.
+    An Azure token names the app registration the issuer trusts, which no host can stand for."""
+    if configured:
+        return configured
+    if kind == "azure":
+        raise ValueError(
+            "an azure proof names its audience, the App ID URI (api://...) or client id of the app "
+            "registration the issuer trusts: set QOD_WORKLOAD_AUDIENCE or the profile's "
+            "workload_audience"
+        )
+    return edge_host
+
+
+def authorization(
+    kind: str, *, audience: str, aws_region: str = "", session=None, credential=None
+) -> str:
     """The `Bearer ...` value proving this process's cloud identity to the edge `audience`."""
-    if kind not in KINDS:
+    signer = _SIGNERS.get(kind)
+    if signer is None:
         raise ValueError(f"unsupported workload kind {kind!r}; supported: {', '.join(KINDS)}")
     if not audience:
         raise ValueError("a workload proof needs an audience: set QOD_WORKLOAD_AUDIENCE")
-    return "Bearer " + aws_proof(audience=audience, region=aws_region, session=session)
+    return "Bearer " + signer(
+        audience=audience, aws_region=aws_region, session=session, credential=credential
+    )
 
 
 def aws_proof(*, audience: str, region: str = "", session=None) -> str:
@@ -88,3 +108,41 @@ def aws_proof(*, audience: str, region: str = "", session=None) -> str:
     ).add_auth(request)
     query = urlsplit(request.url).query.encode("ascii")
     return PREFIX + "aws_" + base64.urlsafe_b64encode(query).rstrip(b"=").decode("ascii")
+
+
+def azure_proof(*, audience: str, credential=None) -> str:
+    """A Microsoft Entra access token for `<audience>/.default`, from whatever
+    DefaultAzureCredential finds (a managed identity, workload identity, the environment, the
+    Azure CLI). The token's audience is the app registration's client id (v2 tokens) or the App
+    ID URI asked for (v1 tokens): the issuer's audience on the manager must be that value."""
+    scope = f"{audience}/.default"
+    if credential is not None:
+        return _jwt_proof(credential.get_token(scope).token)
+    try:
+        from azure.identity import DefaultAzureCredential
+    except ImportError as exc:
+        raise RuntimeError("install the Azure extra: pip install 'qod[azure]'") from exc
+    with DefaultAzureCredential() as owned:
+        return _jwt_proof(owned.get_token(scope).token)
+
+
+def _jwt_proof(token: str) -> str:
+    proof = PREFIX + "jwt_" + token
+    if len(proof) > MAX_JWT_PROOF_CHARS:
+        raise ValueError(
+            f"the proof would be longer than the {MAX_JWT_PROOF_CHARS} characters it may hold "
+            "(the token with its prefix)"
+        )
+    return proof
+
+
+def _aws(*, audience, aws_region, session, credential):
+    return aws_proof(audience=audience, region=aws_region, session=session)
+
+
+def _azure(*, audience, aws_region, session, credential):
+    return azure_proof(audience=audience, credential=credential)
+
+
+_SIGNERS = {"aws": _aws, "azure": _azure}
+KINDS = tuple(_SIGNERS)

@@ -63,7 +63,9 @@ class SqlClient:
                 raise ValueError("workload identity needs a tenant and a pool")
             db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = workload.authorization(
                 settings.workload,
-                audience=settings.workload_audience or settings.edge_host,
+                audience=workload.audience_for(
+                    settings.workload, settings.workload_audience, settings.edge_host
+                ),
                 aws_region=settings.workload_aws_region,
             )
         else:

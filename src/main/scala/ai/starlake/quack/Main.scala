@@ -1676,11 +1676,13 @@ object Main extends IOApp with LazyLogging:
           onStatementDrop = journalStatementDropped
         )
       // Workload identity sign-in on the FlightSQL edge (the Quack front door offers none). The
-      // verifier holds the STS exchange pool, so it is built once, here.
+      // verifiers hold the STS exchange pool and the issuers' key sets, so they are built once,
+      // here.
       val workloadSignIn = new ai.starlake.quack.edge.workload.WorkloadSignIn(
         workloadCfgResolved,
         ai.starlake.quack.edge.workload.WorkloadDirectory(sup),
         ai.starlake.quack.edge.workload.AwsWorkloadVerifier(),
+        ai.starlake.quack.edge.workload.JwtWorkloadVerifier(),
         tlsEnabled = edgeCfg.tlsEnabled,
         audit = ai.starlake.quack.ondemand.telemetry.WorkloadAudit.toJournal(eventJournal)
       )

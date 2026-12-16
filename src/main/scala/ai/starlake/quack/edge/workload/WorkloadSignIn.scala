@@ -43,15 +43,16 @@ final case class WorkloadCheck(
   def ok: Boolean = category.isEmpty
 
 /** Workload sign-in on the Flight SQL edge (spec section 6): the request first (on, TLS, no
-  * superuser, a tenant and a pool), then the proof, then the tenant's issuer for it (the proof's
-  * region among the issuer's own, an effective audience), then the cloud, then the mapping to a
-  * user of the issuer's tenant. The pool gate is the caller's (EdgeHandshake), as for every
+  * superuser, a tenant and a pool), then the proof (AWS or JWT), then the tenant's issuer for it,
+  * an effective audience, then the cloud (STS, or the issuer's published keys), then the mapping to
+  * a user of the issuer's tenant. The pool gate is the caller's (EdgeHandshake), as for every
   * credential: it also refuses a disabled user. Nothing here logs or answers the proof.
   */
 final class WorkloadSignIn(
     config: WorkloadIdentityConfig,
     directory: WorkloadDirectory,
     aws: AwsWorkloadVerifier,
+    jwt: JwtWorkloadVerifier,
     tlsEnabled: Boolean,
     audit: WorkloadAudit
 ) extends LazyLogging:
@@ -78,10 +79,10 @@ final class WorkloadSignIn(
     else if pool.isEmpty then Left(WorkloadRefusal.Request(NoPool, HandshakeAudit.UnknownTarget))
     else
       resolve(tenant.get, proof) match
-        case Right(id)                        => Right((id, pool.get))
-        case Left(Failure.Unavailable(cause)) =>
-          logUnavailable("workload identity", cause)
-          Left(WorkloadRefusal.Unavailable(StsUnavailableMessage))
+        case Right(id)                                  => Right((id, pool.get))
+        case Left(Failure.Unavailable(category, cause)) =>
+          logUnavailable(category, "workload identity", cause)
+          Left(WorkloadRefusal.Unavailable(UnavailableMessage))
         case Left(Failure.Refused(category, issuer, _, _)) =>
           logger.debug(
             s"workload identity: refused ($category) for tenant '${shown(tenant.get)}'" +
@@ -98,9 +99,9 @@ final class WorkloadSignIn(
       resolve(tenant.trim, bare) match
         case Left(Failure.Refused(category, issuer, subject, caller)) =>
           WorkloadCheck(Some(category), issuer, subject, caller, None, None)
-        case Left(Failure.Unavailable(cause)) =>
-          logUnavailable("workload identity check", cause)
-          WorkloadCheck(Some(WorkloadCategory.StsUnavailable), None, None, None, None, None)
+        case Left(Failure.Unavailable(category, cause)) =>
+          logUnavailable(category, "workload identity check", cause)
+          WorkloadCheck(Some(category), None, None, None, None, None)
         case Right(id) =>
           WorkloadCheck(
             Option.when(!id.user.enabled)(WorkloadCategory.UserDisabled),
@@ -129,13 +130,17 @@ final class WorkloadSignIn(
       client
     )
 
-  /** An outage at WARN with its cause, except a full exchange pool ([[BoundedHttp.Busy]]): that is
-    * the cheapest answer an anonymous caller can ask for, so a WARN for each would be a log flood.
-    * The cause never holds the proof: the verifier's exchange masks the query in it.
+  /** An outage at WARN with its cause, except two at DEBUG: a full exchange pool
+    * ([[BoundedHttp.Busy]]), the cheapest answer an anonymous caller can ask for, so a WARN for
+    * each would be a log flood; and an issuer's keys not fetched, which the key retriever already
+    * logged with its cause (at most twice per issuer per 30 s, Nimbus' refetch limit). The cause
+    * never holds the proof.
     */
-  private def logUnavailable(what: String, cause: String): Unit =
+  private def logUnavailable(category: String, what: String, cause: String): Unit =
     val line = s"$what: the cloud did not answer: $cause"
-    if cause == BoundedHttp.Busy then logger.debug(line) else logger.warn(line)
+    if cause == BoundedHttp.Busy || category == WorkloadCategory.KeysUnavailable then
+      logger.debug(line)
+    else logger.warn(line)
 
   /** The issuer's own audience, else the deployment's; a blank one is none. */
   private def effectiveAudience(issuer: WorkloadIssuer): Option[String] =
@@ -149,59 +154,92 @@ final class WorkloadSignIn(
       )
     audience
 
+  private def refused(category: String, issuer: Option[WorkloadIssuer] = None): Failure =
+    Failure.Refused(category, issuer.map(_.name), None, None)
+
   private def resolve(tenant: String, proof: String): Either[Failure, WorkloadIdentity] =
-    def refused(category: String, issuer: Option[WorkloadIssuer] = None): Failure =
-      Failure.Refused(category, issuer.map(_.name), None, None)
-    if !proof.startsWith(AwsWorkloadVerifier.Prefix) then
-      Left(refused(WorkloadCategory.MalformedProof))
-    else
-      for
-        p      <- aws.readProof(proof).left.map(refused(_))
-        tid    <- directory.tenantId(tenant).toRight(refused(WorkloadCategory.UnknownIssuer))
-        issuer <- directory
-          .issuers(tid)
-          .find(i =>
-            i.tenantId == tid && i.kind == WorkloadKind.Aws &&
-              i.issuerKey == s"aws:${p.partition.id}"
-          )
-          .toRight(refused(WorkloadCategory.UnknownIssuer))
-        // The issuer's own regions only: readProof admits any region a partition's pattern holds
-        // (us-zz-9), which would become an STS host name to look up. An issuer whose config
-        // cannot be read lists none, so it accepts none.
-        _ <- Either.cond(
-          issuer.awsRegions.contains(p.region),
-          (),
-          refused(WorkloadCategory.RegionNotAllowed, Some(issuer))
+    if proof.startsWith(AwsWorkloadVerifier.Prefix) then resolveAws(tenant, proof)
+    else if proof.startsWith(JwtWorkloadVerifier.Prefix) then resolveJwt(tenant, proof)
+    else Left(refused(WorkloadCategory.MalformedProof))
+
+  private def resolveAws(tenant: String, proof: String): Either[Failure, WorkloadIdentity] =
+    for
+      p      <- aws.readProof(proof).left.map(refused(_))
+      tid    <- directory.tenantId(tenant).toRight(refused(WorkloadCategory.UnknownIssuer))
+      issuer <- directory
+        .issuers(tid)
+        .find(i =>
+          i.tenantId == tid && i.kind == WorkloadKind.Aws &&
+            i.issuerKey == s"aws:${p.partition.id}"
         )
-        audience <- effectiveAudience(issuer)
-          .toRight(refused(WorkloadCategory.NoAudience, Some(issuer)))
-        caller <- aws.verify(p, audience).left.map {
-          case AwsFailure.Refused(category)  => refused(category, Some(issuer))
-          case AwsFailure.Unavailable(cause) => Failure.Unavailable(cause)
-        }
-        unmapped = Failure.Refused(
-          WorkloadCategory.NoMapping,
-          Some(issuer.name),
-          Some(caller.subject),
-          Some(caller.callerArn)
-        )
-        mapping <- directory.mapping(issuer.id, caller.subject).toRight(unmapped)
-        // A user of the issuer's own tenant: the schema does not hold a mapping to it, so a
-        // mapping to another tenant's user or to a tenant-less row (superuser, staff) is none.
-        user <- directory.user(mapping.userId).filter(_.tenant.contains(tid)).toRight(unmapped)
-      yield WorkloadIdentity(issuer, caller.subject, caller.callerArn, mapping, user)
+        .toRight(refused(WorkloadCategory.UnknownIssuer))
+      // The issuer's own regions only: readProof admits any region a partition's pattern holds
+      // (us-zz-9), which would become an STS host name to look up. An issuer whose config
+      // cannot be read lists none, so it accepts none.
+      _ <- Either.cond(
+        issuer.awsRegions.contains(p.region),
+        (),
+        refused(WorkloadCategory.RegionNotAllowed, Some(issuer))
+      )
+      audience <- effectiveAudience(issuer)
+        .toRight(refused(WorkloadCategory.NoAudience, Some(issuer)))
+      caller <- aws.verify(p, audience).left.map {
+        case AwsFailure.Refused(category)  => refused(category, Some(issuer))
+        case AwsFailure.Unavailable(cause) =>
+          Failure.Unavailable(WorkloadCategory.StsUnavailable, cause)
+      }
+      id <- mapped(tid, issuer, caller.subject, caller.callerArn)
+    yield id
+
+  /** A JWT proof: its issuer named by its unverified `iss` (no key fetched for a tenant with no
+    * such issuer), then the signature, time, audience and kind claims ([[JwtWorkloadVerifier]]).
+    */
+  private def resolveJwt(tenant: String, proof: String): Either[Failure, WorkloadIdentity] =
+    for
+      p      <- jwt.readProof(proof).left.map(refused(_))
+      tid    <- directory.tenantId(tenant).toRight(refused(WorkloadCategory.UnknownIssuer))
+      issuer <- directory
+        .issuers(tid)
+        .find(i => i.tenantId == tid && i.kind == p.kind.kind && i.issuerKey == p.issuerKey)
+        .toRight(refused(WorkloadCategory.UnknownIssuer))
+      audience <- effectiveAudience(issuer)
+        .toRight(refused(WorkloadCategory.NoAudience, Some(issuer)))
+      caller <- jwt.verify(p, issuer, audience).left.map {
+        case JwtFailure.Refused(category)  => refused(category, Some(issuer))
+        case JwtFailure.Unavailable(cause) =>
+          Failure.Unavailable(WorkloadCategory.KeysUnavailable, cause)
+      }
+      id <- mapped(tid, issuer, caller.subject, caller.caller)
+    yield id
+
+  /** The mapping of `subject` under `issuer`, to a user of the issuer's own tenant `tid`: the
+    * schema does not hold a mapping to another tenant's user, so one to such a user or to a
+    * tenant-less row (superuser, staff) is none.
+    */
+  private def mapped(
+      tid: String,
+      issuer: WorkloadIssuer,
+      subject: String,
+      caller: String
+  ): Either[Failure, WorkloadIdentity] =
+    val unmapped =
+      Failure.Refused(WorkloadCategory.NoMapping, Some(issuer.name), Some(subject), Some(caller))
+    for
+      mapping <- directory.mapping(issuer.id, subject).toRight(unmapped)
+      user    <- directory.user(mapping.userId).filter(_.tenant.contains(tid)).toRight(unmapped)
+    yield WorkloadIdentity(issuer, subject, caller, mapping, user)
 
 object WorkloadSignIn:
-  /** Every workload proof starts so; the kind follows (`aws_`). */
+  /** Every workload proof starts so; the kind follows (`aws_`, `jwt_`). */
   val ProofPrefix = "qod_wi_v1_"
 
-  val Refused          = "invalid, expired or unmapped workload identity proof"
-  val DisabledMessage  = "workload identity sign-in is turned off on this server"
-  val NeedsTls         = "workload identity sign-in needs Flight SQL over TLS"
-  val NotForSuperusers = "workload identity signs in tenant users only: drop the superuser header"
-  val NoTenant         = "no tenant named: send the tenant header"
-  val NoPool           = "no pool named: send the pool header"
-  val StsUnavailableMessage = "the workload identity proof could not be verified right now; retry"
+  val Refused            = "invalid, expired or unmapped workload identity proof"
+  val DisabledMessage    = "workload identity sign-in is turned off on this server"
+  val NeedsTls           = "workload identity sign-in needs Flight SQL over TLS"
+  val NotForSuperusers   = "workload identity signs in tenant users only: drop the superuser header"
+  val NoTenant           = "no tenant named: send the tenant header"
+  val NoPool             = "no pool named: send the pool header"
+  val UnavailableMessage = "the workload identity proof could not be verified right now; retry"
 
   enum Failure:
     case Refused(
@@ -210,7 +248,9 @@ object WorkloadSignIn:
         subject: Option[String],
         caller: Option[String]
     )
-    case Unavailable(cause: String)
+
+    /** The cloud did not answer; `category` is `sts_unavailable` or `keys_unavailable`. */
+    case Unavailable(category: String, cause: String)
 
   /** The most characters of a client's header a log line quotes. */
   private val MaxShownChars = 256

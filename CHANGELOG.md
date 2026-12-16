@@ -22,6 +22,16 @@
   `QOD_WORKLOAD_AUDIENCE` to a value unique to the deployment. Manifests carry
   `tenants[].workloadIssuers`. Built on Daniel Zurawski's AWS IAM sign-in (#482).
   See examples/python/WORKLOAD_IDENTITY.md.
+- **Workload identity for Azure.** A workload running under an Azure managed identity or service
+  principal signs in to Flight SQL with a Microsoft Entra access token for an app registration of
+  your own: a tenant admin trusts the Entra tenant (`qod tenant workload issuer add ... --kind azure
+  --entra-tenant-id <id> --audience <the app's App ID URI or client id>`) and maps each identity's
+  object id to a tenant user. The manager checks the token's signature with the Entra tenant's
+  published keys (fetched from `login.microsoftonline.com` only), its expiry, its audience and its
+  tenant. `qod sql --workload azure` and `qod_cli.workload` sign with `DefaultAzureCredential` (`pip
+  install 'qod[azure]'`; the workload names the audience in `QOD_WORKLOAD_AUDIENCE`). Apps whose
+  tokens are signed with custom signing keys (claims-mapping policies) and Azure sovereign clouds
+  are not supported. See examples/python/WORKLOAD_IDENTITY.md.
 
 ## 0.17.2
 

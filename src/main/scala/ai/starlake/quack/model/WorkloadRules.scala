@@ -14,6 +14,18 @@ object WorkloadRules:
   private val RegionPattern   = "[a-z0-9-]{1,32}".r
   val MaxRegions              = 32
 
+  /** A GUID as Microsoft Entra writes it: 8-4-4-4-12 lowercase hex digits. */
+  val GuidText       = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  private val Guid   = GuidText.r
+  val AzureKeyPrefix = "azure:"
+
+  /** `raw` trimmed and lowercased when it is a GUID. */
+  def guid(raw: String): Option[String] =
+    Some(raw.trim.toLowerCase(Locale.ROOT)).filter(Guid.matches)
+
+  /** The issuer key of an `azure` issuer trusting Entra tenant `tid` (a lowercase GUID). */
+  def azureIssuerKey(tid: String): String = AzureKeyPrefix + tid
+
   // A role ARN, its path dropped, and the assumed-role ARN STS answers with (which never holds
   // the path). IAM names: up to 64 of [A-Za-z0-9_+=,.@-]; role names are unique ignoring case.
   private val RoleArn =
@@ -50,8 +62,9 @@ object WorkloadRules:
 
   /** `config` checked for `kind`: the config to store and the issuer key. */
   def config(kind: WorkloadKind, config: Json): Either[String, (Json, String)] = kind match
-    case WorkloadKind.Aws => awsConfig(config)
-    case other            =>
+    case WorkloadKind.Aws   => awsConfig(config)
+    case WorkloadKind.Azure => azureConfig(config)
+    case other              =>
       Left(s"unsupported_kind: ${other.wire} issuers come with a later release")
 
   /** An `aws` issuer's config: `{"regions": [...]}` and nothing else, 1 to [[MaxRegions]] regions
@@ -93,11 +106,35 @@ object WorkloadRules:
                           "register one issuer per partition"
                       )
 
+  /** An `azure` issuer's config: `{"entraTenantId": "<GUID>"}` and nothing else, the directory
+    * (tenant) id whose tokens it accepts. Stored lowercase; the key is `azure:<tid>`.
+    */
+  def azureConfig(config: Json): Either[String, (Json, String)] =
+    val Shape =
+      "invalid_config: an azure issuer's config is {\"entraTenantId\": \"<directory (tenant) id, " +
+        "a GUID>\"}"
+    config.asObject match
+      case Some(o) if o.keys.toSet == Set("entraTenantId") =>
+        o("entraTenantId").flatMap(_.asString).flatMap(guid) match
+          case Some(tid) =>
+            Right((Json.obj("entraTenantId" -> Json.fromString(tid)), azureIssuerKey(tid)))
+          case None => Left(Shape)
+      case _ => Left(Shape)
+
   /** `raw` normalized for an issuer of `kind` keyed `issuerKey`. */
   def subject(kind: WorkloadKind, issuerKey: String, raw: String): Either[String, String] =
     kind match
-      case WorkloadKind.Aws => awsSubject(raw, issuerKey.stripPrefix("aws:"))
-      case other            =>
+      case WorkloadKind.Aws   => awsSubject(raw, issuerKey.stripPrefix("aws:"))
+      case WorkloadKind.Azure =>
+        guid(raw).toRight(
+          "invalid_subject: an azure subject is the object (principal) id of a managed identity " +
+            "or service principal, a GUID, not an application (client) id (user-assigned: az " +
+            "identity show --name <identity> --resource-group <group> --query principalId -o tsv; " +
+            "system-assigned, from its resource, for example az vm identity show --name <vm> " +
+            "--resource-group <group> --query principalId -o tsv; service principal: az ad sp " +
+            "show --id <app id> --query id -o tsv)"
+        )
+      case other =>
         Left(s"unsupported_kind: ${other.wire} issuers come with a later release")
 
   private def awsSubject(raw: String, partition: String): Either[String, String] =

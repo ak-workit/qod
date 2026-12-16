@@ -1249,11 +1249,12 @@ what the later Execute actually delivers.
   username 404s. A resolved user holding no grants lists as an empty result,
   not an error.
 
-### Workload identities (cloud roles sign in to Flight SQL with no password)
+### Workload identities (cloud identities sign in to Flight SQL with no password)
 
-A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center) signs in with its
-own temporary credentials, as the tenant user its role is mapped to. Flight SQL over TLS only; the
-native Quack front door does not take it.
+A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), or under an Azure
+managed identity or service principal (a VM, Container Apps, AKS workload identity), signs in with
+the credentials it already holds, as the tenant user its identity is mapped to. Flight SQL over TLS
+only; the native Quack front door does not take it.
 
 ```bash
 # The deployment, once (same value on every replica): an audience unique to it.
@@ -1276,14 +1277,50 @@ A workload session, opened from one proof, runs until the edge's session lifetim
 remove the mapping or the issuer, disable the user or revoke its grants, which applies at the
 session's next statement.
 
+```bash
+# Azure: trust an Entra tenant (one issuer per Entra tenant) with its own audience, the App ID URI
+# (v1 tokens, the default) or the client id (v2 tokens) of an app registration of your own.
+qod tenant workload issuer add acme corp-azure --kind azure \
+  --entra-tenant-id <directory (tenant) id> --audience api://warehouse.example.com
+# Map an identity by its object (principal) id, never an app's client id: a user-assigned managed
+# identity, a VM's system-assigned one, a service principal:
+#   az identity show --name <identity> --resource-group <group> --query principalId -o tsv
+#   az vm identity show --name <vm> --resource-group <group> --query principalId -o tsv
+#   az ad sp show --id <app id> --query id -o tsv
+qod tenant workload mapping add acme corp-azure <object id> --user loader
+# On the workload (pip install 'qod[azure]'): the audience is required for azure.
+QOD_WORKLOAD_AUDIENCE=api://warehouse.example.com \
+  qod sql --workload azure --tenant acme --pool bi 'SELECT 1'
+```
+
+An azure issuer without its own `--audience` takes the deployment's (`QOD_WORKLOAD_AUDIENCE` on the
+manager, usually the Flight SQL host), which an Entra token never carries unless it is the app's App
+ID URI or client id: every sign-in through it then fails `wrong_audience`. Register the app in each
+Entra tenant whose workloads sign in, or once as a multi-tenant app
+(`az ad app create ... --sign-in-audience AzureADMultipleOrgs`, its App ID URI on a verified domain
+or `api://<client id>`) with a service principal in each Entra tenant other than its own whose
+workloads sign in (`az ad sp create --id <client id>` there), else their clients fail with
+`AADSTS500011`. A directory's default policy wants a verified domain, its tenant id or the client id
+in an App ID URI; `api://<client id>` always works. The workload takes its token from
+`DefaultAzureCredential` (managed identity, AKS workload identity, the environment's service
+principal, or `az login`, which needs the app registration to pre-authorize the Azure CLI,
+`04b07795-8ddb-461a-bbee-02f9e1bf7b46`). The manager fetches the Entra tenant's signing keys from
+`login.microsoftonline.com` only. An Azure token signs in until 60 s past its expiry (a managed
+identity's lasts up to 24 hours), even once the identity is deleted in Azure (removing the mapping
+stops it): keep it out of logs. Not supported: apps with custom signing keys (claims-mapping
+policies) and Azure sovereign clouds. A manager that cannot reach `login.microsoftonline.com` holds
+sign-ins through an azure issuer up to 15 s each on its key fetches, tying up Flight SQL threads:
+open that egress, or register no azure issuer there.
+
 Typical failures:
 
 - `invalid, expired or unmapped workload identity proof` (`UNAUTHENTICATED`): the reason is withheld
   from the caller. A tenant admin runs `qod tenant workload check acme --workload aws` where the AWS
-  credentials are (or pipes a proof on stdin), or pastes a proof in the console's Tenant > Workload
-  identities, and reads it: no mapping for the role, a region the issuer does not list, an expired
-  proof (check the client's clock), no audience, a proof STS refuses (most often one signed for
-  another audience than the manager's). The check sends the proof to the manager, so it needs an
+  credentials are (`--workload azure --audience <audience>` where the Azure ones are), or pipes a
+  proof on stdin, or pastes a proof in the console's Tenant > Workload identities, and reads it: no
+  mapping for the identity, a region the issuer does not list, an expired proof (check the client's
+  clock), no audience, a proof STS refuses (most often one signed for another audience than the
+  manager's). The check sends the proof to the manager, so it needs an
   `https://` manager URL (or one on the manager's own host); the console's card likewise needs the
   console open over HTTPS.
 - `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
@@ -1299,6 +1336,14 @@ Typical failures:
 - An IAM user's keys never sign in: only roles do.
 - `audience_required` when adding an issuer: set `QOD_WORKLOAD_AUDIENCE` on the manager, or pass
   `--audience`.
+- `wrong_audience` (from `check`, Azure): the issuer's audience is not the token's `aud`: a v2 token
+  carries the app registration's client id, a v1 token the App ID URI. After the app's token
+  version changes, a managed identity keeps handing out the token it holds for up to 24 hours: ask
+  by the client id for v2, or wait.
+- `keys_unavailable` (from `check`; sign-in answers `UNAVAILABLE`): the manager cannot reach
+  `login.microsoftonline.com`; open egress, retry.
+- `tenant_mismatch` / `missing_claim` (Azure): the token's tenant id is not the issuer's, or it
+  lacks `oid` / `tid` / `exp`.
 
 ### Recover a dropped table (UNDROP TABLE, self-service)
 

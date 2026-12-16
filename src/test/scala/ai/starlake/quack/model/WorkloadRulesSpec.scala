@@ -19,9 +19,10 @@ class WorkloadRulesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
-  "kind" should "take aws, and name the kinds this release does not verify yet" in {
+  "kind" should "take aws and azure, and name the kinds this release does not verify yet" in {
     WorkloadRules.kind("AWS") shouldBe Right(WorkloadKind.Aws)
-    List("azure", "gcp", "oidc").foreach(k =>
+    WorkloadRules.kind(" Azure ") shouldBe Right(WorkloadKind.Azure)
+    List("gcp", "oidc").foreach(k =>
       withClue(k)(code(WorkloadRules.kind(k)) shouldBe "unsupported_kind")
     )
     code(WorkloadRules.kind("iam")) shouldBe "invalid_kind"
@@ -66,7 +67,43 @@ class WorkloadRulesSpec extends AnyFlatSpec with Matchers:
     ).foreach(c => withClue(c.noSpaces)(code(WorkloadRules.awsConfig(c)) shouldBe "invalid_config"))
 
   "config" should "refuse a kind this release does not verify" in {
-    code(WorkloadRules.config(WorkloadKind.Azure, Json.obj())) shouldBe "unsupported_kind"
+    code(WorkloadRules.config(WorkloadKind.Gcp, Json.obj())) shouldBe "unsupported_kind"
+    code(WorkloadRules.subject(WorkloadKind.Oidc, "oidc:x", "sub")) shouldBe "unsupported_kind"
+  }
+
+  private val Tid            = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+  private def entra(v: Json) = Json.obj("entraTenantId" -> v)
+
+  "azureConfig" should "take one Entra tenant id, stored lowercase and keyed azure:<id>" in {
+    WorkloadRules.config(
+      WorkloadKind.Azure,
+      entra(Json.fromString(s" ${Tid.toUpperCase} "))
+    ) shouldBe
+      Right((entra(Json.fromString(Tid)), s"azure:$Tid"))
+    List(
+      Json.obj(),
+      entra(Json.fromString("")),
+      entra(Json.fromString("contoso.onmicrosoft.com")),
+      entra(Json.fromString(s"{$Tid}")),
+      entra(Json.fromString(Tid.replace("-", ""))),
+      entra(Json.fromInt(1)),
+      Json.obj("tenantId"      -> Json.fromString(Tid)),
+      Json.obj("entraTenantId" -> Json.fromString(Tid), "extra" -> Json.True),
+      Json.fromString(Tid)
+    ).foreach(c =>
+      withClue(c.noSpaces)(code(WorkloadRules.azureConfig(c)) shouldBe "invalid_config")
+    )
+  }
+
+  "subject" should "read an Azure object id as its GUID, lowercased" in {
+    val oid = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9"
+    WorkloadRules.subject(WorkloadKind.Azure, s"azure:$Tid", s" ${oid.toUpperCase} ") shouldBe
+      Right(oid)
+    List("not-a-guid", "", "arn:aws:iam::123456789012:role/r", s"$oid-x").foreach(s =>
+      withClue(s)(
+        code(WorkloadRules.subject(WorkloadKind.Azure, s"azure:$Tid", s)) shouldBe "invalid_subject"
+      )
+    )
   }
 
   "subject" should "read a role ARN as the role without its path, its name lowercased" in {

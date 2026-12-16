@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   EMPTY_ISSUER_FORM,
   audienceNote,
+  azureAudienceNote,
   checkLine,
+  entraTenantIdOf,
+  issuerConfigText,
   issuerCreateRequest,
   issuerFormReady,
   issuerPresets,
@@ -13,6 +16,8 @@ import {
   subjectHint,
 } from './workloadIdentity';
 import type { UserResponse, WorkloadDefaults, WorkloadIssuer } from './types';
+
+const TID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 
 const defaults: WorkloadDefaults = {
   enabled: true,
@@ -30,29 +35,48 @@ describe('parseRegions', () => {
 });
 
 describe('issuerPresets', () => {
-  it('starts with AWS on the deployment regions, then the operator presets', () => {
+  it('starts with the built-in kinds the server verifies, then the operator presets', () => {
     expect(issuerPresets(defaults)).toEqual([
-      { label: 'AWS', form: { name: 'aws', kind: 'aws', regions: 'us-east-1, eu-west-3', audience: '' } },
-      { label: 'corp-aws', form: { name: 'corp-aws', kind: 'aws', regions: 'us-east-1', audience: '' } },
+      { label: 'AWS', form: { name: 'aws', kind: 'aws', regions: 'us-east-1, eu-west-3', entraTenantId: '', audience: '' } },
+      { label: 'corp-aws', form: { name: 'corp-aws', kind: 'aws', regions: 'us-east-1', entraTenantId: '', audience: '' } },
     ]);
+    const both = { ...defaults, kinds: ['aws', 'azure'], presets: [
+      { name: 'corp-azure', kind: 'azure', config: { entraTenantId: TID }, audience: 'api://wh' },
+    ] };
+    expect(issuerPresets(both).map(p => p.label)).toEqual(['AWS', 'Azure', 'corp-azure']);
+    expect(issuerPresets(both)[1].form).toEqual({ ...EMPTY_ISSUER_FORM, name: 'azure', kind: 'azure' });
+    expect(issuerPresets(both)[2].form).toEqual({
+      name: 'corp-azure', kind: 'azure', regions: '', entraTenantId: TID, audience: 'api://wh',
+    });
   });
-  it('reads no regions from a config without them', () => {
+  it('reads no regions or tenant from a config without them', () => {
     expect(regionsOf({})).toEqual([]);
     expect(regionsOf({ regions: ['a', 3] })).toEqual(['a']);
+    expect(entraTenantIdOf({})).toBe('');
+    expect(entraTenantIdOf({ entraTenantId: 3 })).toBe('');
   });
 });
 
 describe('issuerCreateRequest', () => {
   it('trims, parses the regions and leaves out an empty audience', () => {
-    expect(issuerCreateRequest('acme', { name: ' corp ', kind: 'aws', regions: 'us-east-1', audience: ' ' })).toEqual({
+    expect(issuerCreateRequest('acme', { name: ' corp ', kind: 'aws', regions: 'us-east-1', entraTenantId: '', audience: ' ' })).toEqual({
       tenant: 'acme', name: 'corp', kind: 'aws', config: { regions: ['us-east-1'] },
     });
-    expect(issuerCreateRequest('acme', { name: 'c', kind: 'aws', regions: 'a', audience: 'x.example.com' }).audience)
+    expect(issuerCreateRequest('acme', { name: 'c', kind: 'aws', regions: 'a', entraTenantId: '', audience: 'x.example.com' }).audience)
       .toBe('x.example.com');
   });
   it('is ready with a name and a region', () => {
     expect(issuerFormReady(EMPTY_ISSUER_FORM)).toBe(false);
     expect(issuerFormReady({ ...EMPTY_ISSUER_FORM, name: 'c', regions: 'us-east-1' })).toBe(true);
+  });
+  it('sends an Azure issuer its tenant id, lowercase, and is ready only with a GUID', () => {
+    const form = { ...EMPTY_ISSUER_FORM, name: 'corp', kind: 'azure', entraTenantId: ` ${TID.toUpperCase()} ` };
+    expect(issuerCreateRequest('acme', form)).toEqual({
+      tenant: 'acme', name: 'corp', kind: 'azure', config: { entraTenantId: TID },
+    });
+    expect(issuerFormReady(form)).toBe(true);
+    expect(issuerFormReady({ ...form, entraTenantId: 'contoso.onmicrosoft.com' })).toBe(false);
+    expect(issuerFormReady({ ...form, regions: 'us-east-1', entraTenantId: '' })).toBe(false);
   });
 });
 
@@ -65,6 +89,15 @@ describe('notes', () => {
     expect(audienceNote(issuer)).toContain('QOD_WORKLOAD_AUDIENCE');
     expect(audienceNote({ ...issuer, effectiveAudience: 'wh.example.com' })).toBeNull();
   });
+  it("names the deployment's audience a blank azure audience takes, and when it works", () => {
+    expect(azureAudienceNote(defaults.audience)).toBe(
+      "Left blank, the deployment's audience wh.example.com applies: that works only if it is the app's " +
+        'Application ID URI or client id.',
+    );
+    expect(azureAudienceNote(null)).toBe('Required: the deployment sets no audience.');
+    expect(azureAudienceNote(undefined)).toBe('Required: the deployment sets no audience.');
+    expect(azureAudienceNote('')).toBe('Required: the deployment sets no audience.');
+  });
   it('words a check', () => {
     expect(checkLine({ ok: true, user: 'alice', issuer: 'corp', subject: 'arn:x' })).toBe(
       'Signs in as alice through corp (arn:x).',
@@ -72,6 +105,11 @@ describe('notes', () => {
     expect(checkLine({ ok: false, reason: 'no_mapping', explanation: 'No mapping names this identity.' }))
       .toBe('No mapping names this identity.');
     expect(checkLine({ ok: false, reason: 'no_mapping' })).toBe('Refused: no_mapping');
+  });
+  it('shows what each kind trusts', () => {
+    expect(issuerConfigText(issuer)).toBe('us-east-1');
+    expect(issuerConfigText({ ...issuer, kind: 'azure', config: { entraTenantId: TID }, issuerKey: `azure:${TID}` }))
+      .toBe(`Entra tenant ${TID}`);
   });
 });
 
@@ -87,18 +125,27 @@ describe('mappableUsers', () => {
 });
 
 describe('subjectHint', () => {
-  const aws = (issuerKey: string): WorkloadIssuer => ({
-    name: 'corp', kind: 'aws', config: {}, issuerKey, createdAt: 0, updatedAt: 0,
-  });
-  it("names a role ARN in the issuer's own partition", () => {
-    expect(subjectHint(aws('aws:aws'))).toBe('arn:aws:iam::<account>:role/<name>');
-    expect(subjectHint(aws('aws:aws-cn'))).toBe('arn:aws-cn:iam::<account>:role/<name>');
-    expect(subjectHint(aws('aws:aws-us-gov'))).toBe('arn:aws-us-gov:iam::<account>:role/<name>');
-    expect(subjectHint(aws('other'))).toBe('arn:<partition>:iam::<account>:role/<name>');
-  });
-  it('has none for another kind or no issuer', () => {
-    expect(subjectHint({ ...aws('gcp:x'), kind: 'gcp' })).toBeNull();
+  const aws: WorkloadIssuer = {
+    name: 'corp', kind: 'aws', config: { regions: ['cn-north-1'] }, issuerKey: 'aws:aws-cn',
+    audience: null, effectiveAudience: null, createdAt: 0, updatedAt: 0,
+  };
+  it('names where each kind finds its subject', () => {
+    expect(subjectHint(aws)?.example).toBe('arn:aws-cn:iam::<account>:role/<name>');
+    expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.where)
+      .toContain('az identity show --name <identity> --resource-group <group> --query principalId -o tsv');
+    expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.where)
+      .toContain('az ad sp show --id <app id> --query id -o tsv');
+    expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.where)
+      .not.toContain('az identity show --query');
+    expect(subjectHint({ ...aws, kind: 'gcp' })).toBeNull();
     expect(subjectHint(undefined)).toBeNull();
+  });
+  it("names a role ARN in the issuer's own partition, and a placeholder for a key naming none", () => {
+    expect(subjectHint({ ...aws, issuerKey: 'aws:aws' })?.example).toBe('arn:aws:iam::<account>:role/<name>');
+    expect(subjectHint({ ...aws, issuerKey: 'aws:aws-us-gov' })?.example).toBe('arn:aws-us-gov:iam::<account>:role/<name>');
+    expect(subjectHint({ ...aws, issuerKey: 'other' })?.example).toBe('arn:<partition>:iam::<account>:role/<name>');
+    expect(subjectHint(aws)?.where).toBe('The role ARN, or the Arn that aws sts get-caller-identity prints on the workload');
+    expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.example).toBe('<object id, a GUID>');
   });
 });
 

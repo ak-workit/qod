@@ -194,7 +194,7 @@ def sql(
     workload_kind: str = typer.Option(
         None,
         "--workload",
-        help="Sign in with this process's cloud identity (aws). Needs --tenant and --pool.",
+        help="Sign in with this process's cloud identity (aws, azure). Needs --tenant and --pool.",
     ),
     branch: str = typer.Option(
         None,

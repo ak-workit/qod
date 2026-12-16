@@ -37,6 +37,13 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
   private val Alice   = RbacUser("u-alice", Some("acme"), "alice", "user")
   private val Mapping = WorkloadMapping("2" * 32, Issuer.id, Alice.id, Subject, 0L)
 
+  private val Jwt = JwtWorkloadVerifierSpec
+  // The issuer's own audience: Azure tokens name the resource app, never the deployment's host.
+  private val AzureIssuer  = Jwt.azureIssuer(audience = Some(Jwt.Audience))
+  private val AzureMapping = WorkloadMapping("4" * 32, AzureIssuer.id, Alice.id, Jwt.Oid, 0L)
+  private def azureDir(mappings: List[WorkloadMapping] = List(Mapping, AzureMapping)) =
+    Dir(issuerRows = List(Issuer, AzureIssuer), mappingRows = mappings)
+
   private final class Dir(
       issuerRows: List[WorkloadIssuer] = List(Issuer),
       mappingRows: List[WorkloadMapping] = List(Mapping),
@@ -55,6 +62,7 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
       dir: WorkloadDirectory = Dir(),
       config: WorkloadIdentityConfig = WorkloadIdentityConfig.default.copy(audience = Audience),
       sts: HttpRequest => Either[String, (Int, String)] = stsAnswering(identity()),
+      keys: JwtWorkloadVerifierSpec.Keys = new JwtWorkloadVerifierSpec.Keys(),
       tls: Boolean = true,
       events: ConcurrentLinkedQueue[AuditEvent] = new ConcurrentLinkedQueue()
   ) =
@@ -62,6 +70,7 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
       config,
       dir,
       new AwsWorkloadVerifier(Now, sts),
+      JwtWorkloadVerifierSpec.verifier(keys),
       tls,
       new WorkloadAudit(events.add(_), new AuditRateLimiter())
     )
@@ -153,7 +162,7 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
   it should "answer an STS outage as unavailable" in {
     signIn(sts = _ => Left("connect timed out"))
       .signIn(proof(), Some("acme"), Some("sales"), superuser = false) shouldBe
-      Left(WorkloadRefusal.Unavailable(WorkloadSignIn.StsUnavailableMessage))
+      Left(WorkloadRefusal.Unavailable(WorkloadSignIn.UnavailableMessage))
   }
 
   it should "hold the proof's region to the issuer's own regions before any STS call" in {
@@ -264,7 +273,7 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
       LogCapture.logged(LoggerName)(
         signIn(sts = sts).signIn(proof(), Some("acme"), Some("sales"), superuser = false)
       )
-    val unavailable     = Left(WorkloadRefusal.Unavailable(WorkloadSignIn.StsUnavailableMessage))
+    val unavailable     = Left(WorkloadRefusal.Unavailable(WorkloadSignIn.UnavailableMessage))
     val (busy, busyLog) = run(_ => Left(BoundedHttp.Busy))
     busy shouldBe unavailable
     busyLog.map(_.getLevel) shouldBe List(Level.DEBUG)
@@ -384,4 +393,108 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
     s.opened("flightsql", id, "other", Some("10.0.0.7"))
     s.opened("quack", id, "sales", Some("10.0.0.7"))
     events.size shouldBe 4
+  }
+
+  "an Azure token" should "sign in its mapped user through the issuer's own audience" in {
+    val keys = new Jwt.Keys()
+    signIn(dir = azureDir(), keys = keys)
+      .signIn(Jwt.proof(), Some("acme"), Some("sales"), superuser = false) match
+      case Right((id, pool)) =>
+        (id.issuer.name, id.subject, id.caller, id.user.username, pool) shouldBe
+          (("corp-azure", Jwt.Oid, Jwt.ClientId, "alice", "sales"))
+      case other => fail(other.toString)
+    keys.fetches.get() shouldBe 1
+  }
+
+  it should "be refused with its category, asking for no key before an issuer is found" in {
+    val keys = new Jwt.Keys()
+    val s    = signIn(dir = azureDir(), keys = keys)
+    category(s, JwtWorkloadVerifier.Prefix + "a.b") shouldBe WorkloadCategory.MalformedProof
+    category(s, Jwt.proof(), tenant = "globex") shouldBe WorkloadCategory.UnknownIssuer
+    keys.fetches.get() shouldBe 0
+    category(s, Jwt.proof(Jwt.claims(aud = List("api://another")))) shouldBe
+      WorkloadCategory.WrongAudience
+    category(signIn(dir = azureDir(mappings = List(Mapping))), Jwt.proof()) shouldBe
+      WorkloadCategory.NoMapping
+  }
+
+  it should "fetch no key for a tenant whose issuers do not take it, or that has no audience" in {
+    // A tenant whose only issuer is AWS.
+    val awsOnly = new Jwt.Keys()
+    category(signIn(dir = Dir(), keys = awsOnly), Jwt.proof()) shouldBe
+      WorkloadCategory.UnknownIssuer
+    awsOnly.fetches.get() shouldBe 0
+    // An azure issuer of another Entra tenant: its key is not the one the token's iss names.
+    val otherTid  = "00000000-0000-4000-8000-000000000000"
+    val elsewhere = AzureIssuer.copy(
+      config = Json.obj("entraTenantId" -> Json.fromString(otherTid)),
+      issuerKey = s"azure:$otherTid"
+    )
+    val otherTenant = new Jwt.Keys()
+    category(
+      signIn(dir = Dir(issuerRows = List(elsewhere)), keys = otherTenant),
+      Jwt.proof()
+    ) shouldBe WorkloadCategory.UnknownIssuer
+    otherTenant.fetches.get() shouldBe 0
+    // An azure issuer with no audience of its own, on a deployment that sets none.
+    val noAudience = new Jwt.Keys()
+    category(
+      signIn(
+        dir = Dir(issuerRows = List(Jwt.azureIssuer(audience = None))),
+        config = WorkloadIdentityConfig.default,
+        keys = noAudience
+      ),
+      Jwt.proof()
+    ) shouldBe WorkloadCategory.NoAudience
+    noAudience.fetches.get() shouldBe 0
+  }
+
+  it should "be explained by check, naming what it resolves to" in {
+    val s  = signIn(dir = azureDir())
+    val ok = s.check("acme", s"Bearer ${Jwt.proof()}")
+    (ok.category, ok.issuer, ok.subject, ok.caller, ok.user) shouldBe
+      ((None, Some("corp-azure"), Some(Jwt.Oid), Some(Jwt.ClientId), Some("alice")))
+    val elsewhere = Map("tid" -> "00000000-0000-4000-8000-000000000000", "oid" -> Jwt.Oid)
+    val wrong     = s.check("acme", Jwt.proof(Jwt.claims(extra = elsewhere)))
+    (wrong.category, wrong.issuer) shouldBe
+      ((Some(WorkloadCategory.TenantMismatch), Some("corp-azure")))
+    WorkloadCategory.explain(WorkloadCategory.WrongAudience) should include("App ID URI")
+  }
+
+  it should "answer UNAVAILABLE when its issuer's keys cannot be fetched, logging at DEBUG only" in {
+    val keys = new Jwt.Keys()
+    keys.up = false
+    val (r, log) = LogCapture.logged(LoggerName)(
+      signIn(dir = azureDir(), keys = keys)
+        .signIn(Jwt.proof(), Some("acme"), Some("sales"), superuser = false)
+    )
+    r shouldBe Left(WorkloadRefusal.Unavailable(WorkloadSignIn.UnavailableMessage))
+    log.map(_.getLevel) shouldBe List(Level.DEBUG)
+    signIn(dir = azureDir(), keys = keys).check("acme", Jwt.proof()).category shouldBe
+      Some(WorkloadCategory.KeysUnavailable)
+  }
+
+  it should "never log or answer its token or signature" in {
+    val token  = Jwt.signed()
+    val secret = List(JwtWorkloadVerifier.Prefix + token, token, token.split('.')(2))
+    val down   = new Jwt.Keys()
+    down.up = false
+    val (answers, log) = LogCapture.logged(LoggerName) {
+      List(
+        signIn(dir = azureDir()),
+        signIn(dir = azureDir(mappings = List(Mapping))),
+        signIn(dir = azureDir(), keys = down),
+        signIn(dir = Dir(), config = WorkloadIdentityConfig.default)
+      ).flatMap(s =>
+        List(
+          s.signIn(secret.head, Some("acme"), Some("sales"), superuser = false).toString,
+          s.check("acme", "Bearer " + secret.head).toString
+        )
+      )
+    }
+    log should not be empty
+    for
+      text <- answers ++ log.map(_.getFormattedMessage)
+      s    <- secret
+    do withClue(s"${s.take(20)} in $text")(text should not include s)
   }
