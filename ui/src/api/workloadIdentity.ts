@@ -88,3 +88,23 @@ export function checkLine(r: WorkloadCheckResponse): string {
   if (r.ok) return `Signs in as ${r.user} through ${r.issuer} (${r.subject}).`;
   return r.explanation ?? `Refused: ${r.reason ?? 'unknown reason'}`;
 }
+
+/** Whether a console at `href` may send a proof: over HTTPS, or over plain HTTP to this host only
+ *  (`localhost`, 127.0.0.0/8, ::1), whose traffic never reaches a network. A proof signs in as its
+ *  user until it expires. The CLI's `may_carry_proofs` (cli/src/qod_cli/workload.py) applies the
+ *  same rule. */
+export function mayCarryProofs(href: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:') return url.hostname !== '';
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname;
+  if (host === 'localhost' || host === '[::1]') return true;
+  // The URL parser writes an IPv4 host as four decimal numbers; a name never matches.
+  const octets = host.split('.');
+  return octets.length === 4 && octets[0] === '127' && octets.every(o => /^\d{1,3}$/.test(o) && Number(o) <= 255);
+}

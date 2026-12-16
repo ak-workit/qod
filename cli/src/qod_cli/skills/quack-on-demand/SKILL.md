@@ -1283,7 +1283,9 @@ Typical failures:
   credentials are (or pipes a proof on stdin), or pastes a proof in the console's Tenant > Workload
   identities, and reads it: no mapping for the role, a region the issuer does not list, an expired
   proof (check the client's clock), no audience, a proof STS refuses (most often one signed for
-  another audience than the manager's).
+  another audience than the manager's). The check sends the proof to the manager, so it needs an
+  `https://` manager URL (or one on the manager's own host); the console's card likewise needs the
+  console open over HTTPS.
 - `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
   cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it; open egress, retry.
 - `permission denied: ...` (`UNAUTHORIZED`): the proof signed in, but the mapped user is disabled or

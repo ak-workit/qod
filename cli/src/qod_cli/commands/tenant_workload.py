@@ -175,8 +175,19 @@ def check(
     region: str = typer.Option(None, "--region", help="Default: QOD_WORKLOAD_AWS_REGION, else the AWS profile's."),
 ):
     """Say which issuer, identity, mapping and user a proof resolves to, or why it is refused.
-    Without --workload, reads a proof piped on stdin. Nothing opens and the proof is not printed."""
+    Without --workload, reads a proof piped on stdin. Nothing opens and the proof is not printed.
+    The proof goes only to an https manager URL, or a plain http one on this host."""
     settings = ctx.obj.settings
+    # A proof signs in as its mapped user until it expires: never put one on a network in the
+    # clear. Refused before anything is signed or read.
+    if not workload.may_carry_proofs(settings.manager_url):
+        typer.echo(
+            f"error: a workload proof is sent only over HTTPS, or to this host: {settings.manager_url} "
+            "is neither. Set QOD_MANAGER_URL (or the profile's manager_url) to the manager's https:// "
+            "address, or run the check on the manager's host.",
+            err=True,
+        )
+        raise typer.Exit(1)
     if kind:
         try:
             proof = workload.authorization(

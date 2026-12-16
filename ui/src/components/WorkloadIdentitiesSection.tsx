@@ -8,6 +8,7 @@ import {
   issuerFormReady,
   issuerPresets,
   mappableUsers,
+  mayCarryProofs,
   regionsOf,
   subjectHint,
   type IssuerForm,
@@ -34,6 +35,9 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
   const [checking, setChecking] = useState(false);
   const [checked, setChecked] = useState<WorkloadCheckResponse | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
+  // A console on plain HTTP off this host would send a pasted proof across the network in the
+  // clear: the card then takes none.
+  const proofsTravelSafely = mayCarryProofs(window.location.href);
 
   const reload = useCallback(async () => {
     try {
@@ -106,7 +110,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
 
   async function check(ev: React.FormEvent) {
     ev.preventDefault();
-    if (checking) return;
+    if (checking || !proofsTravelSafely) return;
     // An earlier answer or error describes another proof: never leave it beside this one's.
     setChecked(null);
     setCheckError(null);
@@ -228,20 +232,29 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
           Nothing opens and the proof is not kept. On the workload itself,{' '}
           <code>qod tenant workload check {tenant} --workload aws</code> checks one without pasting it.
         </p>
-        <form onSubmit={check}>
-          <textarea
-            value={proof}
-            onChange={ev => setProof(ev.target.value)}
-            rows={3}
-            placeholder="qod_wi_v1_aws_..."
-            autoComplete="off"
-            spellCheck={false}
-            disabled={checking}
-          />
-          <div className="row" style={{ gap: 8, marginTop: '0.5rem' }}>
-            <button type="submit" disabled={checking || proof.trim() === ''}>{checking ? 'Checking...' : 'Check'}</button>
+        {!proofsTravelSafely && (
+          <div className="login-err">
+            This console is open over plain HTTP: a proof pasted here would cross the network in the clear, and it
+            signs in as its user until it expires. Open the console over HTTPS to check a proof here, or run the{' '}
+            <code>qod</code> command above with an <code>https://</code> manager URL.
           </div>
-        </form>
+        )}
+        {proofsTravelSafely && (
+          <form onSubmit={check}>
+            <textarea
+              value={proof}
+              onChange={ev => setProof(ev.target.value)}
+              rows={3}
+              placeholder="qod_wi_v1_aws_..."
+              autoComplete="off"
+              spellCheck={false}
+              disabled={checking}
+            />
+            <div className="row" style={{ gap: 8, marginTop: '0.5rem' }}>
+              <button type="submit" disabled={checking || proof.trim() === ''}>{checking ? 'Checking...' : 'Check'}</button>
+            </div>
+          </form>
+        )}
         {checked && <p className={checked.ok ? 'subtle' : 'login-err'}>{checkLine(checked)}</p>}
         {checkError && <div className="login-err">Error: {checkError}</div>}
       </div>

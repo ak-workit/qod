@@ -126,3 +126,39 @@ def test_update_refuses_an_audience_and_its_clearing_together(runner):
     assert result.exit_code == 2
     assert "not both" in result.output
     assert not route.called
+
+
+@respx.mock
+def test_check_refuses_a_plain_http_manager_off_this_host(runner, monkeypatch):
+    # A proof signs in as its user until it expires: nothing is signed, read or sent when the
+    # manager URL would carry it over a network in the clear.
+    from qod_cli import workload
+
+    def sign(kind, *, audience, aws_region):
+        raise AssertionError("signed a proof for a plain http manager")
+
+    monkeypatch.setattr(workload, "authorization", sign)
+    monkeypatch.setenv("QOD_MANAGER_URL", "http://manager.example.com:20900")
+    route = respx.post("http://manager.example.com:20900/api/tenant/workload/check").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    signed = runner.invoke(
+        app, ["tenant", "workload", "check", "acme", "--workload", "aws", "--audience", "a.example.com"]
+    )
+    piped = runner.invoke(app, ["tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
+    for result in (signed, piped):
+        assert result.exit_code == 1
+        assert "only over HTTPS" in result.output
+        assert "qod_wi_v1_aws_abc" not in result.output
+    assert not route.called
+
+
+@respx.mock
+def test_check_sends_a_proof_to_an_https_manager(runner, monkeypatch):
+    monkeypatch.setenv("QOD_MANAGER_URL", "https://manager.example.com")
+    route = respx.post("https://manager.example.com/api/tenant/workload/check").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    result = runner.invoke(app, ["--json", "tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
+    assert result.exit_code == 0, result.output
+    assert route.called

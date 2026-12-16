@@ -10,6 +10,7 @@ workload until it expires. Nothing here prints, logs or quotes one, and no error
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 from urllib.parse import urlsplit
 
@@ -19,6 +20,28 @@ PREFIX = "qod_wi_v1_"
 AUDIENCE_HEADER = "x-qod-workload-audience"
 KINDS = ("aws",)
 EXPIRES_SEC = 60
+
+
+def may_carry_proofs(url: str) -> bool:
+    """Whether a proof may be sent to `url`: over HTTPS, or over plain HTTP to this host only
+    (`localhost`, 127.0.0.0/8, ::1), whose traffic never reaches a network. The console's
+    `mayCarryProofs` (ui/src/api/workloadIdentity.ts) applies the same rule."""
+    try:
+        parts = urlsplit(url.strip())
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if scheme == "https":
+        return host != ""
+    if scheme != "http":
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def authorization(kind: str, *, audience: str, aws_region: str = "", session=None) -> str:

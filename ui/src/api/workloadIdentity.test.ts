@@ -7,6 +7,7 @@ import {
   issuerFormReady,
   issuerPresets,
   mappableUsers,
+  mayCarryProofs,
   parseRegions,
   regionsOf,
   subjectHint,
@@ -98,5 +99,34 @@ describe('subjectHint', () => {
   it('has none for another kind or no issuer', () => {
     expect(subjectHint({ ...aws('gcp:x'), kind: 'gcp' })).toBeNull();
     expect(subjectHint(undefined)).toBeNull();
+  });
+});
+
+describe('mayCarryProofs', () => {
+  it('allows HTTPS, and plain HTTP to this host only', () => {
+    for (const href of [
+      'https://manager.example.com/ui/t/acme/workload-identities',
+      'http://localhost:20900/ui/',
+      'http://127.0.0.1:20900/ui/',
+      'http://127.8.9.10/ui/',
+      'http://[::1]:20900/ui/',
+    ]) {
+      expect(mayCarryProofs(href), href).toBe(true);
+    }
+  });
+
+  it('refuses plain HTTP off this host, other schemes and what does not parse', () => {
+    for (const href of [
+      'http://manager.example.com:20900/ui/',
+      'http://10.0.0.5:20900/ui/',
+      'http://0.0.0.0:20900/ui/',
+      'http://localhost.example.com/ui/',
+      'http://127.0.0.1.example.com/ui/',
+      'http://[::ffff:10.0.0.5]/ui/',
+      'file:///tmp/index.html',
+      'not a url',
+    ]) {
+      expect(mayCarryProofs(href), href).toBe(false);
+    }
   });
 });

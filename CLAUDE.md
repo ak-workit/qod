@@ -1950,7 +1950,10 @@ and the feature never satisfies `BootPreflight.checkEdgeAuthAvailable`. Manageme
 issuer, role, mapping and user a proof resolves to, or the category it fails on, with
 `WorkloadCategory.explain`; it opens nothing and reads no pool: tenant admins debug there, since
 sign-in errors stay generic), superusers and the tenant's admins only (`TenantScopeCheck` first),
-audited, no MCP tool; `qod tenant workload ...`; the console's Tenant > Workload identities
+audited, no MCP tool; the manager's REST port is plain HTTP, so the senders hold the proof to TLS
+there: `qod tenant workload check` refuses, before it signs or reads one, a manager URL that is not
+`https://` or a plain `http://` loopback one (`workload.may_carry_proofs`), and the console's card
+takes a proof only on a page served the same way (`mayCarryProofs`, the same rule); `qod tenant workload ...`; the console's Tenant > Workload identities
 (`QOD_WORKLOAD_AWS_REGIONS` and `quack-flightsql.workloadIdentity.presets` only fill its form; boot
 refuses values no issuer could take); manifest `tenants[].workloadIssuers` (a listed set replaces
 the tenant's issuers). Client: `qod_cli.workload.authorization`, `qod sql --workload aws` (extra

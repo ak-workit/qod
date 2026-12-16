@@ -133,7 +133,11 @@ qod tenant workload check acme < proof.txt            # or reads a proof piped o
 which answers with the issuer, the role, the mapping and the user the proof resolves to, or the
 reason it fails (an expired proof, a region the issuer does not list, no audience, a proof STS
 refuses (one signed for another audience), a role no mapping names, a disabled user, ...). The check
-opens no session and does not look at the pool.
+opens no session and does not look at the pool. It sends the proof to the manager's REST API, so the
+CLI sends it only to an `https://` manager URL or a plain `http://` one on the same host
+(`localhost`, 127.0.0.0/8, `::1`), and refuses any other before it signs or reads a proof; the
+console's Tenant > Workload identities checks a pasted proof only when the console itself is open
+over HTTPS or on that host.
 
 The other answers:
 
@@ -150,9 +154,10 @@ The other answers:
 
 - A proof is a bearer credential for its window: up to 60 s after its signing time, which may be up
   to 5 minutes ahead of the manager's clock. Whoever holds it within that window opens sessions as
-  the mapped user. It travels only over TLS; never log it. Turning on botocore's DEBUG logging (the
-  `botocore.auth` logger) in a program that signs proofs logs the canonical request and the
-  signature, from which a proof can be rebuilt for its window.
+  the mapped user. It travels only over TLS (the check above also takes the loopback interface);
+  never log it. Turning on botocore's DEBUG logging (the `botocore.auth` logger) in a program that
+  signs proofs logs the canonical request and the signature, from which a proof can be rebuilt for
+  its window.
 - A workload session, opened from one proof, runs until the edge's session lifetime ends:
   `QOD_SESSION_TTL_SEC` (`quack-flightsql.sessionTtlSec`, default 3600 s) after its sign-in.
   Revoking the role's sessions in AWS (an `aws:TokenIssueTime` deny, deleting the role, changing its
