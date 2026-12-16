@@ -5490,7 +5490,8 @@ final class PoolSupervisor(
 
   /** Persist a new (tenant, username) principal with its bcrypt hash, and register it with the
     * resolver so role grants can FK to it. Returns the persisted
-    * [[ai.starlake.quack.ondemand.state.RbacUser RbacUser]]. `tenant = None` creates a superuser.
+    * [[ai.starlake.quack.ondemand.state.RbacUser RbacUser]]. `tenant = None` creates a superuser,
+    * `Some(id)` a user of the tenant with that id (never a display name).
     * `mustChangePassword = true` marks `password` as temporary: the principal cannot log in until
     * it is swapped through the self-service change-password path.
     */
@@ -5574,16 +5575,12 @@ final class PoolSupervisor(
           Left(
             SupervisorError.InvalidArgument("tenant must be non-empty (use None for superuser)")
           )
-        case Some(t)
-            if !tenants.values
-              .exists(x => x.id == t || x.displayName == t.toLowerCase(Locale.ROOT)) =>
+        // An id, never a display name: one tenant's display name can be another tenant's id, and
+        // the caller checked its scope on the id it resolved (`HandlerResolvers.resolveTenantId`).
+        case Some(t) if !tenants.contains(t) =>
           Left(SupervisorError.NotFound(s"tenant not found: $t"))
         case _ =>
-          val resolvedTenantId = tenant.flatMap { t =>
-            tenants.values
-              .find(x => x.id == t || x.displayName == t.toLowerCase(Locale.ROOT))
-              .map(_.id)
-          }
+          val resolvedTenantId = tenant
           // An email-format username IS its own email: derive/verify it here so a
           // conflicting supplied value is refused instead of persisted.
           EmailPolicy.resolve(username, email) match
@@ -5962,12 +5959,14 @@ final class PoolSupervisor(
     }
   }
 
+  /** The users of the tenant whose id is `tenant` (none for an unknown id), or of every tenant for
+    * `None`. An id, never a display name: one tenant's display name can be another tenant's id, so
+    * a caller resolves what was typed once (`HandlerResolvers.resolveTenantId`) and checks its
+    * scope on that id.
+    */
   def listUsers(tenant: Option[String]): List[RbacUser] = tenant match
-    case Some(t) =>
-      tenants.values.find(x => x.id == t || x.displayName == t.toLowerCase(Locale.ROOT)) match
-        case Some(tn) => store.listUsers(Some(tn.id))
-        case None     => Nil
-    case None => store.listUsers(None)
+    case Some(t) => if tenants.contains(t) then store.listUsers(Some(t)) else Nil
+    case None    => store.listUsers(None)
 
   // ---------- Platform roles (issue #274) ----------
 
