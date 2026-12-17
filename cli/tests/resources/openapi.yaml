@@ -8225,6 +8225,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/setPatMaxTtl:
+    post:
+      operationId: postApiTenantSetpatmaxttl
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetTenantPatMaxTtlRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantPatMaxTtlResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/tenant/workload/check:
     post:
       operationId: postApiTenantWorkloadCheck
@@ -11306,6 +11346,8 @@ components:
           format: int32
         scope:
           $ref: '#/components/schemas/PatScope'
+        limitedBy:
+          type: string
     PatListResponse:
       title: PatListResponse
       type: object
@@ -12382,6 +12424,21 @@ components:
           type: string
         disabled:
           type: boolean
+    SetTenantPatMaxTtlRequest:
+      title: SetTenantPatMaxTtlRequest
+      type: object
+      required:
+      - tenant
+      - maxTtlSec
+      - dryRun
+      properties:
+        tenant:
+          type: string
+        maxTtlSec:
+          type: integer
+          format: int64
+        dryRun:
+          type: boolean
     SsoRedeemRequest:
       title: SsoRedeemRequest
       type: object
@@ -12834,6 +12891,21 @@ components:
       properties:
         name:
           type: string
+    TenantPatMaxTtlResponse:
+      title: TenantPatMaxTtlResponse
+      type: object
+      required:
+      - tenant
+      - stops
+      - stopsCaller
+      properties:
+        tenant:
+          type: string
+        stops:
+          type: integer
+          format: int32
+        stopsCaller:
+          type: boolean
     TenantRequest:
       title: TenantRequest
       type: object
@@ -12900,6 +12972,9 @@ components:
           format: int64
         deleteEnabled:
           type: boolean
+        patMaxTtlSec:
+          type: integer
+          format: int64
     TrendBucketEntry:
       title: TrendBucketEntry
       type: object
@@ -13170,6 +13245,9 @@ components:
           type: array
           items:
             type: string
+        patMaxTtlSec:
+          type: integer
+          format: int64
     UserDeleteRequest:
       title: UserDeleteRequest
       type: object
@@ -13238,6 +13316,9 @@ components:
           type: array
           items:
             type: string
+        patMaxTtlSec:
+          type: integer
+          format: int64
     UserRoleMembershipRequest:
       title: UserRoleMembershipRequest
       type: object
@@ -13292,6 +13373,9 @@ components:
           type: array
           items:
             type: string
+        patMaxTtlSec:
+          type: integer
+          format: int64
     WhoamiResponse:
       title: WhoamiResponse
       type: object
@@ -13320,6 +13404,9 @@ components:
           items:
             type: string
         expiresInSec:
+          type: integer
+          format: int64
+        patMaxTtlSec:
           type: integer
           format: int64
     WorkloadCheckRequest:

@@ -6,6 +6,8 @@ import {
   toolsRequest,
 } from '../api/patTools';
 import { useAuth } from '../auth/AuthContext';
+import { latestExpiryLocal, limitDuration, limitReason, patActions, patStatus } from '../auth/patLifetime';
+import { usePatMaximum } from '../auth/usePatMaximum';
 import ConnectTabs from './ConnectTabs';
 import MultiSelectDropdown from './MultiSelectDropdown';
 
@@ -91,12 +93,6 @@ function shortTs(iso: string): string {
   } catch { return iso; }
 }
 
-function patStatus(p: PatEntry): 'active' | 'revoked' | 'expired' {
-  if (p.revoked) return 'revoked';
-  if (p.expiresAt && new Date(p.expiresAt) < new Date()) return 'expired';
-  return 'active';
-}
-
 interface PatForm {
   name: string;
   expiry: string;
@@ -120,8 +116,8 @@ const EMPTY_PAT_FORM: PatForm = {
 
 /** The caller's personal access tokens, on the profile page: the list first, a create form opened
   * on demand, and a just-created token shown once with a copy action. A token is immutable once
-  * minted, so a listed token can only be revoked (active) or deleted from the list (revoked or
-  * expired). */
+  * minted, so a listed token can only be revoked (active, or expired by a maximum that a later
+  * raise would lift) or deleted from the list (revoked or expired). */
 export function PatSection() {
   const [pats, setPats] = useState<PatEntry[] | null>(null);
   const [form, setForm] = useState<PatForm>(EMPTY_PAT_FORM);
@@ -130,6 +126,7 @@ export function PatSection() {
   const [busy, setBusy] = useState(false);
   const [minted, setMinted] = useState<{ name: string; token: string; scope: Pick<PatScope, 'pools' | 'databases'> } | null>(null);
   const { tenant, superuser, staff, clientConfig } = useAuth();
+  const patMax = usePatMaximum();
   // The caller's pools, for the SQL setups shown under a freshly created token.
   const [profilePools, setProfilePools] = useState<ProfilePool[]>([]);
   const [copied, setCopied] = useState(false);
@@ -166,7 +163,7 @@ export function PatSection() {
   }
 
   function openCreate() {
-    setForm(EMPTY_PAT_FORM);
+    setForm({ ...EMPTY_PAT_FORM, expiry: latestExpiryLocal(new Date(), patMax) });
     setCreating(true);
     setErr('');
     setMinted(null);
@@ -235,7 +232,7 @@ export function PatSection() {
     }
   }
 
-  const active = pats?.filter(p => patStatus(p) === 'active').length ?? 0;
+  const active = pats?.filter(p => patStatus(p, new Date()) === 'active').length ?? 0;
   return (
     <div className="card cred-section" style={{ marginBottom: 16 }}>
       <div className="cred-head">
@@ -293,7 +290,10 @@ export function PatSection() {
           </thead>
           <tbody>
             {pats.map(p => {
-              const status = patStatus(p);
+              const now = new Date();
+              const status = patStatus(p, now);
+              const actions = patActions(p, now);
+              const reason = limitReason(p.limitedBy, patMax);
               return (
                 <tr key={p.id} className={status === 'active' ? undefined : 'cred-inactive'}>
                   <td><code>{p.name}</code></td>
@@ -308,15 +308,19 @@ export function PatSection() {
                     )}
                   </td>
                   <td className="subtle">{shortTs(p.createdAt)}</td>
-                  <td className="subtle">{p.expiresAt ? shortTs(p.expiresAt) : 'never'}</td>
+                  <td className="subtle">
+                    {p.expiresAt ? shortTs(p.expiresAt) : 'never'}
+                    {reason && status !== 'revoked' && <div style={{ fontSize: '0.85em' }}>{reason}</div>}
+                  </td>
                   <td className="subtle">{p.lastUsedAt ? shortTs(p.lastUsedAt) : 'never'}</td>
                   <td>
                     <span className={`badge ${status === 'active' ? 'good' : 'bad'}`}>{status}</span>
                   </td>
                   <td className="cred-actions">
-                    {status === 'active' ? (
+                    {actions.includes('revoke') && (
                       <button className="danger" type="button" onClick={() => { void revoke(p); }}>Revoke</button>
-                    ) : (
+                    )}
+                    {actions.includes('delete') && (
                       <button className="danger" type="button" onClick={() => { void remove(p); }}>Delete</button>
                     )}
                   </td>
@@ -337,8 +341,10 @@ export function PatSection() {
                 placeholder="claude-code" autoFocus />
             </label>
             <label>
-              Expires (optional)
-              <input type="datetime-local" value={form.expiry} onChange={e => set('expiry', e.target.value)} />
+              {patMax ? `Expires (at most ${limitDuration(patMax)})` : 'Expires (optional)'}
+              <input type="datetime-local" value={form.expiry}
+                max={latestExpiryLocal(new Date(), patMax) || undefined}
+                onChange={e => set('expiry', e.target.value)} />
             </label>
           </div>
           <div className="cred-form-subtitle">

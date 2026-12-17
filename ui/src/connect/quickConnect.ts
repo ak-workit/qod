@@ -11,7 +11,7 @@ export interface DbSource { name: string; tableCount?: number | null; branchOf?:
 /** A database offered on the page, with the pools of it the caller may connect to. */
 export interface ConnectDb { name: string; tableCount?: number | null; pools: string[] }
 
-/** How long a Quick Connect token lives: the Access tokens form sets no default, so 90 days. */
+/** How long a Quick Connect token lives at most: 90 days, or the caller's maximum when shorter. */
 export const QUICK_TOKEN_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -73,16 +73,20 @@ export function selectedPool(dbs: ConnectDb[], db: string, pool: string): string
 }
 
 /** The personal access token the page creates: named `name` (trimmed), scoped to `db`, living
- *  [[QUICK_TOKEN_DAYS]] days, read only (`verbCeiling: 'RO'`) unless writes are allowed. It never
- *  carries the creator's admin standing: a token handed to a tool queries, it does not administer
- *  the tenant (the Access tokens form is where an admin token is made on purpose). */
-export function quickTokenRequest(name: string, db: string, readOnly: boolean, now: Date): PatCreateRequest {
+ *  the shorter of [[QUICK_TOKEN_DAYS]] days and the caller's maximum (`maxSec`, whoami's), read
+ *  only (`verbCeiling: 'RO'`) unless writes are allowed. It never carries the creator's admin
+ *  standing: a token handed to a tool queries, it does not administer the tenant (the Access
+ *  tokens form is where an admin token is made on purpose). */
+export function quickTokenRequest(
+  name: string, db: string, readOnly: boolean, now: Date, maxSec: number | null,
+): PatCreateRequest {
+  const lifetimeMs = Math.min(QUICK_TOKEN_DAYS * DAY_MS, maxSec ? maxSec * 1000 : Infinity);
   return {
     name: name.trim(),
     databases: [db],
     ...(readOnly ? { verbCeiling: 'RO' as const } : {}),
     dropAdmin: true,
-    expiresAt: new Date(now.getTime() + QUICK_TOKEN_DAYS * DAY_MS).toISOString(),
+    expiresAt: new Date(now.getTime() + lifetimeMs).toISOString(),
   };
 }
 

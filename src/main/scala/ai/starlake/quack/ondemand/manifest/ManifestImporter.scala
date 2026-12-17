@@ -20,7 +20,7 @@ import ai.starlake.quack.model.{
   TenantDbKind
 }
 import ai.starlake.quack.ondemand.EncryptionKeyGen
-import ai.starlake.quack.ondemand.auth.TenantSignInWrite
+import ai.starlake.quack.ondemand.auth.{PatLifetime, TenantSignInWrite}
 import ai.starlake.quack.ondemand.federation.FederatedSourceRules
 import ai.starlake.quack.ondemand.rbac.PolicyScope
 import ai.starlake.quack.ondemand.state.{
@@ -312,6 +312,21 @@ object ManifestImporter extends LazyLogging:
     // no recognized kind once stored.
     m.users.foreach { u =>
       UserKind.normalize(u.kind).left.foreach(msg => errs += s"user '${u.username}': $msg")
+    }
+
+    // Maximum token lifetimes: 0 or at least an hour, and none on a tenant-less user. A value
+    // above the ceiling is accepted (kept, capped at use; apply logs it).
+    def ttlError(v: Long): Option[String] = PatLifetime.valueError(v, 0L).map(_._2)
+    m.tenants.foreach { t =>
+      t.patMaxTtlSec.flatMap(ttlError).foreach(msg => errs += s"tenant '${t.name}': $msg")
+    }
+    m.users.foreach { u =>
+      u.patMaxTtlSec.foreach { v =>
+        if u.tenant.isEmpty && v != 0 then
+          errs += s"user '${u.username}': a superuser or staff account takes no patMaxTtlSec; " +
+            "only QOD_PAT_MAX_TTL_SEC bounds its tokens"
+        else ttlError(v).foreach(msg => errs += s"user '${u.username}': $msg")
+      }
     }
 
     errs ++= platformRoleErrors(m)
@@ -648,7 +663,9 @@ object ManifestImporter extends LazyLogging:
       store: ControlPlaneStore,
       federatedStore: Option[FederatedSourceStore] = None,
       requireEncryption: Boolean,
-      tenantFilesRoot: Option[String] = None
+      tenantFilesRoot: Option[String] = None,
+      /** QOD_PAT_MAX_TTL_SEC, for the report of values above it (which are kept). */
+      patCeilingSec: Long = 0L
   ): ValidationResult =
     validate(m, store, tenantFilesRoot).flatMap { _ =>
       // One transaction: an error found while applying, or a failed write, rolls back every row
@@ -663,9 +680,25 @@ object ManifestImporter extends LazyLogging:
         namesANewCreateWouldRefuse(m).foreach(line => logger.error(line))
         defaultDatabasesDropped(m).foreach(line => logger.error(line))
         reservedAliases(m).foreach(line => logger.error(line))
+        patValuesAboveCeiling(m, patCeilingSec).foreach(line => logger.error(line))
         applied
       catch case ApplyRefused(errs) => Left(errs)
     }
+
+  /** One line per manifest value above the manager's ceiling: imported as it is, so a backup taken
+    * under a higher ceiling restores, and capped at the ceiling when a token is created or used.
+    */
+  def patValuesAboveCeiling(m: ConfigManifest, ceilingSec: Long): List[String] =
+    if ceilingSec <= 0 then Nil
+    else
+      def line(row: String, v: Long) =
+        s"manifest import: $row patMaxTtlSec ${PatLifetime.show(v)} is above QOD_PAT_MAX_TTL_SEC " +
+          s"(${PatLifetime.show(ceilingSec)}): kept, and its tokens are capped at the ceiling"
+      m.tenants.flatMap(t =>
+        t.patMaxTtlSec.filter(_ > ceilingSec).map(line(s"tenant '${t.name}'", _))
+      ) ++ m.users.flatMap(u =>
+        u.patMaxTtlSec.filter(_ > ceilingSec).map(line(s"user '${u.username}'", _))
+      )
 
   /** Makes one tenant's custom RBAC exactly `bundle`, in one transaction: its roles and groups are
     * upserted through the usual pipeline, and the tenant's other custom roles and groups are
@@ -959,6 +992,8 @@ object ManifestImporter extends LazyLogging:
             )
           )
           if mt.acl.isDefined then store.updateTenantAcl(tenantId, resolvedAcl)
+        // Absent keeps the stored value; 0 clears it (column-scoped, like the acl).
+        mt.patMaxTtlSec.foreach(v => store.updateTenantPatMaxTtl(tenantId, Option.when(v > 0)(v)))
 
         mt.locations.foreach(ls =>
           applyLocations(store, mt.name, tenantId, ls, tenantFilesRoot, errs)
@@ -1427,6 +1462,7 @@ object ManifestImporter extends LazyLogging:
                     mustChangePassword = mu.mustChangePassword,
                     email = effEmail
                   )
+                mu.patMaxTtlSec.foreach(v => store.setUserPatMaxTtl(userId, Option.when(v > 0)(v)))
 
                 // --- User roles
                 val tenantRoles   = tenantId.map(rolesOf).getOrElse(collection.Map.empty)

@@ -1,5 +1,6 @@
 import typer
 
+from ..durations import parse_lifetime
 from ..registry import covers
 from ._run import call
 
@@ -26,6 +27,7 @@ def list_(ctx: typer.Context, tenant: str = typer.Option(None, "--tenant", help=
         "roles": "--role",
         "groups": "--group",
         "platformRoles": "--platform-role",
+        "patMaxTtlSec": "--pat-max-ttl",
     },
 )
 def create(
@@ -64,6 +66,12 @@ def create(
     platform_roles: list[str] = typer.Option(
         None, "--platform-role", help="Platform role of a staff user (repeatable)."
     ),
+    pat_max_ttl: str = typer.Option(
+        None,
+        "--pat-max-ttl",
+        help="Longest this user's personal access tokens may live (90d, 12h, 45m or seconds), "
+        "replacing the tenant's limit; never past the manager's ceiling.",
+    ),
 ):
     kind = kind.strip().lower() if kind is not None else None
     staff = kind == "staff"
@@ -99,6 +107,10 @@ def create(
         body["groups"] = groups
     if platform_roles:
         body["platformRoles"] = platform_roles
+    if pat_max_ttl is not None:
+        if tenantless:
+            raise typer.BadParameter("--pat-max-ttl does not apply to a tenant-less account")
+        body["patMaxTtlSec"] = parse_lifetime(pat_max_ttl)
     call(ctx, "POST", "/api/user/create", body=body)
 
 
@@ -115,6 +127,7 @@ def create(
         "email": "--email",
         "enabled": "--enabled",
         "platformRoles": "--platform-role",
+        "patMaxTtlSec": "--pat-max-ttl",
     },
 )
 def update(
@@ -146,6 +159,15 @@ def update(
     clear_platform_roles: bool = typer.Option(
         False, "--clear-platform-roles", help="Remove every platform role of the staff user."
     ),
+    pat_max_ttl: str = typer.Option(
+        None,
+        "--pat-max-ttl",
+        help="Longest this user's personal access tokens may live (90d, 12h, 45m or seconds), "
+        "replacing the tenant's limit.",
+    ),
+    clear_pat_max_ttl: bool = typer.Option(
+        False, "--clear-pat-max-ttl", help="Remove the user's own limit: the tenant's applies again."
+    ),
 ):
     if platform_roles and clear_platform_roles:
         raise typer.BadParameter("--platform-role and --clear-platform-roles are mutually exclusive")
@@ -166,6 +188,12 @@ def update(
         body["platformRoles"] = platform_roles
     if clear_platform_roles:
         body["platformRoles"] = []
+    if pat_max_ttl is not None and clear_pat_max_ttl:
+        raise typer.BadParameter("--pat-max-ttl and --clear-pat-max-ttl are mutually exclusive")
+    if pat_max_ttl is not None:
+        body["patMaxTtlSec"] = parse_lifetime(pat_max_ttl)
+    if clear_pat_max_ttl:
+        body["patMaxTtlSec"] = 0
     call(ctx, "POST", "/api/user/update", body=body)
 
 

@@ -5,7 +5,7 @@ import ai.starlake.quack.edge.config.OpaConfig
 import ai.starlake.quack.edge.opa.OpaAuthorizer
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
-import ai.starlake.quack.ondemand.auth.{SessionScope, TenantSignInWrite}
+import ai.starlake.quack.ondemand.auth.{PatLifetime, PatPolicy, SessionScope, TenantSignInWrite}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditActor, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
@@ -24,6 +24,10 @@ import sttp.model.StatusCode
   */
 final class TenantHandlers(
     sup: PoolSupervisor,
+    /** The global ceiling and the token side of a tenant value change (`PatStore.policy`). No
+      * default: a handler built without it would store any value above the ceiling.
+      */
+    patPolicy: PatPolicy,
     /** `quack-on-demand.tenantDeleteEnabled` (`QOD_TENANT_DELETE_ENABLED`). No default: every
       * wiring states it, so none can leave deletion on while the operator turned it off.
       */
@@ -59,7 +63,8 @@ final class TenantHandlers(
       opaSendStatementText = t.acl.sendStatementText,
       clientSecretSet = t.authClientSecret.isDefined,
       policyVersion = policyVersions.getOrElse(t.id, 0L),
-      deleteEnabled = tenantDeleteEnabled
+      deleteEnabled = tenantDeleteEnabled,
+      patMaxTtlSec = t.patMaxTtlSec
     )
 
   /** Tenant creation is an inherently cross-tenant action (it mints a brand-new isolation scope),
@@ -387,6 +392,81 @@ final class TenantHandlers(
           case Left(err) =>
             Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
         }
+
+  /** Set or clear (`0`) the tenant's maximum personal access token lifetime, or with `dryRun`
+    * answer what it would stop. A lower value stops at once every live token of the tenant's users
+    * holding no value of their own that it puts past its bound, the caller's own included; the
+    * actor and the acting token id are therefore resolved before the write. A dry run writes
+    * nothing and is not audited.
+    */
+  def setPatMaxTtl(req: SetTenantPatMaxTtlRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[TenantPatMaxTtlResponse] =
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) =>
+        if !req.dryRun then
+          audit.rest(
+            apiKey,
+            "control-plane",
+            AuditActions.TenantPatMaxTtlSet,
+            "denied",
+            tenant = Some(req.tenant)
+          )
+        IO.pure(Left(err))
+      case None =>
+        PatLifetime.valueError(req.maxTtlSec, patPolicy.ceilingSec) match
+          case Some((code, msg)) =>
+            IO.pure(Left((StatusCode.BadRequest, ErrorResponse(code, msg))))
+          case None =>
+            sup.getTenant(req.tenant) match
+              case None =>
+                IO.pure(
+                  Left(
+                    (
+                      StatusCode.NotFound,
+                      ErrorResponse("not_found", s"tenant not found: ${req.tenant}")
+                    )
+                  )
+                )
+              case Some(t) =>
+                val sec = Option.when(req.maxTtlSec > 0)(req.maxTtlSec)
+                IO.blocking {
+                  val acting         = audit.actingPatId(apiKey)
+                  val (actor, realm) = audit.actorOf(apiKey)
+                  val stopped        = patPolicy.stoppedBy(t.id, sec)
+                  val answer         = TenantPatMaxTtlResponse(
+                    t.id,
+                    stopped.size,
+                    stopsCaller = acting.exists(stopped.contains)
+                  )
+                  (acting, actor, realm, answer)
+                }.flatMap { (acting, actor, realm, answer) =>
+                  if req.dryRun then IO.pure(Right(answer))
+                  else
+                    sup.setTenantPatMaxTtl(t.id, sec).map {
+                      case Right(updated) =>
+                        audit.restAs(
+                          actor,
+                          realm,
+                          "control-plane",
+                          AuditActions.TenantPatMaxTtlSet,
+                          "ok",
+                          tenant = Some(updated.id),
+                          target = Some(updated.id),
+                          detail = Map(
+                            "old"   -> t.patMaxTtlSec.fold("none")(PatLifetime.show),
+                            "new"   -> sec.fold("none")(PatLifetime.show),
+                            "stops" -> answer.stops.toString
+                          ),
+                          patId = acting
+                        )
+                        Right(answer)
+                      case Left(err: SupervisorError.NotFound) =>
+                        Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+                      case Left(err) =>
+                        Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+                    }
+                }
 
   /** OPA dry run (see [[OpaDryRun]]): returns the exact input and the tenant OPA's answer. */
   def opaTest(req: OpaTestRequest, apiKey: Option[String])(

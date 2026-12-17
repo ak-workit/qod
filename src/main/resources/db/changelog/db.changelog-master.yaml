@@ -141,3 +141,5 @@ databaseChangeLog:
       file: db/changelog/0067-stmt-history-run-profile.yaml
   - include:
       file: db/changelog/0068-workload-identity.yaml
+  - include:
+      file: db/changelog/0069-pat-max-lifetime.yaml

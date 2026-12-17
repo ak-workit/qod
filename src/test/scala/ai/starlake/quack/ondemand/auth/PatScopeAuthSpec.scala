@@ -25,7 +25,7 @@ class PatScopeAuthSpec extends AnyFlatSpec with Matchers:
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       val users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      val pats  = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pats  = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       try test(dbName, users, pats)
       finally
         pats.close()

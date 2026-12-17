@@ -578,6 +578,7 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
         UUID.randomUUID().toString,
         "alice",
         grants = None,
+        pat = None,
         workloadMappingId = None
       )
       client.open("GetFlightInfo", Seq("authorization" -> s"Bearer $peer"))

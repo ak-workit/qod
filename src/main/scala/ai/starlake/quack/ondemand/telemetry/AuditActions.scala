@@ -39,6 +39,7 @@ object AuditActions:
   val TenantAuthUpdate            = "tenant.auth.update"
   val TenantAclUpdate             = "tenant.acl.update"
   val TenantOpaTest               = "tenant.opa.test"
+  val TenantPatMaxTtlSet          = "tenant.pat-max-ttl.set"
   val TenantLocationAdd           = "tenant.location.add"
   val TenantLocationRemove        = "tenant.location.remove"
   val TenantWorkloadIssuerCreate  = "tenant.workload.issuer.create"
@@ -177,6 +178,7 @@ object AuditActions:
     TenantAuthUpdate,
     TenantAclUpdate,
     TenantOpaTest,
+    TenantPatMaxTtlSet,
     TenantLocationAdd,
     TenantLocationRemove,
     TenantWorkloadIssuerCreate,

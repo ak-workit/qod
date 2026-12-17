@@ -53,7 +53,7 @@ class PatRestSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers wit
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       // Mirror the in-memory login fixture into the PAT database: the qodstate_pat
       // FK is on the user row id, so the id the handler resolves must exist here.
       users.upsertUser(None, SecurityFixtures.RootUsername, SecurityFixtures.RootPassword, "admin")

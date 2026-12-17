@@ -92,7 +92,13 @@ class ServeProvisionHookSpec extends AnyFlatSpec with Matchers:
     val telemetry = new RecordingTelemetryStore
     val audit     = new AuditRecorder(telemetry, _ => None)
     val tenants   =
-      new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => (), audit = audit)
+      new TenantHandlers(
+        sup,
+        patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+        tenantDeleteEnabled = true,
+        onAuthChanged = _ => (),
+        audit = audit
+      )
     val tenantDbs     = new TenantDbHandlers(sup, audit = audit, requireEncryption = false)
     val pools         = new PoolHandlers(sup, new NodeLoadTracker, audit = audit)
     val dir: Path     = Files.createTempDirectory("qod-serve-provision")

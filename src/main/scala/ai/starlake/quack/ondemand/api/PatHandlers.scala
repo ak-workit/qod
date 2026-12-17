@@ -1,8 +1,10 @@
 package ai.starlake.quack.ondemand.api
 
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ai.starlake.quack.mcp.McpToolCatalog
-import ai.starlake.quack.ondemand.auth.TokenRestriction
+import ai.starlake.quack.ondemand.auth.{PatLifetime, PatMaximum, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{PatRecord, PatStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
@@ -179,10 +181,13 @@ final class PatHandlers(
       branchOnly = req.branchOnly
     )
 
-  /** Narrow `requested` against `(parentRestriction, parentDepth)`, enforce the depth cap, and
-    * mint. Shared by both callers: a session supplies `TokenRestriction.Unrestricted` / depth `-1`
-    * (so the minted root lands at depth 0) as its "parent"; a PAT supplies its own freshly-read
-    * row.
+  /** Narrow `requested` against `(parentRestriction, parentDepth)`, enforce the depth cap, bound
+    * the expiry by the owner's maximum `max` counted from `chainStart` (the chain's creation; `now`
+    * for a root), and mint. Shared by both callers: a session supplies
+    * `TokenRestriction.Unrestricted` / depth `-1` (so the minted root lands at depth 0) as its
+    * "parent"; a PAT supplies its own freshly-read row. A root's expiry was already decided by
+    * [[PatLifetime.rootExpiry]]; a child's is clamped to its parent's effective expiry by `narrow`,
+    * then to the chain's bound, never refused for it.
     *
     * [[PatStore.mint]] re-checks the parent's liveness atomically as part of the insert and throws
     * [[PatStore.ParentNotLiveException]] on zero rows written; that is a RACE BACKSTOP for a parent
@@ -197,7 +202,10 @@ final class PatHandlers(
       parentRestriction: TokenRestriction,
       parentId: Option[String],
       parentDepth: Int,
-      requested: TokenRestriction
+      requested: TokenRestriction,
+      chainStart: Instant,
+      max: Option[PatMaximum],
+      now: Instant
   ): Either[(StatusCode, ErrorResponse), PatCreateResponse] =
     val childDepth = parentDepth + 1
     if childDepth > maxDepth then Left(depthExceeded)
@@ -205,9 +213,13 @@ final class PatHandlers(
       TokenRestriction.narrow(parentRestriction, requested) match
         case Left(axis) =>
           Left((StatusCode.BadRequest, ErrorResponse("pat_scope_widens", axis)))
-        case Right(effective) =>
+        case Right(narrowed) =>
+          val effective = narrowed.copy(
+            expiresAt = PatLifetime.childExpiry(narrowed.expiresAt, chainStart, max)
+          )
           try
-            val (rec, raw) = pats.mint(uid, name, effective, parentId, childDepth)
+            val (rec, raw) =
+              pats.mint(uid, name, effective, parentId, childDepth, createdAt = now)
             audit.rest(
               token,
               "auth",
@@ -216,6 +228,7 @@ final class PatHandlers(
               target = Some(rec.id),
               detail = Map("name" -> rec.name)
             )
+            // The stored expiry: what the creator is shown, and what the CLI prints.
             Right(PatCreateResponse(rec.id, rec.name, raw, rec.expiresAt))
           catch case _: PatStore.ParentNotLiveException => Left(notFound)
 
@@ -261,11 +274,28 @@ final class PatHandlers(
           case Caller.Session(uid) =>
             // Root mint from a session: no parent, "parent depth" -1 so the minted
             // row lands at depth 0, and the caller's own grants (checked elsewhere,
-            // at use time) are the only ceiling -- Unrestricted here.
-            mintChild(token, uid, name, TokenRestriction.Unrestricted, None, -1, requested)
+            // at use time) are the only ceiling -- Unrestricted here. The chain starts
+            // now, so the owner's maximum counts from now.
+            val now = Instant.now().truncatedTo(ChronoUnit.MICROS)
+            val max = pats.ownerMaximum(uid)
+            PatLifetime.rootExpiry(requested.expiresAt, now, max) match
+              case Left((code, msg)) => Left((StatusCode.BadRequest, ErrorResponse(code, msg)))
+              case Right(expiresAt)  =>
+                mintChild(
+                  token,
+                  uid,
+                  name,
+                  TokenRestriction.Unrestricted,
+                  None,
+                  -1,
+                  requested.copy(expiresAt = expiresAt),
+                  chainStart = now,
+                  max = max,
+                  now = now
+                )
           case Caller.Pat(uid, parentId) =>
-            // Read fresh, not trusted from callerOf: depth, restriction and liveness
-            // must all come from the same read at the moment they are used.
+            // Read fresh, not trusted from callerOf: depth, restriction (its expiry being
+            // the parent's EFFECTIVE one) and liveness must all come from the same read.
             pats.findById(uid, parentId) match
               case Some(parentRec) if isLive(parentRec) =>
                 mintChild(
@@ -275,7 +305,10 @@ final class PatHandlers(
                   parentRec.restriction,
                   Some(parentId),
                   parentRec.depth,
-                  requested
+                  requested,
+                  chainStart = parentRec.chainStart,
+                  max = pats.ownerMaximum(uid),
+                  now = Instant.now().truncatedTo(ChronoUnit.MICROS)
                 )
               // Unreachable in practice (the presenting token was just verified live
               // moments ago in callerOf, and findById is owner-scoped to that same
@@ -434,7 +467,8 @@ final class PatHandlers(
       revoked = r.revokedAt.isDefined,
       parentId = r.parentId,
       depth = r.depth,
-      scope = Some(scopeOf(r))
+      scope = Some(scopeOf(r)),
+      limitedBy = r.limitedBy.map(_.wire)
     )
 
 object PatHandlers:

@@ -389,6 +389,37 @@ qod auth pat revoke --id pat-...
 `--max-rows`). A flag left off the command line is unrestricted on that axis, not empty -
 same rule as the REST body above.
 
+**Maximum lifetime.** A token never lives past its owner's maximum: the user's own value when an
+admin set one, else the tenant's, never past the manager's ceiling (`QOD_PAT_MAX_TTL_SEC`; 0 or no
+value means none). A superuser or staff account takes no value of its own: only the ceiling bounds
+its tokens. The clock starts at the first token of a chain, so a child token never outlives the
+token that minted it. Asking for an expiry past the maximum is shortened when it is at most
+5 minutes past and refused otherwise (`400 pat_ttl_exceeded`, naming the maximum and the latest
+allowed expiry); with no `--expires-at` the token gets the maximum. `qod auth pat list` shows each
+token's expiry as it applies now and what ends it (`limitedBy`: `token`, `user`, `tenant` or
+`global`; null when the token never expires); a token stopped by a maximum can still be revoked,
+so that raising the maximum again does not bring it back.
+
+```bash
+# Count what a tenant maximum of 7 days would stop, then set it (a tenant admin or a superuser)
+qod tenant set-pat-max-ttl acme 7d --dry-run
+qod tenant set-pat-max-ttl acme 7d
+qod tenant set-pat-max-ttl acme --clear
+# A dedicated application user keeps 90 days whatever the tenant's value
+qod user update <user-id> --pat-max-ttl 90d
+qod user update <user-id> --clear-pat-max-ttl
+```
+
+Lowering a maximum stops every token already past it at once: on its next REST, MCP or data edge
+call, and an open Flight SQL session at its first statement once at least 10 seconds have passed
+since the session last read the token, as it reads it again at most every 10 seconds (the client's
+next connection then reads `invalid, revoked or expired token`). That includes the token an identity
+provider's SCIM connector uses: give the provisioning admin a value of their own, or put a token
+minted under the new maximum in the connector first. Durations are `90d`, `12h`, `45m` or plain
+seconds, at least one hour and at most the ceiling (`400 pat_ttl_above_ceiling` past it). Set
+`QOD_PAT_MAX_TTL_SEC` to the same value on every replica; the manager prints the ceiling it applies
+at boot (`personal access token lifetimes: ...`).
+
 `qod auth pat tools` (`GET /api/auth/pat/tools`, any signed-in caller) lists the names
 valid for `--tool`: every MCP tool, grouped `data` or `admin` (an `admin` tool is only
 offered to an admin-owned token), with `readOnly` (kept by a `--verb-ceiling RO` token),

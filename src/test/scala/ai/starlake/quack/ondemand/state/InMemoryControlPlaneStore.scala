@@ -42,21 +42,28 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   private val pools     = TrieMap.empty[String, Pool]
   private val nodes     = TrieMap.empty[String, RunningNode]
 
-  // Mirrors Postgres: an existing row's acl changes only through updateTenantAcl, while
-  // authClientSecret is written with authConfig (both taken from `t`).
+  // Mirrors Postgres: an existing row's acl and its maximum token lifetime change only through
+  // their column-scoped writes, while authClientSecret is written with authConfig (both taken
+  // from `t`).
   def upsertTenant(t: Tenant): Unit =
     tenants.updateWith(t.id) {
       case Some(old) =>
         // As Liquibase 0060: the disabled flag moves the tenant's policy version.
         if old.disabled != t.disabled then bumpPolicyVersion(t.id)
-        Some(t.copy(acl = old.acl))
+        Some(t.copy(acl = old.acl, patMaxTtlSec = old.patMaxTtlSec))
       case None =>
         bumpPolicyVersion(t.id)
-        Some(t)
+        // As the Postgres INSERT, which never writes pat_max_ttl_sec.
+        Some(t.copy(patMaxTtlSec = None))
     }
 
   def updateTenantAcl(tenantId: String, acl: TenantAcl): Unit =
     tenants.updateWith(tenantId)(_.map(_.copy(acl = acl)))
+
+  // Mirrors Postgres: a value under 1 is stored as cleared, never 0.
+  def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit =
+    tenants.updateWith(tenantId)(_.map(_.copy(patMaxTtlSec = sec.filter(_ > 0))))
+    ()
 
   // Mirrors Liquibase 0050's sequence: a new tenant row and every bump take the next value of one
   // shared counter. No trigger here: a test that needs a version moves it with bumpPolicyVersion.
@@ -439,13 +446,17 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     val existing = users.get(u.id)
     val now      = Instant.now()
     // Mirror the Postgres impl: the identity upsert writes (tenant, username, kind) only, so
-    // `enabled`, `mustChangePassword` and `email` keep whatever the credential paths last stored.
+    // `enabled`, `mustChangePassword` and `email` keep whatever the credential paths last stored,
+    // and `externalId` and `patMaxTtlSec`, which its INSERT never writes, are those of the
+    // existing row (none on a fresh one).
     users.put(
       u.id,
       u.copy(
         enabled = existing.map(_.enabled).getOrElse(u.enabled),
         mustChangePassword = existing.map(_.mustChangePassword).getOrElse(u.mustChangePassword),
         email = existing.map(_.email).getOrElse(u.email),
+        externalId = existing.flatMap(_.externalId),
+        patMaxTtlSec = existing.flatMap(_.patMaxTtlSec),
         createdAt = u.createdAt.orElse(existing.flatMap(_.createdAt)).orElse(Some(now)),
         updatedAt = Some(now)
       )
@@ -483,7 +494,9 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
         updatedAt = Some(now),
         // Mirror Postgres: the credential upsert's column list omits external_id,
         // so an existing SCIM externalId survives a password/enabled rewrite.
-        externalId = externalId
+        externalId = externalId,
+        // Likewise for pat_max_ttl_sec, written only by setUserPatMaxTtl.
+        patMaxTtlSec = existing.flatMap(_.patMaxTtlSec)
       )
     )
     passwordHashes.put(id, passwordHash)
@@ -504,6 +517,14 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       .headOption
   def setUserExternalId(id: String, externalId: Option[String]): Unit =
     users.updateWith(id)(_.map(_.copy(externalId = externalId)))
+    ()
+
+  // Mirrors Postgres: a value under 1 clears; a tenant-less row never takes a value.
+  def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit =
+    val stored = sec.filter(_ > 0)
+    users.updateWith(userId)(_.map { u =>
+      if stored.isDefined && u.tenant.isEmpty then u else u.copy(patMaxTtlSec = stored)
+    })
     ()
 
   def deleteUser(id: String): Unit =

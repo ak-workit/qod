@@ -391,12 +391,20 @@ export interface TenantResponse {
   // The OIDC client secret of the tenant's console sign-in is write-only too: only whether one
   // is stored is exposed, never the value.
   clientSecretSet: boolean;
+  // The tenant's maximum token lifetime in seconds; absent when none.
+  patMaxTtlSec?: number | null;
 }
 
 export interface SetTenantDisabledRequest {
   name: string;
   disabled: boolean;
 }
+
+// POST /api/tenant/setPatMaxTtl: 0 clears; dryRun writes nothing.
+export interface SetTenantPatMaxTtlRequest { tenant: string; maxTtlSec: number; dryRun?: boolean }
+// The live tokens of the tenant's users (without a value of their own) the value stops, and
+// whether the calling token is one of them (always false for the console's session).
+export interface TenantPatMaxTtlResponse { tenant: string; stops: number; stopsCaller: boolean }
 
 /** Replaces a tenant's sign-in configuration. `authConfig` is replaced whole and may not carry a
   * `clientSecret` key (400 invalid_auth_config). `clientSecret` is write-only: omitted keeps the
@@ -680,6 +688,7 @@ export interface UserResponse {
   email?: string | null;
   directRoles?: string[];           // role NAMES granted to the user itself, not via a group
   platformRoles?: string[];         // platform role NAMES of a staff row
+  patMaxTtlSec?: number | null;     // the user's own maximum token lifetime, seconds
 }
 
 export interface UserCreateRequest {
@@ -707,6 +716,7 @@ export interface UserUpdateRequest {
   // working); true unlocks. The UI presents this inverted as "Locked".
   enabled?: boolean;
   platformRoles?: string[];         // omit = unchanged; for kind=staff
+  patMaxTtlSec?: number;            // omit = unchanged, 0 = clear
 }
 
 export interface UserDeleteRequest { id: string; }
@@ -793,6 +803,8 @@ export interface PatEntry {
   parentId?: string | null;
   depth?: number;
   scope?: PatScope | null;
+  // What ends the token: its own expiry, or the user's, tenant's or manager's maximum.
+  limitedBy?: 'token' | 'user' | 'tenant' | 'global' | null;
 }
 
 export interface PatListResponse { tokens: PatEntry[]; }
@@ -1004,6 +1016,8 @@ export interface WhoamiResponse {
   // Seconds until the presented session token expires (the console's idle deadline); absent for a
   // personal access token.
   expiresInSec?: number | null;
+  // The caller's maximum token lifetime in seconds; absent when none.
+  patMaxTtlSec?: number | null;
 }
 
 /** POST /api/auth/refresh: seconds until the renewed console session expires. */

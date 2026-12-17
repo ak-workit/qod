@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
-import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.auth.{PatLifetime, SessionScope}
 import ai.starlake.quack.ondemand.rbac.{EffectiveSet, UserMemberships}
 import ai.starlake.quack.ondemand.state.{
   PoolPermission,
@@ -27,6 +27,10 @@ import java.time.format.DateTimeFormatter
 final class UserHandlers(
     sup: PoolSupervisor,
     userStore: UserStore,
+    /** `QOD_PAT_MAX_TTL_SEC` (0: none). No default: a handler built without it would store a user
+      * value above the manager's ceiling.
+      */
+    patCeilingSec: Long,
     audit: AuditRecorder = AuditRecorder.noop,
     // Composed bearer lookup (session JWT or PAT), for the self-lock guard.
     // The default resolves nothing, so the self-check never matches (wirings
@@ -61,7 +65,8 @@ final class UserHandlers(
       poolGrants = grants,
       email = u.email,
       directRoles = eff.directRoles.map(_.name),
-      platformRoles = platformRolesOf(u)
+      platformRoles = platformRolesOf(u),
+      patMaxTtlSec = u.patMaxTtlSec
     )
 
   /** A staff row's platform role names (issue #274), read for staff rows only so a listing of many
@@ -88,6 +93,24 @@ final class UserHandlers(
 
   private def tenantNameMap: Map[String, String] =
     sup.listTenants().map(t => t.id -> t.displayName).toMap
+
+  /** Why a user's maximum token lifetime cannot be stored: the tenant value's rules, and none on a
+    * tenant-less row (a superuser or staff account), which only the global ceiling bounds.
+    */
+  private def patTtlRefusal(v: Long, tenantLess: Boolean): Option[(StatusCode, ErrorResponse)] =
+    val refusal =
+      if tenantLess && v != 0 then
+        Some(
+          "invalid_pat_ttl" ->
+            ("a superuser or staff account takes no maximum token lifetime of its own; only " +
+              "QOD_PAT_MAX_TTL_SEC bounds its tokens")
+        )
+      else PatLifetime.valueError(v, patCeilingSec)
+    refusal.map((code, msg) => (StatusCode.BadRequest, ErrorResponse(code, msg)))
+
+  /** The audit detail of a written value. */
+  private def patTtlDetail(v: Option[Long]): Map[String, String] =
+    v.map(s => "patMaxTtlSec" -> (if s > 0 then PatLifetime.show(s) else "none")).toMap
 
   // ---------- /user/create ----------
 
@@ -116,8 +139,9 @@ final class UserHandlers(
             )
           )
       case Some(id) => TenantScopeCheck.reject(apiKey, id)(scopeOf)
-    scopeGate match
-      case Some(err) =>
+    val ttlRefusal = req.patMaxTtlSec.flatMap(patTtlRefusal(_, tenantLess = target.isEmpty))
+    (scopeGate, ttlRefusal) match
+      case (Some(err), _) =>
         audit.rest(
           apiKey,
           "control-plane",
@@ -126,7 +150,8 @@ final class UserHandlers(
           tenant = known
         )
         IO.pure(Left(err))
-      case None =>
+      case (None, Some(err)) => IO.pure(Left(err))
+      case (None, None)      =>
         sup
           .createUser(
             target,
@@ -143,6 +168,7 @@ final class UserHandlers(
           .flatMap(res =>
             IO.blocking(res match
               case Right(u) =>
+                req.patMaxTtlSec.foreach(v => sup.setUserPatMaxTtl(u.id, Option.when(v > 0)(v)))
                 val tenantId = u.tenant
                 // NEVER include password in detail.
                 audit.rest(
@@ -155,7 +181,8 @@ final class UserHandlers(
                   detail = Map("username" -> u.username, "kind" -> u.kind) ++
                     req.roles.map(r => "roles" -> r.mkString(",")) ++
                     req.groups.map(g => "groups" -> g.mkString(",")) ++
-                    req.platformRoles.map(p => "platformRoles" -> p.mkString(","))
+                    req.platformRoles.map(p => "platformRoles" -> p.mkString(",")) ++
+                    patTtlDetail(req.patMaxTtlSec)
                 )
                 toResponseFor(u.id) match
                   case Some(r) => Right(r)
@@ -277,8 +304,10 @@ final class UserHandlers(
               "cannot demote the last enabled superuser; enable or create another superuser first"
             )
           else None
-        lockGuard match
-          case Some(err) =>
+        val ttlRefusal =
+          req.patMaxTtlSec.flatMap(patTtlRefusal(_, tenantLess = userTenant.contains(None)))
+        (lockGuard, ttlRefusal) match
+          case (Some(err), _) =>
             audit.rest(
               apiKey,
               "control-plane",
@@ -288,7 +317,8 @@ final class UserHandlers(
               detail = Map("reason" -> err._2.error)
             )
             IO.pure(Left(err))
-          case None =>
+          case (None, Some(err)) => IO.pure(Left(err))
+          case (None, None)      =>
             // Map the wire DTO's single-level Option onto the store's two-level shape:
             // omit (None) = unchanged, empty string = clear to NULL, non-empty = set.
             val email: Option[Option[String]] =
@@ -308,6 +338,7 @@ final class UserHandlers(
               .flatMap(res =>
                 IO.blocking(res match
                   case Right(u) =>
+                    req.patMaxTtlSec.foreach(v => sup.setUserPatMaxTtl(u.id, Option.when(v > 0)(v)))
                     // NEVER include password in detail.
                     audit.rest(
                       apiKey,
@@ -318,7 +349,8 @@ final class UserHandlers(
                       target = Some(u.username),
                       detail =
                         req.enabled.map(e => Map("enabled" -> e.toString)).getOrElse(Map.empty) ++
-                          req.platformRoles.map(p => "platformRoles" -> p.mkString(","))
+                          req.platformRoles.map(p => "platformRoles" -> p.mkString(",")) ++
+                          patTtlDetail(req.patMaxTtlSec)
                     )
                     toResponseFor(u.id) match
                       case Some(r) => Right(r)

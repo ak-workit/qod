@@ -28,6 +28,7 @@ class TenantDeleteSwitchSpec extends AnyFlatSpec with Matchers:
     val telemetry = new RecordingTelemetryStore
     val handlers  = new TenantHandlers(
       sup,
+      patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
       tenantDeleteEnabled = deleteEnabled,
       onAuthChanged = _ => (),
       audit = new AuditRecorder(telemetry, _ => None)

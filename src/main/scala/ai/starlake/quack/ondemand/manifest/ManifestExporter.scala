@@ -344,7 +344,8 @@ object ManifestExporter extends LazyLogging:
             email = u.email,
             roles = userRoleNames,
             groups = userGroupNames,
-            poolGrants = userPoolGrants
+            poolGrants = userPoolGrants,
+            patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L))
           )
         }
 
@@ -390,7 +391,8 @@ object ManifestExporter extends LazyLogging:
                   .map(v => ManifestWorkloadMapping(v.mapping.subject, v.username))
               )
             }
-          }
+          },
+          patMaxTtlSec = Some(t.patMaxTtlSec.getOrElse(0L))
         ),
         manifestRoles,
         manifestGroups,
@@ -425,7 +427,8 @@ object ManifestExporter extends LazyLogging:
         platformRoles =
           if u.kind.equalsIgnoreCase(UserKind.Staff) then
             store.listUserPlatformRoleIds(u.id).flatMap(store.getPlatformRole).map(_.name).sorted
-          else Nil
+          else Nil,
+        patMaxTtlSec = Some(u.patMaxTtlSec.getOrElse(0L))
       )
     }
 

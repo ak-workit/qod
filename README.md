@@ -305,7 +305,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | Pluggable authenticators | Postgres / any JDBC backend (BCrypt passwords), external JWT (HS256 / RS256 / PEM), or OIDC (Keycloak with ROPC, Google, Azure AD, AWS Cognito) | DuckDB has no users. QoD ties every connection to an identity from your IdP |
 | [Workload identity for Flight SQL](examples/python/WORKLOAD_IDENTITY.md) | AWS IAM roles, Azure managed identities or service principals and Google Cloud service accounts sign in over ADBC with no password, each mapped per tenant to an existing user | Pipelines on AWS, Azure or Google Cloud reach QoD with their own cloud identity: no stored secret, and the audit names the identity |
 | OIDC SSO for the admin console | Browser SSO, JWT session in an HttpOnly cookie | Admin access follows corporate identity |
-| Personal access tokens | Self-scoped, tenant-inferred tokens with restrictions such as read-only, one database, or branch-only | Least-privilege credentials for agents and CI |
+| Personal access tokens | Self-scoped, tenant-inferred tokens with restrictions such as read-only, one database, or branch-only, and a maximum lifetime set per manager, tenant and user | Least-privilege credentials for agents and CI |
 | SCIM 2.0 provisioning | Users and groups pushed by Okta / Entra, authenticated with a tenant-admin personal access token | Joiner-mover-leaver lifecycle drives RBAC membership automatically |
 | Account lockout and self-service reset | Opt-in lockout after N failed attempts (`QOD_AUTH_LOCKOUT_ENABLED`), single-use emailed reset link over SMTP. Database users can carry an email; an email-format username is its own email | Standard account hygiene the engine cannot provide |
 | Forced password change | `mustChangePassword` blocks both the REST login and the FlightSQL handshake until the password is rotated | Onboarding and rotation policies enforced on the wire |
@@ -453,11 +453,35 @@ Every scalar in `application.conf` accepts a matching `QOD_*` env-var override. 
 |---|---|---|
 | Session JWT secret | `QOD_SESSION_JWT_SECRET` | unset: the first boot generates one and stores it in the control-plane database, and every restart and HA replica reads it, so sessions survive restarts. Rotate it with `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and a restart |
 | Admin password | `QOD_ADMIN_PASSWORD` | none; used on first boot only (`qod start` / `qod serve` prompt for it). The Docker launchers default it to `admin` (`ADMIN_PASSWORD`) |
+| Maximum personal access token lifetime | `QOD_PAT_MAX_TTL_SEC` | `0`: none. Tenants and users can set a maximum of their own, at most the ceiling; set it to the same value on every replica |
 | Metastore password | `QOD_PG_PASSWORD` | `azizam` (change!) |
 | Read-only REST data edge (`/data/v1` on the manager port) | `QOD_DATA_EDGE_ENABLED` | `false` |
 
 There is no static API key: a set `QOD_API_KEY` is ignored, with a warning at boot. People log in (`qod login`,
 the admin UI) and automation uses personal access tokens (`qod auth pat create`).
+
+**Personal access token lifetime.** Three values bound how long a token lives: the manager's
+ceiling (`QOD_PAT_MAX_TTL_SEC`), a tenant's maximum (`qod tenant set-pat-max-ttl <tenant> 7d`) and
+a tenant user's own (`qod user update <id> --pat-max-ttl 90d`), which replaces the tenant's.
+Neither goes past the ceiling, and each is at least an hour; no value means none. A token ends at
+the earlier of its own expiry and its chain's first creation plus the maximum. Setting or lowering
+a maximum stops at once every token already past it: add `--dry-run` first to count them. A stop
+is not final: a token's expiry is computed each time it is read, so raising or clearing the maximum
+brings back every token it stopped whose own expiry has not passed. Revoke a token the maximum
+stopped (`qod auth pat revoke --id <id>`) to end it for good.
+
+- No token renews itself: before a service token reaches its maximum, create its successor, put it
+  in place, then revoke the old one.
+- **SCIM.** An identity provider's SCIM connector signs in with a tenant admin's token, often an old
+  one with no expiry. A tenant maximum stops it at once and provisioning fails until it is
+  replaced: give the provisioning admin a value of their own, or put a token minted under the new
+  maximum in the connector before setting it, and plan its rotation.
+- **Recommended:** a ceiling of 90 days, a tenant maximum of 7 days, and a value of 90 days on each
+  dedicated application user. Give each application its own user: a user's value covers every
+  token that user creates.
+- A tenant maximum binds the tenant's users, not its admins: an admin may give any user of the
+  tenant, themselves included, a value of their own up to the ceiling. Only the ceiling bounds what
+  an admin chooses.
 
 Full reference: [Configuration](https://docs.starlake.ai/qod/reference/configuration).
 

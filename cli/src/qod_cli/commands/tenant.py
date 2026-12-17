@@ -2,6 +2,8 @@ import sys
 
 import typer
 
+from ..durations import parse_lifetime, show_duration
+from ..output import render
 from ..registry import covers
 from ._confirm import confirm_typed_name
 from ._run import call, kv_pairs
@@ -167,6 +169,48 @@ def set_acl(
     if send_statement_text is not None:
         body["sendStatementText"] = send_statement_text
     call(ctx, "POST", "/api/tenant/setAcl", body=body)
+
+
+@app.command("set-pat-max-ttl")
+@covers(
+    "POST",
+    "/api/tenant/setPatMaxTtl",
+    {"tenant": "TENANT", "maxTtlSec": "DURATION", "dryRun": "--dry-run"},
+)
+def set_pat_max_ttl(
+    ctx: typer.Context,
+    tenant: str = typer.Argument(..., metavar="TENANT"),
+    duration: str = typer.Argument(
+        None,
+        metavar="DURATION",
+        help="90d, 12h, 45m or seconds: at least 1h, at most the manager's ceiling.",
+    ),
+    clear: bool = typer.Option(False, "--clear", help="Remove the tenant's limit."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Change nothing; say how many live tokens the value would stop."
+    ),
+):
+    """Set the longest any personal access token of the tenant's users may live.
+
+    A lower value stops at once every token it puts past its bound (yours included); users with a
+    value of their own (qod user update --pat-max-ttl) keep theirs.
+    """
+    if (duration is None) == (not clear):
+        raise typer.BadParameter("pass exactly one of DURATION or --clear")
+    seconds = 0 if clear else parse_lifetime(duration)
+    body = {"tenant": tenant, "maxTtlSec": seconds, "dryRun": dry_run}
+    data = call(ctx, "POST", "/api/tenant/setPatMaxTtl", body=body, quiet=True)
+    if ctx.obj.json_output:
+        render(data, True)
+        return
+    stops = data.get("stops", 0)
+    tokens = "1 token" if stops == 1 else f"{stops} tokens"
+    yours = ", including the one you are using" if data.get("stopsCaller") else ""
+    limit = f"at most {show_duration(seconds)}" if seconds else "with no tenant limit"
+    if dry_run:
+        typer.echo(f"{tenant}: tokens would live {limit}; this would stop {tokens} now{yours}.")
+    else:
+        typer.echo(f"{tenant}: tokens now live {limit}; {tokens} stopped{yours}.")
 
 
 @app.command("opa-test")

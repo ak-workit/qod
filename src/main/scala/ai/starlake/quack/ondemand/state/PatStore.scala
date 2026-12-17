@@ -2,7 +2,14 @@ package ai.starlake.quack.ondemand.state
 
 import ai.starlake.quack.model.Names
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
-import ai.starlake.quack.ondemand.auth.TokenRestriction
+import ai.starlake.quack.ondemand.auth.{
+  PatLifetime,
+  PatLimit,
+  PatMaximum,
+  PatPolicy,
+  PatRecheck,
+  TokenRestriction
+}
 import com.typesafe.scalalogging.LazyLogging
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
@@ -16,9 +23,11 @@ import java.util.Base64
   * [[PatStore.sha256Hex]]). `revokedAt` and an expired `expiresAt` both make the token permanently
   * unusable via [[PatStore.verify]]. `parentId` / `depth` place this token in the mint chain rooted
   * at a full-strength credential; `restriction` is the scope narrowed at mint time relative to the
-  * parent (see `TokenRestriction.narrow`). `restriction.expiresAt` is not a second expiry: it is
-  * always read back from the same `expires_at` column as the top-level `expiresAt` field (see
-  * [[PatStore.rowOf]]), so the two can never drift apart.
+  * parent (see `TokenRestriction.narrow`). `expiresAt` is the token's EFFECTIVE expiry on every
+  * read: the earlier of its stored `expires_at` and its chain's creation plus the owner's maximum
+  * (spec 2026-12-16-pat-max-lifetime-design.md), and `restriction.expiresAt` always holds the same
+  * value (see [[PatStore.rowOf]]). [[PatStore.mint]] returns the stored expiry. `limitedBy` says
+  * which bound ends it (`None`: neither, the token never expires).
   */
 final case class PatRecord(
     id: String,
@@ -30,8 +39,12 @@ final case class PatRecord(
     revokedAt: Option[Instant],
     parentId: Option[String] = None,
     depth: Int = 0,
-    restriction: TokenRestriction = TokenRestriction.Unrestricted
-)
+    restriction: TokenRestriction = TokenRestriction.Unrestricted,
+    chainCreatedAt: Option[Instant] = None,
+    limitedBy: Option[PatLimit] = None
+):
+  /** The creation of this token's chain (its root's), which the owner's maximum counts from. */
+  def chainStart: Instant = chainCreatedAt.getOrElse(createdAt)
 
 /** Manages the `qodstate_pat` table -- personal access tokens, long-lived bearer credentials for
   * agents (MCP) and scripts that authenticate as a `qodstate_user` row without a password.
@@ -45,9 +58,23 @@ final class PatStore(
     jdbcUrl: String,
     dbUser: String,
     dbPassword: String,
+    /** The global ceiling `QOD_PAT_MAX_TTL_SEC` (0: none). Required: a store built without it would
+      * let every token outlive the ceiling. Inlined into the SQL as a literal.
+      */
+    maxTtlSec: Long,
     poolSize: Int = 5,
     clock: () => Instant = () => Instant.now()
 ) extends LazyLogging:
+
+  require(
+    maxTtlSec == 0 || maxTtlSec >= PatLifetime.MinSec,
+    s"a token lifetime ceiling is 0 or at least ${PatLifetime.MinSec} seconds, got $maxTtlSec"
+  )
+
+  /** Every token row with its owner's maximum and its effective expiry
+    * ([[PatStore.effectiveSelect]]).
+    */
+  private val Effective: String = PatStore.effectiveSelect(maxTtlSec, "t.pat_max_ttl_sec")
 
   // Force driver registration so the JDBC URL resolves before HikariCP
   // probes the connection.
@@ -131,12 +158,12 @@ final class PatStore(
     *
     * When `parentId` is `Some`, the insert is a single conditional statement (`INSERT ... SELECT
     * ... WHERE EXISTS (SELECT ... FOR UPDATE)`) that re-checks, in the same statement as the write,
-    * that the parent is owned by `userId` and still live (neither revoked nor expired). Zero rows
-    * inserted means that check failed, and this throws [[PatStore.ParentNotLiveException]]. This is
-    * a race backstop, not the primary error path: a caller should pre-check with
-    * [[PatStore.findById]] and answer a friendly error before ever calling `mint`, but a concurrent
-    * revoke or expiry between that pre-check and this call could otherwise still let a child be
-    * minted under a parent that is no longer live.
+    * that the parent is owned by `userId` and still live (neither revoked nor past its effective
+    * expiry, the owner's maximum included). Zero rows inserted means that check failed, and this
+    * throws [[PatStore.ParentNotLiveException]]. This is a race backstop, not the primary error
+    * path: a caller should pre-check with [[PatStore.findById]] and answer a friendly error before
+    * ever calling `mint`, but a concurrent revoke or expiry between that pre-check and this call
+    * could otherwise still let a child be minted under a parent that is no longer live.
     *
     * `FOR UPDATE` on the EXISTS subquery is load-bearing, not decorative. Under READ COMMITTED a
     * plain `EXISTS` is a non-locking read: it can see the pre-revoke row version while a concurrent
@@ -157,7 +184,8 @@ final class PatStore(
       name: String,
       restriction: TokenRestriction,
       parentId: Option[String],
-      depth: Int
+      depth: Int,
+      createdAt: Instant = clock()
   ): (PatRecord, String) =
     // See the scaladoc above: truncate BEFORE this value is used anywhere else, so the
     // returned record, the row inserted, and a later `verify`/`findById` read all agree.
@@ -168,7 +196,7 @@ final class PatStore(
       val bytes = new Array[Byte](32)
       rnd.nextBytes(bytes)
       PatStore.TokenPrefix + Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
-    val now    = clock()
+    val now    = createdAt.truncatedTo(java.time.temporal.ChronoUnit.MICROS)
     val record = PatRecord(
       id = Names.newSurrogateId("pat"),
       userId = userId,
@@ -181,15 +209,21 @@ final class PatStore(
       depth = depth,
       restriction = effective
     )
-    // A root mint has no parent a revoke could race; a child mint takes the user's PAT lock.
-    val insertRow: Connection => Int = { c =>
+    // A root mint has no parent a revoke could race; a child mint takes the user's PAT lock. The
+    // trigger qod_pat_chain_created_at (Liquibase 0069) sets chain_created_at; RETURNING reads it
+    // (None when no row was inserted; Some(None) when the column came back NULL, which leaves the
+    // record's chainStart at its own creation, as effectiveSelect's COALESCE reads the row).
+    // The parent must be unrevoked (FOR UPDATE: see above) and live by its EFFECTIVE expiry.
+    val insertRow: Connection => Option[Option[Instant]] = { c =>
       val ps = c.prepareStatement(
         "INSERT INTO qodstate_pat (id, user_id, name, token_hash, created_at, expires_at, " +
           "parent_id, depth, roles, databases, pools, tools, verb_ceiling, drop_admin, " +
           "stmt_timeout_ms, max_rows, branch_only) " +
           "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? " +
-          "WHERE ? IS NULL OR EXISTS (SELECT 1 FROM qodstate_pat WHERE id = ? AND user_id = ? " +
-          "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) FOR UPDATE)"
+          "WHERE ? IS NULL OR (EXISTS (SELECT 1 FROM qodstate_pat WHERE id = ? AND user_id = ? " +
+          "AND revoked_at IS NULL FOR UPDATE) " +
+          s"AND EXISTS (SELECT 1 FROM ($Effective) pe WHERE pe.id = ? AND ${PatStore.LivePe})) " +
+          "RETURNING chain_created_at"
       )
       try
         ps.setString(1, record.id)
@@ -219,31 +253,40 @@ final class PatStore(
           case Some(m) => ps.setInt(16, m)
           case None    => ps.setNull(16, java.sql.Types.INTEGER)
         ps.setBoolean(17, effective.branchOnly)
-        // The WHERE-clause guard: `? IS NULL` (18) short-circuits the check for a root mint,
-        // and the EXISTS probe (19, 20) re-reads liveness of the claimed parent under this user.
+        // The WHERE-clause guard: `? IS NULL` (18) short-circuits the check for a root mint, the
+        // locking probe (19, 20) re-reads the claimed parent under this user, and the effective
+        // probe (21) checks it is live by its effective expiry.
         ps.setString(18, parentId.orNull)
         ps.setString(19, parentId.orNull)
         ps.setString(20, userId)
-        ps.executeUpdate()
+        ps.setString(21, parentId.orNull)
+        val rs = ps.executeQuery()
+        try if rs.next() then Some(Option(rs.getTimestamp(1)).map(_.toInstant)) else None
+        finally rs.close()
       finally ps.close()
     }
-    val inserted =
+    val chain =
       if parentId.isDefined then withUserLock(userId)(insertRow) else withConn(insertRow)
-    if inserted == 0 then throw PatStore.ParentNotLiveException(parentId.getOrElse(""))
-    (record, raw)
+    chain match
+      case None        => throw PatStore.ParentNotLiveException(parentId.getOrElse(""))
+      case Some(start) => (record.copy(chainCreatedAt = start), raw)
 
-  /** Live-token lookup: `None` on an unrecognized hash, a revoked row, an expired row, or a value
-    * that doesn't even carry [[PatStore.TokenPrefix]]. On a live hit, stamps `last_used_at` in the
-    * same statement.
+  /** Live-token lookup: `None` on an unrecognized hash, a revoked row, a row past its effective
+    * expiry, or a value that doesn't even carry [[PatStore.TokenPrefix]]. On a live hit, stamps
+    * `last_used_at` in the same statement.
     */
   def verify(token: String): Option[PatRecord] =
     if !token.startsWith(PatStore.TokenPrefix) then None
     else
       withConn { c =>
         val ps = c.prepareStatement(
-          "UPDATE qodstate_pat SET last_used_at = NOW() WHERE token_hash = ? " +
-            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) " +
-            s"RETURNING ${PatStore.SelectCols}"
+          s"""WITH live AS (
+             |  SELECT pe.id, pe.chain_created_at, pe.effective_expires_at, pe.limited_by
+             |  FROM ($Effective) pe WHERE pe.token_hash = ? AND ${PatStore.LivePe})
+             |UPDATE qodstate_pat p SET last_used_at = NOW() FROM live
+             |WHERE p.id = live.id AND p.revoked_at IS NULL
+             |RETURNING ${PatStore.colsOf("p")}, live.chain_created_at, live.effective_expires_at,
+             |  live.limited_by""".stripMargin
         )
         try
           ps.setString(1, PatStore.sha256Hex(token))
@@ -257,7 +300,8 @@ final class PatStore(
   def list(userId: String): List[PatRecord] =
     withConn { c =>
       val ps = c.prepareStatement(
-        s"SELECT ${PatStore.SelectCols} FROM qodstate_pat WHERE user_id = ? ORDER BY created_at DESC"
+        s"SELECT ${PatStore.ReadCols} FROM ($Effective) pe WHERE pe.user_id = ? " +
+          "ORDER BY pe.created_at DESC"
       )
       try
         ps.setString(1, userId)
@@ -278,7 +322,7 @@ final class PatStore(
   def findById(userId: String, patId: String): Option[PatRecord] =
     withConn { c =>
       val ps = c.prepareStatement(
-        s"SELECT ${PatStore.SelectCols} FROM qodstate_pat WHERE id = ? AND user_id = ?"
+        s"SELECT ${PatStore.ReadCols} FROM ($Effective) pe WHERE pe.id = ? AND pe.user_id = ?"
       )
       try
         ps.setString(1, patId)
@@ -288,6 +332,86 @@ final class PatStore(
         finally rs.close()
       finally ps.close()
     }
+
+  /** A Flight SQL session's re-read of its token: one read-only statement by id that stamps no
+    * `last_used_at` (a token used only over Flight SQL shows its last handshake). Revoked, past its
+    * effective expiry, or gone: `Stopped`. A database that cannot be read: `Unavailable`.
+    */
+  def recheck(patId: String): PatRecheck =
+    try
+      withConn { c =>
+        val ps = c.prepareStatement(
+          s"SELECT ${PatStore.LivePe} AS live, pe.effective_expires_at " +
+            s"FROM ($Effective) pe WHERE pe.id = ?"
+        )
+        try
+          ps.setString(1, patId)
+          val rs = ps.executeQuery()
+          try
+            if rs.next() && rs.getBoolean("live") then
+              PatRecheck.Live(Option(rs.getTimestamp("effective_expires_at")).map(_.toInstant))
+            else PatRecheck.Stopped
+          finally rs.close()
+        finally ps.close()
+      }
+    catch
+      case e: java.sql.SQLException =>
+        logger.warn(s"cannot read personal access token $patId again: ${e.getMessage}")
+        PatRecheck.Unavailable
+
+  /** The owner's maximum M ([[PatLifetime.maximum]], computed in SQL); None for no M or no row. */
+  def ownerMaximum(userId: String): Option[PatMaximum] =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        "SELECT m.max_sec, m.max_source FROM qodstate_user u " +
+          "LEFT JOIN qodstate_tenant t ON t.id = u.tenant " +
+          PatStore.maximumJoins(maxTtlSec, "t.pat_max_ttl_sec") + " WHERE u.id = ?"
+      )
+      try
+        ps.setString(1, userId)
+        val rs = ps.executeQuery()
+        try
+          if rs.next() then
+            Option(rs.getObject("max_sec")).map(_.asInstanceOf[Number].longValue).flatMap { s =>
+              PatLimit.fromWire(rs.getString("max_source")).map(PatMaximum(s, _))
+            }
+          else None
+        finally rs.close()
+      finally ps.close()
+    }
+
+  /** The ids of the tokens live now, of `tenantId`'s users, that the tenant value `newSec` (None:
+    * none) would stop: a user holding a value of their own keeps their maximum either way, and a
+    * token already revoked or stopped is not live now. Writes nothing.
+    */
+  def stoppedBy(tenantId: String, newSec: Option[Long]): List[String] =
+    withConn { c =>
+      val next = PatStore.effectiveSelect(maxTtlSec, "(SELECT tsec FROM newval)")
+      val ps   = c.prepareStatement(
+        s"""WITH newval AS (SELECT CAST(? AS BIGINT) AS tsec)
+           |SELECT pe.id FROM ($Effective) pe
+           |JOIN ($next) nx ON nx.id = pe.id
+           |JOIN qodstate_user ou ON ou.id = pe.user_id
+           |WHERE ou.tenant = ? AND ${PatStore.LivePe}
+           |  AND NOT (nx.effective_expires_at IS NULL OR nx.effective_expires_at > NOW())
+           |ORDER BY pe.id""".stripMargin
+      )
+      try
+        newSec match
+          case Some(s) => ps.setLong(1, s)
+          case None    => ps.setNull(1, java.sql.Types.BIGINT)
+        ps.setString(2, tenantId)
+        val rs  = ps.executeQuery()
+        val buf = scala.collection.mutable.ListBuffer.empty[String]
+        try
+          while rs.next() do buf += rs.getString(1)
+        finally rs.close()
+        buf.toList
+      finally ps.close()
+    }
+
+  /** This store's ceiling and [[stoppedBy]], for the tenant handlers. */
+  def policy: PatPolicy = PatPolicy(maxTtlSec, stoppedBy)
 
   /** Every descendant of `rootPatId` (not including it), owner-scoped, newest first. Backs the
     * PAT-scoped `list` surfaced to a restricted caller in Task 7: it may see the tokens it minted,
@@ -302,8 +426,8 @@ final class PatStore(
            |  SELECT p.id FROM qodstate_pat p JOIN subtree s ON p.parent_id = s.id
            |    AND p.user_id = ?
            |)
-           |SELECT ${PatStore.SelectCols} FROM qodstate_pat
-           |WHERE id IN (SELECT id FROM subtree) ORDER BY created_at DESC""".stripMargin
+           |SELECT ${PatStore.ReadCols} FROM ($Effective) pe
+           |WHERE pe.id IN (SELECT id FROM subtree) ORDER BY pe.created_at DESC""".stripMargin
       )
       try
         ps.setString(1, rootPatId)
@@ -391,21 +515,22 @@ final class PatStore(
     }
 
   /** Delete `patId`, scoped to `userId` like [[revoke]], and further restricted to rows that are
-    * already unusable (revoked, or past their expiry): revoke stays the only way to kill a live
-    * token, delete is pure listing cleanup and can never resurrect or retire anything. `Live`
-    * reports a row the caller owns that must be revoked first; a dead row owned by someone else and
-    * an unknown id are both `NotFound`, so existence under another account never leaks.
+    * already unusable (revoked, or past their effective expiry): revoke stays the only way to kill
+    * a live token, delete is pure listing cleanup and can never resurrect or retire anything.
+    * `Live` reports a row the caller owns that must be revoked first; a dead row owned by someone
+    * else and an unknown id are both `NotFound`, so existence under another account never leaks.
     */
   def delete(userId: String, patId: String): PatStore.DeleteOutcome =
     withConn { c =>
       val del = c.prepareStatement(
-        "DELETE FROM qodstate_pat WHERE id = ? AND user_id = ? " +
-          "AND (revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= NOW()))"
+        "DELETE FROM qodstate_pat WHERE id = ? AND user_id = ? AND id IN " +
+          s"(SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND NOT (${PatStore.LivePe}))"
       )
       val deleted =
         try
           del.setString(1, patId)
           del.setString(2, userId)
+          del.setString(3, patId)
           del.executeUpdate() == 1
         finally del.close()
       if deleted then PatStore.DeleteOutcome.Deleted
@@ -426,10 +551,9 @@ final class PatStore(
     }
 
   private def rowOf(rs: ResultSet): PatRecord =
-    // `expires_at` is read once here and fills both PatRecord.expiresAt (the field the existing
-    // verify/list/delete logic checks) and restriction.expiresAt below: one column, two views,
-    // never two sources, so a child token can never read back as outliving its parent.
-    val expiresAt = Option(rs.getTimestamp("expires_at")).map(_.toInstant)
+    // The EFFECTIVE expiry fills both PatRecord.expiresAt and restriction.expiresAt: one value, two
+    // views, so a child narrowed against its parent never outlives the parent's effective expiry.
+    val expiresAt = Option(rs.getTimestamp("effective_expires_at")).map(_.toInstant)
     PatRecord(
       id = rs.getString("id"),
       userId = rs.getString("user_id"),
@@ -452,7 +576,9 @@ final class PatStore(
         maxRows = Option(rs.getObject("max_rows")).map(_.asInstanceOf[Number].intValue),
         expiresAt = expiresAt,
         branchOnly = rs.getBoolean("branch_only")
-      )
+      ),
+      chainCreatedAt = Option(rs.getTimestamp("chain_created_at")).map(_.toInstant),
+      limitedBy = Option(rs.getString("limited_by")).flatMap(PatLimit.fromWire)
     )
 
 object PatStore:
@@ -468,13 +594,84 @@ object PatStore:
   val UserLockSql: String = "SELECT pg_advisory_xact_lock(?, hashtext(?))"
   val TokenPrefix         = "qod_pat_"
 
-  /** Column list shared by every read path (`verify`'s `RETURNING`, `list`, `findById`,
-    * `listSubtree`) so a new scope column added later only needs updating in one place.
+  /** No global ceiling: for stores built in tests, and the default `QOD_PAT_MAX_TTL_SEC`. */
+  val NoCeiling: Long = 0L
+
+  /** The stored columns every read returns, in order. */
+  private val ColNames: List[String] = List(
+    "id",
+    "user_id",
+    "name",
+    "created_at",
+    "expires_at",
+    "last_used_at",
+    "revoked_at",
+    "parent_id",
+    "depth",
+    "roles",
+    "databases",
+    "pools",
+    "tools",
+    "verb_ceiling",
+    "drop_admin",
+    "stmt_timeout_ms",
+    "max_rows",
+    "branch_only"
+  )
+
+  private def colsOf(alias: String): String = ColNames.map(c => s"$alias.$c").mkString(", ")
+
+  /** What a read returns from the derived table `pe` (an [[effectiveSelect]]). */
+  private val ReadCols: String =
+    (ColNames ++ List("chain_created_at", "effective_expires_at", "limited_by"))
+      .map(c => s"pe.$c")
+      .mkString(", ")
+
+  /** `pe` is live: not revoked, and before its effective expiry. */
+  private[state] val LivePe: String =
+    "pe.revoked_at IS NULL AND (pe.effective_expires_at IS NULL OR pe.effective_expires_at > NOW())"
+
+  /** The owner's maximum M for the user row `u` (with its tenant row `t` LEFT JOINed): two LATERAL
+    * joins yielding `m.max_sec` (NULL: none) and `m.max_source` (`user`, `tenant` or `global`).
+    * `tenantSec` is the tenant's value: `t.pat_max_ttl_sec`, or a value under test for the dry run.
+    * The rule is [[PatLifetime.maximum]]'s: the ceiling (when not 0) capped by (the user's value,
+    * else the tenant's), a tenant-less row taking neither; an own value equal to the ceiling is
+    * attributed to that value. The values are compared as stored, then `max_sec` is capped at
+    * [[PatLifetime.MaxSec]] (the source kept), so a timestamp plus `max_sec * INTERVAL '1 second'`
+    * stays in range.
     */
-  private val SelectCols =
-    "id, user_id, name, created_at, expires_at, last_used_at, revoked_at, parent_id, depth, " +
-      "roles, databases, pools, tools, verb_ceiling, drop_admin, stmt_timeout_ms, max_rows, " +
-      "branch_only"
+  private[state] def maximumJoins(ceilingSec: Long, tenantSec: String): String =
+    val g   = ceilingSec.toString
+    val cap = PatLifetime.MaxSec.toString
+    val gc  = math.min(ceilingSec, PatLifetime.MaxSec).toString
+    s"""CROSS JOIN LATERAL (SELECT
+       |  CASE WHEN u.tenant IS NULL THEN NULL ELSE COALESCE(u.pat_max_ttl_sec, $tenantSec) END AS sec,
+       |  CASE WHEN u.pat_max_ttl_sec IS NOT NULL THEN 'user' ELSE 'tenant' END AS src) o
+       |CROSS JOIN LATERAL (SELECT
+       |  CASE WHEN o.sec IS NOT NULL AND ($g = 0 OR o.sec <= $g) THEN LEAST(o.sec, $cap)
+       |       WHEN $g > 0 THEN CAST($gc AS BIGINT) END AS max_sec,
+       |  CASE WHEN o.sec IS NOT NULL AND ($g = 0 OR o.sec <= $g) THEN o.src
+       |       WHEN $g > 0 THEN 'global' END AS max_source) m""".stripMargin
+
+  /** Every token row with `chain_created_at` (guarded), the owner's maximum, the effective expiry
+    * (`LEAST` ignores NULL) and `limited_by`. The one expression every statement reading a token's
+    * life uses, so `verify`, `list`, `findById`, `listSubtree`, `delete`, the child mint, `recheck`
+    * and `stoppedBy` cannot drift.
+    */
+  private[state] def effectiveSelect(ceilingSec: Long, tenantSec: String): String =
+    s"""SELECT ${colsOf("p")}, p.token_hash,
+       |  COALESCE(p.chain_created_at, p.created_at) AS chain_created_at,
+       |  m.max_sec, m.max_source,
+       |  LEAST(p.expires_at, b.policy_end) AS effective_expires_at,
+       |  CASE WHEN b.policy_end IS NOT NULL AND (p.expires_at IS NULL OR b.policy_end <= p.expires_at)
+       |         THEN m.max_source
+       |       WHEN p.expires_at IS NOT NULL THEN 'token' END AS limited_by
+       |FROM qodstate_pat p
+       |JOIN qodstate_user u ON u.id = p.user_id
+       |LEFT JOIN qodstate_tenant t ON t.id = u.tenant
+       |${maximumJoins(ceilingSec, tenantSec)}
+       |CROSS JOIN LATERAL (SELECT COALESCE(p.chain_created_at, p.created_at)
+       |  + m.max_sec * INTERVAL '1 second' AS policy_end) b""".stripMargin
 
   /** Result of [[PatStore.delete]]: only an already-dead row (revoked or expired) is deletable. */
   enum DeleteOutcome:
@@ -499,6 +696,7 @@ object PatStore:
     */
   def fromDefaultMetastore(
       meta: Map[String, String],
+      maxTtlSec: Long,
       tls: PgTls = PgTls.fromEnv()
   ): PatStore =
     def required(k: String) =
@@ -514,4 +712,4 @@ object PatStore:
     val pass = required("pgPassword")
     val db   = required("dbName")
     val url  = PgJdbcUrl.build(host, port, db, tls)
-    new PatStore(url, user, pass)
+    new PatStore(url, user, pass, maxTtlSec)

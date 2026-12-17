@@ -1,0 +1,99 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0069-pat-max-lifetime-columns
+      author: qod
+      # No rollback block here or on the scheduled-run changeset: Liquibase generates the drops of
+      # addColumn and createTable itself, and the release check reads a written drop as one way.
+      changes:
+        # The owner's maximum token lifetime, in seconds: the tenant's value and a user's own, which
+        # replaces the tenant's for that user's tokens. NULL: none. Neither is attached to
+        # qod_bump_policy_version(): a token's lifetime changes no node verdict.
+        - addColumn:
+            tableName: qodstate_tenant
+            columns:
+              - column: { name: pat_max_ttl_sec, type: BIGINT }
+        - addColumn:
+            tableName: qodstate_user
+            columns:
+              - column: { name: pat_max_ttl_sec, type: BIGINT }
+        # The creation of the token's chain (its root's created_at), so chain_created_at + M is the
+        # earliest policy bound of the whole ancestry, read from the token's own row. And the
+        # expiry an expiry warning was last sent for (used by the warning job, PR 2).
+        - addColumn:
+            tableName: qodstate_pat
+            columns:
+              - column: { name: chain_created_at, type: TIMESTAMP WITH TIME ZONE }
+              - column: { name: expiry_warned_for, type: TIMESTAMP WITH TIME ZONE }
+
+  - changeSet:
+      id: 0069-pat-max-lifetime-chain
+      author: qod
+      changes:
+        # One transaction (this changeset) that takes the table first, in EXCLUSIVE mode: it waits
+        # for the transactions already writing or row-locking tokens (an earlier release's verify,
+        # mint or revoke during a rolling upgrade) and holds back every new one until it commits.
+        # Plain reads go on. Taken later, the backfill's row locks and CREATE TRIGGER's SHARE ROW
+        # EXCLUSIVE could each wait on a replica that waits on them (a mint holding its parent FOR
+        # UPDATE, then asking to insert), a cycle Postgres ends by aborting one side. And no row
+        # can be inserted between the trigger and the backfill, so none is left unset.
+        - sql:
+            sql: LOCK TABLE qodstate_pat IN EXCLUSIVE MODE
+        # Set on every insert whatever the insert supplies, so an earlier release's insert during a
+        # rolling upgrade anchors its tokens too: the row's own created_at for a root; for a child,
+        # the nearest ancestor's chain creation, walking up past any ancestor that holds none (a
+        # row older than this trigger, not yet backfilled) to the root's created_at, so such a
+        # parent never anchors its child to itself (the foreign key guarantees the ancestors exist).
+        - sql:
+            splitStatements: false
+            sql: |
+              CREATE OR REPLACE FUNCTION qod_pat_chain_created_at() RETURNS trigger
+              LANGUAGE plpgsql AS $$
+              BEGIN
+                IF NEW.parent_id IS NULL THEN
+                  NEW.chain_created_at := NEW.created_at;
+                ELSE
+                  WITH RECURSIVE up AS (
+                    SELECT p.parent_id, p.chain_created_at, p.created_at
+                      FROM qodstate_pat p WHERE p.id = NEW.parent_id
+                    UNION ALL
+                    SELECT p.parent_id, p.chain_created_at, p.created_at
+                      FROM qodstate_pat p JOIN up ON p.id = up.parent_id
+                     WHERE up.chain_created_at IS NULL
+                  )
+                  SELECT COALESCE(up.chain_created_at, up.created_at) INTO NEW.chain_created_at
+                    FROM up WHERE up.chain_created_at IS NOT NULL OR up.parent_id IS NULL;
+                END IF;
+                RETURN NEW;
+              END;
+              $$
+        - sql:
+            sql: CREATE TRIGGER qod_pat_chain_created_at BEFORE INSERT ON qodstate_pat FOR EACH ROW EXECUTE FUNCTION qod_pat_chain_created_at()
+        # Every existing row gets its chain's root creation, walking down from the roots: every row
+        # descends from one (a child's parent exists, and deleting a parent deletes its children),
+        # so after this no row holds NULL, whenever it was inserted.
+        - sql:
+            sql: >
+              WITH RECURSIVE chain AS (
+                SELECT id, created_at AS root_created FROM qodstate_pat WHERE parent_id IS NULL
+                UNION ALL
+                SELECT p.id, c.root_created FROM qodstate_pat p JOIN chain c ON p.parent_id = c.id
+              )
+              UPDATE qodstate_pat t SET chain_created_at = chain.root_created
+              FROM chain WHERE t.id = chain.id
+      rollback:
+        - sql:
+            sql: DROP TRIGGER IF EXISTS qod_pat_chain_created_at ON qodstate_pat
+        - sql:
+            sql: DROP FUNCTION IF EXISTS qod_pat_chain_created_at()
+
+  - changeSet:
+      id: 0069-pat-max-lifetime-scheduled-run
+      author: qod
+      changes:
+        # One row per scheduled job (the expiry warning job, PR 2, is `pat-expiry-mail`): the last
+        # run slot a replica claimed.
+        - createTable:
+            tableName: qodstate_scheduled_run
+            columns:
+              - column: { name: name, type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: last_run_at, type: TIMESTAMP WITH TIME ZONE, constraints: { nullable: false } }

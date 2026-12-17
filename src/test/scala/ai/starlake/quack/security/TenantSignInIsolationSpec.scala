@@ -156,7 +156,7 @@ class TenantSignInIsolationSpec
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       pgUsers = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       patAuth = new PatAuthenticator(
         pats,
         pgUsers.userById,

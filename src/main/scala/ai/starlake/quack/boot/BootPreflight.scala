@@ -6,6 +6,7 @@ import ai.starlake.quack.{ManagementAuthConfig, ManagerConfig, NodeAuthzConfig, 
 import ai.starlake.quack.edge.auth.{AuthQueryPreconditions, AuthenticationService}
 import ai.starlake.quack.edge.config.{AuthenticationConfig, DatabaseAuthConfig}
 import ai.starlake.quack.model.{FederatedAlias, Names}
+import ai.starlake.quack.ondemand.auth.PatLifetime
 import ai.starlake.quack.ondemand.federation.iceberg.IcebergSourceWarning
 import ai.starlake.quack.ondemand.state.{
   EmailFormat,
@@ -461,6 +462,18 @@ object BootPreflight extends LazyLogging:
             "seeded accounts have no tenant, and a tenant-less account is a superuser only with " +
             "kind admin, so any other kind would seed accounts that cannot sign in as superusers"
         )
+
+  /** The global token-lifetime ceiling: 0, or at least one hour ([[PatLifetime.ceilingError]]). */
+  def checkPatMaxTtl(v: Long): Either[String, Unit] =
+    PatLifetime.ceilingError(v).toLeft(())
+
+  /** The one boot line naming the ceiling and where it came from. */
+  def patCeilingLine(v: Long, readEnv: String => Option[String]): String =
+    val source =
+      if readEnv("QOD_PAT_MAX_TTL_SEC").exists(_.trim.nonEmpty) then "from QOD_PAT_MAX_TTL_SEC"
+      else "from quack-on-demand.pat.maxTtlSec"
+    if v == 0 then s"personal access token lifetimes: no ceiling ($source)"
+    else s"personal access token lifetimes: ceiling ${PatLifetime.show(v)} ($v s, $source)"
 
   /** Refuses settings that contradict each other about a node's local files. Reads the
     * configuration alone, before any socket opens. The default data path is not judged: rows may

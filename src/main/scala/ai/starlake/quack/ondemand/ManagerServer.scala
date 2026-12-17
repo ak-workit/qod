@@ -1169,6 +1169,7 @@ final class ManagerServer(
       TenantEndpoints.setTenantDisabled.scoped(tenants.setTenantDisabled(_, _)),
       TenantEndpoints.setTenantAuth.scoped(tenants.setTenantAuth(_, _)),
       TenantEndpoints.setTenantAcl.scoped(tenants.setTenantAcl(_, _)),
+      TenantEndpoints.setPatMaxTtl.scoped(tenants.setPatMaxTtl(_, _)),
       TenantEndpoints.opaTest.scoped(tenants.opaTest(_, _)),
       TenantEndpoints.createTenantDb.scoped(tenantDbs.createTenantDb(_, _)),
       TenantEndpoints.listTenantDbs.scoped(tenantDbs.listTenantDbs(_, _)),

@@ -61,6 +61,10 @@ final class FlightEdgeServer(
     // Where a refused handshake is recorded (auth.login.failure, issue #202). Required: see
     // EdgeHandshake.
     audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit,
+    /** Reads a token-opened session's token again before a statement (`PatStore.recheck`).
+      * Required: a session that never re-reads its token outlives a lowered maximum.
+      */
+    patRecheck: String => ai.starlake.quack.ondemand.auth.PatRecheck,
     // Branch targeting (Epic 1): (tenant, parent tenantDb, branch name) -> the branch's pool
     // key. Consulted AFTER `authorize` succeeded against the parent pool named by the client, so
     // a branch session carries exactly the parent pool's authorization and EffectiveSet. Left =
@@ -70,7 +74,9 @@ final class FlightEdgeServer(
     /** Resolves a personal access token (`PatAuthenticator.resolve` in production). */
     patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
     /** Workload identity sign-in (`WorkloadSignIn` in production). */
-    workload: Option[ai.starlake.quack.edge.workload.WorkloadSignIn] = None
+    workload: Option[ai.starlake.quack.edge.workload.WorkloadSignIn] = None,
+    /** The clock the token leases read (a test advances it). */
+    leaseClock: () => java.time.Instant = () => java.time.Instant.now()
 ) extends LazyLogging:
 
   private val allocator            = new RootAllocator()
@@ -374,7 +380,9 @@ final class FlightEdgeServer(
                       user = bound.user,
                       grants = Some(bound.grants),
                       ttlSec = cfg.sessionTtlSec,
-                      patId = bound.patId,
+                      pat = bound.patId.map(id =>
+                        ConnectionContext.BoundPat(id, patRecheck, leaseClock)
+                      ),
                       notAfter = bound.notAfter,
                       workloadMappingId = bound.workloadMappingId
                     )

@@ -12,6 +12,7 @@ import { DeleteIcon, EditIcon } from './Icons';
 import { Modal } from './Modal';
 import { poolPath, tenantHome } from '../nav/links';
 import { useAuth } from '../auth/AuthContext';
+import { DAY_SEC, userTtlUpdate } from '../auth/patLifetime';
 
 // Mirrors the server-side EmailFormat detector (ai.starlake.quack state
 // package): a username that looks like an email address is treated as
@@ -175,6 +176,9 @@ export default function UserSection({
   // The email value the edit form was opened with, so handleUpdate only
   // sends `email` when it actually changed (server: omit = unchanged).
   const [editEmailOriginal, setEditEmailOriginal] = useState('');
+  // The user's own maximum token lifetime, in days, as typed; and as the form opened with it.
+  const [editTtlDays, setEditTtlDays]       = useState('');
+  const [editTtlOriginal, setEditTtlOriginal] = useState<number | null>(null);
   // "Locked" is the inverse of the wire field `enabled`. editLockedOriginal
   // lets handleUpdate send `enabled` only when it actually changed (server:
   // omit = unchanged).
@@ -348,6 +352,7 @@ export default function UserSection({
           ? username.trim()
           : (editEmail === editEmailOriginal ? undefined : editEmail),
         enabled: editLocked === editLockedOriginal ? undefined : !editLocked,
+        patMaxTtlSec: editingTenant ? userTtlUpdate(editTtlOriginal, editTtlDays) : undefined,
       });
       if (editingTenant &&
           !(sameSet(editRoles, editRolesOriginal) && sameSet(editGroups, editGroupsOriginal))) {
@@ -468,6 +473,8 @@ export default function UserSection({
                         setEditIsAdmin(u.kind === 'admin');
                         setEditEmail(u.email ?? '');
                         setEditEmailOriginal(u.email ?? '');
+                        setEditTtlDays(u.patMaxTtlSec ? String(u.patMaxTtlSec / DAY_SEC) : '');
+                        setEditTtlOriginal(u.patMaxTtlSec ?? null);
                         setEditLocked(!u.enabled);
                         setEditLockedOriginal(!u.enabled);
                         setEditRoles(u.directRoles ?? []);
@@ -640,6 +647,14 @@ export default function UserSection({
                     placeholder="used for forgot-password links"
                   />
                 </label>
+                {u.tenant !== null && (
+                  <label>
+                    Token lifetime (days){' '}
+                    <span className="subtle">replaces the tenant's limit; blank: the tenant's applies</span>
+                    <input type="number" min="0" step="any" value={editTtlDays}
+                      onChange={ev => setEditTtlDays(ev.target.value)} placeholder="tenant's limit" />
+                  </label>
+                )}
                 {passwordEditable && (
                   <label className="checkbox-label">
                     <input

@@ -7,6 +7,20 @@
 - **Replace the manager; nodes need no restart.** Liquibase `0068` adds the tables
   `qodstate_workload_issuer` and `qodstate_workload_mapping` and teaches the policy-version
   function about them.
+- **Personal access tokens can have a maximum lifetime; nothing changes until one is set.**
+  Liquibase `0069` adds `pat_max_ttl_sec` to tenants and users, two token columns
+  (`chain_created_at`, filled for every existing token from its chain's first token, and
+  `expiry_warned_for`) and the table `qodstate_scheduled_run`. Set
+  `QOD_PAT_MAX_TTL_SEC` to the same value on every replica, and set a tenant's or a user's maximum
+  only once every replica runs this release (an earlier replica ignores it). **Setting or lowering a
+  maximum stops at once every token already past it**, the token an identity provider's SCIM
+  connector signs in with included: read "Personal access token lifetime" in the README first, and
+  count what a value stops with `qod tenant set-pat-max-ttl <tenant> <duration> --dry-run`. Such a
+  stop is reversible: raising or clearing the maximum brings back every token it stopped whose own
+  expiry has not passed, so revoke a stopped token to make its end final.
+  While `0069` runs, replicas still on an earlier release pause every call made with a personal
+  access token until its backfill commits (a single pass over the tokens); session and password
+  sign-ins are unaffected.
 
 ### Added
 
@@ -44,6 +58,21 @@
   `%APPDATA%\gcloud\application_default_credentials.json` on Windows); the audience defaults to
   the Flight SQL host. The manager fetches Google's keys from www.googleapis.com. See
   examples/python/WORKLOAD_IDENTITY.md.
+- **A maximum lifetime for personal access tokens.** `QOD_PAT_MAX_TTL_SEC` caps every token of the
+  manager (`0`, the default, means none; boot prints the ceiling it applies). A tenant admin sets a
+  shorter maximum for the tenant (`qod tenant set-pat-max-ttl acme 7d`, the console's Access
+  Control page, `POST /api/tenant/setPatMaxTtl`), and a tenant user can be given a value of their
+  own that replaces the tenant's (`qod user update <id> --pat-max-ttl 90d`, the user editor,
+  `user/create` / `user/update`, MCP `create_user` / `update_user`); neither goes past the ceiling
+  (`400 pat_ttl_above_ceiling`), and each is at least an hour. A token ends at the earlier of its
+  own expiry and its chain's first creation plus the maximum, so a token minted by another never
+  outlives it. A new token asking for more is shortened when it asks for at most 5 minutes more
+  and refused with `400 pat_ttl_exceeded` otherwise; one asking for no expiry gets the maximum. A
+  token a maximum stops is refused on its next REST, MCP or data edge call, and an open Flight SQL
+  session under it at its first statement once at least 10 seconds have passed since the session
+  last read the token (it reads it again at most every 10 seconds). Token lists say what ends
+  each token (`limitedBy`), Quick Connect's tokens live the shorter of 90 days and the maximum,
+  and manifests carry `patMaxTtlSec` on tenants and users.
 
 ## 0.17.2
 

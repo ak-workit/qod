@@ -72,7 +72,7 @@ class McpAccessToolsSpec extends AnyFlatSpec with Matchers:
     val scopeOf: SessionScope.Resolver = McpSuperuserPat.scopeOf
 
     val userStore       = makeDuckDbUserStore()
-    val users           = new UserHandlers(sup, userStore)
+    val users           = new UserHandlers(sup, userStore, patCeilingSec = 0L)
     val roleHandlers    = new RoleHandlers(sup, users)
     val columnPolicies  = new RoleColumnPolicyHandlers(sup)
     val rowPolicies     = new RoleRowPolicyHandlers(sup)

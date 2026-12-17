@@ -86,7 +86,11 @@ class PgTlsIntegrationSpec extends AnyFunSuite with Matchers with BeforeAndAfter
     }
     hasSslCause(userError) shouldBe true
     val patError = intercept[Exception] {
-      val store = PatStore.fromDefaultMetastore(postgres.metastore, tls = postgres.wrongCaTls)
+      val store = PatStore.fromDefaultMetastore(
+        postgres.metastore,
+        maxTtlSec = PatStore.NoCeiling,
+        tls = postgres.wrongCaTls
+      )
       store.close()
     }
     hasSslCause(patError) shouldBe true

@@ -139,6 +139,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       "alice",
       grants = superuserEff.map(SessionGrants.fixed),
+      pat = None,
       workloadMappingId = None
     )
     (producer, sent, router, peer)
@@ -836,6 +837,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       "mallory",
       grants = None,
+      pat = None,
       workloadMappingId = None
     )
     val listener = new RecordingStreamListener
@@ -876,6 +878,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       "mallory",
       grants = None,
+      pat = None,
       workloadMappingId = None
     )
     val ack = new RecordingPutListener
@@ -912,6 +915,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       "bob",
       grants = None,
+      pat = None,
       workloadMappingId = None
     )
     val kept = prepareQueryHandle(producer, otherPeer, "SELECT b FROM t")
@@ -1058,6 +1062,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       user,
       grants = None,
+      pat = None,
       workloadMappingId = None
     )
     otherPeer
@@ -1160,6 +1165,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
         connId,
         "alice",
         Some(SessionGrants.fixed(set)),
+        pat = None,
         workloadMappingId = None
       )
     rebind(superuserSet)

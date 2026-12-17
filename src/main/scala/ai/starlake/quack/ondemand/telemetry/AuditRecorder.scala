@@ -52,6 +52,12 @@ final class AuditRecorder(
         (s.profile.username, if s.scope.superuser || staff then "system" else "tenant")
       case None => ("anonymous", "system")
 
+  /** The `qodstate_pat` id of the token a REST caller presents (None for a session). A handler
+    * whose write can stop the very token that made it resolves this, and [[actorOf]], before the
+    * write and records with [[restAs]].
+    */
+  def actingPatId(token: Option[String]): Option[String] = token.flatMap(patIdOf)
+
   def rest(
       token: Option[String],
       family: String,
