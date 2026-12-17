@@ -1150,8 +1150,8 @@ sha256	main	scalar	allowed
 shobj_description	pg_catalog	macro	allowed
 show	main	pragma	superuser
 show_databases	main	pragma	allowed
-show_tables	main	pragma	allowed
-show_tables_expanded	main	pragma	allowed
+show_tables	main	pragma	superuser
+show_tables_expanded	main	pragma	superuser
 sign	main	scalar	allowed
 signbit	main	scalar	allowed
 sin	main	scalar	allowed

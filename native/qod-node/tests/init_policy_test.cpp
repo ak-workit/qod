@@ -141,6 +141,7 @@ int main() {
 	Refused("RESET temp_directory", "are not on the tenant initSql allowlist", "RESET of an unlisted setting");
 	Refused("USE memory.main", "schema are not on the tenant initSql allowlist", "USE, a SET of schema");
 	Refused("PRAGMA enable_profiling", "not one of the read-only listings", "a PRAGMA off the list");
+	Refused("PRAGMA show_tables", "not one of the read-only listings", "PRAGMA show_tables, refused to users");
 	Refused("PRAGMA table_info(current_setting('x'))", "PRAGMA arguments must be literals", "a computed argument");
 	Refused("INSTALL h3 FROM community", "no FROM", "a community extension");
 	Refused("INSTALL httpfs VERSION 'v1.0.0'", "VERSION", "a pinned version");

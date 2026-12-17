@@ -480,7 +480,8 @@ every caller, a client data scan off the native front door
 row-policy holder included, whose `duckdb_tables()` estimates it withholds), a COPY it cannot read
 alone (`FlightSqlRouter.copyListingRefusal`). For tenant principals the gateway rewrites `DESCRIBE`,
 `SHOW <table>`, `PRAGMA table_info` / `show`, `SUMMARIZE <table>`, `SHOW TABLES` and `SHOW ALL
-TABLES` into SELECTs over the filtered listings plus a read of the object
+TABLES` (and a lone `PRAGMA show_tables` / `show_tables_expanded`, which DuckDB binds them to and
+the node refuses to non-superusers) into SELECTs over the filtered listings plus a read of the object
 (`RefusedForms`), and has the node evaluate a computed file location (`ComputedLocations`, a File
 function's first argument or COPY's `TO (<expr>)`, at most 4 KiB) as the principal and substitutes the
 literal, so the full screen judges it; any failure leaves the statement as written (inside a native

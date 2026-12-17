@@ -132,9 +132,10 @@ SUPERUSER_TABLE_PREFIXES = ("__aws__", "cloudformation_", "ducklake_", "iceberg_
 
 # ---- pragmas ------------------------------------------------------------------------------------------
 
-# The parse screen's read-only allowlist (spec Section 3).
-PRAGMA_ALLOWED = {"database_list", "functions", "show_databases", "show_tables", "show_tables_expanded",
-                  "table_info", "version"}
+# The parse screen's read-only allowlist (spec Section 3, kReadOnlyPragmas). Not show_tables or
+# show_tables_expanded, which SHOW TABLES and SHOW ALL TABLES bind to: they list every attached catalog's tables,
+# which nothing narrows on the node.
+PRAGMA_ALLOWED = {"database_list", "functions", "show_databases", "table_info", "version"}
 
 # Listed for review; any pragma no set names is superuser anyway.
 PRAGMA_SUPERUSER = {
@@ -144,7 +145,7 @@ PRAGMA_SUPERUSER = {
     "enable_checkpoint_on_shutdown", "enable_object_cache", "enable_optimizer", "enable_print_progress_bar",
     "enable_profile", "enable_profiling", "enable_progress_bar", "enable_verification", "extension_versions",
     "force_checkpoint", "import_database", "json_execute_serialized_sql", "metadata_info", "platform",
-    "show", "storage_info", "user_agent", "verify_parallelism",
+    "show", "show_tables", "show_tables_expanded", "storage_info", "user_agent", "verify_parallelism",
 }
 
 # ---- scalar, aggregate and window functions --------------------------------------------------------------

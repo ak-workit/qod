@@ -350,7 +350,9 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
       ("json_serialize_sql", "scalar", Allowed)  -> ("json_serialize_plan", "scalar"),
       ("nextval", "scalar", Allowed)             -> ("setval", "scalar"),
       ("table_info", "pragma", Allowed)          -> ("storage_info", "pragma"),
-      ("show_tables", "pragma", Allowed)         -> ("import_database", "pragma")
+      ("version", "pragma", Allowed)             -> ("import_database", "pragma"),
+      ("table_info", "pragma", Allowed)          -> ("show_tables", "pragma"),
+      ("version", "pragma", Allowed)             -> ("show_tables_expanded", "pragma")
     )
     pairs.foreach { case ((admitted, at, cls), (refused, rt)) =>
       withClue(admitted)(FunctionClasses.of("system", "main", admitted, at) shouldBe Some(cls))
@@ -381,8 +383,6 @@ class FunctionClassesSpec extends AnyFlatSpec with Matchers:
         "database_list",
         "functions",
         "show_databases",
-        "show_tables",
-        "show_tables_expanded",
         "table_info",
         "version"
       )

@@ -321,7 +321,12 @@ int main() {
 	        "COPY FROM DATABASE without SCHEMA or DATA is a PRAGMA");
 	Admitted("PRAGMA table_info('t')", 0, "PRAGMA table_info");
 	Admitted("PRAGMA version", 0, "PRAGMA version");
-	Admitted("PRAGMA show_tables", 0, "PRAGMA show_tables");
+	// PRAGMA show_tables and show_tables_expanded expand to the listing functions, which nothing narrows on the
+	// node, like the SHOW TABLES and SHOW ALL TABLES they stand for: refused, as those are.
+	for (auto listing : {"PRAGMA show_tables", "PRAGMA show_tables_expanded", "PRAGMA \"SHOW_TABLES\"",
+	                     "pragma /* c */ Show_Tables_Expanded", "SELECT 1; PRAGMA show_tables"}) {
+		Refused(listing, "is reserved to superusers", listing);
+	}
 	Refused("SELECT * FROM json_execute_serialized_sql('{}')", "json_execute_serialized_sql is reserved to superusers",
 	        "json_execute_serialized_sql");
 	Refused("PRAGMA json_execute_serialized_sql('{}')", "json_execute_serialized_sql is reserved to superusers",

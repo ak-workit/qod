@@ -3638,7 +3638,13 @@ abstract class AuthzEndToEndCases(
         "SELECT * FROM (SHOW TABLES FROM main)",
         "WITH x AS (DESCRIBE) SELECT * FROM x",
         "SELECT * FROM query('SHOW ALL TABLES')",
-        "SELECT * FROM query('DESCRIBE')"
+        "SELECT * FROM query('DESCRIBE')",
+        // Their PRAGMA spellings expand to the same listings. The gateway rewrites a lone one into
+        // the filtered listings; any other spelling reaches the node, whose refusal stands (a
+        // batch answers with its first statement's rows).
+        "PRAGMA show_tables;;",
+        "PRAGMA show_tables; SELECT 1",
+        "PRAGMA show_tables_expanded;;"
       )
     // The superuser's probe sees what olga must not, so a refusal or an empty answer is sound.
     admin("lake", "SELECT viewname, definition FROM pg_catalog.pg_views")
@@ -3695,6 +3701,11 @@ abstract class AuthzEndToEndCases(
         val all = as(d, "olga", "lake", "SHOW ALL TABLES")
         all shouldBe a[Right[?, ?]]
         all.toOption.get.map(_.split(',').take(3).mkString(",")) shouldBe List(s"$lake,main,events")
+        // Their PRAGMA spellings answer the same, never every table of the catalog.
+        as(d, "olga", "lake", "PRAGMA show_tables") shouldBe Right(List("events"))
+        as(d, "olga", "lake", "PRAGMA show_tables_expanded").map(
+          _.map(_.split(',').take(3).mkString(","))
+        ) shouldBe Right(List(s"$lake,main,events"))
         // A wildcard-ALL principal, whose listings the filter leaves whole, keeps both forms.
         val bobs = as(d, "bob", "lake", "SHOW TABLES")
         bobs shouldBe a[Right[?, ?]]

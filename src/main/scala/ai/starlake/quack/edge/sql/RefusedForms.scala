@@ -9,7 +9,9 @@ import java.util.Locale
   * another way (Task 19 part A): DESCRIBE, `SHOW <table>`, `PRAGMA table_info` and `PRAGMA show`,
   * which DuckDB v2.0.0 binds to the superuser-class `pragma_show` / `pragma_table_info`; SUMMARIZE,
   * whose source the node's parse screen cannot see in a plan (bind_showref.cpp); and SHOW TABLES /
-  * SHOW ALL TABLES, which bind to listings the edge metadata filter cannot narrow.
+  * SHOW ALL TABLES and their PRAGMA spellings, `PRAGMA show_tables` / `show_tables_expanded`, which
+  * DuckDB expands into listings the edge metadata filter cannot narrow, since the statement's own
+  * text names none.
   *
   * The gateway decides nothing here. It recognizes a small fixed set of shapes on DuckDB's own
   * tokens ([[SqlLexer]], never JSqlParser, so a parser bump cannot change what is recognized) and
@@ -27,9 +29,10 @@ import java.util.Locale
   * only where the client left them out: `t` is `<catalog>.<schema>.t` and a two-part `s.t` is
   * `<catalog>.s.t`, so the EXISTS read and the listing's WHERE always name the same object; a
   * two-part name whose head names a catalog (the session's or an attached one, which DuckDB may
-  * bind catalog-first) is left unchanged rather than guessed. SHOW TABLES and SHOW ALL TABLES are
-  * rewritten for every tenant principal: the node refuses its own (DuckDB's lists every attached
-  * catalog, re-review C1-b), and the rewrite's listings go through the metadata filter, which
+  * bind catalog-first) is left unchanged rather than guessed. SHOW TABLES and SHOW ALL TABLES, and
+  * their PRAGMA spellings, are rewritten for every tenant principal: the node refuses its own
+  * (DuckDB's lists every attached catalog, re-review C1-b; a PRAGMA in a batch reaches the node as
+  * written and is refused there), and the rewrite's listings go through the metadata filter, which
   * narrows them for a principal it narrows and leaves them whole for one it does not. The WHERE
   * compares names in lower case, as DuckDB's catalog does (and as its own SHOW TABLES query does,
   * pragma_queries.cpp).
@@ -94,9 +97,11 @@ private[quack] object RefusedForms:
           pragma(view, toks, r, path)
         case _ => None
 
-  /** `PRAGMA table_info(<name>)` and `PRAGMA "show"(<name>)` (`show` is reserved in DuckDB 2.0, so
-    * it must be quoted): one argument, a string literal holding a qualified name (parsed as
-    * DuckDB's `QualifiedName::Parse` does) or an identifier chain.
+  /** `PRAGMA show_tables` and `PRAGMA show_tables_expanded`, bare: the statements DuckDB binds SHOW
+    * TABLES and SHOW ALL TABLES to (pragma_queries.cpp), rewritten as those are. `PRAGMA
+    * table_info(<name>)` and `PRAGMA "show"(<name>)` (`show` is reserved in DuckDB 2.0, so it must
+    * be quoted): one argument, a string literal holding a qualified name (parsed as DuckDB's
+    * `QualifiedName::Parse` does) or an identifier chain.
     */
   private def pragma(
       view: String,
@@ -105,7 +110,11 @@ private[quack] object RefusedForms:
       path: Option[SessionPath]
   ): Option[Form] =
     val name = r.part(1).map(_.toLowerCase(Locale.ROOT))
-    if !(name.contains("table_info") || name.contains("show")) || !r.punct(2, '(') ||
+    if toks.length == 2 && name.contains("show_tables") then
+      path.map(p => Form.Rewritten(showTables(p)))
+    else if toks.length == 2 && name.contains("show_tables_expanded") then
+      path.map(p => Form.Rewritten(showAllTables(p)))
+    else if !(name.contains("table_info") || name.contains("show")) || !r.punct(2, '(') ||
       !r.punct(toks.length - 1, ')')
     then None
     else
