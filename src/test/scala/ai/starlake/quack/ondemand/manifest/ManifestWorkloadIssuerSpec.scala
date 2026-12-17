@@ -173,7 +173,10 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
           Json.obj("entraTenantId" -> Json.fromString("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"))
       )
     ) should include("invalid_subject")
-    refused(issuer().copy(kind = "gcp")) should include("unsupported_kind")
+    refused(issuer().copy(kind = "gcp")) should include("invalid_config")
+    refused(
+      issuer(ManifestWorkloadMapping(Reader, "alice")).copy(kind = "gcp", config = Json.obj())
+    ) should include("invalid_subject")
     refused(issuer().copy(kind = "oidc")) should include("unsupported_kind")
     refused(issuer().copy(kind = "ldap")) should include("invalid_kind")
     refused(issuer().copy(name = "9lives")) should include("invalid_name")
@@ -223,6 +226,27 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
         mappings = List(ManifestWorkloadMapping(oid, "bob"))
       )
     )
+  }
+
+  it should "round-trip a gcp issuer and its unique-id mappings" in {
+    val (store, _) = seeded()
+    val gcp        = ManifestWorkloadIssuer(
+      "corp-gcp",
+      "gcp",
+      Json.obj(),
+      None,
+      List(ManifestWorkloadMapping("112233445566778899001", "bob"))
+    )
+    val both = Some(List(issuer(ManifestWorkloadMapping(Reader, "alice")), gcp))
+    run(withIssuers(exported(store), both), store) shouldBe Right(())
+    val stored = store.listWorkloadIssuers("acme").find(_.name == "corp-gcp").get
+    (stored.kind, stored.issuerKey, stored.config) shouldBe ((WorkloadKind.Gcp, "gcp", Json.obj()))
+    exported(store).tenants
+      .find(_.name == "acme")
+      .get
+      .workloadIssuers
+      .get
+      .find(_.name == "corp-gcp") shouldBe Some(gcp)
   }
 
   it should "map only a user of the issuer's own tenant, never another tenant's or a tenant-less row" in {

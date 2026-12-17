@@ -19,12 +19,11 @@ class WorkloadRulesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
-  "kind" should "take aws and azure, and name the kinds this release does not verify yet" in {
+  "kind" should "take aws, azure and gcp, and name the kind this release does not verify yet" in {
     WorkloadRules.kind("AWS") shouldBe Right(WorkloadKind.Aws)
     WorkloadRules.kind(" Azure ") shouldBe Right(WorkloadKind.Azure)
-    List("gcp", "oidc").foreach(k =>
-      withClue(k)(code(WorkloadRules.kind(k)) shouldBe "unsupported_kind")
-    )
+    WorkloadRules.kind("GCP") shouldBe Right(WorkloadKind.Gcp)
+    code(WorkloadRules.kind("oidc")) shouldBe "unsupported_kind"
     code(WorkloadRules.kind("iam")) shouldBe "invalid_kind"
   }
 
@@ -67,7 +66,7 @@ class WorkloadRulesSpec extends AnyFlatSpec with Matchers:
     ).foreach(c => withClue(c.noSpaces)(code(WorkloadRules.awsConfig(c)) shouldBe "invalid_config"))
 
   "config" should "refuse a kind this release does not verify" in {
-    code(WorkloadRules.config(WorkloadKind.Gcp, Json.obj())) shouldBe "unsupported_kind"
+    code(WorkloadRules.config(WorkloadKind.Oidc, Json.obj())) shouldBe "unsupported_kind"
     code(WorkloadRules.subject(WorkloadKind.Oidc, "oidc:x", "sub")) shouldBe "unsupported_kind"
   }
 
@@ -104,6 +103,42 @@ class WorkloadRulesSpec extends AnyFlatSpec with Matchers:
         code(WorkloadRules.subject(WorkloadKind.Azure, s"azure:$Tid", s)) shouldBe "invalid_subject"
       )
     )
+  }
+
+  "gcpConfig" should "take only an empty object, keyed gcp" in {
+    WorkloadRules.config(WorkloadKind.Gcp, Json.obj()) shouldBe Right((Json.obj(), "gcp"))
+    List(
+      Json.obj("projectId" -> Json.fromString("acme-prod")),
+      Json.obj("regions"   -> Json.arr()),
+      Json.arr(),
+      Json.Null,
+      Json.fromString("{}")
+    ).foreach(c => withClue(c.noSpaces)(code(WorkloadRules.gcpConfig(c)) shouldBe "invalid_config"))
+  }
+
+  "subject" should "read a gcp subject as a service account's unique id, its digits only" in {
+    val id = "112233445566778899001"
+    WorkloadRules.subject(WorkloadKind.Gcp, "gcp", s" $id ") shouldBe Right(id)
+    WorkloadRules.subject(WorkloadKind.Gcp, "gcp", "1") shouldBe Right("1")
+    WorkloadRules.subject(WorkloadKind.Gcp, "gcp", "1" * 32) shouldBe Right("1" * 32)
+    List(
+      "",
+      "loader@acme-prod.iam.gserviceaccount.com",
+      "serviceAccount:loader@acme-prod.iam.gserviceaccount.com",
+      s"$id-x",
+      "1" * 33,
+      "-112233",
+      "１２３" // full-width digits: not ASCII
+    ).foreach(s =>
+      withClue(s)(
+        code(WorkloadRules.subject(WorkloadKind.Gcp, "gcp", s)) shouldBe "invalid_subject"
+      )
+    )
+    WorkloadRules
+      .subject(WorkloadKind.Gcp, "gcp", "loader@acme-prod.iam.gserviceaccount.com")
+      .left
+      .toOption
+      .get should include("uniqueId")
   }
 
   "subject" should "read a role ARN as the role without its path, its name lowercased" in {

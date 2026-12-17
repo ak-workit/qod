@@ -32,6 +32,18 @@
   install 'qod[azure]'`; the workload names the audience in `QOD_WORKLOAD_AUDIENCE`). Apps whose
   tokens are signed with custom signing keys (claims-mapping policies) and Azure sovereign clouds
   are not supported. See examples/python/WORKLOAD_IDENTITY.md.
+- **Workload identity for Google Cloud.** A workload running as a Google Cloud service account
+  (Cloud Run, Compute Engine, Cloud Functions, GKE workload identity with a bound service account)
+  signs in to Flight SQL over ADBC with a Google-signed ID token: a tenant admin adds a gcp issuer
+  (`qod tenant workload issuer add ... --kind gcp`, or Google Cloud in the console) and maps each
+  service account by its unique id, never its email. `qod sql --workload gcp` and
+  `qod_cli.workload` sign with google-auth (`pip install 'qod[gcp]'`, google-auth 2.39 or later,
+  which also reads the file `gcloud auth application-default login --impersonate-service-account`
+  writes, when `GOOGLE_APPLICATION_CREDENTIALS` names it: by default
+  `~/.config/gcloud/application_default_credentials.json`, or
+  `%APPDATA%\gcloud\application_default_credentials.json` on Windows); the audience defaults to
+  the Flight SQL host. The manager fetches Google's keys from www.googleapis.com. See
+  examples/python/WORKLOAD_IDENTITY.md.
 
 ## 0.17.2
 

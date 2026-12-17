@@ -31,10 +31,11 @@ import java.net.http.HttpRequest
 import java.time.{Clock, Instant, ZoneId, ZoneOffset}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
 
-/** A workload's AWS or Azure identity on the FlightSQL wire, through the real edge: the proof
-  * verified once at the handshake, the mapped user's pool gate, its session following the mapping
-  * and grants.
+/** A workload's AWS, Azure or Google Cloud identity on the FlightSQL wire, through the real edge:
+  * the proof verified once at the handshake, the mapped user's pool gate, its session following the
+  * mapping and grants.
   */
 class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
   import AwsWorkloadVerifierSpec.*
@@ -86,6 +87,12 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
     Trust(Jwt.azureIssuer(IssuerId, TenantId, audience = Some(Jwt.Audience)), Jwt.Oid)
 
   private def azureBearer(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.claims()) =
+    s"Bearer ${Jwt.proof(c)}"
+
+  // No audience of its own: the deployment's (Audience) applies to a gcp issuer.
+  private val GcpTrust = Trust(Jwt.gcpIssuer(IssuerId, TenantId), Jwt.GcpUniqueId)
+
+  private def gcpBearer(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.gcpClaims(aud = List(Audience))) =
     s"Bearer ${Jwt.proof(c)}"
 
   private def withEdge(
@@ -400,6 +407,54 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       selectOne(w)
       w.harness.supervisor
         .deleteWorkloadMapping(TenantId, "corp-azure", Jwt.Oid)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      val e = refusal(selectOne(w))
+      e.status().code() shouldBe FlightStatusCode.UNAUTHORIZED
+      e.getMessage should include("no longer mapped")
+    }
+
+  "a Google Cloud workload" should "verify its token once and keep its session past its expiry" in
+    withEdge(trust = GcpTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = gcpBearer())) should not be null
+      selectOne(w)
+      w.clock.at = w.clock.at.plusSeconds(2 * 3600)
+      selectOne(w)
+      w.keys.fetches.get() shouldBe 1
+      w.keys.urls.asScala.toList shouldBe List(Jwt.GcpKeysUrl)
+      w.exchanges.get() shouldBe 0
+    }
+
+  it should "write one auth.login row naming the issuer, the unique id and the email" in
+    withEdge(trust = GcpTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = gcpBearer()))
+      w.events.size shouldBe 1
+      val e = w.events.peek()
+      (e.action, e.actor, e.outcome, e.origin, e.target) shouldBe
+        (("auth.login", AliceUsername, "ok", "flightsql", Some(PoolName)))
+      (e.detail("issuer"), e.detail("subject"), e.detail("caller")) shouldBe
+        (("corp-gcp", Jwt.GcpUniqueId, Jwt.GcpEmail))
+    }
+
+  it should "refuse a token for another audience generically" in
+    withEdge(trust = GcpTrust) { w =>
+      val e = refusal(
+        w.client.getInfo(
+          sqlInfo,
+          headers(authorization = gcpBearer(Jwt.gcpClaims(aud = List("another.example.com"))))
+        )
+      )
+      (e.status().code(), e.getMessage) shouldBe
+        ((FlightStatusCode.UNAUTHENTICATED, WorkloadSignIn.Refused))
+      w.events.size shouldBe 0
+    }
+
+  it should "lose its session's next statement once its mapping is removed" in
+    withEdge(trust = GcpTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = gcpBearer()))
+      selectOne(w)
+      w.harness.supervisor
+        .deleteWorkloadMapping(TenantId, "corp-gcp", Jwt.GcpUniqueId)
         .unsafeRunSync()
         .isRight shouldBe true
       val e = refusal(selectOne(w))

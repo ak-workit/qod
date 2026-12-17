@@ -1251,8 +1251,9 @@ what the later Execute actually delivers.
 
 ### Workload identities (cloud identities sign in to Flight SQL with no password)
 
-A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), or under an Azure
-managed identity or service principal (a VM, Container Apps, AKS workload identity), signs in with
+A pipeline running under an AWS IAM role (EKS, EC2, ECS, Lambda, Identity Center), an Azure
+managed identity or service principal (a VM, Container Apps, AKS workload identity), or a Google
+Cloud service account (Cloud Run, Compute Engine, Cloud Functions, GKE), signs in with
 the credentials it already holds, as the tenant user its identity is mapped to. Flight SQL over TLS
 only; the native Quack front door does not take it.
 
@@ -1312,11 +1313,35 @@ policies) and Azure sovereign clouds. A manager that cannot reach `login.microso
 sign-ins through an azure issuer up to 15 s each on its key fetches, tying up Flight SQL threads:
 open that egress, or register no azure issuer there.
 
+Google Cloud (a service account: Cloud Run, Compute Engine, GKE workload identity with a bound
+service account):
+
+```bash
+qod tenant workload issuer add acme corp-gcp --kind gcp
+# The subject is the service account's unique id, never its email:
+gcloud iam service-accounts describe loader@acme-prod.iam.gserviceaccount.com --format='value(uniqueId)'
+qod tenant workload mapping add acme corp-gcp <unique id> --user loader
+# On the workload (pip install 'qod[gcp]'): the audience defaults to the Flight SQL host.
+qod sql --workload gcp --tenant acme --pool bi 'SELECT 1'
+```
+
+A gcloud user login cannot mint the ID token: run as the service account, or set
+`GOOGLE_APPLICATION_CREDENTIALS` to its key file, or to the file
+`gcloud auth application-default login --impersonate-service-account <email>` writes,
+`~/.config/gcloud/application_default_credentials.json` (on Windows
+`%APPDATA%\gcloud\application_default_credentials.json`); without the variable the client never
+reads that file (google-auth 2.39 or later; the developer needs
+`roles/iam.serviceAccountOpenIdTokenCreator` on that service account). The manager fetches Google's
+signing keys from `www.googleapis.com` only. A Google ID token signs in until 60 s past its expiry,
+an hour after it is minted, even once the service account is deleted (removing the mapping stops
+it).
+
 Typical failures:
 
 - `invalid, expired or unmapped workload identity proof` (`UNAUTHENTICATED`): the reason is withheld
   from the caller. A tenant admin runs `qod tenant workload check acme --workload aws` where the AWS
-  credentials are (`--workload azure --audience <audience>` where the Azure ones are), or pipes a
+  credentials are (`--workload azure --audience <audience>` where the Azure ones are,
+  `--workload gcp` where a service account's credentials are), or pipes a
   proof on stdin, or pastes a proof in the console's Tenant > Workload identities, and reads it: no
   mapping for the identity, a region the issuer does not list, an expired proof (check the client's
   clock), no audience, a proof STS refuses (most often one signed for another audience than the
@@ -1324,7 +1349,9 @@ Typical failures:
   `https://` manager URL (or one on the manager's own host); the console's card likewise needs the
   console open over HTTPS.
 - `the workload identity proof could not be verified right now; retry` (`UNAVAILABLE`): the manager
-  cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it; open egress, retry.
+  cannot reach `sts.<region>.amazonaws.com`, or STS failed or throttled it, or cannot fetch the
+  signing keys from `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress,
+  retry.
 - `permission denied: ...` (`UNAUTHORIZED`): the proof signed in, but the mapped user is disabled or
   holds no grant on the pool.
 - `workload identity sign-in needs Flight SQL over TLS`, `... drop the superuser header`, `no
@@ -1339,11 +1366,14 @@ Typical failures:
 - `wrong_audience` (from `check`, Azure): the issuer's audience is not the token's `aud`: a v2 token
   carries the app registration's client id, a v1 token the App ID URI. After the app's token
   version changes, a managed identity keeps handing out the token it holds for up to 24 hours: ask
-  by the client id for v2, or wait.
+  by the client id for v2, or wait. For gcp, the token carries the audience the workload asked for
+  (`QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host): make the issuer's audience (or the
+  deployment's `QOD_WORKLOAD_AUDIENCE` when the issuer names none) and that value the same.
 - `keys_unavailable` (from `check`; sign-in answers `UNAVAILABLE`): the manager cannot reach
-  `login.microsoftonline.com`; open egress, retry.
+  `login.microsoftonline.com` (azure) or `www.googleapis.com` (gcp); open egress, retry.
 - `tenant_mismatch` / `missing_claim` (Azure): the token's tenant id is not the issuer's, or it
-  lacks `oid` / `tid` / `exp`.
+  lacks `oid` / `tid` / `exp`. For gcp, `missing_claim` is a token with no `sub` of digits (a
+  service account's unique id) or no `exp`.
 
 ### Recover a dropped table (UNDROP TABLE, self-service)
 

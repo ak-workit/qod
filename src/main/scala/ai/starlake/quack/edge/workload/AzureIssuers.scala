@@ -1,7 +1,6 @@
 package ai.starlake.quack.edge.workload
 
 import ai.starlake.quack.model.{WorkloadIssuer, WorkloadKind, WorkloadRules}
-import com.nimbusds.jwt.JWTClaimsSet
 
 /** Microsoft Entra access tokens (spec section 4): a managed identity's or a service principal's
   * token for the resource app the issuer's audience names. Both token versions sign with the keys
@@ -9,6 +8,8 @@ import com.nimbusds.jwt.JWTClaimsSet
   * says.
   */
 object AzureIssuers extends JwtKind:
+  import JwtKind.text
+
   val kind: WorkloadKind = WorkloadKind.Azure
 
   private val Host = "https://login.microsoftonline.com"
@@ -32,15 +33,10 @@ object AzureIssuers extends JwtKind:
   /** The object id (`oid`) as the subject, once the token's tenant (`tid`) is the issuer's; the
     * caller is the client application (`azp` in v2, `appid` in v1), else the object id.
     */
-  def caller(issuer: WorkloadIssuer, claims: JWTClaimsSet): Either[String, JwtCaller] =
+  def caller(issuer: WorkloadIssuer, claims: JwtKind.Signed): Either[String, JwtCaller] =
     (text(claims, "tid"), text(claims, "oid").flatMap(WorkloadRules.guid)) match
       case (Some(tid), Some(oid)) =>
         if !WorkloadRules.guid(tid).contains(tenantOf(issuer)) then
           Left(WorkloadCategory.TenantMismatch)
         else Right(JwtCaller(oid, text(claims, "azp").orElse(text(claims, "appid")).getOrElse(oid)))
       case _ => Left(WorkloadCategory.MissingClaim)
-
-  private def text(claims: JWTClaimsSet, name: String): Option[String] =
-    claims.getClaim(name) match
-      case s: String if s.nonEmpty => Some(s)
-      case _                       => None

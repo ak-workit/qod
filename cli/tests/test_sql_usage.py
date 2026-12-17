@@ -130,7 +130,7 @@ def test_sql_workload_never_skips_tls_verification(monkeypatch):
         (Settings(workload="aws", superuser=True, tenant="acme", pool="bi"), "never a superuser"),
         (Settings(workload="aws", tenant="", pool="bi"), "tenant and a pool"),
         (Settings(workload="aws", tenant="acme", pool=""), "tenant and a pool"),
-        (Settings(workload="gcp", tenant="acme", pool="bi"), "unsupported workload kind"),
+        (Settings(workload="oidc", tenant="acme", pool="bi"), "unsupported workload kind"),
     ],
 )
 def test_sql_workload_rejects_incompatible_connection(settings, message):

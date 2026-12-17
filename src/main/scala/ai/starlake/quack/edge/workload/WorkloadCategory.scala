@@ -30,7 +30,8 @@ object WorkloadCategory:
       "be signed up to 5 minutes ahead of this server's clock; a token is accepted from its nbf to " +
       "its exp, with 60 s of skew. Make a fresh one and check the client's clock"),
     UnknownIssuer -> ("the tenant has no issuer for this proof: no aws issuer for its cloud " +
-      "partition, or no azure issuer for the Entra tenant its token names (iss)"),
+      "partition, no azure issuer for the Entra tenant its token names (iss), or no gcp issuer for " +
+      "a Google-signed token"),
     RegionNotAllowed -> "the proof was signed for a region the issuer does not list",
     NoAudience -> ("neither the issuer nor the deployment (QOD_WORKLOAD_AUDIENCE) names an audience, " +
       "so no proof can be checked: set one"),
@@ -45,12 +46,17 @@ object WorkloadCategory:
       "or it is signed with an algorithm other than RS256/384/512 or ES256/384/512"),
     WrongAudience -> ("the token's audience (aud) is not the issuer's effective audience: an azure " +
       "v2 token carries the resource app's client id, a v1 token the App ID URI the client asked " +
-      "for (api://...); set the issuer's audience to that value"),
-    MissingClaim -> ("the token lacks a claim sign-in needs: an expiry (exp), and for azure the " +
-      "object id (oid) and the tenant id (tid)"),
+      "for (api://...); a gcp token the audience the workload asked for (QOD_WORKLOAD_AUDIENCE, " +
+      "else the Flight SQL host). Make the issuer's audience (or the deployment's " +
+      "QOD_WORKLOAD_AUDIENCE when the issuer names none) and the audience the workload requests " +
+      "the same"),
+    MissingClaim -> ("the token lacks a claim sign-in needs: an expiry (exp); for azure the object " +
+      "id (oid) and the tenant id (tid); for gcp the subject (sub), a service account's unique id " +
+      "(digits)"),
     TenantMismatch  -> "the token's tenant id (tid) is not the issuer's Entra tenant",
-    KeysUnavailable -> ("the issuer's signing keys could not be fetched (retry), or the Entra " +
-      "tenant id is not one Microsoft knows (check it)")
+    KeysUnavailable -> ("the issuer's signing keys could not be fetched (retry): Google's from " +
+      "www.googleapis.com, or Microsoft's from login.microsoftonline.com, where an Entra tenant id " +
+      "Microsoft does not know fails too (check it)")
   )
 
   def explain(category: String): String = Explanations.getOrElse(category, category)

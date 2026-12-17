@@ -1,16 +1,18 @@
 # Workload identity for Flight SQL
 
 A workload running under a cloud identity (an AWS IAM role: EKS pod identity or IRSA, an EC2
-instance profile, ECS or Lambda task roles, IAM Identity Center; or an Azure managed identity or
-service principal: a VM, Container Apps, AKS workload identity) can open a Flight SQL session with
-the credentials it already holds, so no QoD password is stored anywhere. The client sends a proof
-of who it is, which expires (an AWS proof at most 60 s after it is signed, an Azure access token
-after up to 24 hours); the manager has it verified (by AWS STS, or against the signing keys
-Microsoft Entra publishes), finds the tenant user that identity is mapped to, and opens an ordinary
-session as that user: the user's roles, pool grants and policies apply, and the sign-in's audit row
-names both the user and the cloud identity.
+instance profile, ECS or Lambda task roles, IAM Identity Center; an Azure managed identity or
+service principal: a VM, Container Apps, AKS workload identity; or a Google Cloud service account:
+Cloud Run, Compute Engine, Cloud Functions, GKE workload identity with a bound service account) can
+open a Flight SQL session with the credentials it already holds, so no QoD password is stored
+anywhere. The client sends a proof of who it is, which expires (an AWS proof at most 60 s after it
+is signed, an Azure access token after up to 24 hours, a Google ID token after one hour); the
+manager has it verified (by AWS STS, or against the signing keys Microsoft Entra or Google
+publishes), finds the tenant user that identity is mapped to, and opens an ordinary session as that
+user: the user's roles, pool grants and policies apply, and the sign-in's audit row names both the
+user and the cloud identity.
 
-ADBC is the supported client. Google Cloud and Kubernetes service accounts come in later releases.
+ADBC is the supported client. Kubernetes service accounts come in a later release.
 
 ## Configure the manager
 
@@ -27,12 +29,13 @@ admins can still manage issuers and mappings). It needs:
   later, or a manifest import) refuses every sign-in, and the manager logs one WARN for it.
 - **Outbound HTTPS from every manager replica to STS** in the regions the tenants trust
   (`https://sts.<region>.amazonaws.com/`, `amazonaws.com.cn` in China, `amazonaws.eu` in the
-  European Sovereign Cloud), and to `https://login.microsoftonline.com/` for Azure issuers.
+  European Sovereign Cloud), to `https://login.microsoftonline.com/` for Azure issuers, and to
+  `https://www.googleapis.com/` for Google Cloud issuers.
 
 `QOD_WORKLOAD_AWS_REGIONS` (comma-separated) pre-fills the regions of a new issuer in the console,
 and `quack-flightsql.workloadIdentity.presets` (a list of `{ name, kind, config, audience }` in a
-configuration file, `config` being `{ regions = [...] }` for aws and `{ entraTenantId = "..." }` for
-azure) offers ready-made issuers there; neither registers anything.
+configuration file, `config` being `{ regions = [...] }` for aws, `{ entraTenantId = "..." }` for
+azure and `{}` for gcp) offers ready-made issuers there; neither registers anything.
 The manager refuses to start when `QOD_WORKLOAD_AUDIENCE`, `QOD_WORKLOAD_AWS_REGIONS` or a preset
 is not one an issuer could take.
 
@@ -143,6 +146,50 @@ registration must pre-authorize the Azure CLI, client id `04b07795-8ddb-461a-bbe
 mapping names the developer's own object id (`az ad signed-in-user show --query id -o tsv`), and
 the sign-in's audit row names that Azure CLI client id as the caller.
 
+## Trust Google Cloud and map its service accounts
+
+A Google Cloud workload signs in with an ID token Google signs for its service account, for the
+audience the workload asks for. Google signs every service account's tokens with one key set, so
+a gcp issuer names no project: it trusts Google, and the mappings say which service accounts sign
+in. A tenant holds one gcp issuer.
+
+```sh
+qod tenant workload issuer add acme corp-gcp --kind gcp
+qod tenant workload mapping add acme corp-gcp <unique id> --user loader
+```
+
+The issuer takes the deployment's audience (`QOD_WORKLOAD_AUDIENCE`, usually the Flight SQL host
+name) unless `--audience` names another; the workload asks for the same value, which the qod
+client does by default.
+
+The subject is the service account's unique id, its digits, never its email: an email can name
+another account once the first is deleted and a new one takes its name.
+
+```sh
+gcloud iam service-accounts describe loader@acme-prod.iam.gserviceaccount.com \
+  --format='value(uniqueId)'
+```
+
+QoD fetches Google's signing keys from `https://www.googleapis.com/oauth2/v3/certs` only, so the
+manager needs egress to that host.
+
+On the workload, `pip install 'qod[gcp]'` and run `qod sql --workload gcp ...`, or pass
+`qod_cli.workload.authorization("gcp", audience=...)` to ADBC. The token comes from google-auth's
+`fetch_id_token`: the metadata server of Compute Engine, Cloud Run, Cloud Functions or GKE (GKE
+workload identity needs the Kubernetes service account bound to a Google service account; a
+Kubernetes service account used as a principal directly has no ID token there), or
+`GOOGLE_APPLICATION_CREDENTIALS` naming a service account key file. A gcloud user login cannot
+mint an ID token for another audience.
+
+A developer signs in as a service account they may impersonate (the Service Account OpenID
+Connect Identity Token Creator role, `roles/iam.serviceAccountOpenIdTokenCreator`, on it) with
+`gcloud auth application-default login --impersonate-service-account <email>`, then sets
+`GOOGLE_APPLICATION_CREDENTIALS` to the file it writes
+(`~/.config/gcloud/application_default_credentials.json`, or
+`%APPDATA%\gcloud\application_default_credentials.json` on Windows): `fetch_id_token` reads only
+the file that variable names, never gcloud's default file on its own. The mapping names that
+service account's unique id.
+
 ## Connect from a client
 
 ```sh
@@ -164,7 +211,15 @@ QOD_WORKLOAD_AUDIENCE=api://warehouse.example.com QOD_HOST=warehouse.example.com
 
 With `--workload azure` the token comes from `DefaultAzureCredential`, and the audience must be set
 (`QOD_WORKLOAD_AUDIENCE` or the profile's `workload_audience`): an Azure proof has no default
-audience. Either kind needs TLS and always verifies the edge certificate; set `QOD_TLS_CA_FILE` for
+audience.
+
+```sh
+pip install 'qod[gcp]'
+QOD_HOST=warehouse.example.com qod sql --workload gcp --tenant acme --pool analytics 'SELECT 1'
+```
+
+With `--workload gcp` the audience is `QOD_WORKLOAD_AUDIENCE`, else the Flight SQL host, as for
+AWS. Every kind needs TLS and always verifies the edge certificate; set `QOD_TLS_CA_FILE` for
 a private CA. A profile in `~/.qod/config.toml` keeps it all:
 
 ```toml
@@ -180,6 +235,8 @@ qod --profile warehouse sql 'SELECT 1'
 uv run --project cli --extra aws examples/python/workload_client.py --profile warehouse
 QOD_WORKLOAD_AUDIENCE=api://warehouse.example.com uv run --project cli --extra azure \
   examples/python/workload_client.py --profile warehouse --workload azure
+uv run --project cli --extra gcp \
+  examples/python/workload_client.py --profile warehouse --workload gcp
 ```
 
 The example script signs with the kind its `--workload` names (`aws` unless told otherwise),
@@ -206,7 +263,8 @@ conn = flight_sql.connect(
 )
 ```
 
-For Azure, the header is `authorization("azure", audience="api://warehouse.example.com")`.
+For Azure, the header is `authorization("azure", audience="api://warehouse.example.com")`. For
+Google Cloud, `authorization("gcp", audience="warehouse.example.com")`.
 
 A proof is checked once, when the connection opens; the manager answers with a session bearer, which
 the driver sends on every later call, and the session then runs until the edge's session lifetime
@@ -223,22 +281,28 @@ exact reason with:
 ```sh
 qod tenant workload check acme --workload aws        # signs here with the local AWS credentials
 qod tenant workload check acme --workload azure --audience api://warehouse.example.com
+qod tenant workload check acme --workload gcp        # the audience defaults to the edge host
 qod tenant workload check acme < proof.txt            # or reads a proof piped on stdin
 ```
 
-which answers with the issuer, the identity (a role, or an object id), the mapping and the user the
-proof resolves to, or the reason it fails (an expired proof, a region the issuer does not list, no
-audience, a proof STS refuses (one signed for another audience), an identity no mapping names, a
-disabled user, ...). For an Azure token it can also answer:
+which answers with the issuer, the identity (a role, an object id or a unique id), the mapping and
+the user the proof resolves to, or the reason it fails (an expired proof, a region the issuer does
+not list, no audience, a proof STS refuses (one signed for another audience), an identity no
+mapping names, a disabled user, ...). For an Azure or a Google token it can also answer:
 
-- `bad_signature`: the signature does not verify against the Entra tenant's published keys, or the
+- `bad_signature`: the signature does not verify against the issuer's published keys, or the
   token is signed with an algorithm other than RS256/384/512 or ES256/384/512.
-- `wrong_audience`, the usual one: the token's `aud` is not the issuer's audience. A v2 token
-  carries the app registration's client id, a v1 token the App ID URI the workload asked for.
-- `missing_claim`: the token has no expiry (`exp`), object id (`oid`) or tenant id (`tid`).
-- `tenant_mismatch`: the token's `tid` is not the issuer's Entra tenant.
-- `keys_unavailable`: the manager cannot reach `login.microsoftonline.com` to fetch the keys
-  (retry), or the Entra tenant id is not one Microsoft knows: check it.
+- `wrong_audience`, the usual one: the token's `aud` is not the issuer's audience. An Azure v2
+  token carries the app registration's client id, a v1 token the App ID URI the workload asked
+  for; a Google token the audience the workload asked for (`QOD_WORKLOAD_AUDIENCE`, else the
+  Flight SQL host). Make the issuer's audience (or the deployment's `QOD_WORKLOAD_AUDIENCE` when
+  the issuer names none) and the audience the workload requests the same.
+- `missing_claim`: the token has no expiry (`exp`); for Azure no object id (`oid`) or tenant id
+  (`tid`); for Google no subject (`sub`) of digits, a service account's unique id.
+- `tenant_mismatch`: the token's `tid` is not the issuer's Entra tenant (Azure).
+- `keys_unavailable`: the issuer's signing keys could not be fetched (retry): Google's from
+  `www.googleapis.com`, or Microsoft's from `login.microsoftonline.com`, where an Entra tenant id
+  Microsoft does not know fails too: check it.
 
 The check opens no session and does not look at the pool. It sends the proof to the manager's REST
 API, so the CLI sends it only to an `https://` manager URL or a plain `http://` one on the same host
@@ -253,8 +317,8 @@ The other answers:
   signed in) a pool the tenant does not have.
 - `UNAVAILABLE`, `the workload identity proof could not be verified right now; retry`: STS could not
   be reached, answered with a server error or throttled the manager, or the manager already has as
-  many STS calls in flight as it allows; for an Azure token, the Entra tenant's signing keys could
-  not be fetched. Retry with a fresh proof.
+  many STS calls in flight as it allows; for an Azure or a Google token, the issuer's signing keys
+  could not be fetched. Retry with a fresh proof.
 - `UNAUTHORIZED`, `permission denied: ...`: the proof signed in, but the mapped user may not use the
   pool (a disabled user, or no grant on the pool), as for any tenant user.
 
@@ -271,15 +335,20 @@ The other answers:
   whoever holds one opens sessions as its mapped user until then. Keep it to TLS and out of logs, as
   the qod CLI does. Apps whose tokens are signed with custom signing keys (claims-mapping policies)
   are not supported, nor are Azure sovereign clouds.
+- A Google ID token is a bearer credential until its `exp` (one hour after it is minted) plus
+  60 s: whoever holds one opens sessions as its mapped user until then. A Google account's (a
+  person's) ID token carries the same issuer: it signs in only if a mapping names its subject, so
+  map service accounts' unique ids only.
 - A workload session, opened from one proof, runs until the edge's session lifetime ends:
   `QOD_SESSION_TTL_SEC` (`quack-flightsql.sessionTtlSec`, default 3600 s) after its sign-in.
   Revoking the role's sessions in AWS (an `aws:TokenIssueTime` deny, deleting the role, changing its
-  trust policy), or deleting or disabling the identity in Azure, ends no open QoD session: removing
-  the mapping or the issuer, disabling the user or revoking its grants does, at the session's next
-  statement.
-- Deleting or disabling an identity in Azure does not stop new sign-ins with a token Entra already
-  issued either: the manager verifies a token offline, against the published keys, so the token
-  signs in until its `exp` plus 60 s. Removing its mapping refuses those sign-ins at once.
+  trust policy), or deleting or disabling the identity in Azure or the service account in Google
+  Cloud, ends no open QoD session: removing the mapping or the issuer, disabling the user or
+  revoking its grants does, at the session's next statement.
+- Deleting or disabling an identity in Azure, or a service account in Google Cloud, does not stop
+  new sign-ins with a token Entra or Google already issued either: the manager verifies a token
+  offline, against the published keys, so the token signs in until its `exp` plus 60 s. Removing
+  its mapping refuses those sign-ins at once.
 - The manager checks an AWS proof's shape, date and region before it calls STS, but not its
   signature, which only STS can check. So a forged but well-formed AWS proof naming a tenant with a
   matching issuer makes the manager call STS, and a flood of them (at most 32 STS calls in flight,
@@ -291,13 +360,15 @@ The other answers:
   that accepts the proof's region and has an audience: the manager calls STS only once those checks
   pass. Likewise, a forged token naming an Entra tenant tells, from the answer's time (a fetch of
   the keys the manager does not hold yet) or from an `UNAVAILABLE` while the keys cannot be fetched,
-  whether a tenant has an azure issuer for that Entra tenant with an audience. However many forged
-  tokens arrive, a replica refetches an issuer's keys at most twice per 30 s.
+  whether a tenant has an azure issuer for that Entra tenant with an audience. A forged token naming
+  Google tells, the same ways, whether a tenant has a gcp issuer with an audience. However many
+  forged tokens arrive, a replica refetches an issuer's keys at most twice per 30 s.
 - A manager that cannot reach `login.microsoftonline.com` holds every sign-in through an azure
   issuer on that issuer's key set while it tries: a fetch waits up to 5 s, the other sign-ins
   through the issuer up to 15 s, and forged tokens with fresh key ids can keep it so, holding the
   manager's Flight SQL threads. Open egress from every manager replica to
-  `login.microsoftonline.com`, or register no azure issuer on a manager without it.
+  `login.microsoftonline.com`, or register no azure issuer on a manager without it. The same holds
+  for gcp issuers and `www.googleapis.com`.
 - A workload session never runs the manager's SQL admin statements (`CREATE USER`, `GRANT`, ...):
   they go to the node as ordinary SQL, as on a personal access token's session.
 - The native Quack front door (port 9494) does not take workload proofs.
@@ -338,3 +409,18 @@ It is signed with RS256/384/512 or ES256/384/512 and must carry `iss`
 and `nbf` are judged with 60 s of skew), `aud`, `tid` and `oid`. Send
 `authorization: Bearer qod_wi_v1_jwt_<token>` with the `tenant` and `pool` call headers, over TLS,
 as for an AWS proof.
+
+A Google Cloud proof is `qod_wi_v1_jwt_<ID token>`, the token Google signs for the service
+account with `aud` the issuer's effective audience (the metadata server's
+`/computeMetadata/v1/instance/service-accounts/default/identity?audience=<audience>`, or IAM
+`generateIdToken`), at most 16384 characters with the prefix, sent like an Azure proof.
+
+Checked live against Google Cloud (December 2026): a Compute Engine VM's metadata server issues
+an RS256 token with `iss` `https://accounts.google.com`, `sub` the service account's unique id and
+a lifetime of 3600 s, and Google's discovery document names
+`https://www.googleapis.com/oauth2/v3/certs`; `qod sql --workload gcp` signs in from that VM; a
+check names `wrong_audience` for another audience and `no_mapping` once the mapping is removed;
+`GOOGLE_APPLICATION_CREDENTIALS` naming a key file or the impersonation file signs in, the latter
+with only `roles/iam.serviceAccountOpenIdTokenCreator`; and a gcloud user login is refused, whether
+left at gcloud's default path or named by the variable. Cloud Run, Cloud Functions and GKE workload
+identity have not been tried.

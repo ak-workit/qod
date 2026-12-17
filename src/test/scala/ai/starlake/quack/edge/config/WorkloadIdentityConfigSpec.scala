@@ -74,6 +74,19 @@ class WorkloadIdentityConfigSpec extends AnyFlatSpec with Matchers:
     refusal should include("invalid_config")
   }
 
+  it should "read a gcp preset with an empty config, and refuse one that holds anything" in {
+    val c = load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "corp-gcp", kind = "gcp", config {} }]"""
+    ).toOption.get
+    c.presets.map(p => (p.name, p.kind, p.configJson, p.audience)) shouldBe
+      List(("corp-gcp", "gcp", Json.obj(), None))
+    val refusal = load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "corp-gcp", kind = "gcp", config { projectId = "p" } }]"""
+    ).left.toOption.get
+    refusal should include("presets[0]")
+    refusal should include("invalid_config")
+  }
+
   it should "refuse a bad audience, an unknown region and a bad preset, naming the setting" in {
     load("""quack-flightsql.workloadIdentity.audience = "a b"""").left.toOption.get should include(
       "QOD_WORKLOAD_AUDIENCE"

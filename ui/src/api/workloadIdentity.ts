@@ -6,7 +6,7 @@ import type {
   WorkloadIssuerCreateRequest,
 } from './types';
 
-/** What the Add issuer dialog holds: the regions as typed (aws), the Entra tenant id (azure). */
+/** What the Add issuer dialog holds: the regions as typed (aws), the Entra tenant id (azure); a gcp issuer holds neither. */
 export interface IssuerForm {
   name: string;
   kind: string;
@@ -41,12 +41,13 @@ export function entraTenantIdOf(config: Record<string, unknown>): string {
 }
 
 /** The forms the Add issuer dialog can start from: one per built-in kind the server verifies
-  * (AWS on the deployment's regions, Azure), then each of the operator's presets (QOD's
+  * (AWS on the deployment's regions, Azure, Google Cloud), then each of the operator's presets (QOD's
   * `workloadIdentity.presets`). */
 export function issuerPresets(defaults: WorkloadDefaults): { label: string; form: IssuerForm }[] {
   const builtins = [
     { label: 'AWS', form: { ...EMPTY_ISSUER_FORM, name: 'aws', regions: defaults.awsRegions.join(', ') } },
     { label: 'Azure', form: { ...EMPTY_ISSUER_FORM, name: 'azure', kind: 'azure' } },
+    { label: 'Google Cloud', form: { ...EMPTY_ISSUER_FORM, name: 'gcp', kind: 'gcp' } },
   ].filter(p => defaults.kinds.includes(p.form.kind));
   return [
     ...builtins,
@@ -65,11 +66,13 @@ export function issuerPresets(defaults: WorkloadDefaults): { label: string; form
 
 export function issuerFormReady(form: IssuerForm): boolean {
   if (form.name.trim() === '') return false;
+  if (form.kind === 'gcp') return true;
   if (form.kind === 'azure') return GUID.test(form.entraTenantId.trim().toLowerCase());
   return parseRegions(form.regions).length > 0;
 }
 
 function issuerConfig(form: IssuerForm): Record<string, unknown> {
+  if (form.kind === 'gcp') return {};
   return form.kind === 'azure'
     ? { entraTenantId: form.entraTenantId.trim().toLowerCase() }
     : { regions: parseRegions(form.regions) };
@@ -91,6 +94,7 @@ export function issuerCreateRequest(tenant: string, form: IssuerForm): WorkloadI
 export function issuerConfigText(issuer: WorkloadIssuer): string {
   if (issuer.kind === 'aws') return regionsOf(issuer.config).join(', ');
   if (issuer.kind === 'azure') return `Entra tenant ${entraTenantIdOf(issuer.config)}`;
+  if (issuer.kind === 'gcp') return 'Google-signed ID tokens';
   return JSON.stringify(issuer.config);
 }
 
@@ -109,7 +113,8 @@ export interface SubjectHint {
 }
 
 /** For an aws issuer, a role ARN in the issuer's own partition (its key is `aws:<partition>`);
-  * for an azure issuer, the identity's object id; null for another kind or no issuer. */
+  * for an azure issuer, the identity's object id; for a gcp issuer, the service account's unique id;
+  * null for another kind or no issuer. */
 export function subjectHint(issuer: WorkloadIssuer | undefined): SubjectHint | null {
   if (issuer?.kind === 'aws') {
     const partition = (issuer.issuerKey.startsWith('aws:') ? issuer.issuerKey.slice('aws:'.length) : '') || '<partition>';
@@ -126,6 +131,14 @@ export function subjectHint(issuer: WorkloadIssuer | undefined): SubjectHint | n
         '(user-assigned: az identity show --name <identity> --resource-group <group> --query principalId -o tsv; ' +
         'system-assigned, from its resource, for example az vm identity show --name <vm> --resource-group <group> ' +
         '--query principalId -o tsv; service principal: az ad sp show --id <app id> --query id -o tsv)',
+    };
+  }
+  if (issuer?.kind === 'gcp') {
+    return {
+      example: '<unique id, 21 digits>',
+      where:
+        "The service account's unique id, never its email (an email can name another account once the first is " +
+        "deleted): gcloud iam service-accounts describe <email> --format='value(uniqueId)'",
     };
   }
   return null;

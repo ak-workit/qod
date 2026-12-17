@@ -47,7 +47,22 @@ trait JwtKind:
   def kind: WorkloadKind
   def issuerKeyOf(iss: String): Option[String]
   def keysUrl(issuer: WorkloadIssuer): String
-  def caller(issuer: WorkloadIssuer, claims: JWTClaimsSet): Either[String, JwtCaller]
+
+  /** Who a verified token names, from its claims exactly as signed ([[JwtKind.Signed]]). */
+  def caller(issuer: WorkloadIssuer, claims: JwtKind.Signed): Either[String, JwtCaller]
+
+object JwtKind:
+  /** A verified token's claims as its JSON holds them. Nimbus' `JWTClaimsSet` rewrites the
+    * registered ones: a numeric `sub` reads as text there, so a subject read from it would not be
+    * the claim as signed.
+    */
+  type Signed = java.util.Map[String, AnyRef]
+
+  /** A claim as non-empty text, or None (absent, empty or not a JSON string). */
+  def text(claims: Signed, name: String): Option[String] =
+    claims.get(name) match
+      case s: String if s.nonEmpty => Some(s)
+      case _                       => None
 
 /** Verifies `qod_wi_v1_jwt_<compact JWS>` (spec section 6). [[readProof]] reads the token's shape
   * and its unverified `iss` with no network call, so a tenant with no issuer for it costs nothing;
@@ -111,9 +126,12 @@ final class JwtWorkloadVerifier private[quack] (
       issuer: WorkloadIssuer,
       audience: String
   ): Either[JwtFailure, JwtCaller] =
-    val keys                                     = keySet(proof.kind, issuer)
-    val signed: Either[JwtFailure, JWTClaimsSet] =
-      try Right(keys.processor.process(proof.token, null))
+    val keys                                                       = keySet(proof.kind, issuer)
+    val signed: Either[JwtFailure, (JWTClaimsSet, JwtKind.Signed)] =
+      try
+        val jwt    = SignedJWT.parse(proof.token)
+        val claims = keys.processor.process(jwt, null)
+        Right((claims, Option(jwt.getPayload.toJSONObject).getOrElse(java.util.Map.of())))
       catch
         case _: RateLimitReachedException =>
           // Nimbus lets two fetches through per 30 s window and refuses the next. After a failed
@@ -132,16 +150,19 @@ final class JwtWorkloadVerifier private[quack] (
         case _: ParseException => Left(JwtFailure.Refused(WorkloadCategory.MalformedProof))
         case _: BadJOSEException | _: JOSEException =>
           Left(JwtFailure.Refused(WorkloadCategory.BadSignature))
-    signed.flatMap(claims =>
-      claimsChecked(proof, issuer, audience, claims).left.map(JwtFailure.Refused(_))
+    signed.flatMap((claims, asSigned) =>
+      claimsChecked(proof, issuer, audience, claims, asSigned).left.map(JwtFailure.Refused(_))
     )
 
-  /** `exp` (required), `nbf`, `aud`, then the kind's claims, against this verifier's clock. */
+  /** `exp` (required), `nbf`, `aud`, then the kind's claims (read as signed), against this
+    * verifier's clock.
+    */
   private def claimsChecked(
       proof: JwtProof,
       issuer: WorkloadIssuer,
       audience: String,
-      claims: JWTClaimsSet
+      claims: JWTClaimsSet,
+      asSigned: JwtKind.Signed
   ): Either[String, JwtCaller] =
     val now       = clock.instant()
     val notBefore = Option(claims.getNotBeforeTime).map(_.toInstant)
@@ -152,7 +173,7 @@ final class JwtWorkloadVerifier private[quack] (
       case _ if notBefore.exists(n => now.isBefore(n.minus(ClockSkew))) =>
         Left(WorkloadCategory.ExpiredProof)
       case _ if !audiences.contains(audience) => Left(WorkloadCategory.WrongAudience)
-      case _                                  => proof.kind.caller(issuer, claims)
+      case _                                  => proof.kind.caller(issuer, asSigned)
 
   private def keySet(kind: JwtKind, issuer: WorkloadIssuer): KeySet =
     val url = kind.keysUrl(issuer)
@@ -183,13 +204,14 @@ object JwtWorkloadVerifier:
 
   private val CompactJws = "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+".r
 
-  /** The production verifier: the system clock, the bounded JWKS retriever, the Azure kind. */
+  /** The JWT kinds this release verifies, in the order a token's `iss` is offered to them (their
+    * issuer forms do not overlap).
+    */
+  val Kinds: List[JwtKind] = List(AzureIssuers, GcpIssuers)
+
+  /** The production verifier: the system clock, the bounded JWKS retriever, [[Kinds]]. */
   def apply(): JwtWorkloadVerifier =
-    new JwtWorkloadVerifier(
-      Clock.systemUTC(),
-      OidcBearerAuthenticator.jwksRetriever,
-      List(AzureIssuers)
-    )
+    new JwtWorkloadVerifier(Clock.systemUTC(), OidcBearerAuthenticator.jwksRetriever, Kinds)
 
 /** One issuer's keys: a cached, rate-limited source over `url` (no refresh-ahead, so it owns no
   * executor and needs no close when the cache drops it), the processor verifying with it, and

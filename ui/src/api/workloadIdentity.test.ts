@@ -49,6 +49,11 @@ describe('issuerPresets', () => {
       name: 'corp-azure', kind: 'azure', regions: '', entraTenantId: TID, audience: 'api://wh',
     });
   });
+  it('offers Google Cloud after Azure when the server verifies it', () => {
+    const all = { ...defaults, kinds: ['aws', 'azure', 'gcp'], presets: [] };
+    expect(issuerPresets(all).map(p => p.label)).toEqual(['AWS', 'Azure', 'Google Cloud']);
+    expect(issuerPresets(all)[2].form).toEqual({ ...EMPTY_ISSUER_FORM, name: 'gcp', kind: 'gcp' });
+  });
   it('reads no regions or tenant from a config without them', () => {
     expect(regionsOf({})).toEqual([]);
     expect(regionsOf({ regions: ['a', 3] })).toEqual(['a']);
@@ -77,6 +82,12 @@ describe('issuerCreateRequest', () => {
     expect(issuerFormReady(form)).toBe(true);
     expect(issuerFormReady({ ...form, entraTenantId: 'contoso.onmicrosoft.com' })).toBe(false);
     expect(issuerFormReady({ ...form, regions: 'us-east-1', entraTenantId: '' })).toBe(false);
+  });
+  it('sends a gcp issuer an empty config and is ready with a name alone', () => {
+    const form = { ...EMPTY_ISSUER_FORM, name: ' corp-gcp ', kind: 'gcp', regions: 'us-east-1', entraTenantId: TID };
+    expect(issuerCreateRequest('acme', form)).toEqual({ tenant: 'acme', name: 'corp-gcp', kind: 'gcp', config: {} });
+    expect(issuerFormReady(form)).toBe(true);
+    expect(issuerFormReady({ ...form, name: ' ' })).toBe(false);
   });
 });
 
@@ -110,6 +121,8 @@ describe('notes', () => {
     expect(issuerConfigText(issuer)).toBe('us-east-1');
     expect(issuerConfigText({ ...issuer, kind: 'azure', config: { entraTenantId: TID }, issuerKey: `azure:${TID}` }))
       .toBe(`Entra tenant ${TID}`);
+    expect(issuerConfigText({ ...issuer, kind: 'gcp', config: {}, issuerKey: 'gcp' }))
+      .toBe('Google-signed ID tokens');
   });
 });
 
@@ -137,7 +150,7 @@ describe('subjectHint', () => {
       .toContain('az ad sp show --id <app id> --query id -o tsv');
     expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.where)
       .not.toContain('az identity show --query');
-    expect(subjectHint({ ...aws, kind: 'gcp' })).toBeNull();
+    expect(subjectHint({ ...aws, kind: 'oidc' })).toBeNull();
     expect(subjectHint(undefined)).toBeNull();
   });
   it("names a role ARN in the issuer's own partition, and a placeholder for a key naming none", () => {
@@ -146,6 +159,12 @@ describe('subjectHint', () => {
     expect(subjectHint({ ...aws, issuerKey: 'other' })?.example).toBe('arn:<partition>:iam::<account>:role/<name>');
     expect(subjectHint(aws)?.where).toBe('The role ARN, or the Arn that aws sts get-caller-identity prints on the workload');
     expect(subjectHint({ ...aws, kind: 'azure', issuerKey: `azure:${TID}` })?.example).toBe('<object id, a GUID>');
+  });
+  it("names a service account's unique id for gcp, never its email", () => {
+    const hint = subjectHint({ ...aws, kind: 'gcp', config: {}, issuerKey: 'gcp' });
+    expect(hint?.example).toBe('<unique id, 21 digits>');
+    expect(hint?.where).toContain("gcloud iam service-accounts describe <email> --format='value(uniqueId)'");
+    expect(hint?.where).toContain('never its email');
   });
 });
 

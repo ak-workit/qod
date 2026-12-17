@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
-import ai.starlake.quack.model.Tenant
+import ai.starlake.quack.model.{Tenant, WorkloadKind}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import cats.effect.unsafe.implicits.global
@@ -81,7 +81,7 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
     val (sup, _) = fixture()
     code(create(sup, name = "1x")) shouldBe "invalid_name"
     code(
-      sup.createWorkloadIssuer("acme", "x", "gcp", Json.obj(), None, Audience).unsafeRunSync()
+      sup.createWorkloadIssuer("acme", "x", "oidc", Json.obj(), None, Audience).unsafeRunSync()
     ) shouldBe
       "unsupported_kind"
     code(create(sup, config = regions("us-iso-east-1"))) shouldBe "invalid_config"
@@ -130,6 +130,47 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
       .subject shouldBe oid
     code(
       sup.createWorkloadMapping("acme", "corp-azure", "not-a-guid", "alice").unsafeRunSync()
+    ) shouldBe "invalid_subject"
+  }
+
+  it should "take one gcp issuer per tenant, with an empty config, and unique-id subjects" in {
+    val (sup, _) = fixture()
+    val i        = sup
+      .createWorkloadIssuer("acme", "corp-gcp", "gcp", Json.obj(), None, Audience)
+      .unsafeRunSync()
+      .toOption
+      .get
+    (i.kind, i.issuerKey, i.config) shouldBe ((WorkloadKind.Gcp, "gcp", Json.obj()))
+    code(
+      sup.createWorkloadIssuer("acme", "again", "gcp", Json.obj(), None, Audience).unsafeRunSync()
+    ) shouldBe "issuer_key_taken"
+    code(
+      sup
+        .createWorkloadIssuer(
+          "acme",
+          "x",
+          "gcp",
+          Json.obj("projectId" -> Json.fromString("p")),
+          None,
+          Audience
+        )
+        .unsafeRunSync()
+    ) shouldBe "invalid_config"
+    sup
+      .createWorkloadIssuer("globex", "corp-gcp", "gcp", Json.obj(), None, Audience)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    sup
+      .createWorkloadMapping("acme", "corp-gcp", " 112233445566778899001 ", "alice")
+      .unsafeRunSync()
+      .toOption
+      .get
+      .mapping
+      .subject shouldBe "112233445566778899001"
+    code(
+      sup
+        .createWorkloadMapping("acme", "corp-gcp", "loader@acme.iam.gserviceaccount.com", "alice")
+        .unsafeRunSync()
     ) shouldBe "invalid_subject"
   }
 
