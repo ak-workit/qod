@@ -53,9 +53,13 @@ public:
 const char *const kRefusedCalls[] = {"json_execute_serialized_sql", "register_external_resource_type",
                                      "create_external_resource"};
 
-//! The PRAGMAs a non-superuser may run: read-only listings (Section 3).
-const char *const kReadOnlyPragmas[] = {"table_info",     "show_tables", "show_tables_expanded", "show_databases",
-                                        "database_list", "functions",   "version"};
+//! The PRAGMAs a non-superuser may run: read-only listings (Section 3). Not show_tables or show_tables_expanded,
+//! which SHOW TABLES and SHOW ALL TABLES bind to (re-review C1-b): DuckDB expands show_tables into duckdb_tables()
+//! and duckdb_views() over every attached catalog, which nothing narrows on the node, and show_tables_expanded
+//! into DuckDB's own views over them, which the describer refuses anyway. The gateway rewrites a lone one into
+//! the filtered listings. show_databases, database_list and functions expand to superuser-class listings, which
+//! the decision refuses.
+const char *const kReadOnlyPragmas[] = {"table_info", "show_databases", "database_list", "functions", "version"};
 
 //! COPY options whose value DuckDB v2.0.0 never reads as a location, so the screen admits any value,
 //! computed or not (its calls are still walked): the column and ordering lists bound against the

@@ -106,6 +106,27 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     ).foreach(sql => withClue(sql)(form(sql) shouldBe None))
   }
 
+  "PRAGMA show_tables and show_tables_expanded" should "list as SHOW TABLES and SHOW ALL TABLES" in {
+    val tables = Some(Form.Rewritten(RefusedForms.showTables(path.get)))
+    val all    = Some(Form.Rewritten(RefusedForms.showAllTables(path.get)))
+    List(
+      "PRAGMA show_tables",
+      "pragma SHOW_TABLES;",
+      "PRAGMA \"show_tables\"",
+      "  /* c */ PRAGMA -- x\n show_tables ;"
+    ).foreach(sql => withClue(sql)(form(sql) shouldBe tables))
+    List("PRAGMA show_tables_expanded", "PRAGMA \"Show_Tables_Expanded\";")
+      .foreach(sql => withClue(sql)(form(sql) shouldBe all))
+    List(
+      "PRAGMA show_tables('x')",
+      "PRAGMA show_tables = 1",
+      "PRAGMA show_tables()",
+      "PRAGMA show_databases",
+      "SELECT 1; PRAGMA show_tables"
+    ).foreach(sql => withClue(sql)(form(sql) shouldBe None))
+    form("PRAGMA show_tables", p = None) shouldBe None
+  }
+
   "SUMMARIZE" should "learn the columns first, from the DESCRIBE rewrite" in {
     form("SUMMARIZE t") shouldBe Some(Form.Summarize(RefusedForms.describe(T), T))
     form("SUMMARIZE TABLE s.t") shouldBe
@@ -216,6 +237,10 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     names(RefusedForms.showTables(path.get)) shouldBe names("SHOW TABLES")
     rows(RefusedForms.showAllTables(path.get)) shouldBe rows("SHOW ALL TABLES")
     names(RefusedForms.showAllTables(path.get)) shouldBe names("SHOW ALL TABLES")
+    rows(RefusedForms.showTables(path.get)) shouldBe rows("PRAGMA show_tables")
+    names(RefusedForms.showTables(path.get)) shouldBe names("PRAGMA show_tables")
+    rows(RefusedForms.showAllTables(path.get)) shouldBe rows("PRAGMA show_tables_expanded")
+    names(RefusedForms.showAllTables(path.get)) shouldBe names("PRAGMA show_tables_expanded")
   }
 
   "the SUMMARIZE query" should "answer DuckDB's SUMMARIZE" in {

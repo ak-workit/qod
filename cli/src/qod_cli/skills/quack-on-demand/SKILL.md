@@ -1481,8 +1481,8 @@ admin's runs on the node under an allowlist, statement by statement, each one al
   `errors_as_json`, `max_memory`, `max_temp_directory_size`, `memory_limit`,
   `ordered_aggregate_threshold`, `preserve_insertion_order`, `threads`, `timezone`,
   `wal_autocheckpoint`, `worker_threads`;
-- a read-only `PRAGMA` (`table_info`, `show_tables`, `show_tables_expanded`, `show_databases`,
-  `database_list`, `functions`, `version`) with literal arguments;
+- a read-only `PRAGMA` (`table_info`, `show_databases`, `database_list`, `functions`, `version`)
+  with literal arguments;
 - `INSTALL` / `LOAD` by bare name of `avro`, `aws`, `azure`, `delta`, `ducklake`, `encodings`,
   `excel`, `fts`, `httpfs`, `iceberg`, `icu`, `inet`, `json`, `mysql_scanner`, `parquet`,
   `postgres_scanner`, `spatial`, `sqlite_scanner`, `tpcds`, `tpch`, `vss` (no `FORCE`, `FROM`,
