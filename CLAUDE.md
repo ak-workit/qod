@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**Design docs and specs live in the sibling checkout `../qod-specs` (private repo `starlake-ai/qod-specs`), never in this repository.** A path cited below as `docs/...` (`docs/superpowers/specs/...`, `docs/node-column-security.md`, ...) is `../qod-specs/docs/...`. Write new specs, plans and audit notes there too; `/docs` is gitignored here and nothing under it is tracked.
+
 ## Build & test commands
 
 ```bash
