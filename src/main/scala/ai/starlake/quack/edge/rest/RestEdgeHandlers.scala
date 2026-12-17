@@ -1,7 +1,7 @@
 package ai.starlake.quack.edge.rest
 
 import ai.starlake.quack.RestEdgeConfig
-import ai.starlake.quack.edge.{FlightSqlRouter, QueryResult, RouterFailure}
+import ai.starlake.quack.edge.{FlightSqlRouter, QueryResult, RouterFailure, StatementStopped}
 import ai.starlake.quack.edge.policy.ProtectedWriteGuard
 import ai.starlake.quack.model.{Names, PoolKey, TenantDb, TenantDbKind}
 import ai.starlake.quack.ondemand.PoolSupervisor
@@ -585,30 +585,36 @@ final class RestEdgeHandlers(
       req: RestRequest,
       via: CatalogPreviewHandlers.PreviewExecutor = executor
   )(use: QueryResult => IO[Either[RestError, A]]): Step[A] =
-    // The edge's bound goes to the router too, which has the node interrupt the statement past it
-    // (GHSA-5px6-7m8w-p99q): the bounded wait below answers the client, the node stops.
-    val bounded = t.caller.copy(stmtTimeout = Some(timeoutFor(t.caller)))
-    val run: IO[Either[RestError, QueryResult]] =
+    val onTimeout = if t.cold then RestError.PoolResuming else RestError.StatementTimeout
+    // The edge's bound goes to the router too, from the instant the wait below starts
+    // (`arrivedAt`): the router sends nothing past it and has the node interrupt what runs
+    // (GHSA-5px6-7m8w-p99q), and the bounded wait answers the client then.
+    def run(arrivedAt: Instant): IO[Either[RestError, QueryResult]] =
+      val bounded =
+        t.caller.copy(stmtTimeout = Some(timeoutFor(t.caller)), arrivedAt = Some(arrivedAt))
       IO.defer(via(bounded, t.poolKey, sql))
         .map {
           case Right(qr) => Right(closingOnce(qr))
-          case Left(f)   => Left(onFailure(f))
+          // The router's own deadline, which the wait shares: as the wait's answer.
+          case Left(RouterFailure.TimedOut(_)) => Left(onTimeout)
+          case Left(f)                         => Left(onFailure(f))
         }
         .handleError { e =>
           logger.warn(s"rest [${req.requestId}] executor raised ${e.getClass.getName}")
           logger.debug(s"rest [${req.requestId}] executor raised: ${e.getMessage}")
           Left(RestError.UpstreamError)
         }
-    val onTimeout = if t.cold then RestError.PoolResuming else RestError.StatementTimeout
     // The result as soon as it is delivered, before any cancellation point can lose it.
     val delivered = new AtomicReference[Option[QueryResult]](None)
-    val waited    = BoundedWait.closingLate(
-      run,
-      timeoutFor(t.caller),
-      onTimeout,
-      _.close(),
-      qr => IO(delivered.set(Some(qr)))
-    )
+    val waited    = IO.realTimeInstant.flatMap { arrivedAt =>
+      BoundedWait.closingLate(
+        run(arrivedAt),
+        timeoutFor(t.caller),
+        onTimeout,
+        _.close(),
+        qr => IO(delivered.set(Some(qr)))
+      )
+    }
     EitherT(IO.uncancelable { poll =>
       poll(waited)
         .onCancel(IO.defer(delivered.get.fold(IO.unit)(qr => IO.blocking(qr.close()))))
@@ -624,7 +630,7 @@ final class RestEdgeHandlers(
 
   /** A `use` for [[execute]] that reads the result with `f` and closes it ([[consume]]). */
   private def reading[A](f: QueryResult => A): QueryResult => IO[Either[RestError, A]] =
-    qr => consume(qr)(f).map(Right(_))
+    qr => consume(qr)(f)
 
   /** The data statement's `use`: encodes the page by `deadline`, the statement's own bound. A page
     * the deadline stopped is a 504 like a statement that answered late, and is never served.
@@ -638,12 +644,12 @@ final class RestEdgeHandlers(
     qr =>
       consume(qr)(r =>
         RestResultEncoder.encode(f, r.rows, limit, cfg.maxResponseBytes, Some(deadline))
-      ).map { enc =>
+      ).map(_.flatMap { enc =>
         if enc.overdue then
           logger.info(s"rest [$rid] page not encoded within the statement bound")
           Left(RestError.StatementTimeout)
         else Right(enc)
-      }
+      })
 
   /** Runs `step` while request `rid` holds its page reservation: any outcome but a page (an error
     * answer, a raised error, a cancel) gives it back at once. Only a page's body outlives the
@@ -670,8 +676,20 @@ final class RestEdgeHandlers(
     * the kill registry), on success, error and cancellation alike; the close is idempotent
     * ([[closingOnce]]).
     */
-  private def consume[A](qr: QueryResult)(f: QueryResult => A): IO[A] =
-    IO.blocking(f(qr)).guarantee(IO.blocking(qr.close()))
+  private def consume[A](qr: QueryResult)(f: QueryResult => A): IO[Either[RestError, A]] =
+    IO.blocking(f(qr))
+      .map(Right(_))
+      .handleErrorWith { t =>
+        // A kill or the statement's limit stopped it while it was read (GHSA-5px6-7m8w-p99q):
+        // a timeout is a 504 like one before its answer, a kill the upstream error; never a page.
+        StatementStopped.in(t) match
+          case Some(stop) =>
+            IO.pure(Left(stop.failure match
+              case RouterFailure.TimedOut(_) => RestError.StatementTimeout
+              case _                         => RestError.UpstreamError))
+          case None => IO.raiseError(t)
+      }
+      .guarantee(IO.blocking(qr.close()))
 
   // ---- failure mapping -----------------------------------------------------------------------
 
@@ -704,9 +722,6 @@ final class RestEdgeHandlers(
   private def common(rid: String, f: RouterFailure): RestError = f match
     // The router's hibernation hold expired, the same test MCP applies.
     case RouterFailure.Unavailable(r) if r.contains("resuming") => RestError.PoolResuming
-    // routedExecutor's own bound on the token's stmtTimeoutMs (RoutedExecution).
-    case RouterFailure.Unavailable(r) if r.startsWith("statement exceeded") =>
-      RestError.StatementTimeout
     // Stopped on its node past its pool's or the edge's limit.
     case RouterFailure.TimedOut(_)    => RestError.StatementTimeout
     case RouterFailure.Unavailable(r) =>

@@ -22,7 +22,8 @@
   access token until its backfill commits (a single pass over the tokens); session and password
   sign-ins are unaffected.
 - **Statements now stop after an hour by default, and every node must be restarted.** Liquibase
-  `0070` adds `statement_timeout_sec` to pools. `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
+  `0070` adds `statement_timeout_sec` and `statement_timeout_by_superuser` to pools.
+  `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
   any statement still running past it, on its node; set it to `0` to keep statements unbounded, or
   give a pool a longer limit (see Security). Set the same value on every replica. Restart every node
   so it refuses bare words as table function arguments (see Breaking); a node started before the
@@ -38,7 +39,10 @@
   over no input and returned rows without end.
 - **A statement past its time limit is answered as timed out**: Flight SQL `TIMED_OUT`, the data
   edge's `504 statement_timeout`, and status `timeout` in statement history (`killed` for an
-  administrator's kill; the statement's own row reads `permanent` with the reason).
+  administrator's kill; the statement's own row reads `permanent` with the reason). A personal
+  access token's `stmtTimeoutMs` now answers the same way (it read Flight SQL `UNAVAILABLE` and
+  MCP "statement exceeded"), and like every limit counts from the statement's arrival, a wait for a
+  suspended pool to resume included.
 
 ### Added
 
@@ -82,9 +86,12 @@
   or MCP `set_pool_statement_timeout`; pool answers carry `statementTimeoutSec` (the pool's own) and
   `effectiveStatementTimeoutSec` (what its statements run under), and manifests carry
   `statementTimeoutSec` on pools. A tenant admin sets from 1 second up to the manager's limit; only
-  a superuser sets a longer one, or `0` for none (`400 statement_timeout_above_ceiling`). A
-  personal access token's `stmtTimeoutMs` and the data edge's `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` can
-  only shorten it.
+  a superuser sets a longer one, or `0` for none (`400 statement_timeout_above_ceiling`, also when
+  the manager has no limit). A tenant admin's value never runs past the manager's limit as it
+  stands when a statement runs, so lowering `QOD_STATEMENT_TIMEOUT_SEC` lowers it too; a
+  superuser's stands as set. Pool answers and manifests say which (`statementTimeoutBySuperuser`).
+  A personal access token's `stmtTimeoutMs` and the data edge's `QOD_DATA_EDGE_STMT_TIMEOUT_SEC`
+  can only shorten it.
 - **A maximum lifetime for personal access tokens.** `QOD_PAT_MAX_TTL_SEC` caps every token of the
   manager (`0`, the default, means none; boot prints the ceiling it applies). A tenant admin sets a
   shorter maximum for the tenant (`qod tenant set-pat-max-ttl acme 7d`, the console's Access
@@ -111,7 +118,15 @@
   now has the node interrupt the statement (Quack `CANCEL_REQUEST`) before it disconnects, on every
   door: Flight SQL, the native Quack front door (inside a client transaction too), REST, MCP and the
   data edge, and when a client closes a result it did not read to its end. A statement whose answer
-  is cut by its limit or a kill reads `statement timed out` or `killed by an administrator`.
+  is cut by its limit or a kill reads `statement timed out` or `killed by an administrator`, never
+  as a complete result, and a write whose COMMIT the cut prevented is not reported as written.
+  A statement's limit counts from its arrival, across the wait for a suspended pool and a retry on
+  another node, and nothing is sent once it has passed. The sweep that enforces limits marks every
+  overdue statement first and stops each on its own, so a node that does not answer a cancel holds
+  back no other. On the native Quack front door, a client that disconnects, a session that expires
+  and a new statement on the same connection now interrupt the statement still running there, and
+  a statement read to its end leaves the active list at once, so a later kill of the connection no
+  longer aborts the client's transaction for it.
   No limit applied to a statement unless its token or the data edge set one: see
   `QOD_STATEMENT_TIMEOUT_SEC` under Upgrading.
 

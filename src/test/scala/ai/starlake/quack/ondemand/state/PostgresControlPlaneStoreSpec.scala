@@ -248,18 +248,25 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     withStore { store =>
       store.upsertTenant(tenant)
       store.upsertTenantDb(tenantDb)
-      store.upsertPool(pool.copy(statementTimeoutSec = Some(120)))
-      def stored = store.listPools(pool.tenantDbId).find(_.id == pool.id).get.statementTimeoutSec
-      stored shouldBe Some(120)
-      store.snapshot().pools.find(_.id == pool.id).get.statementTimeoutSec shouldBe Some(120)
-      // an upsert of the same id leaves the column alone
+      store.upsertPool(
+        pool.copy(statementTimeoutSec = Some(120), statementTimeoutBySuperuser = true)
+      )
+      def row    = store.listPools(pool.tenantDbId).find(_.id == pool.id).get
+      def stored = (row.statementTimeoutSec, row.statementTimeoutBySuperuser)
+      stored shouldBe (Some(120), true)
+      val snap = store.snapshot().pools.find(_.id == pool.id).get
+      (snap.statementTimeoutSec, snap.statementTimeoutBySuperuser) shouldBe (Some(120), true)
+      // an upsert of the same id leaves the columns alone
       store.upsertPool(pool.copy(statementTimeoutSec = None, size = 3))
-      stored shouldBe Some(120)
-      store.setPoolStatementTimeout(pool.id, Some(0)) shouldBe true
-      stored shouldBe Some(0)
-      store.setPoolStatementTimeout(pool.id, None) shouldBe true
-      stored shouldBe None
-      store.setPoolStatementTimeout("no-such-pool", Some(5)) shouldBe false
+      stored shouldBe (Some(120), true)
+      store.setPoolStatementTimeout(pool.id, Some(0), bySuperuser = true) shouldBe true
+      stored shouldBe (Some(0), true)
+      store.setPoolStatementTimeout(pool.id, Some(30), bySuperuser = false) shouldBe true
+      stored shouldBe (Some(30), false)
+      // No limit of the pool's own is nobody's.
+      store.setPoolStatementTimeout(pool.id, None, bySuperuser = true) shouldBe true
+      stored shouldBe (None, false)
+      store.setPoolStatementTimeout("no-such-pool", Some(5), bySuperuser = true) shouldBe false
     }
 
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>

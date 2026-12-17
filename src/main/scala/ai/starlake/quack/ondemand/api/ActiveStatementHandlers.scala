@@ -55,6 +55,13 @@ object PatKillBroadcast:
       .map(batch => encode(batch.toSet))
       .toList
 
+object ActiveStatementHandlers:
+
+  /** Runs `stop` on a blocking fiber of its own, so a stop that blocks delays nothing else. */
+  def stopApart(stop: () => Unit): Unit =
+    import cats.effect.unsafe.implicits.global
+    IO.blocking(ActiveStatementRegistry.quietly(stop)).start.void.unsafeRunAndForget()
+
 final class ActiveStatementHandlers(
     registry: ActiveStatementRegistry,
     history: StatementHistoryStore,
@@ -166,10 +173,19 @@ final class ActiveStatementHandlers(
   /** The statement time limit's sweep (GHSA-5px6-7m8w-p99q), run every second by `Main`: stops
     * every statement past its deadline as a kill does (the node interrupts it) and records each
     * listed one with status `timeout`, as a kill records `killed`. Returns how many it stopped.
+    * `runStop` runs each one's stop: by default here, one after the other; `Main` starts each on a
+    * fiber of its own ([[ActiveStatementHandlers.stopApart]]).
     */
-  def expireOverdue(now: Instant = Instant.now()): Int =
-    val overdue = registry.expire(now)
-    overdue.foreach(recordEnded(_, "timeout", now))
+  def expireOverdue(
+      now: Instant = Instant.now(),
+      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
+  ): Int =
+    // Every overdue statement is taken and recorded before any stop runs, and `runStop` runs each
+    // (Main: each on a thread of its own), so a node that does not answer its interrupt holds no
+    // other statement past its deadline.
+    val overdue = registry.takeOverdue(now)
+    overdue.foreach((s, _) => recordEnded(s, "timeout", now))
+    overdue.foreach((_, stop) => runStop(stop))
     overdue.size
 
   private def recordKilled(s: ActiveStatement): Unit = recordEnded(s, "killed", Instant.now())

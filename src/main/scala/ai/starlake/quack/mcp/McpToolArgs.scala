@@ -13,6 +13,17 @@ private[mcp] object McpToolArgs:
   def int(args: JsonObject, name: String): Option[Int] =
     args(name).flatMap(_.asNumber).flatMap(_.toInt)
 
+  /** An integer argument that may be left out: absent or JSON null is `Right(None)`, and any other
+    * value that is not an integer (a string, a fraction, a number past `Int`) is an error, never
+    * "omitted", where leaving it out changes what the call does.
+    */
+  def optInt(args: JsonObject, name: String): Either[String, Option[Int]] =
+    args(name) match
+      case None                => Right(None)
+      case Some(j) if j.isNull => Right(None)
+      case Some(j)             =>
+        j.asNumber.flatMap(_.toInt).map(Some(_)).toRight(s"the '$name' argument must be an integer")
+
   def long(args: JsonObject, name: String): Option[Long] =
     args(name).flatMap(_.asNumber).flatMap(_.toLong)
 

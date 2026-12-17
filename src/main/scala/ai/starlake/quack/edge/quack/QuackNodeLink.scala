@@ -164,39 +164,59 @@ final class QuackNodeLink(
   def collect(
       sql: String,
       clientQueryId: Long,
-      maxBytes: Long = QuackNodeLink.MaxCollectBytes
+      maxBytes: Long = QuackNodeLink.MaxCollectBytes,
+      /** Completes on a kill or a time limit: the node interrupts the statement then, as for
+        * [[prepare]]'s, while it runs and while its result is fetched; one completed before the
+        * send sends nothing.
+        */
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[Either[LinkFailure, Either[String, List[Array[Byte]]]]] =
     authorized(clientQueryId).flatMap {
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
-        val prep = QuackWire.encodePrepareRequest(
-          nodeConnectionId,
-          clientQueryId,
-          QuackWire.PrepareRequest(sql, Some(QuackNodeLink.randomUuid()), None)
-        )
-        relay(prep).flatMap {
-          case Left(f)     => IO.pure(Left(f))
-          case Right(resp) =>
-            QuackWire.messageType(resp) match
-              case QuackWire.Type.ErrorResponse   => IO.pure(Right(Left(errorText(resp))))
-              case QuackWire.Type.PrepareResponse =>
-                val more = QuackNodeLink.nativeNeedsMore(resp).getOrElse(false)
-                QuackNodeLink.nativeResultUuid(resp) match
-                  case Some(uuid) if more =>
-                    collectFetches(
-                      uuid,
-                      clientQueryId,
-                      1L,
-                      List(resp),
-                      resp.length.toLong,
-                      maxBytes
-                    )
-                  case _ => IO.pure(Right(Right(List(resp))))
-              case other =>
-                IO.pure(
-                  Left(LinkFailure.Permanent(s"unexpected response type $other after PREPARE"))
+        val read = collected(sql, clientQueryId, maxBytes)
+        interrupt match
+          case None    => read
+          case Some(i) =>
+            i.tryGet.flatMap {
+              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
+              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(read)
+            }
+    }
+
+  /** [[collect]] once its session handle went out. */
+  private def collected(
+      sql: String,
+      clientQueryId: Long,
+      maxBytes: Long
+  ): IO[Either[LinkFailure, Either[String, List[Array[Byte]]]]] =
+    val prep = QuackWire.encodePrepareRequest(
+      nodeConnectionId,
+      clientQueryId,
+      QuackWire.PrepareRequest(sql, Some(QuackNodeLink.randomUuid()), None)
+    )
+    relay(prep).flatMap {
+      case Left(f)     => IO.pure(Left(f))
+      case Right(resp) =>
+        QuackWire.messageType(resp) match
+          case QuackWire.Type.ErrorResponse   => IO.pure(Right(Left(errorText(resp))))
+          case QuackWire.Type.PrepareResponse =>
+            val more = QuackNodeLink.nativeNeedsMore(resp).getOrElse(false)
+            QuackNodeLink.nativeResultUuid(resp) match
+              case Some(uuid) if more =>
+                collectFetches(
+                  uuid,
+                  clientQueryId,
+                  1L,
+                  List(resp),
+                  resp.length.toLong,
+                  maxBytes
                 )
-        }
+              case _ => IO.pure(Right(Right(List(resp))))
+          case other =>
+            IO.pure(
+              Left(LinkFailure.Permanent(s"unexpected response type $other after PREPARE"))
+            )
     }
 
   /** [[drain]], keeping each FETCH_RESPONSE that carries chunks. */

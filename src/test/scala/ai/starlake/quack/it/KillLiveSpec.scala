@@ -45,12 +45,12 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
   private val RowsSql =
     "SELECT a.range + b.range AS s FROM range(10000000) a CROSS JOIN range(10000000) b"
 
-  private var dir: Path                    = null
-  private var live: LiveQodNode            = null
-  private var sup: PoolSupervisor          = null
-  private var tracker: NodeLoadTracker     = null
-  private var adapter: QuackHttpAdapter    = null
-  private val routers                      = scala.collection.mutable.ListBuffer.empty[FlightSqlRouter]
+  private var dir: Path                 = null
+  private var live: LiveQodNode         = null
+  private var sup: PoolSupervisor       = null
+  private var tracker: NodeLoadTracker  = null
+  private var adapter: QuackHttpAdapter = null
+  private val routers                   = scala.collection.mutable.ListBuffer.empty[FlightSqlRouter]
 
   override def beforeAll(): Unit =
     if nodeReady then
@@ -60,7 +60,8 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         NodeKeys.randomSecret(),
         "http://127.0.0.1:9",
         minted = Some(new MintedHandles(maxEntries = 10_000L)),
-        paths = key => Option(sup).flatMap(_.get(key)).flatMap(FlightSqlRouter.usePath).getOrElse(""),
+        paths = key =>
+          Option(sup).flatMap(_.get(key)).flatMap(FlightSqlRouter.usePath).getOrElse(""),
         readOnlyCatalogs = ReadOnlyCatalogs.none,
         versions = PolicyVersions.zero
       )
@@ -137,18 +138,34 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       haEnabled = false
     )
 
-  private var connections = 0
+  private var connections                          = 0
   private def run(r: FlightSqlRouter, sql: String) =
     connections += 1
     r.execute(s"c-$connections", "root", poolKey, sql, Some(root))
 
-  /** The node process's CPU time, in nanoseconds. */
+  /** The node process's CPU time, in nanoseconds, -1 when it cannot be read. The JDK reports it on
+    * Linux; on macOS it answers none for another process, so `ps` gives it there
+    * (`[[dd-]hh:]mm:ss[.cc]`).
+    */
   private def cpuNanos(): Long =
     ProcessHandle
       .of(live.pid)
       .flatMap(_.info().totalCpuDuration())
       .map(_.toNanos)
-      .orElse(-1L)
+      .orElse(psCpuNanos())
+
+  private def psCpuNanos(): Long =
+    scala.util
+      .Try {
+        val out =
+          scala.sys.process.Process(Seq("ps", "-o", "time=", "-p", live.pid.toString)).!!.trim
+        val (days, rest) = out.split('-') match
+          case Array(d, r) => (d.toLong, r)
+          case _           => (0L, out)
+        val seconds = rest.split(':').map(BigDecimal(_)).foldLeft(BigDecimal(0))(_ * 60 + _)
+        ((seconds + days * 86400) * 1_000_000_000L).toLong
+      }
+      .getOrElse(-1L)
 
   /** The cores the node kept busy over `window`. */
   private def cores(window: FiniteDuration = 1.second): Double =
@@ -208,20 +225,33 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     val result = run(r, RowsSql).unsafeRunSync().fold(f => fail(f.reason), identity)
     // A reader on another thread, as a Flight stream reads while the kill comes from REST.
     @volatile var rows = 0L
-    val reading        = IO.blocking {
-      try
-        while result.rows.loadNextBatch() do
-          rows += result.rows.getVectorSchemaRoot.getRowCount
-      catch case _: Throwable => ()
-    }.unsafeToFuture()
-    val (_, after) = busyThenIdle("kill while its rows stream") {
-      val id = r.registry.list().find(_.sql == RowsSql).get.id
-      h.kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
-        .unsafeRunSync() shouldBe Right(KillStatementResponse("accepted"))
-    }
-    after should be < 0.1
+    @volatile var end  = Option.empty[Throwable]
+    val reading        = IO
+      .blocking {
+        try while result.rows.loadNextBatch() do rows += result.rows.getVectorSchemaRoot.getRowCount
+        catch case t: Throwable => end = Some(t)
+        finally result.close()
+      }
+      .unsafeToFuture()
+    val id = r.registry.list().find(_.sql == RowsSql).map(_.id)
+    try
+      val during = (1 to 4).map(_ => (cores(), rows))
+      info(s"while rows stream: ${during.map((c, n) => f"$c%.2f cores at $n rows").mkString(", ")}")
+    finally
+      id.foreach(i =>
+        h.kill(KillStatementRequest(i), None)(_ => SessionScope.Superuser).unsafeRunSync()
+      )
+    val after = (1 to 3).map(_ => cores())
     Await.result(reading, 30.seconds)
+    info(
+      s"after the kill: ${after.map(c => f"$c%.2f").mkString(", ")} cores; reader read $rows rows, " +
+        s"ended with ${end.map(_.toString.take(200))}"
+    )
     rows should be > 0L
+    after.last should be < 0.1
+    // A killed stream ends with the kill, never as if every row had been read.
+    end.collect { case s: StatementStopped => s.failure } shouldBe
+      Some(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
     r.registry.list() shouldBe Nil
     stillServes(r)
   }
@@ -237,15 +267,45 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       val running = run(r, CountSql).unsafeToFuture()
       var before  = 0.0
       eventually(3.seconds) { before = cores(500.millis); before > 0.5 } shouldBe true
-      val out     = Await.result(running, 30.seconds)
-      val took    = (System.nanoTime() - t0).nanos.toMillis
+      val out  = Await.result(running, 30.seconds)
+      val took = (System.nanoTime() - t0).nanos.toMillis
       out.left.toOption.collect { case f: RouterFailure.TimedOut => f.reason } match
         case Some(reason) => reason should include("statement timed out")
         case None         => fail(s"not timed out: $out")
       var after = before
       eventually(15.seconds) { after = cores(); after < 0.1 } shouldBe true
-      info(f"time limit 3 s: answered after $took ms; node busy at $before%.2f cores, $after%.2f after")
+      info(
+        f"time limit 3 s: answered after $took ms; node busy at $before%.2f cores, $after%.2f after"
+      )
       took should be < 10000L
+      stillServes(r)
+    finally sweep.cancel.unsafeRunSync()
+  }
+
+  it should "end a stream being read with a timeout, never as complete" in {
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    val r     = router(limit = Some(3.seconds))
+    val h     = handlers(r)
+    val sweep = (IO.sleep(1.second) *> IO.blocking(h.expireOverdue())).foreverM.start
+      .unsafeRunSync()
+    try
+      val result = run(r, RowsSql).unsafeRunSync().fold(f => fail(f.reason), identity)
+      var rows   = 0L
+      val end    =
+        try
+          while result.rows.loadNextBatch() do rows += result.rows.getVectorSchemaRoot.getRowCount
+          None
+        catch case t: Throwable => Some(t)
+        finally result.close()
+      info(
+        s"time limit 3 s on a stream: read $rows rows, ended with ${end.map(_.toString.take(200))}"
+      )
+      rows should be > 0L
+      end.collect { case s: StatementStopped => s.failure } match
+        case Some(RouterFailure.TimedOut(reason)) => reason should include("statement timed out")
+        case other                                => fail(s"not timed out: $other")
+      eventually(15.seconds)(cores() < 0.1) shouldBe true
+      r.registry.list() shouldBe Nil
       stillServes(r)
     finally sweep.cancel.unsafeRunSync()
   }

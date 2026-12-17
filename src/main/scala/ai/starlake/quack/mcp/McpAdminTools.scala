@@ -887,17 +887,15 @@ final class McpAdminTools(
     ),
     adminOnly = true,
     run = (principal, args) =>
-      poolTarget(principal, args) match
-        case Left(err)                       => IO.pure(Left(err))
-        case Right((tenant, database, pool)) =>
+      // A value that is not an integer is refused: read as left out, it would clear the limit.
+      poolTarget(principal, args).flatMap(target =>
+        McpToolArgs.optInt(args, "statement_timeout_sec").map((target, _))
+      ) match
+        case Left(err)                                => IO.pure(Left(err))
+        case Right(((tenant, database, pool), limit)) =>
           pools
             .setPoolStatementTimeout(
-              SetPoolStatementTimeoutRequest(
-                tenant,
-                database,
-                pool,
-                int(args, "statement_timeout_sec")
-              ),
+              SetPoolStatementTimeoutRequest(tenant, database, pool, limit),
               keyOf(principal)
             )(scopeOf)
             .map(res => bridge(res).map(_.asJson))

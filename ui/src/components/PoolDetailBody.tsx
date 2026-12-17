@@ -489,7 +489,8 @@ export default function PoolDetailBody({
           A statement still running past it is stopped on its node and answered as timed out.
           {' '}{stmtLimit == null ? 'Now: no limit' : `Now: ${stmtLimit} s`}
           {stmtOwn == null ? ", the manager's." : ', this pool\'s own.'} A tenant admin may set
-          up to the manager&rsquo;s limit; only a superuser sets a longer one or none (0).
+          up to the manager&rsquo;s limit, and what a tenant admin sets never runs past it, even
+          once the manager lowers it; only a superuser sets a longer one or none (0).
         </p>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <input

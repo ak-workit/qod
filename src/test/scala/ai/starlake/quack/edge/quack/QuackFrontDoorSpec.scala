@@ -503,9 +503,12 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val connId = connect(fx)
     prepare(fx, connId, "SELECT 1")
     prepare(fx, connId, "SELECT 2")
+    // The superseded statement may still produce on its node: it is interrupted there first
+    // (GHSA-5px6-7m8w-p99q).
     fx.transport.typesSinceHandshake shouldBe List(
       Type.ConnectionRequest,
       Type.PrepareRequest,
+      Type.CancelRequest,
       Type.Disconnect,
       Type.ConnectionRequest,
       Type.PrepareRequest
@@ -1149,6 +1152,86 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     prepare(fx, connId, "SELECT 1")
     fx.router.registry.list() shouldBe Nil
     fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+
+  // GHSA-5px6-7m8w-p99q: a client's DISCONNECT, an expired session and a superseding statement
+  // interrupt a statement still producing on its node; a statement served in full is no longer
+  // killed or timed out.
+  "a client's DISCONNECT" should "interrupt a statement still producing before it disconnects" in:
+    val fx = setup()
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    fx.door.handle(bare(Type.Disconnect, connId)).unsafeRunSync() shouldBe success
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.router.registry.list() shouldBe Nil
+
+  it should "interrupt a transaction's statement before the transaction goes" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN")
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1")
+    fx.door.handle(bare(Type.Disconnect, connId)).unsafeRunSync() shouldBe success
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  it should "send no CANCEL_REQUEST for a statement served in full" in:
+    val fx = setup()
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    fetch(fx, connId) shouldBe fetchResp(true)
+    fetch(fx, connId) shouldBe fetchResp(false)
+    fx.door.handle(bare(Type.Disconnect, connId)).unsafeRunSync() shouldBe success
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.types.last shouldBe Type.Disconnect
+
+  "an expired session" should "interrupt a statement still producing before it disconnects" in:
+    val fx = setup(ttlSec = 1)
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    fx.door.sweep(Instant.now().plusSeconds(5)).unsafeRunSync()
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  "a superseding statement" should "interrupt the statement it replaces on a link of its own" in:
+    val fx = setup()
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    val before = fx.transport.typesSinceHandshake.size
+    prepare(fx, connId, "SELECT 2")
+    fx.transport.typesSinceHandshake.drop(before).take(2) shouldBe
+      List(Type.CancelRequest, Type.Disconnect)
+
+  it should "leave a client transaction's statement to the node, never interrupting it" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN")
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1")
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 2") shouldBe prepareResp(false)
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.sessions.get(connId).get.txLink.get().isDefined shouldBe true
+    fx.sessions.get(connId).get.txAborted.get() shouldBe None
+
+  "a statement served in full" should "leave the registry, so a kill or a time limit ends no transaction" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN")
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(true)
+    fx.router.registry.list() should have size 1
+    fetch(fx, connId) shouldBe fetchResp(true)
+    fetch(fx, connId) shouldBe fetchResp(false)
+    // Its drain grace keeps its link for late fetches, but nothing is left to stop.
+    fx.sessions.get(connId).get.current.get().isDefined shouldBe true
+    fx.router.registry.list() shouldBe Nil
+    fx.router.registry.expire(Instant.now().plusSeconds(86400)) shouldBe Nil
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.sessions.get(connId).get.txAborted.get() shouldBe None
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
 
   "BEGIN" should "hand its node connection to the transaction instead of disconnecting it" in:
     val fx     = setup()

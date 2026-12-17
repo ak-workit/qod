@@ -123,6 +123,8 @@ export interface PoolResponse {
   /** The pool's own statement time limit in seconds: null takes the manager's, 0 is none.
     * Absent from an older manager. */
   statementTimeoutSec?: number | null;
+  /** Whether a superuser set it: one a tenant admin set never runs past the manager's limit. */
+  statementTimeoutBySuperuser?: boolean;
   /** The limit the pool's statements run under (the pool's, else the manager's); null: none. */
   effectiveStatementTimeoutSec?: number | null;
 }

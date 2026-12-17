@@ -4998,13 +4998,22 @@ final class PoolSupervisor(
   def statementTimeoutSec(key: PoolKey): Option[Int] =
     poolIdByKey.get(key).flatMap(poolRows.get).flatMap(_.statementTimeoutSec)
 
+  /** Whether a superuser set the pool's own statement time limit: one a tenant admin set never runs
+    * past the manager's ([[ai.starlake.quack.model.Pool]]'s `statementTimeoutBySuperuser`).
+    */
+  def statementTimeoutBySuperuser(key: PoolKey): Boolean =
+    poolIdByKey.get(key).flatMap(poolRows.get).exists(_.statementTimeoutBySuperuser)
+
   /** Sets the pool's statement time limit (None: the manager's; 0: none) under the pool's advisory
     * lock and publishes a topology change, so every replica applies it from the pool's next
-    * statement, as [[setPoolSplit]] does. Does not judge the value: the handler does.
+    * statement, as [[setPoolSplit]] does. `bySuperuser`, required: whether a superuser sets it,
+    * else the manager's limit caps it when a statement runs. Does not judge the value: the handler
+    * does.
     */
   def setPoolStatementTimeout(
       key: PoolKey,
-      seconds: Option[Int]
+      seconds: Option[Int],
+      bySuperuser: Boolean
   ): IO[Either[SupervisorError, Pool]] =
     locks.withLock(key) {
       IO.blocking {
@@ -5020,9 +5029,13 @@ final class PoolSupervisor(
                   store.listPools(cached.tenantDbId).find(_.id == cached.id) match
                     case None    => Left(missing)
                     case Some(p) =>
-                      if !store.setPoolStatementTimeout(p.id, seconds) then Left(missing)
+                      if !store.setPoolStatementTimeout(p.id, seconds, bySuperuser) then
+                        Left(missing)
                       else
-                        val updated = p.copy(statementTimeoutSec = seconds)
+                        val updated = p.copy(
+                          statementTimeoutSec = seconds,
+                          statementTimeoutBySuperuser = seconds.isDefined && bySuperuser
+                        )
                         poolRows.put(updated.id, updated)
                         publish.topologyChanged()
                         Right(updated)

@@ -704,3 +704,32 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
       Left(LinkFailure.Transient(ai.starlake.quack.edge.adapter.NodeInterrupt.Unsent))
     t.prepared.toArray.toList shouldBe List(handleSql)
     t.cancels shouldBe empty
+
+  // GHSA-5px6-7m8w-p99q: a computed location's or SUMMARIZE's read-back stops like a statement.
+  "collect with an interrupt" should "have the node interrupt the statement once the interrupt completes" in:
+    val t       = new InterruptingNode
+    val link    = plainOn(t)
+    val stop    = cats.effect.Deferred.unsafe[IO, Unit]
+    val started = System.nanoTime()
+    val out     = (IO.sleep(100.millis) *> stop.complete(())).background
+      .surround(link.collect("SELECT 42", 7L, interrupt = Some(stop)))
+      .timeout(5.seconds)
+      .unsafeRunSync()
+    out match
+      case Right(Left(error)) => error should include("Interrupted")
+      case other              => fail(s"expected the node's interrupt, got $other")
+    t.cancels.toArray.toList.distinct shouldBe List("NODE1")
+    (System.nanoTime() - started).nanos should be < 3.seconds
+
+  it should "send no statement once its interrupt completed" in:
+    val t    = new InterruptingNode
+    val link = plainOn(t)
+    val stop = cats.effect.Deferred.unsafe[IO, Unit]
+    stop.complete(()).unsafeRunSync()
+    link
+      .collect("SELECT 42", 7L, interrupt = Some(stop))
+      .timeout(5.seconds)
+      .unsafeRunSync() shouldBe
+      Left(LinkFailure.Transient(ai.starlake.quack.edge.adapter.NodeInterrupt.Unsent))
+    t.prepared.toArray.toList shouldBe List(handleSql)
+    t.cancels shouldBe empty

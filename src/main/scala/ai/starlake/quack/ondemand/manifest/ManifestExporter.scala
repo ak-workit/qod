@@ -247,6 +247,8 @@ object ManifestExporter extends LazyLogging:
           maxNodes = p.maxNodes,
           split = p.split.enabled,
           statementTimeoutSec = p.statementTimeoutSec,
+          statementTimeoutBySuperuser =
+            p.statementTimeoutSec.map(_ => p.statementTimeoutBySuperuser),
           initSqlTrusted = Some(p.initSqlTrusted)
         )
       }

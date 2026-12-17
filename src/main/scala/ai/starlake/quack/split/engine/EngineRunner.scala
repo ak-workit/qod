@@ -935,9 +935,12 @@ final class EngineRunner(
                   cats.effect.unsafe.implicits.global
                 )
           answered.set(Some(closeIt))
-          // An answer still open when the run's time is spent is closed: the client then reads
-          // an error after the rows it received, and the statement never runs again.
-          val cutter = IO.sleep(remaining()) *> IO(quietly("close")(closeIt()))
+          // An answer still open when the run's time is spent ends with a timeout: the client
+          // reads it after the rows it received, and the statement never runs again
+          // (EngineRunner.cutAnswer).
+          val cutter =
+            IO.sleep(remaining()) *>
+              IO.blocking(quietly("close")(EngineRunner.cutAnswer(value, closeIt, runTimeout)))
           val cancel = cutter.unsafeRunCancelable()(using cats.effect.unsafe.implicits.global)
           cut.set(() => cancel(): Unit)
           IO.pure(
@@ -1036,6 +1039,22 @@ final class EngineRunner(
     SplitRunResult.NotStarted(reason)
 
 object EngineRunner:
+
+  /** What the run's limit does to `value`, an answer still open past it: an Arrow answer
+    * ([[ai.starlake.quack.edge.StoppableReader]]) is stopped in place, so its reader raises the
+    * timeout after the rows it read rather than end as if it had read them all, and is closed with
+    * `close` by its reader, or past the grace when nobody reads it; any other answer is closed.
+    */
+  private[engine] def cutAnswer[A](value: A, close: () => Unit, limit: FiniteDuration): Unit =
+    value match
+      case reader: ai.starlake.quack.edge.StoppableReader =>
+        ai.starlake.quack.edge.StoppableReader.stopAndCloseUnread(
+          reader,
+          ai.starlake.quack.edge.RouterFailure
+            .TimedOut(ai.starlake.quack.edge.FlightSqlRouter.timedOutReason(Some(limit))),
+          close
+        )
+      case _ => close()
 
   /** How close to the run's limit a failed send reads as the limit itself
     * ([[EngineReasons.RunTimeout]]): the node's deadline and the manager's are the same instant, on

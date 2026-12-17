@@ -651,8 +651,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted, split, statement_timeout_sec)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -705,19 +705,26 @@ final class PostgresControlPlaneStore(
       p.statementTimeoutSec match
         case Some(v) => ps.setInt(22, v)
         case None    => ps.setNull(22, Types.INTEGER)
+      ps.setBoolean(23, p.statementTimeoutBySuperuser)
       ps.executeUpdate()
     finally ps.close()
   }
 
-  def setPoolStatementTimeout(poolId: String, seconds: Option[Int]): Boolean = withConn { c =>
+  def setPoolStatementTimeout(
+      poolId: String,
+      seconds: Option[Int],
+      bySuperuser: Boolean
+  ): Boolean = withConn { c =>
     val ps = c.prepareStatement(
-      "UPDATE qodstate_pool SET statement_timeout_sec = ? WHERE id = ?"
+      "UPDATE qodstate_pool SET statement_timeout_sec = ?, statement_timeout_by_superuser = ? " +
+        "WHERE id = ?"
     )
     try
       seconds match
         case Some(v) => ps.setInt(1, v)
         case None    => ps.setNull(1, Types.INTEGER)
-      ps.setString(2, poolId)
+      ps.setBoolean(2, seconds.isDefined && bySuperuser)
+      ps.setString(3, poolId)
       ps.executeUpdate() > 0
     finally ps.close()
   }
@@ -739,7 +746,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted, split, statement_timeout_sec
+        |       init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -782,7 +789,8 @@ final class PostgresControlPlaneStore(
       split = SplitSettings(enabled = rs.getBoolean("split")),
       // Column added in changeset 0070; NULL takes the manager's limit.
       statementTimeoutSec =
-        Option(rs.getObject("statement_timeout_sec")).map(_.asInstanceOf[Number].intValue)
+        Option(rs.getObject("statement_timeout_sec")).map(_.asInstanceOf[Number].intValue),
+      statementTimeoutBySuperuser = rs.getBoolean("statement_timeout_by_superuser")
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2281,7 +2289,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(

@@ -334,16 +334,28 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       p.id,
       pools
         .get(p.id)
-        .fold(p)(e => p.copy(split = e.split, statementTimeoutSec = e.statementTimeoutSec))
+        .fold(p)(e =>
+          p.copy(
+            split = e.split,
+            statementTimeoutSec = e.statementTimeoutSec,
+            statementTimeoutBySuperuser = e.statementTimeoutBySuperuser
+          )
+        )
     )
   def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean =
     pools.get(poolId).exists { e =>
       pools.put(poolId, e.copy(split = split))
       true
     }
-  def setPoolStatementTimeout(poolId: String, seconds: Option[Int]): Boolean =
+  def setPoolStatementTimeout(poolId: String, seconds: Option[Int], bySuperuser: Boolean): Boolean =
     pools.get(poolId).exists { e =>
-      pools.put(poolId, e.copy(statementTimeoutSec = seconds))
+      pools.put(
+        poolId,
+        e.copy(
+          statementTimeoutSec = seconds,
+          statementTimeoutBySuperuser = seconds.isDefined && bySuperuser
+        )
+      )
       true
     }
   def listPools(tenantDbId: String): List[Pool] =

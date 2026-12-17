@@ -590,6 +590,7 @@ private[adapter] final class ChainedQuackArrowReader(
     interruptSync: () => Unit,
     initialNeedsMoreFetch: Boolean
 ) extends ArrowReader(allocator)
+    with InterruptsNode
     with LazyLogging:
 
   private val currentRef: AtomicReference[ArrowReader] = AtomicReference(initial)
@@ -668,6 +669,15 @@ private[adapter] final class ChainedQuackArrowReader(
     end while
     // moreFetchPending dropped to false without producing a batch -- done.
     false
+
+  /** Has the node interrupt the statement while this reader stays open: a FETCH another thread has
+    * in flight then ends with the node's answer, read by that thread, which closes the reader
+    * itself. Nothing when the node already sent the whole result or the reader is closed.
+    */
+  def interruptNode(): Unit =
+    if !closed.get() && moreFetchPending.get() then
+      try interruptSync()
+      catch case _: Throwable => ()
 
   override def getVectorSchemaRoot(): VectorSchemaRoot = out
 

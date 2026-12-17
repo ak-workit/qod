@@ -350,6 +350,14 @@ final class FlightProducerImpl(
     */
   private[edge] def commitConflictOrInternal(context: String, t: Throwable): Throwable =
     val msg = Option(t.getMessage).getOrElse("")
+    // A kill or a time limit stopped the statement while its answer was read
+    // (GHSA-5px6-7m8w-p99q): its own status (TIMED_OUT, or UNAUTHORIZED for a kill), never a
+    // stream that ends as complete or an update count acknowledged.
+    StatementStopped.in(t) match
+      case Some(stop) => toFlightException(stop.failure)
+      case None       => conflictOrInternal(context, t, msg)
+
+  private def conflictOrInternal(context: String, t: Throwable, msg: String): Throwable =
     if msg.toLowerCase(Locale.ROOT).contains("conflict") then
       val errorId = java.util.UUID.randomUUID().toString.take(8)
       logger.error(

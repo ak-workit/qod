@@ -73,7 +73,17 @@ object QueryResults:
   * response bytes plus the node connection for the native Quack relay). The caller MUST invoke
   * `close()` once done; it also deregisters the statement from the kill registry.
   */
-final case class Routed[A](value: A, close: () => Unit, nodeId: String, durationMs: Long)
+/** A routed statement's answer. `close` releases it and ends its registration; `retire` ends only
+  * the registration (its kill handle and deadline), for an answer its front door has served in full
+  * but keeps open a while (the native front door's drain grace).
+  */
+final case class Routed[A](
+    value: A,
+    close: () => Unit,
+    nodeId: String,
+    durationMs: Long,
+    retire: () => Unit = () => ()
+)
 
 /** Routing core extracted from the Arrow Flight surface so it can be unit-tested. The Flight
   * producer is a thin shell around `execute`.
@@ -170,6 +180,32 @@ final class FlightSqlRouter(
     if timedOut then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
     else RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
 
+  /** What a statement registered as `id` answers once a kill or its deadline removed its entry,
+    * [[stopped]] without forgetting anything: its answer's close does that.
+    */
+  private def stopFailure(id: String, limit: Option[FiniteDuration]): RouterFailure =
+    if registry.timedOut(id) then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
+    else RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
+
+  /** The registry cancel of `answer`, the node's answer to the statement registered as `id`, once
+    * it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped in
+    * place: the node interrupts the statement and the thread reading it gets the stop's failure,
+    * never a clean end, and closes it; one nobody reads is closed with `closeUnread` past
+    * [[StoppableReader.UnreadGrace]]. Any other answer (the native front door's relay, which has
+    * its own) is disarmed and closed with `release`, as a stamped write's must not COMMIT.
+    */
+  private def answerStop[B](
+      id: String,
+      limit: Option[FiniteDuration],
+      answer: B,
+      release: () => Unit,
+      closeUnread: () => Unit
+  ): () => Unit =
+    answer match
+      case reader: StoppableReader =>
+        () => StoppableReader.stopAndCloseUnread(reader, stopFailure(id, limit), closeUnread)
+      case _ => () => { QueryResults.disarm(answer); release() }
+
   /** A node call of the statement registered as `id`, handed an interrupt that a kill or the
     * statement's deadline completes (the entry's cancel while the call is in flight), so the node
     * interrupts the statement then rather than run it to its end (GHSA-5px6-7m8w-p99q). Left, with
@@ -194,8 +230,10 @@ final class FlightSqlRouter(
         id,
         () => stop.complete(()).void.unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
       )
-      // A kill or a deadline before the attach removed the entry: nothing is sent.
-      if !registry.isRegistered(id) then IO(Left(stopped(id, limit)))
+      // A kill or a deadline before the attach removed the entry, or the statement's deadline
+      // passed (a long wake hold, a retry late in its time): nothing is sent.
+      if !registry.isRegistered(id) || registry.expireIfOverdue(id) then
+        IO(Left(stopped(id, limit)))
       else
         IO.uncancelable { poll =>
           poll(call(Some(stop))).flatMap {
@@ -561,7 +599,13 @@ final class FlightSqlRouter(
         * interrupts it and the statement answers [[RouterFailure.TimedOut]]
         * ([[FlightSqlRouter.statementLimit]]). None leaves only the pool's.
         */
-      timeout: Option[FiniteDuration] = None
+      timeout: Option[FiniteDuration] = None,
+      /** When the statement's request arrived: its time limit runs from then, through a pool's wake
+        * hold, a computed location's evaluation, its send and a retry, so nothing is sent for it
+        * once the limit passed. A caller that bounds its own wait (the routed executor, the REST
+        * data edge) passes the instant its wait started, so both end together. None is now.
+        */
+      arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, QueryResult]] =
     adminExecutor match
       case Some(exec) if adminDispatch && ai.starlake.quack.edge.admin.AdminSqlParser.claims(sql) =>
@@ -614,7 +658,8 @@ final class FlightSqlRouter(
               evaluate = Some(adapterEvaluate),
               purpose = DecidePurpose.Live,
               commitMessage = commitMessage,
-              timeout = timeout
+              timeout = timeout,
+              arrivedAt = arrivedAt
             ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
@@ -704,7 +749,10 @@ final class FlightSqlRouter(
         // shown in an excerpt (decision 29).
         case NodeOutcome.Ok(reader, latency, close)
             if principal.system || principal.stage.isDefined =>
-          NodeOutcome.Ok(new ExcerptWithheldReader(reader), latency, close)
+          NodeOutcome.Ok(new StoppableReader(new ExcerptWithheldReader(reader)), latency, close)
+        // A kill or the statement's limit stops it in place: its reader ends with the stop.
+        case NodeOutcome.Ok(reader, latency, close) =>
+          NodeOutcome.Ok(new StoppableReader(reader), latency, close)
         case other => other
       }
 
@@ -873,7 +921,9 @@ final class FlightSqlRouter(
         */
       commitMessage: Option[String] = None,
       /** [[execute]]'s `timeout`: the caller's own bound on the statement. */
-      timeout: Option[FiniteDuration] = None
+      timeout: Option[FiniteDuration] = None,
+      /** [[execute]]'s `arrivedAt`: when the statement's time limit starts. None is now. */
+      arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, Routed[A]]] =
     if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
       IO.pure(Left(FlightSqlRouter.dryRunRefused))
@@ -897,7 +947,8 @@ final class FlightSqlRouter(
         failInTransaction,
         purpose,
         commitMessage,
-        timeout
+        timeout,
+        arrivedAt.getOrElse(java.time.Instant.now())
       ).map(_.left.map(shownTo(effectiveSet, sql)))
 
   /** `failure` as the principal of `effectiveSet` reads it: a node's error can name the managed
@@ -935,7 +986,8 @@ final class FlightSqlRouter(
       failInTransaction: Option[FlightSqlRouter.TransactionFence],
       purpose: DecidePurpose,
       commitMessage: Option[String],
-      timeout: Option[FiniteDuration]
+      timeout: Option[FiniteDuration],
+      arrivedAt: java.time.Instant
   ): IO[Either[RouterFailure, Routed[A]]] =
     def run(
         statement: String,
@@ -962,7 +1014,8 @@ final class FlightSqlRouter(
         detail = detail,
         pinLost = failInTransaction,
         commitMessage = commitMessage,
-        timeout = timeout
+        timeout = timeout,
+        arrivedAt = arrivedAt
       )
     // The client's statement answered with `failure` before anything ran it: its history row.
     def refused(failure: RouterFailure): IO[Either[RouterFailure, Routed[A]]] =
@@ -1022,7 +1075,8 @@ final class FlightSqlRouter(
               patId,
               purpose,
               failInTransaction,
-              timeout
+              timeout,
+              arrivedAt
             )
               .flatMap {
                 case Right(values) =>
@@ -1034,7 +1088,8 @@ final class FlightSqlRouter(
                 case Left(failure) =>
                   (fence, failure) match
                     // A killed or timed-out evaluation stops the statement: nothing else runs for
-                    // it.
+                    // it. (Inside a native front door transaction, the front door has ended the
+                    // transaction when the node interrupted the evaluation on its link.)
                     case (_, FlightSqlRouter.LocationFailure.Evaluation(f))
                         if FlightSqlRouter.stoppedFailure(f) =>
                       refused(f)
@@ -1068,7 +1123,8 @@ final class FlightSqlRouter(
               patId,
               purpose,
               failInTransaction,
-              timeout
+              timeout,
+              arrivedAt
             )
               .flatMap {
                 case Left(failure)         => refused(failure)
@@ -1094,7 +1150,8 @@ final class FlightSqlRouter(
       patId: Option[String],
       purpose: DecidePurpose,
       pinLost: Option[FlightSqlRouter.TransactionFence],
-      timeout: Option[FiniteDuration]
+      timeout: Option[FiniteDuration],
+      arrivedAt: java.time.Instant
   ): IO[Either[FlightSqlRouter.LocationFailure, List[String]]] =
     val none: Either[FlightSqlRouter.LocationFailure, List[String]] = Right(Nil)
     locations.foldLeft(IO.pure(none)) { (done, location) =>
@@ -1113,7 +1170,8 @@ final class FlightSqlRouter(
             patId,
             purpose,
             pinLost,
-            timeout
+            timeout,
+            arrivedAt
           ).map {
             case Right((rows, _)) =>
               ComputedLocations
@@ -1144,7 +1202,8 @@ final class FlightSqlRouter(
       patId: Option[String],
       purpose: DecidePurpose,
       pinLost: Option[FlightSqlRouter.TransactionFence],
-      timeout: Option[FiniteDuration]
+      timeout: Option[FiniteDuration],
+      arrivedAt: java.time.Instant
   ): IO[Either[RouterFailure, (NodeRows, String)]] =
     executeGuarded[NodeRows](
       connectionId,
@@ -1167,7 +1226,8 @@ final class FlightSqlRouter(
       pinLost = pinLost,
       // An internal read-back is never stamped.
       commitMessage = None,
-      timeout = timeout
+      timeout = timeout,
+      arrivedAt = arrivedAt
     ).flatMap {
       case Left(failure) => IO.pure(Left(failure))
       case Right(routed) => IO(routed.close()).as(Right((routed.value, routed.nodeId)))
@@ -1194,7 +1254,8 @@ final class FlightSqlRouter(
       detail: Map[String, String] = Map.empty,
       pinLost: Option[FlightSqlRouter.TransactionFence],
       commitMessage: Option[String],
-      timeout: Option[FiniteDuration]
+      timeout: Option[FiniteDuration],
+      arrivedAt: java.time.Instant
   ): IO[Either[RouterFailure, Routed[A]]] =
     // Backstop behind the analysis steps' own TooDeep guards: the screens, gates and rewriters run
     // synchronously here, before any IO, so a walk none of them guards that overflows is denied
@@ -1223,7 +1284,8 @@ final class FlightSqlRouter(
         detail,
         pinLost,
         commitMessage,
-        timeout
+        timeout,
+        arrivedAt
       )
     )
 
@@ -1305,7 +1367,8 @@ final class FlightSqlRouter(
       detail: Map[String, String],
       pinLost: Option[FlightSqlRouter.TransactionFence],
       commitMessage: Option[String],
-      timeout: Option[FiniteDuration]
+      timeout: Option[FiniteDuration],
+      arrivedAt: java.time.Instant
   ): IO[Either[RouterFailure, Routed[A]]] =
     // Probes (recordExecution=false) must not emit, matching every other telemetry surface.
     val s    = openSession(connectionId, user, poolKey, recordExecution, source)
@@ -1313,16 +1376,17 @@ final class FlightSqlRouter(
     // With the session's authorization context: the handle digests it and the decision endpoint
     // judges the statement's plan with it (MintedHandles).
     val principal = NodePrincipal.of(effectiveSet, poolKey, purpose)
-    // How long each node call of the statement may run (GHSA-5px6-7m8w-p99q): its registry entry
-    // holds the deadline, which the sweep enforces whatever phase the statement is in.
+    // How long the statement may take (GHSA-5px6-7m8w-p99q), from its arrival: one deadline for
+    // all of it (a pool's wake hold, its sends, a retry). Its registry entry holds it, which the
+    // sweep enforces whatever phase the statement is in, and nothing is sent once it passed.
     val limit = FlightSqlRouter.statementLimit(
       system = principal.system,
       poolSec = supervisor.statementTimeoutSec(poolKey),
+      poolSetBySuperuser = supervisor.statementTimeoutBySuperuser(poolKey),
       global = statementTimeout,
       caller = timeout
     )
-    def deadlineFromNow(): Option[java.time.Instant] =
-      limit.map(l => java.time.Instant.now().plusNanos(l.toNanos))
+    val deadline: Option[java.time.Instant] = limit.map(l => arrivedAt.plusNanos(l.toNanos))
     // A policy holder's statement runs rewritten: its node errors are answered and recorded
     // without DuckDB's excerpt of it (StatementExcerpt).
     val excerptWithheld = ai.starlake.quack.edge.policy.StatementExcerpt.withheldFor(effectiveSet)
@@ -1581,9 +1645,17 @@ final class FlightSqlRouter(
             val closedOnce            = new java.util.concurrent.atomic.AtomicBoolean(false)
             val closeOnce: () => Unit =
               () => if closedOnce.compareAndSet(false, true) then close()
+            val closeAndDeregister: () => Unit = () => {
+              registry.deregister(stmtId)
+              closeOnce()
+            }
             // The kill's handle first, then the check: a kill landing between the two closes the
-            // answer itself.
-            registry.attachCancel(stmtId, closeOnce)
+            // answer itself. A later kill, or the statement's limit, stops the answer in place,
+            // as on one node (answerStop).
+            registry.attachCancel(
+              stmtId,
+              answerStop(stmtId, limit, value, closeOnce, closeAndDeregister)
+            )
             if !registry.isRegistered(stmtId) then
               // Killed while the combine ran: its answer goes no further.
               closeOnce()
@@ -1598,15 +1670,21 @@ final class FlightSqlRouter(
               )
               killedAnswer(f)
             else
-              val closeAndDeregister: () => Unit = () => {
-                registry.deregister(stmtId)
-                closeOnce()
-              }
               sessions.onStatement(connectionId, kind, coordinator.nodeId)
               maybeRecord(coordinator.nodeId, ms, "ok", None, split = Some(decision), ran = ran)
               // Closed by `executeGuarded` should a cancel drop it before it reaches the door.
               handedOut.set(Some(closeAndDeregister))
-              Right(Right(Routed(value, closeAndDeregister, coordinator.nodeId, ms)))
+              Right(
+                Right(
+                  Routed(
+                    value,
+                    closeAndDeregister,
+                    coordinator.nodeId,
+                    ms,
+                    () => registry.deregister(stmtId)
+                  )
+                )
+              )
           case SplitRunResult.Rerun(reason, run) =>
             Left(
               (
@@ -1760,13 +1838,29 @@ final class FlightSqlRouter(
         .flatMap(rewriteRevalidated) match
         case Left(f)         => IO.pure(Left(f))
         case Right(finalSql) =>
-          resolveSnapshot(poolKey, kind, wake = purpose == DecidePurpose.Live, pinIn).flatMap {
+          resolveSnapshot(
+            poolKey,
+            kind,
+            wake = purpose == DecidePurpose.Live,
+            pinIn,
+            deadline,
+            limit
+          ).flatMap {
             case Left(f: RouterFailure.NotFound) =>
               if s.txOpen then sessions.invalidatePin(connectionId)
               maybeRecord(nodeId = "-", durationMs = 0, status = "no-pool", error = None)
               IO.pure(Left(f))
             case Left(f: RouterFailure.BadRequest) =>
               maybeRecord(nodeId = "-", durationMs = 0, status = "no-node", error = Some(f.reason))
+              IO.pure(Left(f))
+            case Left(f: RouterFailure.TimedOut) =>
+              // The statement's time ran out while its pool woke: nothing was sent.
+              maybeRecord(
+                nodeId = "-",
+                durationMs = 0,
+                status = "permanent",
+                error = Some(f.reason)
+              )
               IO.pure(Left(f))
             case Left(f) =>
               maybeRecord(
@@ -1875,7 +1969,7 @@ final class FlightSqlRouter(
                             nodeId,
                             activeSql,
                             patId,
-                            deadline = deadlineFromNow()
+                            deadline = deadline
                           )
                         )
                         (slot, entry, System.nanoTime())
@@ -1924,7 +2018,7 @@ final class FlightSqlRouter(
                                     nodeId,
                                     activeSql,
                                     patId,
-                                    deadline = deadlineFromNow(),
+                                    deadline = deadline,
                                     // A probe (the FlightSQL Prepare-time probe, the dry run) is
                                     // not listed, but its deadline and a revocation bind it.
                                     listed = recordExecution || internal
@@ -2032,17 +2126,31 @@ final class FlightSqlRouter(
                                         new java.util.concurrent.atomic.AtomicBoolean(false)
                                       val closeOnce: () => Unit =
                                         () => if closedOnce.compareAndSet(false, true) then close()
-                                      val stopAnswer: () => Unit =
-                                        () => { QueryResults.disarm(reader); closeOnce() }
-                                      // A kill stops the statement: a stamped write's reader is
-                                      // disarmed before the close, which would otherwise COMMIT
-                                      // what the admin killed. The close interrupts a result the
-                                      // node still produces (ChainedQuackArrowReader). The
-                                      // handle first, then the check: a kill or a deadline
-                                      // landing between the two is seen here.
-                                      registry.attachCancel(stmtId, stopAnswer)
+                                      val closeAndDeregister: () => Unit = () => {
+                                        registry.deregister(stmtId)
+                                        closeOnce()
+                                      }
+                                      // A kill stops the statement: the node interrupts it and a
+                                      // stamped write's reader is disarmed, so it never COMMITs
+                                      // what the admin killed; the reader then ends with the stop
+                                      // (answerStop). The handle first, then the check: a kill or
+                                      // a deadline landing between the two is seen here, the
+                                      // answer then released unread.
+                                      registry.attachCancel(
+                                        stmtId,
+                                        answerStop(
+                                          stmtId,
+                                          limit,
+                                          reader,
+                                          closeOnce,
+                                          closeAndDeregister
+                                        )
+                                      )
                                       if !registry.isRegistered(stmtId) then
-                                        IO.blocking(stopAnswer()).attempt *> IO {
+                                        IO.blocking {
+                                          QueryResults.disarm(reader)
+                                          closeOnce()
+                                        }.attempt *> IO {
                                           val f = stopped(stmtId, limit)
                                           maybeRecord(
                                             nodeId,
@@ -2055,10 +2163,6 @@ final class FlightSqlRouter(
                                           Left(f)
                                         }
                                       else
-                                        val closeAndDeregister: () => Unit = () => {
-                                          registry.deregister(stmtId)
-                                          closeOnce()
-                                        }
                                         sessions.onStatement(connectionId, kind, nodeId)
                                         maybeRecord(
                                           nodeId,
@@ -2075,7 +2179,15 @@ final class FlightSqlRouter(
                                           closeAndDeregister()
                                         })
                                         IO.pure(
-                                          Right(Routed(reader, closeAndDeregister, nodeId, latency))
+                                          Right(
+                                            Routed(
+                                              reader,
+                                              closeAndDeregister,
+                                              nodeId,
+                                              latency,
+                                              () => registry.deregister(stmtId)
+                                            )
+                                          )
                                         )
 
                                     case Right(NodeOutcome.Transient(m, latency, notSent)) =>
@@ -2140,7 +2252,8 @@ final class FlightSqlRouter(
                                           recordOutcome = (n, l, st, e) =>
                                             maybeRecord(n, l, st, e, split = split, ran = ran),
                                           handOut = close => handedOut.set(Some(close)),
-                                          limit = limit
+                                          limit = limit,
+                                          deadline = deadline
                                         )
 
                                     case Right(NodeOutcome.Permanent(raw, latency)) =>
@@ -2169,6 +2282,12 @@ final class FlightSqlRouter(
                                   }
                             }
                             (decided, slot, entry) match
+                              // Past its deadline once decided: the run starts nothing, and
+                              // the send on one node answers it timed out, nothing sent.
+                              case (Some(d), Some(_), Some(id))
+                                  if d.decision == SplitDecision.Split && d.plan.nonEmpty &&
+                                    registry.expireIfOverdue(id) =>
+                                onNode(Some(d), None)
                               case (Some(d), Some(sl), Some(id))
                                   if d.decision == SplitDecision.Split && d.plan.nonEmpty =>
                                 distributed(snap, node, sl, d, d.plan.get, finalSql, id).flatMap {
@@ -2320,17 +2439,34 @@ final class FlightSqlRouter(
       }
     }
 
+  /** How long a hold of [[resolveSnapshot]] may last: [[resumeHoldTimeout]], or what is left of the
+    * statement's time when that ends first (true then).
+    */
+  private def holdFor(deadline: Option[java.time.Instant]): (FiniteDuration, Boolean) =
+    deadline.map(d =>
+      math.max(0L, java.time.Duration.between(java.time.Instant.now(), d).toNanos).nanos
+    ) match
+      case Some(left) if left < resumeHoldTimeout => (left, true)
+      case _                                      => (resumeHoldTimeout, false)
+
+  /** The pool's snapshot for a statement, after the holds a statement may wait in (a suspended
+    * pool's wake, a node's first check), none past the statement's `deadline`: a wake still under
+    * way then answers [[RouterFailure.TimedOut]] with `limit`'s text, as nothing was sent.
+    */
   private def resolveSnapshot(
       poolKey: PoolKey,
       kind: StatementKind,
       wake: Boolean,
-      pinIn: PoolSnapshot => Option[String]
+      pinIn: PoolSnapshot => Option[String],
+      deadline: Option[java.time.Instant],
+      limit: Option[FiniteDuration]
   ): IO[Either[RouterFailure, PoolSnapshot]] =
     supervisor.get(poolKey) match
       case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
       case Some(st) if st.suspended && !st.disabled && !wake =>
         IO.pure(Left(RouterFailure.Unavailable(FlightSqlRouter.PoolNotWoken)))
       case Some(st) if st.suspended && !st.disabled =>
+        val (hold, statementEnds) = holdFor(deadline)
         // IO.defer is load-bearing: without it the snapshot check (and the recursive
         // poll construction) would run eagerly, BEFORE resumePool executes, and the
         // whole chain would pre-resolve to the timeout against the still-empty pool.
@@ -2351,7 +2487,13 @@ final class FlightSqlRouter(
         def retry(deadline: FiniteDuration): IO[Either[RouterFailure, PoolSnapshot]] =
           IO.monotonic.flatMap { now =>
             if now >= deadline then
-              IO.pure(Left(RouterFailure.Unavailable("pool is resuming, retry shortly")))
+              IO.pure(
+                Left(
+                  if statementEnds then
+                    RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
+                  else RouterFailure.Unavailable("pool is resuming, retry shortly")
+                )
+              )
             else IO.sleep(resumePollInterval.min(deadline - now)) *> poll(deadline)
           }
         supervisor.resumePool(poolKey, "query").attempt.flatMap {
@@ -2359,7 +2501,7 @@ final class FlightSqlRouter(
             IO.pure(Left(RouterFailure.BadRequest(FlightSqlRouter.CannotWakeLocalFilesOff)))
           case Right(Left(SupervisorError.AzureAccountRequired(_))) =>
             IO.pure(Left(RouterFailure.BadRequest(FlightSqlRouter.CannotWakeAzureAccount)))
-          case _ => IO.monotonic.flatMap(now => poll(now + resumeHoldTimeout))
+          case _ => IO.monotonic.flatMap(now => poll(now + hold))
         }
       case Some(_) =>
         def checked(deadline: FiniteDuration): IO[Either[RouterFailure, PoolSnapshot]] =
@@ -2374,7 +2516,9 @@ final class FlightSqlRouter(
                 }
               case Some(snap) => IO.pure(Right(snap))
           }
-        IO.monotonic.flatMap(now => checked(now + resumeHoldTimeout))
+        // Past the statement's deadline it routes as it would without the hold, and is then
+        // refused unsent (stoppable).
+        IO.monotonic.flatMap(now => checked(now + holdFor(deadline)._1))
 
   /** One more try of a statement that failed in transport, on another node (never inside a client
     * transaction). Mirrors the primary path: `sql` (the fully rewritten statement) runs, the kill
@@ -2405,8 +2549,10 @@ final class FlightSqlRouter(
       // does, so a cancel dropping that answer on its way out of the router closes it. Its caller
       // never had the answer, so a stamped write's is disarmed first: no COMMIT.
       handOut: (() => Unit) => Unit,
-      // The statement's time limit: the retry's entry gets a deadline of its own from it.
-      limit: Option[FiniteDuration]
+      // The statement's time limit, for its answer's text, and its deadline, which the retry's
+      // entry holds: a retry gets no time of its own.
+      limit: Option[FiniteDuration],
+      deadline: Option[java.time.Instant]
   ): IO[Either[RouterFailure, Routed[A]]] =
     supervisor.snapshot(poolKey) match
       case None          => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
@@ -2417,8 +2563,9 @@ final class FlightSqlRouter(
             snap.nodes.find(_.nodeId == nodeId) match
               case Some(n) =>
                 val wrapped = wrapWithDefaultSchema(supervisor.get(poolKey), sql)
-                // As on the first try: always registered, listed as the first try was, under a
-                // deadline of its own (GHSA-5px6-7m8w-p99q).
+                // As on the first try: always registered, listed as the first try was, under the
+                // statement's own deadline, which the first try's time counts against
+                // (GHSA-5px6-7m8w-p99q).
                 val stmtId = registry.register(
                   user,
                   poolKey.tenant,
@@ -2426,7 +2573,7 @@ final class FlightSqlRouter(
                   nodeId,
                   clientSql,
                   patId,
-                  deadline = limit.map(l => java.time.Instant.now().plusNanos(l.toNanos)),
+                  deadline = deadline,
                   listed = recordLoad || internal
                 )
                 val t0 = System.nanoTime()
@@ -2448,26 +2595,38 @@ final class FlightSqlRouter(
                       val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
                       val closeOnce: () => Unit =
                         () => if closedOnce.compareAndSet(false, true) then close()
-                      val stopAnswer: () => Unit =
-                        () => { QueryResults.disarm(reader); closeOnce() }
-                      // As on the primary path: a kill sends no COMMIT, and the handle goes first.
-                      registry.attachCancel(stmtId, stopAnswer)
+                      val closeAndDeregister: () => Unit = () => {
+                        registry.deregister(stmtId)
+                        closeOnce()
+                      }
+                      // As on the primary path: a kill sends no COMMIT and ends the reader with
+                      // the stop, and the handle goes first.
+                      registry.attachCancel(
+                        stmtId,
+                        answerStop(stmtId, limit, reader, closeOnce, closeAndDeregister)
+                      )
                       if !registry.isRegistered(stmtId) then
-                        try stopAnswer()
+                        try
+                          QueryResults.disarm(reader)
+                          closeOnce()
                         catch case scala.util.control.NonFatal(_) => ()
                         val f = stopped(stmtId, limit)
                         recordOutcome(nodeId, latency, "permanent", Some(f.reason))
                         Left(f)
                       else
-                        val closeAndDeregister: () => Unit = () => {
-                          registry.deregister(stmtId)
-                          closeOnce()
-                        }
                         // Pin the session on the retry node: a BEGIN that retried onto node B
                         // must have its COMMIT land there too, not be re-routed by load.
                         sessions.onStatement(connectionId, kind, nodeId)
                         handOut { () => QueryResults.disarm(reader); closeAndDeregister() }
-                        Right(Routed(reader, closeAndDeregister, nodeId, latency))
+                        Right(
+                          Routed(
+                            reader,
+                            closeAndDeregister,
+                            nodeId,
+                            latency,
+                            () => registry.deregister(stmtId)
+                          )
+                        )
                     case Right(NodeOutcome.Transient(m, _, notSent)) =>
                       registry.deregister(stmtId)
                       if notSent || FlightSqlRouter.repeatable(kind, sql) then
@@ -2880,23 +3039,26 @@ object FlightSqlRouter:
   /** How long a statement may run on a node (GHSA-5px6-7m8w-p99q): the least of its pool's limit
     * and its caller's. The pool's is `Pool.statementTimeoutSec` (absent takes `global`,
     * `QOD_STATEMENT_TIMEOUT_SEC`; 0 is none), and does not bind the system principal, the manager's
-    * own work, which bounds itself (a restore's `restoreTimeoutSec`, maintenance's run timeout).
-    * The caller's is what its front door bounds it by (a token's `stmtTimeoutMs`, the REST data
-    * edge's statement bound), and binds every principal. None is no limit.
+    * own work, which bounds itself (a restore's `restoreTimeoutSec`, maintenance's run timeout). A
+    * pool's limit a tenant admin set (`poolSetBySuperuser` false) never runs past `global` as it
+    * stands now, and never means none: lowering the manager's limit lowers it. The caller's is what
+    * its front door bounds it by (a token's `stmtTimeoutMs`, the REST data edge's statement bound),
+    * and binds every principal. None is no limit.
     */
   def statementLimit(
       system: Boolean,
       poolSec: Option[Int],
       global: Option[FiniteDuration],
-      caller: Option[FiniteDuration]
+      caller: Option[FiniteDuration],
+      poolSetBySuperuser: Boolean
   ): Option[FiniteDuration] =
     val pool =
       if system then None
       else
         poolSec match
-          case Some(sec) if sec <= 0 => None
-          case Some(sec)             => Some(sec.seconds)
-          case None                  => global
+          case Some(sec) if poolSetBySuperuser => Option.when(sec > 0)(sec.seconds)
+          case Some(sec) if sec > 0            => (sec.seconds :: global.toList).minOption
+          case _                               => global
     (pool.toList ++ caller.filter(_ > Duration.Zero).toList).minOption
 
   /** What a statement stopped past its time limit answers ([[RouterFailure.TimedOut]]). */

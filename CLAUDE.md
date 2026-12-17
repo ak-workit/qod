@@ -114,24 +114,46 @@ A FlightSQL request flows: `client → FlightProducerImpl → AuthenticationServ
 the node keeps running a statement while a FETCH of its result waits. Every statement a door sends
 is registered in `ActiveStatementRegistry` (probes and internal calls unlisted, `listed = false`)
 with a cancel handle and a deadline; a kill (`POST /api/statement/kill`, a revoked token's kill) or
-the deadline sweep (`ActiveStatementHandlers.expireOverdue`, every second from `Main`) fires the
-handle, which has the node interrupt the statement: while the call runs, `QuackHttpClient.query`'s
+the deadline sweep (`ActiveStatementHandlers.expireOverdue`, every second from `Main`: it takes and
+records every overdue entry first, `ActiveStatementRegistry.takeOverdue`, then runs each stop on a
+fiber of its own, `ActiveStatementHandlers.stopApart`, so a node that does not answer holds back no
+other) fires the handle, which has the node interrupt the statement: while the call runs, `QuackHttpClient.query`'s
 `interrupt` sends a CANCEL_REQUEST on its own connection (`NodeInterrupt.around`, again every 200
 ms until the call ends), and once the answer is handed out, closing it unread sends one before the
 DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's kill handle interrupts a live
-statement, in a client transaction too, before it disconnects. `FlightSqlRouter.stoppable` hands
-the answer to the kill slot inside an uncancelable region, so a cancel never drops an open answer.
+statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
+expired session, `closeAll` and a statement that supersedes one outside a transaction
+(`QuackFrontDoor.StopRunning`); a statement read to its end leaves the registry at once
+(`Routed.retire`), so a kill of its connection no longer counts it as running, and a gateway
+evaluation (`QuackNodeLink.collect`'s `interrupt`) is interruptible too, a stopped one on a
+transaction's link aborting the transaction. `FlightSqlRouter.stoppable` hands the answer to the
+kill slot inside an uncancelable region, so a cancel never drops an open answer. Every Arrow answer
+is a `StoppableReader`: a stop disarms a stamped COMMIT not yet run, interrupts the node and makes
+the reader's next batch throw `StatementStopped(failure)` (Flight `TIMED_OUT` / `UNAUTHORIZED`, data
+edge 504, MCP the reason), so an answer cut mid-read never reads as complete, while an end the
+reader reached first stands (`committedAtEnd`); one nobody reads is closed after `UnreadGrace`
+(30 s). Each statement has one deadline, from its arrival (`execute`'s `arrivedAt`, stamped by
+`RoutedExecutor` and the data edge before their own bounded waits): it bounds the resume and
+first-check holds (`holdFor`; a hold it ends answers `TimedOut`), every send and the retry, and
+nothing is sent past it (`registry.expireIfOverdue`).
 The limit is `FlightSqlRouter.statementLimit`: the pool's `statement_timeout_sec` (Liquibase
 `0070`, `Pool.statementTimeoutSec`, `0` none, NULL the manager's), else `QOD_STATEMENT_TIMEOUT_SEC`
 (`quack-on-demand.statementTimeoutSec`, default 3600, `0` none, negative refuses boot), shortened by
-the caller's (`ExecCaller.statementBound`: a token's `stmtTimeoutMs`, the data edge's
-`QOD_DATA_EDGE_STMT_TIMEOUT_SEC`); the system principal's statements take neither. A statement past
+the caller's (`ExecCaller.statementBound`: a token's `stmtTimeoutMs`, whose own bounded wait
+answers `TimedOut` too, the data edge's `QOD_DATA_EDGE_STMT_TIMEOUT_SEC`); the system principal's
+statements take neither. A pool limit a tenant admin set (`Pool.statementTimeoutBySuperuser` false,
+Liquibase `0070`'s second column) never runs past the manager's limit as it stands at the
+statement, nor means none. A statement past
 it answers `RouterFailure.TimedOut` (Flight `TIMED_OUT`, data edge `504 statement_timeout`), history
 `timeout` from the sweep, `killed` from a kill, and `permanent` with the reason on the statement's
 own row. `POST /api/pool/setStatementTimeout` (`qod pool set-statement-timeout`, MCP
-`set_pool_statement_timeout`, the pool page, manifest `statementTimeoutSec`): a tenant admin sets 1
-up to the manager's limit or clears it, only a superuser sets more or `0` (`400
-statement_timeout_above_ceiling`, `PoolHandlers.statementTimeoutRefusal`). The column is not on the
+`set_pool_statement_timeout`, whose value must be an integer or null, `McpToolArgs.optInt`, the
+pool page, manifest `statementTimeoutSec` and `statementTimeoutBySuperuser`,
+`ManifestImporter.statementTimeoutBySuperuser`): a tenant admin sets 1 up to the manager's limit or
+clears it, only a superuser sets more or `0`, whatever the manager's limit (`400
+statement_timeout_above_ceiling`, `PoolHandlers.statementTimeoutRefusal`). A statement stopped
+before it was sent (`NodeInterrupt.Unsent`) leaves its node's health alone
+(`QuackHttpAdapter.health`). The column is not on the
 policy-version trigger: it changes no verdict. Tests for the routing core ([RouterSpec.scala](src/test/scala/ai/starlake/quack/route/RouterSpec.scala), [StatementClassifierSpec.scala](src/test/scala/ai/starlake/quack/route/StatementClassifierSpec.scala), [FlightSqlRouterSpec.scala](src/test/scala/ai/starlake/quack/edge/FlightSqlRouterSpec.scala)) exercise this without the Flight wire.
 
 ### qod-node (the node process)

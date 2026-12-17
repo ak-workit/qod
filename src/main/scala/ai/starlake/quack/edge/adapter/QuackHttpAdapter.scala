@@ -191,11 +191,15 @@ final class QuackHttpAdapter(
     health(node, out)
 
   /** What a call's outcome says of its node's health: Ok clears it, a transient failure marks the
-    * node unhealthy unless the replica could not serve the session's policy snapshot.
+    * node unhealthy unless the replica could not serve the session's policy snapshot, or the
+    * statement was stopped here (a kill or a time limit) before it was sent.
     */
   private def health(node: RunningNode, out: NodeOutcome[?]): Unit =
     out match
       case NodeOutcome.Ok(_, _, _) => tracker.served(node)
+      // A kill or a time limit stopped the statement before it left: the manager's doing, never
+      // the node's (GHSA-5px6-7m8w-p99q).
+      case NodeOutcome.Transient(m, _, _) if m == NodeInterrupt.Unsent => ()
       // The replica could not serve the session's policy snapshot: nothing is wrong with the node,
       // and marking it would take every node a retry reaches out of routing until the next probe.
       case NodeOutcome.Transient(m, _, notSent) if replicaOutage(m, notSent) => ()

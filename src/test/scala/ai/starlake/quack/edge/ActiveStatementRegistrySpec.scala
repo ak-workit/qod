@@ -68,6 +68,46 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
 
   // GHSA-5px6-7m8w-p99q: a statement's deadline is held by its entry, so the one sweep reaches it
   // whatever phase it is in (its decision, its run, its node call, its stream).
+  "takeOverdue" should "record and remove the overdue entries without running their handles" in:
+    val r     = new ActiveStatementRegistry()
+    val t0    = Instant.parse("2026-12-17T10:00:00Z")
+    val ran   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val due   = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    val later =
+      r.register("bob", "acme", "bi", "n1", "SELECT 2", deadline = Some(t0.plusSeconds(9)))
+    r.attachCancel(due, () => { ran.incrementAndGet(); () })
+    val taken = r.takeOverdue(t0)
+    taken.map(_._1.id) shouldBe List(due)
+    ran.get shouldBe 0
+    r.timedOut(due) shouldBe true
+    r.isRegistered(due) shouldBe false
+    r.isRegistered(later) shouldBe true
+    taken.foreach((_, stop) => stop())
+    ran.get shouldBe 1
+
+  "expireIfOverdue" should "expire only a statement past its deadline, once" in:
+    val r   = new ActiveStatementRegistry()
+    val t0  = Instant.parse("2026-12-17T10:00:00Z")
+    val ran = new java.util.concurrent.atomic.AtomicInteger(0)
+    val id  = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    r.attachCancel(id, () => { ran.incrementAndGet(); () })
+    r.expireIfOverdue(id, t0.minusMillis(1)) shouldBe false
+    r.isRegistered(id) shouldBe true
+    r.expireIfOverdue(id, t0) shouldBe true
+    r.expireIfOverdue(id, t0) shouldBe false
+    ran.get shouldBe 1
+    r.timedOut(id) shouldBe true
+    val none = r.register("bob", "acme", "bi", "n1", "SELECT 2")
+    r.expireIfOverdue(none, t0.plusSeconds(3600)) shouldBe false
+
+  it should "not mark a killed statement timed out" in:
+    val r  = new ActiveStatementRegistry()
+    val t0 = Instant.parse("2026-12-17T10:00:00Z")
+    val id = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    r.kill(id) shouldBe defined
+    r.expireIfOverdue(id, t0) shouldBe false
+    r.timedOut(id) shouldBe false
+
   "expire" should "kill only the entries past their deadline, running their cancel handles" in:
     val r     = new ActiveStatementRegistry()
     val t0    = Instant.parse("2026-12-17T10:00:00Z")

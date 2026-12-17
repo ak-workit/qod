@@ -46,6 +46,25 @@ object ManifestImporter extends LazyLogging:
 
   type ValidationResult = Either[List[String], Unit]
 
+  /** Whether a pool's statement time limit a manifest import writes (only superusers import) is a
+    * superuser's, as [[ai.starlake.quack.ondemand.initsql.InitSqlTrust.onImport]] decides for
+    * initSql: the manifest's own flag when it carries one (an exported pool says who set it, so
+    * export then import lifts no tenant admin's limit past the manager's), else a superuser's,
+    * except that a pool whose limit the manifest leaves unchanged keeps its stored flag. Never for
+    * no limit of the pool's own. `existing` is the stored pool's (limit, flag).
+    */
+  def statementTimeoutBySuperuser(
+      seconds: Option[Int],
+      declared: Option[Boolean],
+      existing: Option[(Option[Int], Boolean)]
+  ): Boolean =
+    seconds.isDefined && (declared match
+      case Some(flag) => flag
+      case None       =>
+        existing match
+          case Some((stored, flag)) if stored == seconds => flag
+          case _                                         => true)
+
   // ------------------------------------------------------------------
   // validate
   // ------------------------------------------------------------------
@@ -1218,13 +1237,22 @@ object ManifestImporter extends LazyLogging:
               minNodes = mp.minNodes,
               maxNodes = mp.maxNodes,
               split = SplitSettings(enabled = mp.split),
-              statementTimeoutSec = mp.statementTimeoutSec
+              statementTimeoutSec = mp.statementTimeoutSec,
+              statementTimeoutBySuperuser = ManifestImporter.statementTimeoutBySuperuser(
+                mp.statementTimeoutSec,
+                mp.statementTimeoutBySuperuser,
+                existing.map(e => (e.statementTimeoutSec, e.statementTimeoutBySuperuser))
+              )
             )
             store.upsertPool(upserted)
             // upsertPool leaves the split columns and the statement time limit of an existing
             // pool alone.
             store.setPoolSplit(upserted.id, upserted.split)
-            store.setPoolStatementTimeout(upserted.id, upserted.statementTimeoutSec)
+            store.setPoolStatementTimeout(
+              upserted.id,
+              upserted.statementTimeoutSec,
+              upserted.statementTimeoutBySuperuser
+            )
             localPools.put(mp.name, upserted)
         }
       }

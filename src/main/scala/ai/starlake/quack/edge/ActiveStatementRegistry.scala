@@ -34,9 +34,10 @@ final case class ActiveStatement(
   * node interrupt the statement (a CANCEL_REQUEST), and once the node answered it closes the
   * stream, the node interrupting a statement still running (GHSA-5px6-7m8w-p99q).
   *
-  * An entry may hold its statement's deadline: [[expire]] (a sweep `Main` runs every second) kills
-  * the entries past theirs exactly as [[kill]] does, and remembers that they timed out
-  * ([[timedOut]]) so the router answers a timeout rather than a kill.
+  * An entry may hold its statement's deadline: [[takeOverdue]] (a sweep `Main` runs every second)
+  * removes the entries past theirs and hands their handles to the sweep, which runs each as
+  * [[kill]] does, and remembers that they timed out ([[timedOut]]) so the router answers a timeout
+  * rather than a kill.
   */
 final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
 
@@ -96,8 +97,7 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     */
   def kill(id: String): Option[ActiveStatement] =
     entries.remove(id).map { e =>
-      try e.cancel.get()()
-      catch case _: Throwable => ()
+      ActiveStatementRegistry.quietly(e.cancel.get())
       e.info
     }
 
@@ -111,22 +111,48 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
       .flatMap(e => kill(e.info.id))
 
   /** Kill every entry whose deadline is at or before `now`, as [[kill]] does, recording each as
-    * timed out ([[timedOut]]); returns them. Also forgets timed-out records older than
-    * [[ActiveStatementRegistry.TimedOutRetention]].
+    * timed out ([[timedOut]]); returns them. Every entry is recorded and removed before any handle
+    * runs, and the handles then run one after the other: the sweep runs them each on its own
+    * ([[takeOverdue]]).
     */
   def expire(now: Instant = Instant.now()): List[ActiveStatement] =
+    takeOverdue(now).map { (info, stop) =>
+      ActiveStatementRegistry.quietly(stop)
+      info
+    }
+
+  /** Every entry whose deadline is at or before `now`, recorded as timed out ([[timedOut]]) and
+    * removed, with its cancel handle, which it does not run: the caller runs each, so that one
+    * handle that blocks (a node that does not answer its interrupt) delays no other statement's
+    * stop. Also forgets timed-out records older than [[ActiveStatementRegistry.TimedOutRetention]].
+    */
+  def takeOverdue(now: Instant = Instant.now()): List[(ActiveStatement, () => Unit)] =
     val forgetBefore = now.minus(ActiveStatementRegistry.TimedOutRetention)
     expired.filterInPlace((_, at) => !at.isBefore(forgetBefore))
     entries.values.toList
       .filter(_.deadline.exists(d => !d.isAfter(now)))
-      .flatMap { e =>
-        // Recorded before the kill runs the cancel handle, so the statement reads "timed out" as
-        // soon as it can see it is no longer registered.
-        expired.put(e.info.id, now)
-        val killed = kill(e.info.id)
-        if killed.isEmpty then expired.remove(e.info.id)
-        killed
-      }
+      .flatMap(e => takeExpired(e.info.id, now))
+
+  /** Expires `id` at once, as [[expire]] does, when its deadline is at or before `now`; true when
+    * it did. The router asks it right before it sends a statement: nothing is sent once the
+    * statement's deadline passed, whenever the sweep comes.
+    */
+  def expireIfOverdue(id: String, now: Instant = Instant.now()): Boolean =
+    entries.get(id).exists(_.deadline.exists(d => !d.isAfter(now))) &&
+      takeExpired(id, now).map((_, stop) => ActiveStatementRegistry.quietly(stop)).isDefined
+
+  /** Removes `id` as timed out, with its cancel handle. The record goes first, so the statement
+    * reads "timed out" as soon as it can see it is no longer registered, and stays when a second
+    * expiry of the same entry finds it gone (the sweep and the router's check before a send can
+    * meet): [[deregister]] or the retention drops it, never that second expiry, which would make
+    * the timed-out statement read as killed. An entry a kill or the statement's own end removed
+    * before is not recorded.
+    */
+  private def takeExpired(id: String, now: Instant): Option[(ActiveStatement, () => Unit)] =
+    if !entries.contains(id) then None
+    else
+      expired.put(id, now)
+      entries.remove(id).map(e => (e.info, e.cancel.get()))
 
   /** True when [[expire]] removed `id` and nothing deregistered it since. */
   def timedOut(id: String): Boolean = expired.contains(id)
@@ -135,3 +161,8 @@ object ActiveStatementRegistry:
 
   /** How long a timed-out record outlives its entry when the statement never deregisters it. */
   val TimedOutRetention: java.time.Duration = java.time.Duration.ofHours(1)
+
+  /** Runs a cancel handle; its exceptions are swallowed, as teardown may race completion. */
+  def quietly(stop: () => Unit): Unit =
+    try stop()
+    catch case _: Throwable => ()

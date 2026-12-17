@@ -3019,12 +3019,16 @@ object Main extends IOApp with LazyLogging:
                 val journalFiber =
                   if telemetryStore.enabled then eventJournal.start else IO.unit.start
                 // The statement time limit (GHSA-5px6-7m8w-p99q): every second, the statements of
-                // this replica past their deadline are stopped on their nodes. Per replica, as the
-                // registry is: each replica stops the statements it runs.
+                // this replica past their deadline are stopped on their nodes, each stop on a fiber
+                // of its own. Per replica, as the registry is: each replica stops the statements it
+                // runs.
                 val statementDeadlineFiber =
                   (IO.sleep(scala.concurrent.duration.DurationInt(1).second) *>
-                    IO.blocking(activeStmtHandlers.expireOverdue())
-                      .void
+                    IO.blocking(
+                      activeStmtHandlers.expireOverdue(
+                        runStop = ai.starlake.quack.ondemand.api.ActiveStatementHandlers.stopApart
+                      )
+                    ).void
                       .handleError(e =>
                         logger.warn(s"statement deadline sweep: ${e.getClass.getSimpleName}")
                       )).foreverM.void.start

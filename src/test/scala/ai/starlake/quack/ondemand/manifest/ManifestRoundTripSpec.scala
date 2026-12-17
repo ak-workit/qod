@@ -827,6 +827,38 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
       .left
       .toOption
       .exists(_.exists(_.contains("statementTimeoutSec -5 is negative"))) shouldBe true
+
+    // Who set it travels: a tenant admin's limit exports as such and imports back capped, and a
+    // hand-written value (no flag) is a superuser's.
+    def bySuperuser =
+      val db = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+      dst.listPools(db.id).find(_.name == "sales").get.statementTimeoutBySuperuser
+    ManifestImporter.apply(
+      manifest("        statementTimeoutSec: 120\n        statementTimeoutBySuperuser: false\n"),
+      dst,
+      requireEncryption = false
+    ) shouldBe Right(())
+    (stored, bySuperuser) shouldBe (Some(120), false)
+    val exported = exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname)).tenants
+      .flatMap(_.pools)
+      .find(_.name == "sales")
+      .get
+    (exported.statementTimeoutSec, exported.statementTimeoutBySuperuser) shouldBe
+      (Some(120), Some(false))
+    // Unchanged and with no flag: the stored flag stays.
+    ManifestImporter.apply(
+      manifest("        statementTimeoutSec: 120\n"),
+      dst,
+      requireEncryption = false
+    ) shouldBe Right(())
+    (stored, bySuperuser) shouldBe (Some(120), false)
+    // A new value with no flag: a superuser's own.
+    ManifestImporter.apply(
+      manifest("        statementTimeoutSec: 7200\n"),
+      dst,
+      requireEncryption = false
+    ) shouldBe Right(())
+    (stored, bySuperuser) shouldBe (Some(7200), true)
   }
 
   // ------------------------------------------------------------------

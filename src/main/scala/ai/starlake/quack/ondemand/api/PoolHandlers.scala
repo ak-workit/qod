@@ -165,12 +165,14 @@ final class PoolHandlers(
         initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted),
         split = split.enabled,
         statementTimeoutSec = sup.statementTimeoutSec(key),
+        statementTimeoutBySuperuser = sup.statementTimeoutBySuperuser(key),
         effectiveStatementTimeoutSec = FlightSqlRouter
           .statementLimit(
             system = false,
             poolSec = sup.statementTimeoutSec(key),
             global = BootPreflight.statementTimeout(statementTimeoutSec),
-            caller = None
+            caller = None,
+            poolSetBySuperuser = sup.statementTimeoutBySuperuser(key)
           )
           .map(_.toSeconds.toInt)
       )
@@ -1107,7 +1109,9 @@ final class PoolHandlers(
 
   /** Sets a pool's statement time limit (GHSA-5px6-7m8w-p99q), under the pool's lock. A tenant
     * admin of the pool's tenant may set from 1 second up to the manager's limit, or clear the
-    * pool's own to take the manager's; only a superuser sets a longer one or none (0).
+    * pool's own to take the manager's; only a superuser sets a longer one or none (0). Who set it
+    * is recorded: a tenant admin's never runs past the manager's limit as it stands when a
+    * statement runs.
     */
   def setPoolStatementTimeout(req: SetPoolStatementTimeoutRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
@@ -1133,7 +1137,11 @@ final class PoolHandlers(
           case None      =>
             val key = PoolKey(req.tenant, req.tenantDb, req.pool)
             sup
-              .setPoolStatementTimeout(key, req.statementTimeoutSec)
+              .setPoolStatementTimeout(
+                key,
+                req.statementTimeoutSec,
+                bySuperuser = scopeOf(apiKey).superuser
+              )
               .map {
                 case Left(err: SupervisorError.NotFound) =>
                   Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
@@ -1185,14 +1193,19 @@ object PoolHandlers:
             )
           )
         )
-      case Some(v) if !superuser && managerSec > 0 && (v == 0 || v > managerSec) =>
+      // A tenant admin never sets none, even while the manager sets none either: the pool would
+      // then escape a limit the manager sets later.
+      case Some(v) if !superuser && (v == 0 || (managerSec > 0 && v > managerSec)) =>
+        val most =
+          if managerSec > 0 then
+            s"may be at most the manager's, $managerSec s (QOD_STATEMENT_TIMEOUT_SEC)"
+          else "must be at least 1 s"
         Some(
           (
             StatusCode.BadRequest,
             ErrorResponse(
               "statement_timeout_above_ceiling",
-              s"a pool's statement time limit may be at most the manager's, $managerSec s " +
-                "(QOD_STATEMENT_TIMEOUT_SEC); only a superuser sets a longer one or none"
+              s"a pool's statement time limit $most; only a superuser sets a longer one or none"
             )
           )
         )

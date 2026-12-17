@@ -2315,8 +2315,10 @@ qod node active-statements
 qod statement kill <statement-id>
 
 # Statement time limit: QOD_STATEMENT_TIMEOUT_SEC (default 3600 s, 0 = none) stops any statement
-# still running past it; history shows "timeout", Flight SQL answers TIMED_OUT.
-# A pool's own limit (tenant admins: 1 s up to the manager's; superusers: longer, or 0 for none):
+# still running past it, counted from the statement's arrival (a wait for a suspended pool
+# included); history shows "timeout", Flight SQL answers TIMED_OUT, even mid-way through a result.
+# A pool's own limit (tenant admins: 1 s up to the manager's, and it never runs past the manager's
+# limit as it stands, even once lowered; superusers: longer, or 0 for none):
 qod pool set-statement-timeout --tenant acme --db acme_tpch --pool bi --seconds 600
 # Back to the manager's limit:
 qod pool set-statement-timeout --tenant acme --db acme_tpch --pool bi

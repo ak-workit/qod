@@ -223,6 +223,23 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     tracked.snapshot("nk").healthy shouldBe false
 
+  // GHSA-5px6-7m8w-p99q: a kill or a time limit before the send is the manager's doing.
+  it should "leave a node healthy when its statement was stopped before it was sent" in:
+    val client = new FakeClient(
+      Map(
+        "quack:127.0.0.1:0" ->
+          (() =>
+            QuackResponse.Failed(QuackError.Transient(NodeInterrupt.Unsent, notSent = true), 1)
+          )
+      )
+    )
+    val tracker = new NodeLoadTracker
+    val adapter =
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    adapter.send(node("nu"), "SELECT 1", NodePrincipal.System, None).unsafeRunSync()
+    tracker.snapshot("nu").healthy shouldBe true
+    tracker.snapshot("nu").unhealthy shouldBe None
+
   it should "NOT mark unhealthy on permanent failure" in:
     val client = new FakeClient(
       Map(

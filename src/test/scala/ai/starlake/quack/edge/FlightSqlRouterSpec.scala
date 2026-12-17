@@ -1984,7 +1984,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val registry     = new ActiveStatementRegistry()
     val (base, _, _) = setup()
     base.supervisor
-      .setPoolStatementTimeout(poolKey, Some(5))
+      .setPoolStatementTimeout(poolKey, Some(5), bySuperuser = false)
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val client  = new LongRunningClient
     val router  = stopRouter(base, client, registry, timeout = Some(1.hour))
@@ -1995,7 +1995,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(5.seconds))))
 
     base.supervisor
-      .setPoolStatementTimeout(poolKey, Some(0))
+      .setPoolStatementTimeout(poolKey, Some(0), bySuperuser = true)
       .unsafeRunSync() shouldBe a[Right[?, ?]]
     val unbound = new LongRunningClient
     val again   = stopRouter(base, unbound, registry, timeout = Some(1.hour))
@@ -2007,8 +2007,49 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     longer.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
       Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
 
+  /** Answers every statement at once, as a node that has started streaming its result. */
+  private final class AnsweringClient extends QuackHttpClient(TestArrow.sharedAllocator):
+    override def query(
+        endpoint: String,
+        token: String,
+        sql: String,
+        session: Option[String],
+        authorize: () => String,
+        interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
+    ) = IO(TestArrow.okResponse())
+
+  it should "end an answer being read with the kill, never as complete" in:
+    val registry     = new ActiveStatementRegistry()
+    val (base, _, _) = setup()
+    val router       = stopRouter(base, new AnsweringClient, registry)
+    val answer       =
+      router.execute("stop-read-1", "alice", poolKey, "SELECT 1").unsafeRunSync().toOption.get
+    val List(entry) = registry.list()
+    registry.kill(entry.id) shouldBe defined
+    intercept[StatementStopped](answer.rows.loadNextBatch()).failure shouldBe
+      RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
+    answer.close()
+    registry.list() shouldBe Nil
+
+  it should "end an answer being read with a timeout past the statement's limit" in:
+    val registry     = new ActiveStatementRegistry()
+    val (base, _, _) = setup()
+    val router       = stopRouter(base, new AnsweringClient, registry, timeout = Some(30.seconds))
+    val answer       =
+      router.execute("stop-read-2", "alice", poolKey, "SELECT 1").unsafeRunSync().toOption.get
+    registry.expire(Instant.now().plusSeconds(31)) should have size 1
+    intercept[StatementStopped](answer.rows.loadNextBatch()).failure shouldBe
+      RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(30.seconds)))
+    answer.close()
+    registry.list() shouldBe Nil
+
   "FlightSqlRouter.statementLimit" should "take the least of the pool's and the caller's limits" in:
-    import FlightSqlRouter.statementLimit
+    def statementLimit(
+        system: Boolean,
+        poolSec: Option[Int],
+        global: Option[FiniteDuration],
+        caller: Option[FiniteDuration]
+    ) = FlightSqlRouter.statementLimit(system, poolSec, global, caller, poolSetBySuperuser = true)
     statementLimit(false, None, Some(1.hour), None) shouldBe Some(1.hour)
     statementLimit(false, Some(60), Some(1.hour), None) shouldBe Some(60.seconds)
     statementLimit(false, Some(7200), Some(1.hour), None) shouldBe Some(2.hours)
@@ -2018,10 +2059,22 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     statementLimit(false, None, None, None) shouldBe None
     statementLimit(false, None, Some(1.hour), Some(Duration.Zero)) shouldBe Some(1.hour)
 
+  it should "never run a tenant admin's pool limit past the manager's as it stands" in:
+    def limit(poolSec: Option[Int], global: Option[FiniteDuration]) =
+      FlightSqlRouter.statementLimit(false, poolSec, global, None, poolSetBySuperuser = false)
+    limit(Some(60), Some(1.hour)) shouldBe Some(60.seconds)
+    // The manager's limit lowered after the pool's was set: the lower one holds.
+    limit(Some(3600), Some(10.minutes)) shouldBe Some(10.minutes)
+    limit(Some(3600), None) shouldBe Some(1.hour)
+    // A tenant admin's 0 (written before 0 was refused to them) is never none.
+    limit(Some(0), Some(1.hour)) shouldBe Some(1.hour)
+    limit(Some(0), None) shouldBe None
+
   it should "not hold the system principal to the pool's or the manager's limit" in:
     import FlightSqlRouter.statementLimit
-    statementLimit(true, Some(60), Some(1.hour), None) shouldBe None
-    statementLimit(true, None, Some(1.hour), Some(5.seconds)) shouldBe Some(5.seconds)
+    statementLimit(true, Some(60), Some(1.hour), None, poolSetBySuperuser = true) shouldBe None
+    statementLimit(true, None, Some(1.hour), Some(5.seconds), poolSetBySuperuser = false) shouldBe
+      Some(5.seconds)
 
   it should "track the statement in the registry until the caller closes the stream" in:
     val registry     = new ActiveStatementRegistry()
@@ -3273,6 +3326,38 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     r match
       case Left(RouterFailure.Unavailable(msg)) => msg should include("resuming")
       case other => fail(s"expected Unavailable('pool is resuming...'), got $other")
+
+  // GHSA-5px6-7m8w-p99q: one deadline per statement, from its arrival, the wake hold included.
+  it should "end the hold at the statement's deadline, answered timed out with nothing sent" in:
+    val (router, sup, _) = setupWithSupervisor(
+      resumeHoldTimeout = 60.seconds,
+      resumePollInterval = 20.millis,
+      refusedQueries = Int.MaxValue
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    val t0 = System.nanoTime()
+    val r  = router
+      .execute("wake-limit", "alice", poolKey, "SELECT 1", timeout = Some(400.millis))
+      .unsafeRunSync()
+    (System.nanoTime() - t0) should be < 10_000_000_000L
+    r shouldBe Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(400.millis))))
+    router.registry.list() shouldBe Nil
+
+  it should "send nothing for a statement whose deadline passed before its send" in:
+    val (router, _, queries) = setupWithSupervisor()
+    val r                    = router
+      .execute(
+        "late-1",
+        "alice",
+        poolKey,
+        "SELECT 1",
+        timeout = Some(1.second),
+        arrivedAt = Some(Instant.now().minusSeconds(5))
+      )
+      .unsafeRunSync()
+    r shouldBe Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(1.second))))
+    queries.get() shouldBe 0
+    router.registry.list() shouldBe Nil
 
   it should "time out with a retryable error when no node comes up" in:
     val (router, sup, _) = setupWithSupervisor(

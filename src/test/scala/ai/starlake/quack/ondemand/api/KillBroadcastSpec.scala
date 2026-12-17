@@ -79,6 +79,29 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
     registry.list() should have size 2
     history.snapshot(10).map(r => (r.user, r.status)) shouldBe List(("alice", "timeout"))
 
+  it should "record every overdue statement before any stop runs, and stop each apart" in:
+    val registry = new ActiveStatementRegistry()
+    val history  = new StatementHistoryStore()
+    val h        = freshHandlers(registry, history)
+    val t0       = java.time.Instant.parse("2026-12-17T10:00:00Z")
+    val held     = new java.util.concurrent.CountDownLatch(1)
+    val other    = new java.util.concurrent.CountDownLatch(1)
+    val stuck    =
+      registry.register("alice", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    val next =
+      registry.register("bob", "acme", "bi", "n2", "SELECT 2", now = t0, deadline = Some(t0))
+    // A node that does not answer its interrupt: the handle blocks until released.
+    registry.attachCancel(stuck, () => { held.await(); () })
+    registry.attachCancel(next, () => other.countDown())
+    val t1 = System.nanoTime()
+    h.expireOverdue(t0.plusSeconds(1), ActiveStatementHandlers.stopApart) shouldBe 2
+    (System.nanoTime() - t1) should be < 2_000_000_000L
+    other.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    registry.timedOut(stuck) shouldBe true
+    registry.timedOut(next) shouldBe true
+    history.snapshot(10).map(_.status) shouldBe List("timeout", "timeout")
+    held.countDown()
+
   it should "stop a probe past its deadline without a history row" in:
     val registry = new ActiveStatementRegistry()
     val history  = new StatementHistoryStore()

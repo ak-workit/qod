@@ -57,9 +57,10 @@ object RoutedExecutor:
         edge = caller.edge,
         // A handler's own commit message for its write (a restore, an undrop), else the verb's.
         commitMessage = caller.commitMessage,
-        // The node interrupts the statement past the caller's bound (GHSA-5px6-7m8w-p99q); the
-        // bounded wait below answers the caller at the same moment.
-        timeout = caller.statementBound
+        // The node interrupts the statement past the caller's bound (GHSA-5px6-7m8w-p99q), from
+        // its arrival; the bounded wait answers the caller at the same moment.
+        timeout = caller.statementBound,
+        arrivedAt = caller.arrivedAt
       )
 
   // Adapts FlightSqlRouter.execute to PreviewExecutor, mirroring the FlightSQL
@@ -90,133 +91,158 @@ object RoutedExecutor:
       recordExecution: Boolean
   ): CatalogPreviewHandlers.PreviewExecutor =
     (caller, poolKey, sql) =>
-      // Privilege from the typed flag ONLY (ExecCaller.system: a branch proposal's stored summary
-      // and a module's system SQL), never from the user name: names are not
-      // reserved, and a tenant user called "superuser" used to match the old
-      // `identity == "superuser"` test and run with the synthetic superuser set.
-      val isSuperuser = caller.system
-      val effectiveSetIO: IO[Either[ai.starlake.quack.edge.RouterFailure, Option[
-        ai.starlake.quack.ondemand.rbac.EffectiveSet
-      ]]] =
-        // `pools` axis, enforced here on the RESOLVED pool key rather than only at the MCP
-        // call sites that happen to take a `pool` argument: this is the single choke point
-        // every current and future PreviewExecutor caller routes through (run_sql,
-        // describe_table's sample fetch, preview, data diff, restore dry-run, undrop), so a
-        // token scoped to `pools` cannot reach an out-of-scope pool merely by omitting the
-        // argument and letting the caller pick one for it. `allowsPool` is `pools.forall(_
-        // .contains(pool))`, so `TokenRestriction.Unrestricted` (every superuser call site,
-        // and any token that never set the axis) always passes here.
-        // A branch pool (Epic 1) is never named on the axis: it inherits the axis from
-        // the pools of its parent tenant-db (any allowed parent pool admits the branch).
-        val poolAllowed =
-          if caller.restriction.allowsPool(poolKey.pool) then true
-          else if ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(poolKey.pool) then
-            sup
-              .findTenantDb(poolKey.tenant, poolKey.tenantDb)
-              .flatMap(_.branchOf)
-              .exists { parentId =>
-                sup
-                  .list()
-                  .map(_.key)
-                  .filter(k =>
-                    k.tenant == poolKey.tenant && sup
-                      .findTenantDb(k.tenant, k.tenantDb)
-                      .exists(_.id == parentId)
-                  )
-                  .exists(k => caller.restriction.allowsPool(k.pool))
-              }
-          else false
-        // branchOnly (Epic 1): writes are admitted only on a branch pool. Classified here on
-        // the raw statement, the same classifier the router applies downstream.
-        val writeOnMain =
-          caller.restriction.branchOnly &&
-            !ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(poolKey.pool) && {
-              val k = classifier.classify(sql)
-              k == ai.starlake.quack.model.StatementKind.Dml ||
-              k == ai.starlake.quack.model.StatementKind.Ddl
+      // The statement's time limit runs from here, unless its front door started it already (the
+      // REST data edge): the router's deadline and the bounded wait below end at that instant.
+      IO.realTimeInstant.flatMap { now =>
+        val arrived =
+          if caller.arrivedAt.isDefined then caller else caller.copy(arrivedAt = Some(now))
+        routed(sup, classifier, route, recordExecution)(arrived, poolKey, sql)
+      }
+
+  /** [[apply]] for a caller whose arrival is set. */
+  private def routed(
+      sup: PoolSupervisor,
+      classifier: StatementClassifier,
+      route: Run,
+      recordExecution: Boolean
+  )(caller: ExecCaller, poolKey: PoolKey, sql: String): IO[Either[RouterFailure, QueryResult]] =
+    // Privilege from the typed flag ONLY (ExecCaller.system: a branch proposal's stored summary
+    // and a module's system SQL), never from the user name: names are not
+    // reserved, and a tenant user called "superuser" used to match the old
+    // `identity == "superuser"` test and run with the synthetic superuser set.
+    val isSuperuser = caller.system
+    val effectiveSetIO: IO[Either[ai.starlake.quack.edge.RouterFailure, Option[
+      ai.starlake.quack.ondemand.rbac.EffectiveSet
+    ]]] =
+      // `pools` axis, enforced here on the RESOLVED pool key rather than only at the MCP
+      // call sites that happen to take a `pool` argument: this is the single choke point
+      // every current and future PreviewExecutor caller routes through (run_sql,
+      // describe_table's sample fetch, preview, data diff, restore dry-run, undrop), so a
+      // token scoped to `pools` cannot reach an out-of-scope pool merely by omitting the
+      // argument and letting the caller pick one for it. `allowsPool` is `pools.forall(_
+      // .contains(pool))`, so `TokenRestriction.Unrestricted` (every superuser call site,
+      // and any token that never set the axis) always passes here.
+      // A branch pool (Epic 1) is never named on the axis: it inherits the axis from
+      // the pools of its parent tenant-db (any allowed parent pool admits the branch).
+      val poolAllowed =
+        if caller.restriction.allowsPool(poolKey.pool) then true
+        else if ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(poolKey.pool) then
+          sup
+            .findTenantDb(poolKey.tenant, poolKey.tenantDb)
+            .flatMap(_.branchOf)
+            .exists { parentId =>
+              sup
+                .list()
+                .map(_.key)
+                .filter(k =>
+                  k.tenant == poolKey.tenant && sup
+                    .findTenantDb(k.tenant, k.tenantDb)
+                    .exists(_.id == parentId)
+                )
+                .exists(k => caller.restriction.allowsPool(k.pool))
             }
-        if !poolAllowed then
-          IO.pure(
+        else false
+      // branchOnly (Epic 1): writes are admitted only on a branch pool. Classified here on
+      // the raw statement, the same classifier the router applies downstream.
+      val writeOnMain =
+        caller.restriction.branchOnly &&
+          !ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(poolKey.pool) && {
+            val k = classifier.classify(sql)
+            k == ai.starlake.quack.model.StatementKind.Dml ||
+            k == ai.starlake.quack.model.StatementKind.Ddl
+          }
+      if !poolAllowed then
+        IO.pure(
+          Left(
+            ai.starlake.quack.edge.RouterFailure
+              .AccessDenied(s"pool '${poolKey.pool}' is not permitted for this token")
+          )
+        )
+      else if writeOnMain then
+        IO.pure(
+          Left(
+            ai.starlake.quack.edge.RouterFailure.AccessDenied(
+              "access denied: write_requires_branch: this token may only write on a branch " +
+                "(create_branch, then pass branch=<name>)"
+            )
+          )
+        )
+      else if isSuperuser then
+        val superuser = ai.starlake.quack.ondemand.state.RbacUser(
+          id = "",
+          tenant = None,
+          username = caller.identity,
+          kind = "admin"
+        )
+        IO.pure(
+          Right(
+            Some(
+              ai.starlake.quack.ondemand.rbac
+                .EffectiveSet(superuser, Nil, Nil, Nil, Nil, system = true)
+            )
+          )
+        )
+      else
+        IO.delay(sup.authorizeHandshakeDetailed(caller.authzRequest(poolKey))).map {
+          case Left(HandshakeDenial.Unavailable(reason)) =>
             Left(
               ai.starlake.quack.edge.RouterFailure
-                .AccessDenied(s"pool '${poolKey.pool}' is not permitted for this token")
+                .Unavailable(s"authorization service unavailable: $reason")
             )
-          )
-        else if writeOnMain then
-          IO.pure(
-            Left(
-              ai.starlake.quack.edge.RouterFailure.AccessDenied(
-                "access denied: write_requires_branch: this token may only write on a branch " +
-                  "(create_branch, then pass branch=<name>)"
-              )
+          case Left(denial) =>
+            Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(denial.message))
+          case Right(authorized) => Right(Some(authorized.effectiveSet))
+        }
+    effectiveSetIO.flatMap {
+      case Left(denied) => IO.pure(Left(denied))
+      case Right(eff)   =>
+        // Skip attenuation for the system caller's synthetic set rather than relying on
+        // attenuatedBy's Unrestricted no-op path: this keeps "the synthetic
+        // superuser set is never narrowed" an explicit invariant here, not
+        // an incidental consequence of ExecCaller.system building every system
+        // caller with TokenRestriction.Unrestricted.
+        val narrowed =
+          if isSuperuser then eff
+          else
+            eff.map(e =>
+              ai.starlake.quack.ondemand.rbac.Attenuation.attenuatedBy(e, caller.restriction)
             )
-          )
-        else if isSuperuser then
-          val superuser = ai.starlake.quack.ondemand.state.RbacUser(
-            id = "",
-            tenant = None,
-            username = caller.identity,
-            kind = "admin"
-          )
-          IO.pure(
-            Right(
-              Some(
-                ai.starlake.quack.ondemand.rbac
-                  .EffectiveSet(superuser, Nil, Nil, Nil, Nil, system = true)
-              )
-            )
-          )
-        else
-          IO.delay(sup.authorizeHandshakeDetailed(caller.authzRequest(poolKey))).map {
-            case Left(HandshakeDenial.Unavailable(reason)) =>
-              Left(
-                ai.starlake.quack.edge.RouterFailure
-                  .Unavailable(s"authorization service unavailable: $reason")
-              )
-            case Left(denial) =>
-              Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(denial.message))
-            case Right(authorized) => Right(Some(authorized.effectiveSet))
-          }
-      effectiveSetIO.flatMap {
-        case Left(denied) => IO.pure(Left(denied))
-        case Right(eff)   =>
-          // Skip attenuation for the system caller's synthetic set rather than relying on
-          // attenuatedBy's Unrestricted no-op path: this keeps "the synthetic
-          // superuser set is never narrowed" an explicit invariant here, not
-          // an incidental consequence of ExecCaller.system building every system
-          // caller with TokenRestriction.Unrestricted.
-          val narrowed =
-            if isSuperuser then eff
-            else
-              eff.map(e =>
-                ai.starlake.quack.ondemand.rbac.Attenuation.attenuatedBy(e, caller.restriction)
-              )
-          // Main binds `route` to viaRouter (adminDispatch = false): this closure
-          // is the single choke point every PreviewExecutor caller shares, and PAT attenuation
-          // narrows `narrowed` but the SQL admin dialect's own authorization does not know about
-          // that ceiling, so a claimed admin statement must stay on the pre-dialect routed path.
-          val run = route(caller, poolKey, sql, narrowed, recordExecution)
-          // BOUNDED WAIT: past this many milliseconds the caller of this executor gets a failure
-          // back. The node is stopped by the router, which got the same bound
-          // (`ExecCaller.statementBound`): the statement's registry entry expires and the node
-          // interrupts it (GHSA-5px6-7m8w-p99q). Nothing it did takes effect afterwards (below).
-          // BoundedWait rather than timeoutTo: timeoutTo cannot interrupt the IO.blocking node
-          // call, so it sat on the call past the limit. BoundedWait answers at the limit and
-          // abandons a result that arrives later (QueryResults.abandon): a stamped write's reader
-          // is disarmed before it is closed, so its connection goes without the COMMIT and the
-          // write rolls back, rather than committing a write the caller was told failed.
-          caller.restriction.stmtTimeoutMs match
-            case Some(ms) if ms > 0 =>
+        // Main binds `route` to viaRouter (adminDispatch = false): this closure
+        // is the single choke point every PreviewExecutor caller shares, and PAT attenuation
+        // narrows `narrowed` but the SQL admin dialect's own authorization does not know about
+        // that ceiling, so a claimed admin statement must stay on the pre-dialect routed path.
+        val run = route(caller, poolKey, sql, narrowed, recordExecution)
+        // BOUNDED WAIT: past this many milliseconds from the statement's arrival the caller of
+        // this executor gets a timeout back. The router got the same bound
+        // (`ExecCaller.statementBound`) from the same instant (`arrivedAt`): it sends nothing
+        // past it, and the statement's registry entry expires then, so the node interrupts what
+        // runs (GHSA-5px6-7m8w-p99q). Nothing it did takes effect afterwards (below).
+        // BoundedWait rather than timeoutTo: timeoutTo cannot interrupt the IO.blocking node
+        // call, so it sat on the call past the limit. BoundedWait answers at the limit and
+        // abandons a result that arrives later (QueryResults.abandon): a stamped write's reader
+        // is disarmed before it is closed, so its connection goes without the COMMIT and the
+        // write rolls back, rather than committing a write the caller was told failed.
+        caller.restriction.stmtTimeoutMs match
+          case Some(ms) if ms > 0 =>
+            IO.realTimeInstant.flatMap { now =>
               BoundedWait.closingLate(
                 run,
-                scala.concurrent.duration.FiniteDuration(
-                  ms.toLong,
-                  java.util.concurrent.TimeUnit.MILLISECONDS
-                ),
+                RoutedExecutor.left(caller.arrivedAt, ms.toLong, now),
                 ai.starlake.quack.edge.RouterFailure
-                  .Unavailable(s"statement exceeded this token's ${ms}ms limit"),
+                  .TimedOut(s"statement exceeded this token's ${ms}ms limit"),
                 _.close(),
                 abandon = Some(QueryResults.abandon)
               )
-            case _ => run
-      }
+            }
+          case _ => run
+    }
+
+  /** What is left of `ms` milliseconds from `arrivedAt` (now when unset) at `now`, never negative.
+    */
+  private[boot] def left(
+      arrivedAt: Option[java.time.Instant],
+      ms: Long,
+      now: java.time.Instant
+  ): scala.concurrent.duration.FiniteDuration =
+    val spent = arrivedAt.fold(0L)(a => java.time.Duration.between(a, now).toMillis)
+    scala.concurrent.duration.FiniteDuration(math.max(0L, ms - spent), "ms")

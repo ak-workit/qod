@@ -200,6 +200,8 @@ final case class PoolResponse(
     split: Boolean = false,
     // The pool's own statement time limit in seconds, null when it takes the manager's, 0 for none.
     statementTimeoutSec: Option[Int] = None,
+    // Whether a superuser set it: one a tenant admin set never runs past the manager's limit.
+    statementTimeoutBySuperuser: Boolean = false,
     // The limit its statements run under: the pool's, else the manager's. Null: no limit.
     effectiveStatementTimeoutSec: Option[Int] = None
 )
