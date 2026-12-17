@@ -32,6 +32,9 @@ final class LiveQodNode private (
   def node: RunningNode = at.node
   def endpoint: String  = at.endpoint
 
+  /** The node's process id: specs read its CPU time through it. */
+  def pid: Long = process.pid()
+
   /** The prelude producer of `principal`'s statements on this node. */
   def authorize(principal: NodePrincipal = LiveQodNode.Superuser): () => String =
     at.authorize(principal)
