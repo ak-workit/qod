@@ -60,6 +60,34 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
     registry.list().map(_.id) shouldBe List(idSession)
     history.snapshot(10).map(_.status) shouldBe List("killed", "killed")
 
+  "expireOverdue" should "stop the statements past their deadline and record each as timeout" in:
+    val registry = new ActiveStatementRegistry()
+    val history  = new StatementHistoryStore()
+    val h        = freshHandlers(registry, history)
+    val t0       = java.time.Instant.parse("2026-12-17T10:00:00Z")
+    val stopped  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val overdue  =
+      registry.register("alice", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    registry.attachCancel(overdue, () => { stopped.incrementAndGet(); () })
+    val later =
+      registry.register("bob", "acme", "bi", "n1", "SELECT 2", deadline = Some(t0.plusSeconds(60)))
+    registry.register("carol", "acme", "bi", "n1", "SELECT 3") // no limit
+    h.expireOverdue(t0.plusSeconds(1)) shouldBe 1
+    stopped.get shouldBe 1
+    registry.timedOut(overdue) shouldBe true
+    registry.list().map(_.id) should contain(later)
+    registry.list() should have size 2
+    history.snapshot(10).map(r => (r.user, r.status)) shouldBe List(("alice", "timeout"))
+
+  it should "stop a probe past its deadline without a history row" in:
+    val registry = new ActiveStatementRegistry()
+    val history  = new StatementHistoryStore()
+    val h        = freshHandlers(registry, history)
+    val t0       = java.time.Instant.parse("2026-12-17T10:00:00Z")
+    registry.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0), listed = false)
+    h.expireOverdue(t0) shouldBe 1
+    history.snapshot(10) shouldBe Nil
+
   "onPatKillBroadcast" should "kill by pat set from the wire payload" in:
     val registry = new ActiveStatementRegistry()
     val history  = new StatementHistoryStore()

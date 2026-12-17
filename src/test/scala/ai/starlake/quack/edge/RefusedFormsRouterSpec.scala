@@ -89,7 +89,8 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         IO { sent.synchronized(sent += sql); answer(sql) }
     val router = new FlightSqlRouter(

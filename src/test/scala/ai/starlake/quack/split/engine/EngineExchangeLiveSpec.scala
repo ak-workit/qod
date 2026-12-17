@@ -330,7 +330,7 @@ class EngineExchangeLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAft
       (cats.effect.IO.sleep(1500.millis) *> cats.effect.IO(stopped.set(System.nanoTime())) *>
         stop.complete(())).background
         .surround(
-          client.queryInterruptible(node.endpoint, node.token, long, node.authorize(), stop)
+          client.query(node.endpoint, node.token, long, None, node.authorize(), Some(stop))
         )
         .timeout(60.seconds)
         .unsafeRunSync()

@@ -56,7 +56,10 @@ object RoutedExecutor:
         source = caller.source,
         edge = caller.edge,
         // A handler's own commit message for its write (a restore, an undrop), else the verb's.
-        commitMessage = caller.commitMessage
+        commitMessage = caller.commitMessage,
+        // The node interrupts the statement past the caller's bound (GHSA-5px6-7m8w-p99q); the
+        // bounded wait below answers the caller at the same moment.
+        timeout = caller.statementBound
       )
 
   // Adapts FlightSqlRouter.execute to PreviewExecutor, mirroring the FlightSQL
@@ -78,12 +81,11 @@ object RoutedExecutor:
   // differently-scoped tokens belonging to the same user share one cached
   // closure; each call narrows its own copy on the way out, and the narrowed
   // copy is never the thing fed back into that cache.
-  // Caveat: the handler-level timeout cannot cancel the underlying IO.blocking
-  // node call, so a timed-out preview may leave that call to finish unobserved
-  // (bounded by previewTimeoutSec, pre-existing on the shared executor path;
-  // durable fix is bracketing the connection inside QuackHttpClient). The
-  // per-caller `stmtTimeoutMs` below is the same kind of bound: it is a
-  // BOUNDED WAIT, not a cancellation of the statement in flight.
+  // A handler-level timeout (previewTimeoutSec) cancels the call, and a call
+  // cancelled while its statement runs has the node interrupt it
+  // (QuackHttpClient, GHSA-5px6-7m8w-p99q). The per-caller `stmtTimeoutMs`
+  // below is a bounded wait for the caller, and goes to the router as the
+  // statement's own bound, where the node interrupts it.
   def apply(sup: PoolSupervisor, classifier: StatementClassifier, route: Run)(
       recordExecution: Boolean
   ): CatalogPreviewHandlers.PreviewExecutor =
@@ -194,10 +196,10 @@ object RoutedExecutor:
           // narrows `narrowed` but the SQL admin dialect's own authorization does not know about
           // that ceiling, so a claimed admin statement must stay on the pre-dialect routed path.
           val run = route(caller, poolKey, sql, narrowed, recordExecution)
-          // BOUNDED WAIT, not a node-side cancellation: past this many milliseconds the caller of
-          // this executor gets a failure back, while the node keeps executing the statement until
-          // it answers -- the same caveat as previewTimeoutSec above. Nothing it did takes effect
-          // afterwards (below); do not describe this branch as killing the statement on the node.
+          // BOUNDED WAIT: past this many milliseconds the caller of this executor gets a failure
+          // back. The node is stopped by the router, which got the same bound
+          // (`ExecCaller.statementBound`): the statement's registry entry expires and the node
+          // interrupts it (GHSA-5px6-7m8w-p99q). Nothing it did takes effect afterwards (below).
           // BoundedWait rather than timeoutTo: timeoutTo cannot interrupt the IO.blocking node
           // call, so it sat on the call past the limit. BoundedWait answers at the limit and
           // abandons a result that arrives later (QueryResults.abandon): a stamped write's reader

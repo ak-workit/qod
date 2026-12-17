@@ -777,6 +777,58 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     dst.listPools(db2.id).find(_.name == "sales").get.split shouldBe SplitSettings(enabled = true)
   }
 
+  it should "carry a pool's statement time limit, to a new pool and one that already exists" in {
+    def manifest(extra: String) = parser
+      .parse(
+        s"""apiVersion: quack-on-demand/v1
+           |kind: ConfigManifest
+           |exportedAt: '2026-06-05T12:00:00Z'
+           |exportedFrom: { managerVersion: x, hostname: y }
+           |tenants:
+           |  - name: tpch
+           |    tenantDbs:
+           |      - name: tpch_tpch1
+           |    pools:
+           |      - name: sales
+           |        tenantDb: tpch_tpch1
+           |        roleDistribution: { writeonly: 0, readonly: 0, dual: 1 }
+           |$extra""".stripMargin
+      )
+      .flatMap(_.as[ConfigManifest])
+      .fold(throw _, identity)
+    val dst = new InMemoryControlPlaneStore()
+    ManifestImporter.apply(
+      manifest("        statementTimeoutSec: 90\n"),
+      dst,
+      requireEncryption = false
+    ) shouldBe
+      Right(())
+    val tenantId = dst.listTenants().find(_.displayName == "tpch").map(_.id).get
+    def stored   =
+      val db = dst.listTenantDbs(tenantId).find(_.name == "tpch_tpch1").get
+      dst.listPools(db.id).find(_.name == "sales").get.statementTimeoutSec
+    stored shouldBe Some(90)
+    exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname)).tenants
+      .flatMap(_.pools)
+      .find(_.name == "sales")
+      .flatMap(_.statementTimeoutSec) shouldBe Some(90)
+    ManifestImporter.apply(
+      manifest("        statementTimeoutSec: 0\n"),
+      dst,
+      requireEncryption = false
+    ) shouldBe
+      Right(())
+    stored shouldBe Some(0)
+    // absent: the manager's limit
+    ManifestImporter.apply(manifest(""), dst, requireEncryption = false) shouldBe Right(())
+    stored shouldBe None
+    ManifestImporter
+      .apply(manifest("        statementTimeoutSec: -5\n"), dst, requireEncryption = false)
+      .left
+      .toOption
+      .exists(_.exists(_.contains("statementTimeoutSec -5 is negative"))) shouldBe true
+  }
+
   // ------------------------------------------------------------------
   // Test 10: a pool manifest that OMITS the autoscale band imports as
   // fixed-size (Pool.minNodes/maxNodes == None/None), so a pre-autoscale

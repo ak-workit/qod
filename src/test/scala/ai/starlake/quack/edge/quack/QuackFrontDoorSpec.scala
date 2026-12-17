@@ -211,7 +211,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
               fetchReply.getOrElse(
                 if fetchesServed <= fetchChunksBeforeEnd then fetchResp(true) else fetchResp(false)
               )
-            // The pinned node refuses CANCEL_REQUEST; a fake that accepted it would hide that.
+            // Refused, so a spec shows the interrupt is best effort: a node that refuses it still
+            // gets its DISCONNECT.
             case Type.CancelRequest => encodeError("Unsupported message type for server")
             case _                  => success
       if abortsTx then track(f, sent, resp)
@@ -1124,6 +1125,31 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.router.registry.kill(live.head.id)
     fx.transport.types.last shouldBe Type.Disconnect
 
+  // GHSA-5px6-7m8w-p99q: a DISCONNECT alone does not stop a statement while a FETCH waits on it.
+  it should "interrupt the statement on the node before it disconnects" in:
+    val fx = setup()
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    fx.router.registry.kill(fx.router.registry.list().head.id)
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  it should "interrupt a transaction's statement on the node before it disconnects" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN")
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT 1")
+    fx.router.registry.kill(fx.router.registry.list().head.id)
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+
+  it should "send no CANCEL_REQUEST for a statement that finished" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "SELECT 1")
+    fx.router.registry.list() shouldBe Nil
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+
   "BEGIN" should "hand its node connection to the transaction instead of disconnecting it" in:
     val fx     = setup()
     val connId = connect(fx)
@@ -1184,8 +1210,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val live = fx.router.registry.list()
     live should have size 1
     fx.router.registry.kill(live.head.id)
-    // The pinned node has no interrupt: DISCONNECT is the only kill, and it takes the
-    // transaction with it.
+    // The statement is interrupted (CANCEL_REQUEST), then the DISCONNECT takes the transaction
+    // with it.
     val last = fx.transport.posted.last
     last.header.msgType shouldBe Type.Disconnect
     last.header.connectionId shouldBe "NODE2"

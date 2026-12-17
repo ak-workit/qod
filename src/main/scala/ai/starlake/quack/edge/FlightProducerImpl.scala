@@ -300,6 +300,7 @@ final class FlightProducerImpl(
       case RouterFailure.Unavailable(_)   => CallStatus.UNAVAILABLE
       case RouterFailure.Internal(_)      => CallStatus.INTERNAL
       case RouterFailure.AlreadyExists(_) => CallStatus.ALREADY_EXISTS
+      case RouterFailure.TimedOut(_)      => CallStatus.TIMED_OUT
     status.withDescription(f.reason).toRuntimeException()
 
   /** INTERNAL Flight exception for an unexpected throwable. The raw message may leak SQL, hostnames

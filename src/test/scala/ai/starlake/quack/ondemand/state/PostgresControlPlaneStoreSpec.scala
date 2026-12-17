@@ -244,6 +244,24 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
       store.setPoolSplit("no-such-pool", chosen) shouldBe false
     }
 
+  it should "round-trip a pool's statement time limit, written only by an insert and its setter" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      store.upsertPool(pool.copy(statementTimeoutSec = Some(120)))
+      def stored = store.listPools(pool.tenantDbId).find(_.id == pool.id).get.statementTimeoutSec
+      stored shouldBe Some(120)
+      store.snapshot().pools.find(_.id == pool.id).get.statementTimeoutSec shouldBe Some(120)
+      // an upsert of the same id leaves the column alone
+      store.upsertPool(pool.copy(statementTimeoutSec = None, size = 3))
+      stored shouldBe Some(120)
+      store.setPoolStatementTimeout(pool.id, Some(0)) shouldBe true
+      stored shouldBe Some(0)
+      store.setPoolStatementTimeout(pool.id, None) shouldBe true
+      stored shouldBe None
+      store.setPoolStatementTimeout("no-such-pool", Some(5)) shouldBe false
+    }
+
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>
     store.upsertTenant(tenant)
     store.upsertTenantDb(tenantDb)

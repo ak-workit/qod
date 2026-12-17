@@ -134,6 +134,9 @@ int Serve(const NodeOptions &options) {
 	ApplyCachePolicy(config);
 	// Item 32 A: no constant subtree folded before the binder, so the describer reads every call.
 	ApplyOptimizerPolicy(config);
+	// GHSA-5px6-7m8w-p99q: no bare identifier turned into a string in a table function's arguments,
+	// so summary(<name>) cannot bind as an endless source.
+	ApplyIdentifierConversionPolicy(config);
 	RegisterS3EnvironmentGuard(config);
 	duckdb::DuckDB db(nullptr, &config);
 	// Before any SQL: a "." or ".." segment in a remote path is refused whatever reads it, a catalog's

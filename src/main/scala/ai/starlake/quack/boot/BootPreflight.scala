@@ -467,6 +467,19 @@ object BootPreflight extends LazyLogging:
   def checkPatMaxTtl(v: Long): Either[String, Unit] =
     PatLifetime.ceilingError(v).toLeft(())
 
+  /** Refuses a negative statement time limit (`QOD_STATEMENT_TIMEOUT_SEC`); 0 is none. */
+  def checkStatementTimeout(v: Int): Either[String, Unit] =
+    Either.cond(
+      v >= 0,
+      (),
+      s"QOD_STATEMENT_TIMEOUT_SEC (quack-on-demand.statementTimeoutSec) is $v: it must be 0 " +
+        "(no limit) or a number of seconds"
+    )
+
+  /** The statement time limit a pool that sets none gets, None for 0. */
+  def statementTimeout(v: Int): Option[scala.concurrent.duration.FiniteDuration] =
+    Option.when(v > 0)(scala.concurrent.duration.DurationInt(v).seconds)
+
   /** The one boot line naming the ceiling and where it came from. */
   def patCeilingLine(v: Long, readEnv: String => Option[String]): String =
     val source =

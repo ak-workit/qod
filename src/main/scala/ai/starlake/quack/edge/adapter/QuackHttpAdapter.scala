@@ -31,8 +31,8 @@ final class QuackHttpAdapter(
     *
     * `stampPrelude` when supplied routes to [[QuackHttpClient.queryStamped]] to run the prelude and
     * sql as two PREPARE statements on one wire connection; when None, routes to
-    * [[QuackHttpClient.query]], or to [[QuackHttpClient.queryInterruptible]] given an `interrupt`
-    * (an engine run's final stage, which is never stamped: [[NodeInterrupt]]).
+    * [[QuackHttpClient.query]]. Both take the `interrupt` the router hands every statement it
+    * sends, which a kill or the statement's deadline completes ([[NodeInterrupt]]).
     */
   def send(
       node: RunningNode,
@@ -46,10 +46,9 @@ final class QuackHttpAdapter(
       interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
     call(node, principal, recordLoad, onMint) { (endpoint, authorize) =>
-      (stampPrelude, interrupt) match
-        case (Some(p), _)    => client.queryStamped(endpoint, node.token, authorize, p, sql)
-        case (None, Some(i)) => client.queryInterruptible(endpoint, node.token, sql, authorize, i)
-        case (None, None)    => client.query(endpoint, node.token, sql, session, authorize)
+      stampPrelude match
+        case Some(p) => client.queryStamped(endpoint, node.token, authorize, p, sql, interrupt)
+        case None    => client.query(endpoint, node.token, sql, session, authorize, interrupt)
     }
 
   /** [[send]] for a write that must carry its commit message (a restore's or an undrop's: its
@@ -63,14 +62,16 @@ final class QuackHttpAdapter(
       sql: String,
       principal: NodePrincipal,
       prelude: Option[String],
-      recordLoad: Boolean
+      recordLoad: Boolean,
+      /** As [[send]]'s: has the node interrupt the write once it completes. */
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
     prelude match
       // Refused before the node is touched: nothing is booked against it.
       case None    => IO.pure(QuackResponse.Failed(QuackError.Permanent(QuackHttpAdapter.NoStamp)))
       case Some(p) =>
         call(node, principal, recordLoad, _ => ()) { (endpoint, authorize) =>
-          client.queryStampedRequired(endpoint, node.token, authorize, p, sql)
+          client.queryStampedRequired(endpoint, node.token, authorize, p, sql, interrupt)
         }
 
   /** One node call under the tracker's bookkeeping: `run` gets the node's endpoint (Quack's URI

@@ -21,6 +21,24 @@
   While `0069` runs, replicas still on an earlier release pause every call made with a personal
   access token until its backfill commits (a single pass over the tokens); session and password
   sign-ins are unaffected.
+- **Statements now stop after an hour by default, and every node must be restarted.** Liquibase
+  `0070` adds `statement_timeout_sec` to pools. `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
+  any statement still running past it, on its node; set it to `0` to keep statements unbounded, or
+  give a pool a longer limit (see Security). Set the same value on every replica. Restart every node
+  so it refuses bare words as table function arguments (see Breaking); a node started before the
+  upgrade still accepts them, and still loops on `summary(<bare word>)`.
+
+### Breaking
+
+- **A table function's argument must be a string literal or a subquery, never a bare word.** Nodes
+  set DuckDB's `table_function_identifier_conversion` to `DISABLE_IMPLICIT_STRING`, so
+  `read_csv(sales)` or `summary(orders)` is refused with `Binder Error: ... Please use a string
+  literal`: write `read_csv('sales.csv')`, `summary((SELECT * FROM orders))` or `SUMMARIZE orders`.
+  DuckDB read an unknown bare word as the string it spells, and `summary(<bare word>)` then ran
+  over no input and returned rows without end.
+- **A statement past its time limit is answered as timed out**: Flight SQL `TIMED_OUT`, the data
+  edge's `504 statement_timeout`, and status `timeout` in statement history (`killed` for an
+  administrator's kill; the statement's own row reads `permanent` with the reason).
 
 ### Added
 
@@ -58,6 +76,15 @@
   `%APPDATA%\gcloud\application_default_credentials.json` on Windows); the audience defaults to
   the Flight SQL host. The manager fetches Google's keys from www.googleapis.com. See
   examples/python/WORKLOAD_IDENTITY.md.
+- **A pool can have its own statement time limit.** `qod pool set-statement-timeout --tenant acme
+  --db acme_tpch --pool bi --seconds 600` (leave `--seconds` out to take the manager's
+  `QOD_STATEMENT_TIMEOUT_SEC` again), the pool page's Nodes tab, `POST /api/pool/setStatementTimeout`
+  or MCP `set_pool_statement_timeout`; pool answers carry `statementTimeoutSec` (the pool's own) and
+  `effectiveStatementTimeoutSec` (what its statements run under), and manifests carry
+  `statementTimeoutSec` on pools. A tenant admin sets from 1 second up to the manager's limit; only
+  a superuser sets a longer one, or `0` for none (`400 statement_timeout_above_ceiling`). A
+  personal access token's `stmtTimeoutMs` and the data edge's `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` can
+  only shorten it.
 - **A maximum lifetime for personal access tokens.** `QOD_PAT_MAX_TTL_SEC` caps every token of the
   manager (`0`, the default, means none; boot prints the ceiling it applies). A tenant admin sets a
   shorter maximum for the tenant (`qod tenant set-pat-max-ttl acme 7d`, the console's Access
@@ -73,6 +100,20 @@
   last read the token (it reads it again at most every 10 seconds). Token lists say what ends
   each token (`limitedBy`), Quick Connect's tokens live the shorter of 90 days and the maximum,
   and manifests carry `patMaxTtlSec` on tenants and users.
+
+### Security
+
+- **A kill or a time limit now stops the statement on its node** (GHSA-5px6-7m8w-p99q). `qod
+  statement kill`, `POST /api/statement/kill`, a revoked token's kill and every statement time
+  limit answered at once but only disconnected from the node, which kept running the statement
+  while a fetch of its result waited: a user whose statement never ends (for example
+  `summary(<bare word>)`, see Breaking) held a node core until the node was restarted. The manager
+  now has the node interrupt the statement (Quack `CANCEL_REQUEST`) before it disconnects, on every
+  door: Flight SQL, the native Quack front door (inside a client transaction too), REST, MCP and the
+  data edge, and when a client closes a result it did not read to its end. A statement whose answer
+  is cut by its limit or a kill reads `statement timed out` or `killed by an administrator`.
+  No limit applied to a statement unless its token or the data edge set one: see
+  `QOD_STATEMENT_TIMEOUT_SEC` under Upgrading.
 
 ## 0.17.2
 

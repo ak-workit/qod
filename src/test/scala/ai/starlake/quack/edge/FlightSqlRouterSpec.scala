@@ -177,7 +177,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         IO(answer.fold(stub())(_(node.nodeId, mintedNonce(keys, node.nodeId, authorize))))
     val adapter = new QuackHttpAdapter(client, tracker, keys)
@@ -1119,7 +1120,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         IO(stub())
     val adapter =
@@ -1328,7 +1330,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         capturedSql = sql
         IO.pure(TestArrow.okResponse())
@@ -1465,7 +1468,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         capturedSql = sql
         IO.pure(stub())
@@ -1903,6 +1907,122 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     Nil
   )
 
+  /** A node whose statement runs until it is interrupted, as qod-node's does, answering DuckDB's
+    * interrupt then (or the rows after 10 s). Counts the statements and the interrupts it saw.
+    */
+  private final class LongRunningClient extends QuackHttpClient(TestArrow.sharedAllocator):
+    val started     = new java.util.concurrent.CountDownLatch(1)
+    val statements  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val interrupted = new java.util.concurrent.atomic.AtomicInteger(0)
+    override def query(
+        endpoint: String,
+        token: String,
+        sql: String,
+        session: Option[String],
+        authorize: () => String,
+        interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
+    ) =
+      IO(statements.incrementAndGet()) *> IO(started.countDown()) *>
+        IO.race(interrupt.fold(IO.never[Unit])(_.get), IO.sleep(10.seconds)).map {
+          case Left(_) =>
+            interrupted.incrementAndGet()
+            QuackResponse.Failed(QuackError.Permanent("INTERRUPT Error: Interrupted!"), 1L)
+          case Right(_) => TestArrow.okResponse()
+        }
+
+  private def stopRouter(
+      base: FlightSqlRouter,
+      client: QuackHttpClient,
+      registry: ActiveStatementRegistry,
+      timeout: Option[FiniteDuration] = None
+  ) =
+    new FlightSqlRouter(
+      base.supervisor,
+      base.sessions,
+      base.tracker,
+      new QuackHttpAdapter(client, base.tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral()),
+      stmtInstruments = si,
+      registry = registry,
+      metadataFilterRewriter = mountedFilter,
+      protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
+      statementTimeout = timeout
+    )
+
+  // GHSA-5px6-7m8w-p99q: a kill or a timeout used to forget the statement while its node ran it on.
+  "a statement's stop" should "have the node interrupt a statement killed while it runs" in:
+    val registry     = new ActiveStatementRegistry()
+    val (base, _, _) = setup()
+    val client       = new LongRunningClient
+    val router       = stopRouter(base, client, registry)
+    val running      = router.execute("stop-1", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    val List(entry) = registry.list()
+    registry.kill(entry.id) shouldBe defined
+    running.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
+      Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
+    client.interrupted.get shouldBe 1
+    client.statements.get shouldBe 1 // never retried
+    registry.list() shouldBe Nil
+
+  it should "have the node interrupt a statement past its time limit, and answer it timed out" in:
+    val registry     = new ActiveStatementRegistry()
+    val (base, _, _) = setup()
+    val client       = new LongRunningClient
+    val router       = stopRouter(base, client, registry, timeout = Some(30.seconds))
+    val running      = router.execute("stop-2", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    registry.expire(Instant.now().plusSeconds(20)) shouldBe Nil
+    registry.expire(Instant.now().plusSeconds(31)) should have size 1
+    running.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
+      Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(30.seconds))))
+    client.interrupted.get shouldBe 1
+    client.statements.get shouldBe 1 // never retried
+    registry.timedOut("any") shouldBe false
+    registry.list() shouldBe Nil
+
+  it should "take the pool's own limit over the manager's, 0 being none" in:
+    val registry     = new ActiveStatementRegistry()
+    val (base, _, _) = setup()
+    base.supervisor
+      .setPoolStatementTimeout(poolKey, Some(5))
+      .unsafeRunSync() shouldBe a[Right[?, ?]]
+    val client  = new LongRunningClient
+    val router  = stopRouter(base, client, registry, timeout = Some(1.hour))
+    val running = router.execute("stop-3", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    client.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    registry.expire(Instant.now().plusSeconds(6)) should have size 1
+    running.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
+      Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(5.seconds))))
+
+    base.supervisor
+      .setPoolStatementTimeout(poolKey, Some(0))
+      .unsafeRunSync() shouldBe a[Right[?, ?]]
+    val unbound = new LongRunningClient
+    val again   = stopRouter(base, unbound, registry, timeout = Some(1.hour))
+    val longer  = again.execute("stop-4", "alice", poolKey, "SELECT 1").start.unsafeRunSync()
+    unbound.started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    registry.expire(Instant.now().plus(java.time.Duration.ofDays(30))) shouldBe Nil
+    val List(entry) = registry.list()
+    registry.kill(entry.id) shouldBe defined
+    longer.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe
+      Left(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
+
+  "FlightSqlRouter.statementLimit" should "take the least of the pool's and the caller's limits" in:
+    import FlightSqlRouter.statementLimit
+    statementLimit(false, None, Some(1.hour), None) shouldBe Some(1.hour)
+    statementLimit(false, Some(60), Some(1.hour), None) shouldBe Some(60.seconds)
+    statementLimit(false, Some(7200), Some(1.hour), None) shouldBe Some(2.hours)
+    statementLimit(false, Some(0), Some(1.hour), None) shouldBe None
+    statementLimit(false, Some(0), Some(1.hour), Some(5.seconds)) shouldBe Some(5.seconds)
+    statementLimit(false, Some(60), None, Some(2.minutes)) shouldBe Some(60.seconds)
+    statementLimit(false, None, None, None) shouldBe None
+    statementLimit(false, None, Some(1.hour), Some(Duration.Zero)) shouldBe Some(1.hour)
+
+  it should "not hold the system principal to the pool's or the manager's limit" in:
+    import FlightSqlRouter.statementLimit
+    statementLimit(true, Some(60), Some(1.hour), None) shouldBe None
+    statementLimit(true, None, Some(1.hour), Some(5.seconds)) shouldBe Some(5.seconds)
+
   it should "track the statement in the registry until the caller closes the stream" in:
     val registry     = new ActiveStatementRegistry()
     val (base, _, _) = setup()
@@ -2052,7 +2172,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO.pure(stub())
     val adapter2 =
@@ -2199,7 +2320,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO {
             val node  = nodes2.find(n => endpoint.endsWith(s":${n.port}")).get
@@ -2339,7 +2461,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { calls += ((None, sql)); TestArrow.okResponse() }
         override def queryStamped(
@@ -2347,7 +2470,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { calls += ((Some(prelude), sql)); TestArrow.okResponse() }
         override def queryStampedRequired(
@@ -2355,7 +2479,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO {
             required += ((prelude, sql))
@@ -2706,7 +2831,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { calls += ((None, sql)); TestArrow.okResponse() }
         override def queryStamped(
@@ -2714,7 +2840,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO {
             calls += ((Some(prelude), sql))
@@ -2947,7 +3074,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) = answer(endpoint)
       // The readiness check's own call ([[QuackHttpAdapter.answers]]): its bound is recorded, and
       // it is answered the same way.
@@ -3353,7 +3481,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         IO.pure(TestArrow.okResponse())
     val adapter =
@@ -4039,7 +4168,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         IO { sent.updateWith(endpoint)(c => Some(c.getOrElse(0) + 1)); TestArrow.okResponse() }
     // Runs once the router holds the snapshot it routes from, which still shows every node

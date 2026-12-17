@@ -100,6 +100,11 @@ trait ControlPlaneStore:
     * row was updated.
     */
   def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean
+
+  /** The only writer of a pool's statement time limit after its INSERT, as [[setPoolSplit]] is of
+    * its split columns. None takes the manager's limit, 0 is none. True when a row was updated.
+    */
+  def setPoolStatementTimeout(poolId: String, seconds: Option[Int]): Boolean
   def listPools(tenantDbId: String): List[Pool]
   def deletePool(id: String): Unit
 

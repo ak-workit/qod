@@ -56,7 +56,8 @@ object FlightEdgeHarness:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ): IO[QuackResponse] =
         IO { onAuthorize(authorize()); nodeQuery(sql) }
     new QuackHttpAdapter(client, tracker, keys)

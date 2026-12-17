@@ -163,18 +163,31 @@ final class ActiveStatementHandlers(
   private def killAndRecord(id: String): Unit =
     registry.kill(id).foreach(recordKilled)
 
-  private def recordKilled(s: ActiveStatement): Unit =
-    val now = Instant.now()
-    history.record(
-      StatementRecord(
-        ts = now,
-        user = s.user,
-        tenant = s.tenant,
-        pool = s.pool,
-        nodeId = s.nodeId,
-        sql = s.sql,
-        durationMs = math.max(0L, Duration.between(s.startedAt, now).toMillis),
-        status = "killed",
-        error = None
+  /** The statement time limit's sweep (GHSA-5px6-7m8w-p99q), run every second by `Main`: stops
+    * every statement past its deadline as a kill does (the node interrupts it) and records each
+    * listed one with status `timeout`, as a kill records `killed`. Returns how many it stopped.
+    */
+  def expireOverdue(now: Instant = Instant.now()): Int =
+    val overdue = registry.expire(now)
+    overdue.foreach(recordEnded(_, "timeout", now))
+    overdue.size
+
+  private def recordKilled(s: ActiveStatement): Unit = recordEnded(s, "killed", Instant.now())
+
+  // A probe (not listed) is stopped like any statement but leaves no history row, as it records
+  // none when it ends by itself.
+  private def recordEnded(s: ActiveStatement, status: String, now: Instant): Unit =
+    if s.listed then
+      history.record(
+        StatementRecord(
+          ts = now,
+          user = s.user,
+          tenant = s.tenant,
+          pool = s.pool,
+          nodeId = s.nodeId,
+          sql = s.sql,
+          durationMs = math.max(0L, Duration.between(s.startedAt, now).toMillis),
+          status = status,
+          error = None
+        )
       )
-    )

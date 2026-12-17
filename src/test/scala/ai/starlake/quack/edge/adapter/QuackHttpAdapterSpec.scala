@@ -76,7 +76,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
         token: String,
         sql: String,
         session: Option[String],
-        authorize: () => String
+        authorize: () => String,
+        interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
     ): IO[QuackResponse] =
       IO {
         preludes += authorize()
@@ -284,7 +285,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { recorded += s"plain:$sql"; TestArrow.okResponse() }
         override def queryStamped(
@@ -292,7 +294,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { recorded += s"stamped:$prelude|$sql"; TestArrow.okResponse() }
     val tracker = new NodeLoadTracker
@@ -341,7 +344,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             sql: String,
             session: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { recorded += s"plain:$sql"; TestArrow.okResponse() }
         override def queryStamped(
@@ -349,7 +353,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { recorded += s"best-effort:$prelude|$sql"; TestArrow.okResponse() }
         override def queryStampedRequired(
@@ -357,7 +362,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { recorded += s"required:$prelude|$sql"; TestArrow.okResponse() }
     val tracker = new NodeLoadTracker
@@ -402,7 +408,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             token: String,
             authorize: () => String,
             prelude: String,
-            sql: String
+            sql: String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ) =
           IO { sent.incrementAndGet(); TestArrow.okResponse() }
     val tracker = new NodeLoadTracker
@@ -557,7 +564,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             t: String,
             s: String,
             ss: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ): IO[QuackResponse] =
           IO.raiseError(new RuntimeException("socket reset"))
     new QuackHttpAdapter(
@@ -615,7 +623,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
             t: String,
             s: String,
             ss: Option[String],
-            authorize: () => String
+            authorize: () => String,
+            interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
         ): IO[QuackResponse] =
           IO.raiseError(boom)
     val tracker = new NodeLoadTracker
@@ -742,7 +751,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
         token: String,
         sql: String,
         session: Option[String],
-        authorize: () => String
+        authorize: () => String,
+        interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
     ): IO[QuackResponse] =
       IO {
         statements += sql
@@ -902,7 +912,8 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ): IO[QuackResponse] =
         IO {
           calls.incrementAndGet()

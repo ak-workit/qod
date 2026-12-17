@@ -330,10 +330,20 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     tenantDbs.remove(id)
 
   def upsertPool(p: Pool): Unit =
-    pools.put(p.id, pools.get(p.id).fold(p)(e => p.copy(split = e.split)))
+    pools.put(
+      p.id,
+      pools
+        .get(p.id)
+        .fold(p)(e => p.copy(split = e.split, statementTimeoutSec = e.statementTimeoutSec))
+    )
   def setPoolSplit(poolId: String, split: ai.starlake.quack.model.SplitSettings): Boolean =
     pools.get(poolId).exists { e =>
       pools.put(poolId, e.copy(split = split))
+      true
+    }
+  def setPoolStatementTimeout(poolId: String, seconds: Option[Int]): Boolean =
+    pools.get(poolId).exists { e =>
+      pools.put(poolId, e.copy(statementTimeoutSec = seconds))
       true
     }
   def listPools(tenantDbId: String): List[Pool] =

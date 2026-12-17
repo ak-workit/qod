@@ -270,7 +270,7 @@
     },
     {
       "version": "0.17.3",
-      "changesets": ["0068-workload-identity", "0069-pat-max-lifetime"],
+      "changesets": ["0068-workload-identity", "0069-pat-max-lifetime", "0070-pool-statement-timeout"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

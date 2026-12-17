@@ -17,6 +17,19 @@ void ApplyExtensionPolicy(duckdb::DBConfig &config, const ExtensionPolicy &polic
 //! bytes another user's keys fetched. Call it before the database opens.
 void ApplyCachePolicy(duckdb::DBConfig &config);
 
+//! The value of table_function_identifier_conversion on every node.
+constexpr const char *kIdentifierConversion = "DISABLE_IMPLICIT_STRING";
+
+//! Writes table_function_identifier_conversion = DISABLE_IMPLICIT_STRING into `config`
+//! (GHSA-5px6-7m8w-p99q). DuckDB 2.0's deprecated default turns a bare identifier that names no
+//! column, in a table function's arguments, into a string, after the binder's check that a TABLE
+//! parameter is a subquery: `summary(no_such_table)` then binds with no input and returns NULL rows
+//! without end, which any SQL user could start without reading a table. Turned off, such an argument
+//! is a binder error asking for a string literal. The setting is superuser-class, so only a superuser
+//! turns it back on. DuckDB marks the setting itself deprecated: once a pin bump removes it, this
+//! fails at open and goes, the conversion going with it. Call it before the database opens.
+void ApplyIdentifierConversionPolicy(duckdb::DBConfig &config);
+
 //! The optimizer every node runs without (CONTRACT Addendum 4 item 32 A).
 constexpr const char *kDisabledOptimizer = "remote_pushdown";
 

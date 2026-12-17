@@ -585,8 +585,11 @@ final class RestEdgeHandlers(
       req: RestRequest,
       via: CatalogPreviewHandlers.PreviewExecutor = executor
   )(use: QueryResult => IO[Either[RestError, A]]): Step[A] =
+    // The edge's bound goes to the router too, which has the node interrupt the statement past it
+    // (GHSA-5px6-7m8w-p99q): the bounded wait below answers the client, the node stops.
+    val bounded = t.caller.copy(stmtTimeout = Some(timeoutFor(t.caller)))
     val run: IO[Either[RestError, QueryResult]] =
-      IO.defer(via(t.caller, t.poolKey, sql))
+      IO.defer(via(bounded, t.poolKey, sql))
         .map {
           case Right(qr) => Right(closingOnce(qr))
           case Left(f)   => Left(onFailure(f))
@@ -704,6 +707,8 @@ final class RestEdgeHandlers(
     // routedExecutor's own bound on the token's stmtTimeoutMs (RoutedExecution).
     case RouterFailure.Unavailable(r) if r.startsWith("statement exceeded") =>
       RestError.StatementTimeout
+    // Stopped on its node past its pool's or the edge's limit.
+    case RouterFailure.TimedOut(_)    => RestError.StatementTimeout
     case RouterFailure.Unavailable(r) =>
       logger.warn(s"rest [$rid] pool unavailable")
       logger.debug(s"rest [$rid] pool unavailable: $r")

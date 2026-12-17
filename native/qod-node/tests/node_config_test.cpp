@@ -165,6 +165,41 @@ int main() {
 		Expect(Setting(optimized_con, "disabled_optimizers") == "remote_pushdown",
 		       "disabled_optimizers at open: " + Setting(optimized_con, "disabled_optimizers"));
 	}
+	// GHSA-5px6-7m8w-p99q: under DuckDB's default a bare identifier in summary() becomes a string after
+	// the binder's subquery check, so summary binds with no input and returns NULL rows without end. The
+	// policy turns the conversion off at open: the same statement is a binder error, and a subquery
+	// argument still works.
+	const std::string endless = "SELECT count(*) FROM (SELECT * FROM summary(qod_no_such_table) LIMIT 5)";
+	{
+		duckdb::DBConfig plain;
+		duckdb::DuckDB plain_db(nullptr, &plain);
+		duckdb::Connection plain_con(plain_db);
+		auto rows = plain_con.Query(endless);
+		Expect(!rows->HasError() && rows->FetchRaw()->GetValue(0, 0).ToString() == "5",
+		       "under DuckDB's default summary(<bare identifier>) is an endless source (the policy below must "
+		       "change something): " +
+		           (rows->HasError() ? rows->GetError() : std::string("no error")));
+	}
+	{
+		duckdb::DBConfig converted;
+		qod::ApplyIdentifierConversionPolicy(converted);
+		duckdb::DuckDB converted_db(nullptr, &converted);
+		duckdb::Connection converted_con(converted_db);
+		Expect(Setting(converted_con, "table_function_identifier_conversion") == "DISABLE_IMPLICIT_STRING",
+		       "table_function_identifier_conversion at open: " +
+		           Setting(converted_con, "table_function_identifier_conversion"));
+		auto refused = ErrorOf(converted_con, endless);
+		Expect(refused.find("Please use a string literal") != std::string::npos,
+		       "summary(<bare identifier>) under the policy: " + refused);
+		auto quoted = ErrorOf(converted_con, "SELECT * FROM summary(\"qod_no_such_table\") LIMIT 5");
+		Expect(quoted.find("Please use a string literal") != std::string::npos,
+		       "summary(<quoted identifier>) under the policy: " + quoted);
+		auto subquery = converted_con.Query("SELECT count(*) FROM summary((SELECT 1 AS a UNION ALL SELECT 2))");
+		Expect(!subquery->HasError() && subquery->FetchRaw()->GetValue(0, 0).ToString() == "2",
+		       "summary(<subquery>) under the policy: " +
+		           (subquery->HasError() ? subquery->GetError() : std::string("wrong count")));
+	}
+
 	Expect(qod::WithDisabledOptimizer("") == "remote_pushdown", "an empty disabled_optimizers");
 	Expect(qod::WithDisabledOptimizer("filter_pushdown") == "filter_pushdown,remote_pushdown",
 	       "one without remote_pushdown");

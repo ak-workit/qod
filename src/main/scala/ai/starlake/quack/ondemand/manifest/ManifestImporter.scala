@@ -262,6 +262,11 @@ object ManifestImporter extends LazyLogging:
           .foreach { msg =>
             errs += s"tenant '${t.name}' pool '${p.name}': $msg"
           }
+        // A statement time limit is seconds, 0 for none, or absent for the manager's.
+        p.statementTimeoutSec.filter(_ < 0).foreach { v =>
+          errs += s"tenant '${t.name}' pool '${p.name}': statementTimeoutSec $v is negative " +
+            "(seconds, 0 for no limit, or absent for the manager's)"
+        }
         // Per-cohort sums must match the pool's roleDistribution and total.
         if p.cohorts.nonEmpty then
           val sumW = p.cohorts.map(_.distribution.writeonly).sum
@@ -1212,11 +1217,14 @@ object ManifestImporter extends LazyLogging:
               podTemplateYaml = mp.podTemplateYaml,
               minNodes = mp.minNodes,
               maxNodes = mp.maxNodes,
-              split = SplitSettings(enabled = mp.split)
+              split = SplitSettings(enabled = mp.split),
+              statementTimeoutSec = mp.statementTimeoutSec
             )
             store.upsertPool(upserted)
-            // upsertPool leaves the split columns of an existing pool alone.
+            // upsertPool leaves the split columns and the statement time limit of an existing
+            // pool alone.
             store.setPoolSplit(upserted.id, upserted.split)
+            store.setPoolStatementTimeout(upserted.id, upserted.statementTimeoutSec)
             localPools.put(mp.name, upserted)
         }
       }

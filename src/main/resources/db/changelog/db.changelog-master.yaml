@@ -143,3 +143,5 @@ databaseChangeLog:
       file: db/changelog/0068-workload-identity.yaml
   - include:
       file: db/changelog/0069-pat-max-lifetime.yaml
+  - include:
+      file: db/changelog/0070-pool-statement-timeout.yaml

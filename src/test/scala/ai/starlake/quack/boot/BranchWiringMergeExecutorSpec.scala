@@ -122,7 +122,8 @@ class BranchWiringMergeExecutorSpec extends AnyFlatSpec with Matchers:
         token: String,
         sql: String,
         session: Option[String],
-        authorize: () => String
+        authorize: () => String,
+        interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
     ): IO[QuackResponse] =
       IO { sent.synchronized(sent += sql); authorize() } *> answer(sql)
     override def queryAll(

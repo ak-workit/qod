@@ -270,6 +270,35 @@ def set_split(
     call(ctx, "POST", "/api/pool/setSplit", body=body)
 
 
+@app.command("set-statement-timeout")
+@covers(
+    "POST",
+    "/api/pool/setStatementTimeout",
+    {
+        "tenant": "--tenant",
+        "tenantDb": "--db",
+        "pool": "--pool",
+        "statementTimeoutSec": "--seconds",
+    },
+)
+def set_statement_timeout(
+    ctx: typer.Context,
+    tenant: str = TENANT,
+    db: str = DB,
+    pool: str = POOL,
+    seconds: Optional[int] = typer.Option(
+        None, "--seconds",
+        help="Seconds a statement may run before it is stopped on its node; 0 for no limit "
+        "(superusers only). Omit to take the manager's limit (QOD_STATEMENT_TIMEOUT_SEC).",
+    ),
+):
+    """Set how long a pool's statements may run, or take the manager's limit."""
+    body = _key(tenant, db, pool)
+    if seconds is not None:
+        body["statementTimeoutSec"] = seconds
+    call(ctx, "POST", "/api/pool/setStatementTimeout", body=body)
+
+
 @app.command("set-pod-template")
 @covers(
     "POST",

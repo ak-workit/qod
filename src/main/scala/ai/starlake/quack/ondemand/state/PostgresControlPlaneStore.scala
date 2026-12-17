@@ -641,8 +641,9 @@ final class PostgresControlPlaneStore(
 
   // ---------------- Pool ----------------
 
-  // The split columns are written only at INSERT and by `setPoolSplit`, so a setter writing back a
-  // cached row cannot revert a peer's change.
+  // The split columns are written only at INSERT and by `setPoolSplit`, and the statement time
+  // limit only at INSERT and by `setPoolStatementTimeout`, so a setter writing back a cached row
+  // cannot revert a peer's change.
   def upsertPool(p: Pool): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_pool
@@ -650,8 +651,8 @@ final class PostgresControlPlaneStore(
         |   dist_writeonly, dist_readonly, dist_dual,
         |   max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |   cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |   init_sql_trusted, split)
-        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |   init_sql_trusted, split, statement_timeout_sec)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         |ON CONFLICT (id) DO UPDATE SET
         |  tenant_id               = EXCLUDED.tenant_id,
         |  tenant_db_id            = EXCLUDED.tenant_db_id,
@@ -701,7 +702,23 @@ final class PostgresControlPlaneStore(
         case None    => ps.setNull(19, Types.INTEGER)
       ps.setBoolean(20, p.initSqlTrusted)
       ps.setBoolean(21, p.split.enabled)
+      p.statementTimeoutSec match
+        case Some(v) => ps.setInt(22, v)
+        case None    => ps.setNull(22, Types.INTEGER)
       ps.executeUpdate()
+    finally ps.close()
+  }
+
+  def setPoolStatementTimeout(poolId: String, seconds: Option[Int]): Boolean = withConn { c =>
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_pool SET statement_timeout_sec = ? WHERE id = ?"
+    )
+    try
+      seconds match
+        case Some(v) => ps.setInt(1, v)
+        case None    => ps.setNull(1, Types.INTEGER)
+      ps.setString(2, poolId)
+      ps.executeUpdate() > 0
     finally ps.close()
   }
 
@@ -722,7 +739,7 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted, split
+        |       init_sql_trusted, split, statement_timeout_sec
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -762,7 +779,10 @@ final class PostgresControlPlaneStore(
       minNodes = Option(rs.getObject("min_nodes")).map(_.asInstanceOf[Number].intValue),
       maxNodes = Option(rs.getObject("max_nodes")).map(_.asInstanceOf[Number].intValue),
       initSqlTrusted = rs.getBoolean("init_sql_trusted"),
-      split = SplitSettings(enabled = rs.getBoolean("split"))
+      split = SplitSettings(enabled = rs.getBoolean("split")),
+      // Column added in changeset 0070; NULL takes the manager's limit.
+      statementTimeoutSec =
+        Option(rs.getObject("statement_timeout_sec")).map(_.asInstanceOf[Number].intValue)
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2261,7 +2281,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(

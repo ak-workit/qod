@@ -1,0 +1,16 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0070-pool-statement-timeout
+      author: qod
+      # No rollback block: Liquibase generates the drop of addColumn itself, and the release check
+      # reads a written drop as one way.
+      changes:
+        # A pool's own statement time limit, in seconds (GHSA-5px6-7m8w-p99q): NULL takes the
+        # manager's QOD_STATEMENT_TIMEOUT_SEC, 0 is none. Written at INSERT and then only by
+        # setPoolStatementTimeout, as the split column is, so a setter writing back a cached row
+        # cannot revert a peer's change. Not attached to qod_bump_policy_version(): a time limit
+        # changes no node verdict.
+        - addColumn:
+            tableName: qodstate_pool
+            columns:
+              - column: { name: statement_timeout_sec, type: INT }

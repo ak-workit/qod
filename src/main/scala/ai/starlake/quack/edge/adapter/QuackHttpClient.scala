@@ -48,28 +48,22 @@ open class QuackHttpClient(
     *
     * `session` is accepted for the callers' sake and unused: every call opens its own node
     * connection, so no server-side session is shared between calls.
+    *
+    * `interrupt` (the router hands every statement one, which a kill or the statement's deadline
+    * completes, and an engine run's final stage one of its own) completed before `sql` left keeps
+    * it unsent (Transient, `notSent`), and completed while it runs has the node interrupt it, the
+    * call still ending with the node's answer ([[NodeInterrupt]]). A cancel of the call while `sql`
+    * runs interrupts it too (GHSA-5px6-7m8w-p99q).
     */
   def query(
       endpoint: String,
       token: String,
       sql: String,
       session: Option[String],
-      authorize: () => String
-  ): IO[QuackResponse] =
-    queryNative(endpoint, token, sql, Some(authorize), within = None)
-
-  /** [[query]] for an engine run's final stage: `interrupt` completed before `sql` left keeps it
-    * unsent (Transient, `notSent`), and completed while it runs has the node interrupt it, the call
-    * still ending with the node's answer ([[NodeInterrupt]]).
-    */
-  def queryInterruptible(
-      endpoint: String,
-      token: String,
-      sql: String,
       authorize: () => String,
-      interrupt: DeferredSource[IO, Unit]
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
-    queryNative(endpoint, token, sql, Some(authorize), within = None, interrupt = Some(interrupt))
+    queryNative(endpoint, token, sql, Some(authorize), within = None, interrupt = interrupt)
 
   /** The node lease as a duration: how long a node may go without answering before it is not
     * serving ([[QuackHttpAdapter.probe]] bounds the health probe by it).
@@ -166,7 +160,7 @@ open class QuackHttpClient(
           .open(endpoint, token, within)
           .flatMap { conn =>
             (checkpoint(poll, conn.close()) *> runSetup(poll, conn, setup) *>
-              install(poll, conn, authorize) *> executed(conn, sql, interrupt, sent))
+              install(poll, conn, authorize) *> executed(poll, conn, sql, interrupt, sent))
               .handleErrorWith(t => conn.close() *> IO.raiseError(t))
           }
           .attempt
@@ -191,22 +185,40 @@ open class QuackHttpClient(
   /** `sql` on `conn`, `sent` set right before it goes out. With an `interrupt`: one already
     * completed sends nothing ([[NodeInterrupt.Unsent]], Transient, so `notSent`), and one that
     * completes while `sql` runs has the node interrupt it ([[NodeInterrupt.around]]).
+    *
+    * A cancel of the call while `sql` runs (a caller's `.timeout`) interrupts it the same way: the
+    * call waits for the node's answer to the interrupt, then closes whatever it holds, the answer
+    * included, so no statement is left running on the node once the cancel completes
+    * (GHSA-5px6-7m8w-p99q). Before this, a cancel waited for the statement's answer, which a
+    * statement with no end never sends.
     */
   private def executed(
+      poll: Poll[IO],
       conn: Connection,
       sql: String,
       interrupt: Option[DeferredSource[IO, Unit]],
       sent: java.util.concurrent.atomic.AtomicBoolean
   )(using IORuntime): IO[org.apache.arrow.vector.ipc.ArrowReader] =
-    interrupt match
-      case None    => IO(sent.set(true)) *> conn.execute(sql)
-      case Some(i) =>
-        i.tryGet.flatMap {
-          case Some(_) => IO.raiseError(QuackWireError.Transient(NodeInterrupt.Unsent))
-          case None    =>
-            IO(sent.set(true)) *>
-              NodeInterrupt.around(i, conn.interrupt(NodeInterrupt.Within))(conn.execute(sql))
+    interrupt.fold(IO.pure(Option.empty[Unit]))(_.tryGet).flatMap {
+      case Some(_) => IO.raiseError(QuackWireError.Transient(NodeInterrupt.Unsent))
+      case None    =>
+        IO.deferred[Unit].flatMap { cancelled =>
+          val stop = interrupt.fold[DeferredSource[IO, Unit]](cancelled)(
+            NodeInterrupt.either(_, cancelled)
+          )
+          val call =
+            NodeInterrupt.around(stop, conn.interrupt(NodeInterrupt.Within))(conn.execute(sql))
+          (IO(sent.set(true)) *> call.start).flatMap { running =>
+            poll(running.joinWithNever).onCancel(
+              cancelled.complete(()) *> running.join.flatMap {
+                case cats.effect.Outcome.Succeeded(answer) =>
+                  answer.flatMap(reader => IO.blocking(reader.close()))
+                case _ => conn.close()
+              }
+            )
+          }
         }
+    }
 
   /** A cancel point between two masked node calls: a cancel requested meanwhile is observed here,
     * and `release` frees what the step before acquired. Without it a timed-out caller would still
@@ -372,9 +384,11 @@ open class QuackHttpClient(
       token: String,
       authorize: () => String,
       prelude: String,
-      sql: String
+      sql: String,
+      /** As [[query]]'s: has the node interrupt `sql` once it completes. */
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
-    stamped(endpoint, token, authorize, prelude, sql, failOpen = true)
+    stamped(endpoint, token, authorize, prelude, sql, failOpen = true, interrupt)
 
   /** [[queryStamped]] for a write whose commit message must land on its commit: a table restore,
     * whose commit fence matches that message and whose lost answers are settled by it, and an
@@ -388,9 +402,11 @@ open class QuackHttpClient(
       token: String,
       authorize: () => String,
       prelude: String,
-      sql: String
+      sql: String,
+      /** As [[query]]'s: has the node interrupt `sql` once it completes. */
+      interrupt: Option[DeferredSource[IO, Unit]] = None
   ): IO[QuackResponse] =
-    stamped(endpoint, token, authorize, prelude, sql, failOpen = false)
+    stamped(endpoint, token, authorize, prelude, sql, failOpen = false, interrupt)
 
   /** The failure of a stamp that is required ([[queryStampedRequired]]): `sql` never went out. */
   private def stampFailed(t: Throwable, startNanos: FiniteDuration): IO[QuackResponse] =
@@ -404,7 +420,8 @@ open class QuackHttpClient(
       authorize: () => String,
       prelude: String,
       sql: String,
-      failOpen: Boolean
+      failOpen: Boolean,
+      interrupt: Option[DeferredSource[IO, Unit]]
   ): IO[QuackResponse] =
     IO.uncancelable { poll =>
       IO.monotonic.flatMap { startNanos =>
@@ -424,7 +441,16 @@ open class QuackHttpClient(
                       )
                       // Nothing is held once conn is closed, so the fallback may be cancelled whole.
                       conn.close() *>
-                        poll(queryNative(endpoint, token, sql, Some(authorize), within = None))
+                        poll(
+                          queryNative(
+                            endpoint,
+                            token,
+                            sql,
+                            Some(authorize),
+                            within = None,
+                            interrupt = interrupt
+                          )
+                        )
                     case Left(t) =>
                       logger.warn(
                         s"stamping prelude failed on $endpoint; the write is not sent: ${t.getMessage}"
@@ -433,7 +459,7 @@ open class QuackHttpClient(
                     case Right(()) =>
                       val sent = new java.util.concurrent.atomic.AtomicBoolean(false)
                       (checkpoint(poll, conn.close()) *> install(poll, conn, Some(authorize)) *>
-                        IO(sent.set(true)) *> conn.execute(sql)).attempt.flatMap {
+                        executed(poll, conn, sql, interrupt, sent)).attempt.flatMap {
                         case Left(t) =>
                           // DISCONNECT tears the server session down, rolling the open BEGIN back;
                           // no explicit ROLLBACK round-trip needed. Counted as sent all the same:

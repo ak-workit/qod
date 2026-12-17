@@ -483,14 +483,17 @@ final class QuackFrontDoor(
     * kill (a REST thread) and `finishStatement` (which runs it on the blocking pool) both need the
     * node to have seen the message when they return.
     *
-    * The handle kills with DISCONNECT (a run's final stage is interrupted with CANCEL_REQUEST
-    * instead, through [[QuackNodeLink.prepare]]'s interrupt): a streaming result cannot advance
-    * once its connection is gone, so a fresh link is simply DISCONNECTed, which both releases it
-    * and kills whatever runs on it. A link reused inside a client transaction must outlive the
-    * statement (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the
-    * statement is still the session's live one, that is, on an admin kill: it ends the transaction
-    * ([[abortTx]]), and the fence answers [[QuackFrontDoor.TxKilledMessage]]. Once
-    * `finishStatement` has retired the statement the same handle is a no-op.
+    * The router interrupts a statement whose PREPARE is in flight through
+    * [[QuackNodeLink.prepare]]'s interrupt. Once the node answered, the handle stops a statement
+    * that is still live (not finished) with a CANCEL_REQUEST before the DISCONNECT: a DISCONNECT
+    * alone does not stop a statement while a FETCH waits on it, as the node holds the connection
+    * for that FETCH (GHSA-5px6-7m8w-p99q). A fresh link is then DISCONNECTed, which also releases a
+    * finished statement's. A link reused inside a client transaction must outlive the statement
+    * (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the statement
+    * is still the session's live one, that is, on an admin kill or a deadline: it interrupts the
+    * statement and ends the transaction ([[abortTx]]), and the fence answers
+    * [[QuackFrontDoor.TxKilledMessage]]. Once `finishStatement` has retired the statement the same
+    * handle is a no-op.
     */
   private def closer(
       s: QuackSession,
@@ -502,9 +505,14 @@ final class QuackFrontDoor(
       () =>
         s.current.get() match
           case Some(st) if (st.link eq link) && !st.finished.get() =>
-            abortTx(s, link, QuackFrontDoor.TxKilledMessage).unsafeRunSync()
+            (link.interrupt(ai.starlake.quack.edge.adapter.NodeInterrupt.Within) *>
+              abortTx(s, link, QuackFrontDoor.TxKilledMessage)).unsafeRunSync()
           case _ => ()
-    else () => link.close().unsafeRunSync()
+    else
+      () =>
+        val live = s.current.get().exists(st => (st.link eq link) && !st.finished.get())
+        (IO.whenA(live)(link.interrupt(ai.starlake.quack.edge.adapter.NodeInterrupt.Within)) *>
+          link.close()).unsafeRunSync()
 
   /** Whether `node`'s process still serves its node id in the pool: what every link opened on it
     * checks before it sends anything ([[QuackNodeLink]]). False once a crash respawn, a restart or

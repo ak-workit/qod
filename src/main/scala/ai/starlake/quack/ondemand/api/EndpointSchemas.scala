@@ -10,35 +10,36 @@ import sttp.tapir.generic.auto._
   * `import EndpointSchemas.given`.
   */
 object EndpointSchemas:
-  given Schema[CatalogAttachFailureDto]  = Schema.derived
-  given Schema[NodeInfo]                 = Schema.derived
-  given Schema[NodeTolerationDto]        = Schema.derived
-  given Schema[NodePlacementDto]         = Schema.derived
-  given Schema[PoolCohortDto]            = Schema.derived
-  given Schema[PoolResponse]             = Schema.derived
-  given Schema[PoolListResponse]         = Schema.derived
-  given Schema[CreatePoolRequest]        = Schema.derived
-  given Schema[SetPoolResourcesRequest]  = Schema.derived
-  given Schema[SetPoolInitSqlRequest]    = Schema.derived
-  given Schema[SetPoolTemplateRequest]   = Schema.derived
-  given Schema[SetPoolAutoscaleRequest]  = Schema.derived
-  given Schema[SetPoolSplitRequest]      = Schema.derived
-  given Schema[ActiveStatementInfo]      = Schema.derived
-  given Schema[ActiveStatementsResponse] = Schema.derived
-  given Schema[KillStatementRequest]     = Schema.derived
-  given Schema[KillStatementResponse]    = Schema.derived
-  given Schema[AuditEventEntry]          = Schema.derived
-  given Schema[AuditListResponse]        = Schema.derived
-  given Schema[AuditActionsResponse]     = Schema.derived
-  given Schema[TrendBucketEntry]         = Schema.derived
-  given Schema[TrendsResponse]           = Schema.derived
-  given Schema[StatementTaskEntry]       = Schema.derived
-  given Schema[StatementHistoryRowEntry] = Schema.derived
-  given Schema[StatementSearchResponse]  = Schema.derived
-  given Schema[StatementRunResponse]     = Schema.derived
-  given Schema[UsageDayEntry]            = Schema.derived
-  given Schema[UsageGroupEntry]          = Schema.derived
-  given Schema[UsageResponse]            = Schema.derived
+  given Schema[CatalogAttachFailureDto]        = Schema.derived
+  given Schema[NodeInfo]                       = Schema.derived
+  given Schema[NodeTolerationDto]              = Schema.derived
+  given Schema[NodePlacementDto]               = Schema.derived
+  given Schema[PoolCohortDto]                  = Schema.derived
+  given Schema[PoolResponse]                   = Schema.derived
+  given Schema[PoolListResponse]               = Schema.derived
+  given Schema[CreatePoolRequest]              = Schema.derived
+  given Schema[SetPoolResourcesRequest]        = Schema.derived
+  given Schema[SetPoolInitSqlRequest]          = Schema.derived
+  given Schema[SetPoolTemplateRequest]         = Schema.derived
+  given Schema[SetPoolAutoscaleRequest]        = Schema.derived
+  given Schema[SetPoolSplitRequest]            = Schema.derived
+  given Schema[SetPoolStatementTimeoutRequest] = Schema.derived
+  given Schema[ActiveStatementInfo]            = Schema.derived
+  given Schema[ActiveStatementsResponse]       = Schema.derived
+  given Schema[KillStatementRequest]           = Schema.derived
+  given Schema[KillStatementResponse]          = Schema.derived
+  given Schema[AuditEventEntry]                = Schema.derived
+  given Schema[AuditListResponse]              = Schema.derived
+  given Schema[AuditActionsResponse]           = Schema.derived
+  given Schema[TrendBucketEntry]               = Schema.derived
+  given Schema[TrendsResponse]                 = Schema.derived
+  given Schema[StatementTaskEntry]             = Schema.derived
+  given Schema[StatementHistoryRowEntry]       = Schema.derived
+  given Schema[StatementSearchResponse]        = Schema.derived
+  given Schema[StatementRunResponse]           = Schema.derived
+  given Schema[UsageDayEntry]                  = Schema.derived
+  given Schema[UsageGroupEntry]                = Schema.derived
+  given Schema[UsageResponse]                  = Schema.derived
 
   // Scala 3 enums carry no auto-derivable Schema; both are string-valued on the wire.
   given Schema[ai.starlake.quack.ondemand.federation.iceberg.IcebergAuthType]     = Schema.string
