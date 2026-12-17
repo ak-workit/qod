@@ -3728,7 +3728,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out shouldBe a[Right[?, ?]]
     capturedSql() should include("table_name AS name")
-    capturedSql() should include("lower(schema_name) = lower('main')")
+    capturedSql() should include("NOT internal AND in_search_path(database_name, schema_name)")
     capturedSql() should include("duckdb_tables() WHERE (lower(database_name) = 'memory'")
 
   it should "deny a SHOW TABLES variant without ever reaching a node" in:

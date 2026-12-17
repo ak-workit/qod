@@ -33,9 +33,10 @@ import java.util.Locale
   * their PRAGMA spellings, are rewritten for every tenant principal: the node refuses its own
   * (DuckDB's lists every attached catalog, re-review C1-b; a PRAGMA in a batch reaches the node as
   * written and is refused there), and the rewrite's listings go through the metadata filter, which
-  * narrows them for a principal it narrows and leaves them whole for one it does not. The WHERE
-  * compares names in lower case, as DuckDB's catalog does (and as its own SHOW TABLES query does,
-  * pragma_queries.cpp).
+  * narrows them for a principal it narrows and leaves them whole for one it does not. SHOW TABLES
+  * keeps DuckDB's own predicate, `in_search_path`, which the node evaluates on the session's search
+  * path, so it lists the catalog's `main` and temp tables beside the session schema's, as DuckDB
+  * does. The other WHEREs compare names in lower case, as DuckDB's catalog does.
   */
 private[quack] object RefusedForms:
 
@@ -256,13 +257,18 @@ private[quack] object RefusedForms:
       "is_nullable = 'NO' AS notnull, column_default AS dflt_value, NULL::BOOLEAN AS pk " +
       columnsOf(t)
 
-  private def inSchema(p: SessionPath): String =
-    s"lower(database_name) = lower(${lit(p.catalog)}) AND lower(schema_name) = lower(${lit(p.schema)})"
+  /** DuckDB's own SHOW TABLES predicate (pragma_queries.cpp, `PragmaShowTables`), evaluated on the
+    * node against the session's search path (the router's USE prelude): the session schema, its
+    * catalog's `main` and the temp catalog's, not the session schema alone. `NOT internal` is what
+    * DuckDB's parenless `duckdb_tables` / `duckdb_views` views add (default_views.cpp); without it
+    * the system catalog's own views, on the search path too, would be listed.
+    */
+  private val OnSearchPath = "NOT internal AND in_search_path(database_name, schema_name)"
 
-  /** SHOW TABLES: the tables and views of the session schema, as one `name` column. */
+  /** SHOW TABLES: the tables and views on the session's search path, as one `name` column. */
   def showTables(p: SessionPath): String =
-    s"SELECT table_name AS name FROM duckdb_tables() WHERE ${inSchema(p)} UNION ALL " +
-      s"SELECT view_name AS name FROM duckdb_views() WHERE ${inSchema(p)} ORDER BY name"
+    s"SELECT table_name AS name FROM duckdb_tables() WHERE $OnSearchPath UNION ALL " +
+      s"SELECT view_name AS name FROM duckdb_views() WHERE $OnSearchPath ORDER BY name"
 
   /** SHOW ALL TABLES: DuckDB's own expanded listing (pragma_queries.cpp,
     * `PragmaShowTablesExpanded`), on the catalog functions the filter narrows; `NOT internal` is

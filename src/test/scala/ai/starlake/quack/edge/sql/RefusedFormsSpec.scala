@@ -1,7 +1,11 @@
 package ai.starlake.quack.edge.sql
 
+import ai.starlake.quack.edge.cls.SchemaContext
+import ai.starlake.quack.edge.meta.{MetadataFilterOutcome, MetadataFilterRewriter}
 import ai.starlake.quack.edge.sql.RefusedForms.{Form, SessionPath, Target}
 import ai.starlake.quack.ondemand.InProcessDuckDb
+import ai.starlake.quack.ondemand.rbac.EffectiveSet
+import ai.starlake.quack.ondemand.state.{RbacUser, RolePermission}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -187,7 +191,15 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         "(2, 'b', NULL, NULL, NULL, NULL, NULL, NULL), " +
         "(3, 'b', 3.25, TIMESTAMP '2026-02-01', 7.5, false, [2, 3], DATE '2026-03-01')",
       "CREATE VIEW acme_db.tpch1.w AS SELECT id, v FROM acme_db.tpch1.t",
-      "USE acme_db.tpch1"
+      // On DuckDB's search path once the session uses acme_db.tpch1: the catalog's `main` (the
+      // default database's) and the temp catalog's. Off it: another schema, another catalog.
+      "CREATE TABLE acme_db.main.u (id INTEGER)",
+      "CREATE VIEW acme_db.main.uv AS SELECT 1 AS x",
+      "CREATE SCHEMA acme_db.other",
+      "CREATE TABLE acme_db.other.x (id INTEGER)",
+      "CREATE TABLE memory.main.m (id INTEGER)",
+      "USE acme_db.tpch1",
+      "CREATE TEMP TABLE tmp (id INTEGER)"
     ).foreach(s => conn.createStatement().execute(s))
 
   override def afterAll(): Unit = if conn != null then conn.close()
@@ -241,6 +253,28 @@ class RefusedFormsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     names(RefusedForms.showTables(path.get)) shouldBe names("PRAGMA show_tables")
     rows(RefusedForms.showAllTables(path.get)) shouldBe rows("PRAGMA show_tables_expanded")
     names(RefusedForms.showAllTables(path.get)) shouldBe names("PRAGMA show_tables_expanded")
+  }
+
+  it should "list DuckDB's search path, not the session schema alone" in {
+    // The session uses acme_db.tpch1, so DuckDB's search path also holds acme_db.main and
+    // temp.main; acme_db.other and memory.main are off it.
+    rows("SHOW TABLES").flatten shouldBe List("t", "tmp", "u", "uv", "w")
+    rows(RefusedForms.showTables(path.get)) shouldBe rows("SHOW TABLES")
+  }
+
+  it should "list every granted table on the search path once the metadata filter narrows it" in {
+    val grants = List("tpch1" -> "t", "main" -> "u").zipWithIndex.map { case ((s, t), i) =>
+      RolePermission(s"p-$i", "r-1", "acme_db", s, t, "RO")
+    }
+    val alice = EffectiveSet(RbacUser("u-1", Some("acme"), "alice", "user"), Nil, Nil, grants, Nil)
+    val ctx   = SchemaContext(Some("acme_db"), Some("tpch1"), Set.empty)
+    new MetadataFilterRewriter(enabled = true).rewrite(
+      RefusedForms.showTables(path.get),
+      alice,
+      ctx
+    ) match
+      case MetadataFilterOutcome.Rewritten(sql) => rows(sql).flatten shouldBe List("t", "u")
+      case other => fail(s"expected the filtered listing, got $other")
   }
 
   "the SUMMARIZE query" should "answer DuckDB's SUMMARIZE" in {

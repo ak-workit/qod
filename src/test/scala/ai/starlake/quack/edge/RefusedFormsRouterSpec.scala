@@ -120,7 +120,7 @@ class RefusedFormsRouterSpec extends AnyFlatSpec with Matchers:
     sql should not include "SHOW"
     // The rewrite's own predicate, then the filter's derived table around each catalog function:
     // the filter saw the rewritten statement, so it ran after the rewriter.
-    sql should include("lower(schema_name) = lower('main')")
+    sql should include("NOT internal AND in_search_path(database_name, schema_name)")
     sql should include("(SELECT * FROM duckdb_tables() WHERE (lower(database_name) = 'memory'")
     sql should include("(SELECT * FROM duckdb_views() WHERE (lower(database_name) = 'memory'")
     sql should include("table_name = 't'")

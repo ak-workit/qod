@@ -43,8 +43,8 @@ import scala.sys.process.{Process, ProcessLogger}
 /** Task 19 on a real qod-node decided by the manager's own decision route, through both front doors
   * (the FlightSQL router's Arrow transport, and the native Quack front door driven by the DuckDB
   * 2.0 CLI's `quack_query`), for tenant users of a duckdb-file database `acme_db` (schema `tpch1`):
-  * alice reads `t` and the secure view `sv` (over `secret`, which she cannot read), bob reads only
-  * `other`.
+  * alice reads `t`, the secure view `sv` (over `secret`, which she cannot read) and `main.u`, bob
+  * reads only `other`.
   *
   * Two routers serve the same node: `gated` mounts the metadata filter, as `Main` always does;
   * `open` does not, so its cases show the node's own refusals with nothing narrowed in front of
@@ -82,7 +82,7 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       },
       Nil
     )
-  private val alice = user("u-alice", "alice", "tpch1" -> "t", "tpch1" -> "sv")
+  private val alice = user("u-alice", "alice", "tpch1" -> "t", "tpch1" -> "sv", "main" -> "u")
   private val bob   = user("u-bob", "bob", "tpch1" -> "other")
   // ADD COLUMN ... DEFAULT nextval(...): carol may alter t2 and update s2, dave only alter t2.
   private val carol = user("u-carol", "carol", ("tpch1", "t2", "ALL"), ("tpch1", "s2", "RW"))
@@ -148,6 +148,8 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
            |CREATE SECURE VIEW acme_db.tpch1.sv AS SELECT x FROM acme_db.tpch1.secret;
            |CREATE TABLE acme_db.tpch1.t2 AS SELECT range AS id FROM range(3);
            |CREATE SEQUENCE acme_db.tpch1.s2;
+           |CREATE TABLE acme_db.main.u AS SELECT 1 AS id;
+           |CREATE TABLE acme_db.main.hidden AS SELECT 1 AS id;
            |""".stripMargin
       val backend = new QuackBackend:
         def allowsLocalFiles = true
@@ -514,15 +516,18 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   }
 
   "SHOW TABLES" should "list only the tables the principal is granted" in {
-    flight(gated, "alice", "SHOW TABLES") shouldBe Right(List("sv", "t"))
+    // The session schema is tpch1; DuckDB's search path also holds acme_db.main, where alice
+    // reads u and not hidden.
+    flight(gated, "alice", "SHOW TABLES") shouldBe Right(List("sv", "t", "u"))
+    flight(gated, "alice", "PRAGMA show_tables") shouldBe Right(List("sv", "t", "u"))
     flight(gated, "bob", "SHOW TABLES") shouldBe Right(List("other"))
     val (rc, out, err) = native(gatedPort, "alice", "SHOW TABLES")
     withClue(err)(rc shouldBe 0)
-    out.split("\n").toList shouldBe List("sv", "t")
+    out.split("\n").toList shouldBe List("sv", "t", "u")
     flight(gated, "alice", "SHOW ALL TABLES").map(
       _.map(_.split(",").take(3).mkString("."))
     ) shouldBe
-      Right(List("acme_db.tpch1.sv", "acme_db.tpch1.t"))
+      Right(List("acme_db.main.u", "acme_db.tpch1.sv", "acme_db.tpch1.t"))
   }
 
   "SHOW <setting>" should "stay refused" in {
