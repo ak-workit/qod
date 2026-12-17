@@ -374,8 +374,8 @@ object ManifestExporter extends LazyLogging:
             .map(_.sortBy(_.location).map(l => ManifestTenantLocation(l.location))),
           // Written as stored: name, kind, config, audience and each mapping's subject and user
           // name. No kind this release stores holds a secret (an aws config is its regions, an
-          // azure one its Entra tenant id); a kind whose config holds one must redact it here, as
-          // clientSecret and opaToken are.
+          // azure one its Entra tenant id, a gcp one is empty); a kind whose config holds one must
+          // redact it here, as clientSecret and opaToken are.
           workloadIssuers = issuersByTenant.get(t.id).map { issuers =>
             val mappings = store.listWorkloadMappings(t.id)
             issuers.sortBy(_.name.toLowerCase(java.util.Locale.ROOT)).map { i =>

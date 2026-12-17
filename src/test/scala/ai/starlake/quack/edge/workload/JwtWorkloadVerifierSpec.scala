@@ -25,8 +25,13 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
 
   private val Issuer = azureIssuer()
 
-  private def through(v: JwtWorkloadVerifier, p: String, issuer: WorkloadIssuer = Issuer) =
-    v.readProof(p).left.map(JwtFailure.Refused(_)).flatMap(v.verify(_, issuer, Audience))
+  private def through(
+      v: JwtWorkloadVerifier,
+      p: String,
+      issuer: WorkloadIssuer = Issuer,
+      audience: String = Audience
+  ) =
+    v.readProof(p).left.map(JwtFailure.Refused(_)).flatMap(v.verify(_, issuer, audience))
 
   private def refused(category: String) = Left(JwtFailure.Refused(category))
 
@@ -238,6 +243,79 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
     through(verifier(), token) shouldBe Right(JwtCaller(Oid, Oid))
   }
 
+  private val Gcp = gcpIssuer()
+
+  private def gcp(v: JwtWorkloadVerifier, c: JWTClaimsSet = gcpClaims()) =
+    through(v, proof(c), Gcp, GcpAudience)
+
+  "a Google ID token" should "name the gcp issuer under either issuer form, fetching no key" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
+    List(GoogleIssuer, "accounts.google.com").foreach { iss =>
+      val p = v.readProof(proof(gcpClaims(iss = iss))).toOption.get
+      (p.iss, p.issuerKey, p.kind) shouldBe ((iss, "gcp", GcpIssuers))
+    }
+    List(
+      "https://accounts.google.com/",
+      "http://accounts.google.com",
+      "https://ACCOUNTS.google.com",
+      "https://accounts.google.com.evil.example",
+      "https://evil.example/accounts.google.com",
+      "https://securetoken.google.com/acme-prod"
+    ).foreach(iss =>
+      withClue(iss)(v.readProof(proof(gcpClaims(iss = iss))) shouldBe Left(UnknownIssuer))
+    )
+    keys.fetches.get() shouldBe 0
+  }
+
+  it should "verify against Google's key set only, naming the unique id and the email" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
+    gcp(v) shouldBe Right(JwtCaller(GcpUniqueId, GcpEmail))
+    gcp(v, gcpClaims(email = None)) shouldBe Right(JwtCaller(GcpUniqueId, GcpUniqueId))
+    gcp(v, gcpClaims(iss = "accounts.google.com")) shouldBe Right(JwtCaller(GcpUniqueId, GcpEmail))
+    keys.fetches.get() shouldBe 1
+    keys.urls.asScala.toList shouldBe List(GcpKeysUrl)
+  }
+
+  it should "refuse a token whose subject is no unique id, and check time and audience" in {
+    val v = verifier()
+    gcp(v, gcpClaims(sub = None)) shouldBe refused(MissingClaim)
+    gcp(v, gcpClaims(sub = Some(GcpEmail))) shouldBe refused(MissingClaim)
+    gcp(v, gcpClaims(sub = Some(""))) shouldBe refused(MissingClaim)
+    // A signed subject is read as signed: no trim maps " 123\n" or "\u0000123" to 123.
+    for sub <- List(s" $GcpUniqueId", s"$GcpUniqueId\n", s"\u0000$GcpUniqueId") do
+      withClue(sub.flatMap(c => if c.isDigit then c.toString else f"\\u${c.toInt}%04x"))(
+        gcp(v, gcpClaims(sub = Some(sub))) shouldBe refused(MissingClaim)
+      )
+    gcp(v, gcpClaims(aud = List("another.example.com"))) shouldBe refused(WrongAudience)
+    gcp(v, gcpClaims(exp = Some(Start.minusSeconds(61)))) shouldBe refused(ExpiredProof)
+    gcp(v, gcpClaims(exp = None)) shouldBe refused(MissingClaim)
+  }
+
+  it should "never cross into an azure issuer, nor an Azure token into a gcp one" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
+    val read = v.readProof(proof(gcpClaims())).toOption.get
+    v.verify(read, Issuer, GcpAudience) shouldBe refused(UnknownIssuer)
+    v.verify(v.readProof(proof()).toOption.get, Gcp, Audience) shouldBe refused(UnknownIssuer)
+    keys.fetches.get() shouldBe 0
+  }
+
+  it should "keep a key set per gcp issuer, all of them reading the same URL" in {
+    val keys = new Keys()
+    val v    = verifier(keys)
+    gcp(v).isRight shouldBe true
+    through(
+      v,
+      proof(gcpClaims()),
+      gcpIssuer(id = "6" * 32, tenant = "globex"),
+      GcpAudience
+    ).isRight shouldBe true
+    keys.fetches.get() shouldBe 2
+    keys.urls.asScala.toSet shouldBe Set(GcpKeysUrl)
+  }
+
 object JwtWorkloadVerifierSpec:
   val Tid      = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
   val Oid      = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9"
@@ -248,6 +326,12 @@ object JwtWorkloadVerifierSpec:
   val V2Issuer = s"https://login.microsoftonline.com/$Tid/v2.0"
   val V1Issuer = s"https://sts.windows.net/$Tid/"
   val KeysUrl  = s"https://login.microsoftonline.com/$Tid/discovery/v2.0/keys"
+
+  val GoogleIssuer = "https://accounts.google.com"
+  val GcpKeysUrl   = "https://www.googleapis.com/oauth2/v3/certs"
+  val GcpUniqueId  = "112233445566778899001"
+  val GcpEmail     = "loader@acme-prod.iam.gserviceaccount.com"
+  val GcpAudience  = "warehouse.example.com"
 
   lazy val Key: RSAKey  = new RSAKeyGenerator(2048).keyID("rsa-1").generate()
   lazy val EcKey: ECKey = new ECKeyGenerator(Curve.P_256).keyID("ec-1").generate()
@@ -307,13 +391,13 @@ object JwtWorkloadVerifierSpec:
       else throw new IOException(OidcBearerAuthenticator.JwksUnavailable)
 
   def verifier(keys: Keys = new Keys(), clock: Clock = Now): JwtWorkloadVerifier =
-    new JwtWorkloadVerifier(clock, keys.retriever, List(AzureIssuers))
+    new JwtWorkloadVerifier(clock, keys.retriever, JwtWorkloadVerifier.Kinds)
 
   /** For specs that verify no JWT: any key fetch fails. */
   def noKeys(clock: Clock = Clock.systemUTC()): JwtWorkloadVerifier =
     val keys = new Keys()
     keys.up = false
-    new JwtWorkloadVerifier(clock, keys.retriever, List(AzureIssuers))
+    new JwtWorkloadVerifier(clock, keys.retriever, JwtWorkloadVerifier.Kinds)
 
   def azureIssuer(
       id: String = "3" * 32,
@@ -331,3 +415,27 @@ object JwtWorkloadVerifierSpec:
       0L,
       0L
     )
+
+  /** A service account's ID token as the metadata server writes it with `format=full`. */
+  def gcpClaims(
+      iss: String = GoogleIssuer,
+      aud: List[String] = List(GcpAudience),
+      exp: Option[Instant] = Some(Start.plusSeconds(3600)),
+      sub: Option[String] = Some(GcpUniqueId),
+      email: Option[String] = Some(GcpEmail)
+  ): JWTClaimsSet =
+    claims(
+      iss = iss,
+      aud = aud,
+      exp = exp,
+      extra =
+        Map[String, AnyRef]("azp" -> GcpUniqueId, "email_verified" -> java.lang.Boolean.TRUE) ++
+          sub.map("sub" -> _) ++ email.map("email" -> _)
+    )
+
+  def gcpIssuer(
+      id: String = "7" * 32,
+      tenant: String = "acme",
+      audience: Option[String] = None
+  ): WorkloadIssuer =
+    WorkloadIssuer(id, tenant, "corp-gcp", WorkloadKind.Gcp, Json.obj(), "gcp", audience, 0L, 0L)

@@ -9,6 +9,8 @@ import com.nimbusds.jwt.JWTClaimsSet
   * says.
   */
 object AzureIssuers extends JwtKind:
+  import JwtKind.text
+
   val kind: WorkloadKind = WorkloadKind.Azure
 
   private val Host = "https://login.microsoftonline.com"
@@ -39,8 +41,3 @@ object AzureIssuers extends JwtKind:
           Left(WorkloadCategory.TenantMismatch)
         else Right(JwtCaller(oid, text(claims, "azp").orElse(text(claims, "appid")).getOrElse(oid)))
       case _ => Left(WorkloadCategory.MissingClaim)
-
-  private def text(claims: JWTClaimsSet, name: String): Option[String] =
-    claims.getClaim(name) match
-      case s: String if s.nonEmpty => Some(s)
-      case _                       => None

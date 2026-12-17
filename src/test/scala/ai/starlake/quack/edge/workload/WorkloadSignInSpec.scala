@@ -44,6 +44,14 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
   private def azureDir(mappings: List[WorkloadMapping] = List(Mapping, AzureMapping)) =
     Dir(issuerRows = List(Issuer, AzureIssuer), mappingRows = mappings)
 
+  // No audience of its own: Google mints a token for any audience, so the deployment's applies.
+  private val GcpIssuer  = Jwt.gcpIssuer()
+  private val GcpMapping = WorkloadMapping("5" * 32, GcpIssuer.id, Alice.id, Jwt.GcpUniqueId, 0L)
+  private def gcpDir(mappings: List[WorkloadMapping] = List(Mapping, GcpMapping)) =
+    Dir(issuerRows = List(Issuer, GcpIssuer), mappingRows = mappings)
+  private def gcpProof(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.gcpClaims(aud = List(Audience))) =
+    Jwt.proof(c)
+
   private final class Dir(
       issuerRows: List[WorkloadIssuer] = List(Issuer),
       mappingRows: List[WorkloadMapping] = List(Mapping),
@@ -459,6 +467,9 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
     (wrong.category, wrong.issuer) shouldBe
       ((Some(WorkloadCategory.TenantMismatch), Some("corp-azure")))
     WorkloadCategory.explain(WorkloadCategory.WrongAudience) should include("App ID URI")
+    WorkloadCategory.explain(WorkloadCategory.WrongAudience) should include(
+      "QOD_WORKLOAD_AUDIENCE when the issuer names none) and the audience the workload requests"
+    )
   }
 
   it should "answer UNAVAILABLE when its issuer's keys cannot be fetched, logging at DEBUG only" in {
@@ -485,6 +496,66 @@ class WorkloadSignInSpec extends AnyFlatSpec with Matchers:
         signIn(dir = azureDir(mappings = List(Mapping))),
         signIn(dir = azureDir(), keys = down),
         signIn(dir = Dir(), config = WorkloadIdentityConfig.default)
+      ).flatMap(s =>
+        List(
+          s.signIn(secret.head, Some("acme"), Some("sales"), superuser = false).toString,
+          s.check("acme", "Bearer " + secret.head).toString
+        )
+      )
+    }
+    log should not be empty
+    for
+      text <- answers ++ log.map(_.getFormattedMessage)
+      s    <- secret
+    do withClue(s"${s.take(20)} in $text")(text should not include s)
+  }
+
+  "a Google ID token" should "sign in its mapped user through the deployment's audience" in {
+    val keys = new Jwt.Keys()
+    signIn(dir = gcpDir(), keys = keys)
+      .signIn(gcpProof(), Some("acme"), Some("sales"), superuser = false) match
+      case Right((id, pool)) =>
+        (id.issuer.name, id.subject, id.caller, id.user.username, pool) shouldBe
+          (("corp-gcp", Jwt.GcpUniqueId, Jwt.GcpEmail, "alice", "sales"))
+      case other => fail(other.toString)
+    keys.fetches.get() shouldBe 1
+  }
+
+  it should "be refused with its category, fetching no key for a tenant without a gcp issuer" in {
+    val keys = new Jwt.Keys()
+    category(signIn(dir = azureDir(), keys = keys), gcpProof()) shouldBe
+      WorkloadCategory.UnknownIssuer
+    keys.fetches.get() shouldBe 0
+    val s = signIn(dir = gcpDir())
+    category(s, gcpProof(Jwt.gcpClaims(aud = List("another.example.com")))) shouldBe
+      WorkloadCategory.WrongAudience
+    category(s, gcpProof(Jwt.gcpClaims(aud = List(Audience), sub = Some(Jwt.GcpEmail)))) shouldBe
+      WorkloadCategory.MissingClaim
+    category(signIn(dir = gcpDir(mappings = List(Mapping))), gcpProof()) shouldBe
+      WorkloadCategory.NoMapping
+  }
+
+  it should "be explained by check, naming the unique id and the email" in {
+    val ok = signIn(dir = gcpDir()).check("acme", s"Bearer ${gcpProof()}")
+    (ok.category, ok.issuer, ok.subject, ok.caller, ok.user) shouldBe
+      ((None, Some("corp-gcp"), Some(Jwt.GcpUniqueId), Some(Jwt.GcpEmail), Some("alice")))
+    val unmapped = signIn(dir = gcpDir(mappings = List(Mapping))).check("acme", gcpProof())
+    (unmapped.category, unmapped.subject) shouldBe
+      ((Some(WorkloadCategory.NoMapping), Some(Jwt.GcpUniqueId)))
+    WorkloadCategory.explain(WorkloadCategory.MissingClaim) should include("unique id")
+    WorkloadCategory.explain(WorkloadCategory.KeysUnavailable) should include("www.googleapis.com")
+  }
+
+  it should "never log or answer its token or signature" in {
+    val token  = Jwt.signed(Jwt.gcpClaims(aud = List(Audience)))
+    val secret = List(JwtWorkloadVerifier.Prefix + token, token, token.split('.')(2))
+    val down   = new Jwt.Keys()
+    down.up = false
+    val (answers, log) = LogCapture.logged(LoggerName) {
+      List(
+        signIn(dir = gcpDir()),
+        signIn(dir = gcpDir(mappings = List(Mapping))),
+        signIn(dir = gcpDir(), keys = down)
       ).flatMap(s =>
         List(
           s.signIn(secret.head, Some("acme"), Some("sales"), superuser = false).toString,

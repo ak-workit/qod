@@ -12,7 +12,7 @@ def main() -> None:
     parser.add_argument(
         "--workload",
         default="aws",
-        help="The identity's kind (aws, azure; azure needs QOD_WORKLOAD_AUDIENCE or the "
+        help="The identity's kind (aws, azure, gcp; azure needs QOD_WORKLOAD_AUDIENCE or the "
         "profile's workload_audience)",
     )
     args = parser.parse_args()

@@ -26,6 +26,22 @@ object WorkloadRules:
   /** The issuer key of an `azure` issuer trusting Entra tenant `tid` (a lowercase GUID). */
   def azureIssuerKey(tid: String): String = AzureKeyPrefix + tid
 
+  /** The issuer key of a `gcp` issuer: Google signs every service account's ID tokens with one key
+    * set, so a tenant holds at most one.
+    */
+  val GcpIssuerKey = "gcp"
+
+  // A service account's unique id as Google writes it: decimal digits (21 today), ASCII only.
+  private val GcpUniqueId = "[0-9]{1,32}".r
+
+  /** Whether `s`, exactly as given, is a service account's unique id. */
+  def isGcpUniqueId(s: String): Boolean = GcpUniqueId.matches(s)
+
+  /** `raw` trimmed when it is a service account's unique id: for an operator's input only, as a
+    * signed `sub` is read exactly as signed ([[isGcpUniqueId]]).
+    */
+  def gcpUniqueId(raw: String): Option[String] = Some(raw.trim).filter(isGcpUniqueId)
+
   // A role ARN, its path dropped, and the assumed-role ARN STS answers with (which never holds
   // the path). IAM names: up to 64 of [A-Za-z0-9_+=,.@-]; role names are unique ignoring case.
   private val RoleArn =
@@ -64,6 +80,7 @@ object WorkloadRules:
   def config(kind: WorkloadKind, config: Json): Either[String, (Json, String)] = kind match
     case WorkloadKind.Aws   => awsConfig(config)
     case WorkloadKind.Azure => azureConfig(config)
+    case WorkloadKind.Gcp   => gcpConfig(config)
     case other              =>
       Left(s"unsupported_kind: ${other.wire} issuers come with a later release")
 
@@ -121,6 +138,17 @@ object WorkloadRules:
           case None => Left(Shape)
       case _ => Left(Shape)
 
+  /** A `gcp` issuer's config: `{}`, as Google's tokens name no project or tenant an issuer could
+    * pin; the key is `gcp`.
+    */
+  def gcpConfig(config: Json): Either[String, (Json, String)] =
+    if config.asObject.exists(_.isEmpty) then Right((Json.obj(), GcpIssuerKey))
+    else
+      Left(
+        "invalid_config: a gcp issuer's config is {} (Google signs every service account's ID " +
+          "tokens with one key set; the mappings say which accounts sign in)"
+      )
+
   /** `raw` normalized for an issuer of `kind` keyed `issuerKey`. */
   def subject(kind: WorkloadKind, issuerKey: String, raw: String): Either[String, String] =
     kind match
@@ -133,6 +161,11 @@ object WorkloadRules:
             "system-assigned, from its resource, for example az vm identity show --name <vm> " +
             "--resource-group <group> --query principalId -o tsv; service principal: az ad sp " +
             "show --id <app id> --query id -o tsv)"
+        )
+      case WorkloadKind.Gcp =>
+        gcpUniqueId(raw).toRight(
+          "invalid_subject: a gcp subject is the service account's unique id, its digits, never " +
+            "its email (gcloud iam service-accounts describe <email> --format='value(uniqueId)')"
         )
       case other =>
         Left(s"unsupported_kind: ${other.wire} issuers come with a later release")

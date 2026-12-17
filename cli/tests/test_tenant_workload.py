@@ -233,3 +233,26 @@ def test_issuer_update_sends_an_entra_tenant_id_and_refuses_it_with_regions(runn
     assert both.exit_code == 2
     assert "not both" in both.output
     assert route.call_count == 1
+
+
+@respx.mock
+def test_issuer_add_gcp_sends_an_empty_config(runner):
+    route = respx.post(BASE + "/api/tenant/workload/issuer/create").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    result = runner.invoke(app, ["tenant", "workload", "issuer", "add", "acme", "corp-gcp", "--kind", "gcp"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(route.calls.last.request.content) == {
+        "tenant": "acme", "name": "corp-gcp", "kind": "gcp", "config": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "extra, option",
+    [(["--region", "us-east-1"], "--region"),
+     (["--entra-tenant-id", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"], "--entra-tenant-id")],
+)
+def test_issuer_add_gcp_refuses_another_kinds_option(runner, extra, option):
+    result = runner.invoke(app, ["tenant", "workload", "issuer", "add", "acme", "x", "--kind", "gcp", *extra])
+    assert result.exit_code == 2
+    assert option in result.output

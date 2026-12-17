@@ -2,7 +2,7 @@
 
 A proof is the value of ADBC's authorization option: `Bearer qod_wi_v1_<kind>_<token>`. The
 provider SDKs are optional extras, imported only for their kind (`pip install 'qod[aws]'` or
-`'qod[azure]'`).
+`'qod[azure]'` or `'qod[gcp]'`).
 
 A proof holds the caller's session token and a signature: anyone holding it signs in as that
 workload until it expires. Nothing here prints, logs or quotes one, and no error names a key.
@@ -46,8 +46,9 @@ def may_carry_proofs(url: str) -> bool:
 
 
 def audience_for(kind: str, configured: str, edge_host: str) -> str:
-    """The audience a proof of `kind` names: the configured one, else for AWS the Flight SQL host.
-    An Azure token names the app registration the issuer trusts, which no host can stand for."""
+    """The audience a proof of `kind` names: the configured one, else for AWS and Google Cloud the
+    Flight SQL host. An Azure token names the app registration the issuer trusts, which no host can
+    stand for."""
     if configured:
         return configured
     if kind == "azure":
@@ -126,6 +127,42 @@ def azure_proof(*, audience: str, credential=None) -> str:
         return _jwt_proof(owned.get_token(scope).token)
 
 
+def gcp_proof(*, audience: str, credential=None) -> str:
+    """A Google-signed ID token for `audience`, from what fetch_id_token finds:
+    GOOGLE_APPLICATION_CREDENTIALS naming a service account key file or the impersonation file
+    `gcloud auth application-default login --impersonate-service-account <sa>` writes, else the
+    metadata server (Compute Engine, Cloud Run, Cloud Functions, GKE workload identity with a bound
+    service account). A gcloud user login cannot mint one.
+
+    With `credential` given (a google-auth ID token credential, for example
+    impersonated_credentials.IDTokenCredentials), its token is used and `audience` is not: the
+    credential's own target audience must equal the deployment's effective audience, else the
+    server refuses the proof on `aud`."""
+    try:
+        from google.auth.exceptions import DefaultCredentialsError
+        from google.auth.transport.requests import Request
+        from google.oauth2 import id_token
+    except ImportError as exc:
+        raise RuntimeError("install the Google Cloud extra: pip install 'qod[gcp]'") from exc
+    if credential is not None:
+        credential.refresh(Request())
+        return _jwt_proof(credential.token)
+    try:
+        token = id_token.fetch_id_token(Request(), audience)
+    except DefaultCredentialsError:
+        # Its text can name a credentials file; say only what works.
+        raise RuntimeError(
+            "no Google service account identity found. Run on Google Cloud as a service account "
+            "(Compute Engine, Cloud Run, Cloud Functions, GKE workload identity), or set "
+            "GOOGLE_APPLICATION_CREDENTIALS to a readable service account key file or to the "
+            "impersonation file `gcloud auth application-default login "
+            "--impersonate-service-account <service account>` writes. A gcloud user login cannot "
+            "sign in. From Python, gcp_proof also takes an ID token credential (its credential "
+            "argument)."
+        ) from None
+    return _jwt_proof(token)
+
+
 def _jwt_proof(token: str) -> str:
     proof = PREFIX + "jwt_" + token
     if len(proof) > MAX_JWT_PROOF_CHARS:
@@ -144,5 +181,9 @@ def _azure(*, audience, aws_region, session, credential):
     return azure_proof(audience=audience, credential=credential)
 
 
-_SIGNERS = {"aws": _aws, "azure": _azure}
+def _gcp(*, audience, aws_region, session, credential):
+    return gcp_proof(audience=audience, credential=credential)
+
+
+_SIGNERS = {"aws": _aws, "azure": _azure, "gcp": _gcp}
 KINDS = tuple(_SIGNERS)

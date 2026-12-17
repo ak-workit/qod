@@ -49,6 +49,13 @@ trait JwtKind:
   def keysUrl(issuer: WorkloadIssuer): String
   def caller(issuer: WorkloadIssuer, claims: JWTClaimsSet): Either[String, JwtCaller]
 
+object JwtKind:
+  /** A claim as non-empty text, or None (absent, empty or not a string). */
+  def text(claims: JWTClaimsSet, name: String): Option[String] =
+    claims.getClaim(name) match
+      case s: String if s.nonEmpty => Some(s)
+      case _                       => None
+
 /** Verifies `qod_wi_v1_jwt_<compact JWS>` (spec section 6). [[readProof]] reads the token's shape
   * and its unverified `iss` with no network call, so a tenant with no issuer for it costs nothing;
   * [[verify]] checks the signature with the issuer's published keys (a cached, rate-limited key set
@@ -183,13 +190,14 @@ object JwtWorkloadVerifier:
 
   private val CompactJws = "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+".r
 
-  /** The production verifier: the system clock, the bounded JWKS retriever, the Azure kind. */
+  /** The JWT kinds this release verifies, in the order a token's `iss` is offered to them (their
+    * issuer forms do not overlap).
+    */
+  val Kinds: List[JwtKind] = List(AzureIssuers, GcpIssuers)
+
+  /** The production verifier: the system clock, the bounded JWKS retriever, [[Kinds]]. */
   def apply(): JwtWorkloadVerifier =
-    new JwtWorkloadVerifier(
-      Clock.systemUTC(),
-      OidcBearerAuthenticator.jwksRetriever,
-      List(AzureIssuers)
-    )
+    new JwtWorkloadVerifier(Clock.systemUTC(), OidcBearerAuthenticator.jwksRetriever, Kinds)
 
 /** One issuer's keys: a cached, rate-limited source over `url` (no refresh-ahead, so it owns no
   * executor and needs no close when the cache drops it), the processor verifying with it, and

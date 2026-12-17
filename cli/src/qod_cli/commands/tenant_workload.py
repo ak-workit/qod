@@ -12,10 +12,12 @@ from ..registry import covers
 from ._run import call
 
 app = typer.Typer(
-    help="Workload identities: cloud identities (an AWS IAM role, an Azure managed identity) that "
-    "sign in to Flight SQL as a tenant user, with no password."
+    help="Workload identities: cloud identities (an AWS IAM role, an Azure managed identity, a "
+    "Google Cloud service account) that sign in to Flight SQL as a tenant user, with no password."
 )
-issuer_app = typer.Typer(help="Issuers: which cloud partitions or Entra tenants a tenant trusts.")
+issuer_app = typer.Typer(
+    help="Issuers: which cloud partitions, Entra tenants or Google Cloud a tenant trusts."
+)
 mapping_app = typer.Typer(help="Mappings: which cloud identity signs in as which tenant user.")
 app.add_typer(issuer_app, name="issuer")
 app.add_typer(mapping_app, name="mapping")
@@ -23,6 +25,12 @@ app.add_typer(mapping_app, name="mapping")
 
 def _config(kind: str, regions: list[str] | None, entra_tenant_id: str | None) -> dict:
     """The issuer config of `kind` from its own options; another kind's option is a usage error."""
+    if kind == "gcp":
+        if regions:
+            raise typer.BadParameter("--region is for aws issuers")
+        if entra_tenant_id:
+            raise typer.BadParameter("--entra-tenant-id is for azure issuers")
+        return {}
     if kind == "azure":
         if regions:
             raise typer.BadParameter("--region is for aws issuers")
@@ -55,7 +63,7 @@ def issuer_add(
     ctx: typer.Context,
     tenant: str = typer.Argument(..., metavar="TENANT"),
     name: str = typer.Argument(..., metavar="NAME"),
-    kind: str = typer.Option(..., "--kind", help="The provider: aws or azure."),
+    kind: str = typer.Option(..., "--kind", help="The provider: aws, azure or gcp."),
     region: list[str] = typer.Option(None, "--region", help="An AWS region whose STS may answer (repeatable)."),
     entra_tenant_id: str = typer.Option(
         None, "--entra-tenant-id", help="An azure issuer's directory (tenant) id, a GUID."
@@ -165,7 +173,9 @@ def mapping_add(
         "`az identity show --name <identity> --resource-group <group> --query principalId -o tsv`, "
         "a system-assigned one's from its resource (for example `az vm identity show --name <vm> "
         "--resource-group <group> --query principalId -o tsv`), a service principal's from "
-        "`az ad sp show --id <app id> --query id -o tsv`.",
+        "`az ad sp show --id <app id> --query id -o tsv`; for gcp, the service account's unique id, "
+        "never its email: "
+        "`gcloud iam service-accounts describe <email> --format='value(uniqueId)'`.",
     ),
     user: str = typer.Option(..., "--user", help="The tenant user the identity signs in as."),
 ):
@@ -217,12 +227,14 @@ def check(
     ctx: typer.Context,
     tenant: str = typer.Argument(..., metavar="TENANT"),
     kind: str = typer.Option(
-        None, "--workload", help="Sign a proof here with this kind's local credentials (aws, azure)."
+        None,
+        "--workload",
+        help="Sign a proof here with this kind's local credentials (aws, azure, gcp).",
     ),
     audience: str = typer.Option(
         None,
         "--audience",
-        help="Default: QOD_WORKLOAD_AUDIENCE, else the edge host (aws only: azure needs one).",
+        help="Default: QOD_WORKLOAD_AUDIENCE, else the edge host (aws and gcp; azure needs one).",
     ),
     region: str = typer.Option(None, "--region", help="Default: QOD_WORKLOAD_AWS_REGION, else the AWS profile's."),
 ):
