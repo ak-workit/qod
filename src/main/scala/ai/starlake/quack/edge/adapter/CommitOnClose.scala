@@ -7,3 +7,16 @@ package ai.starlake.quack.edge.adapter
 trait CommitOnClose:
   /** No COMMIT from now on, whether at the end of the stream or at close. */
   def disarm(): Unit
+
+  /** True once the end of the stream ran the COMMIT and it succeeded: the write landed, whatever
+    * stops the statement afterwards.
+    */
+  def committedAtEnd: Boolean = false
+
+/** A result reader that can have its node interrupt the statement while the reader stays open
+  * ([[ChainedQuackArrowReader]]), so a read in flight ends with the node's answer on the reading
+  * thread rather than with buffers closed under it (GHSA-5px6-7m8w-p99q). Bounded, and never
+  * throws.
+  */
+trait InterruptsNode:
+  def interruptNode(): Unit

@@ -161,7 +161,8 @@ object PolicyPipelineFixture:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         last = Some(sql)
         IO(respond(sql))

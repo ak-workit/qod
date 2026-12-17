@@ -839,6 +839,120 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
 
+  // GHSA-5px6-7m8w-p99q: the pool's own statement time limit.
+  private def timeoutHandlers(managerSec: Int) = timeoutWorld(managerSec)._1
+
+  /** The handlers over a pool `sales`, and a way to build others over the same pool under another
+    * manager limit (an operator lowering QOD_STATEMENT_TIMEOUT_SEC and restarting).
+    */
+  private def timeoutWorld(managerSec: Int): (PoolHandlers, Int => PoolHandlers) =
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
+    sup.createTenant(Tenant("acme")).unsafeRunSync()
+    sup
+      .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+      .unsafeRunSync()
+    val h = new PoolHandlers(sup, tracker, statementTimeoutSec = managerSec)
+    h.createPool(req(size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    (h, sec => new PoolHandlers(sup, tracker, statementTimeoutSec = sec))
+
+  private val tenantAdmin = SessionScope(superuser = false, manageableTenants = Set("acme"))
+
+  private def setTimeout(h: PoolHandlers, sec: Option[Int], scope: SessionScope) =
+    h.setPoolStatementTimeout(
+      SetPoolStatementTimeoutRequest("acme", "acme_default", "sales", sec),
+      None
+    )(_ => scope)
+      .unsafeRunSync()
+
+  "setPoolStatementTimeout" should "show the manager's limit until the pool sets its own" in:
+    val h      = timeoutHandlers(managerSec = 3600)
+    val before = setTimeout(h, None, SessionScope.Superuser).toOption.get
+    before.statementTimeoutSec shouldBe None
+    before.effectiveStatementTimeoutSec shouldBe Some(3600)
+    val own = setTimeout(h, Some(60), tenantAdmin).toOption.get
+    own.statementTimeoutSec shouldBe Some(60)
+    own.effectiveStatementTimeoutSec shouldBe Some(60)
+    val back = setTimeout(h, None, tenantAdmin).toOption.get
+    back.statementTimeoutSec shouldBe None
+    back.effectiveStatementTimeoutSec shouldBe Some(3600)
+
+  it should "let a tenant admin set up to the manager's limit and no more" in:
+    val h = timeoutHandlers(managerSec = 3600)
+    setTimeout(h, Some(3600), tenantAdmin).toOption.map(_.statementTimeoutSec) shouldBe
+      Some(Some(3600))
+    setTimeout(h, Some(3601), tenantAdmin).left.toOption.map(_._2.error) shouldBe
+      Some("statement_timeout_above_ceiling")
+    setTimeout(h, Some(0), tenantAdmin).left.toOption.map(_._2.error) shouldBe
+      Some("statement_timeout_above_ceiling")
+    // the refusals wrote nothing
+    setTimeout(h, Some(3600), tenantAdmin).toOption.map(_.statementTimeoutSec) shouldBe
+      Some(Some(3600))
+
+  it should "let a superuser set a longer limit, or none" in:
+    val h    = timeoutHandlers(managerSec = 3600)
+    val long = setTimeout(h, Some(86400), SessionScope.Superuser).toOption.get
+    long.effectiveStatementTimeoutSec shouldBe Some(86400)
+    val none = setTimeout(h, Some(0), SessionScope.Superuser).toOption.get
+    none.statementTimeoutSec shouldBe Some(0)
+    none.effectiveStatementTimeoutSec shouldBe None
+
+  it should "let a tenant admin set any limit when the manager has none, but never none" in:
+    val h = timeoutHandlers(managerSec = 0)
+    setTimeout(h, Some(99999), tenantAdmin).toOption.map(_.effectiveStatementTimeoutSec) shouldBe
+      Some(Some(99999))
+    // A pool with none of its own would escape a limit the manager sets later.
+    setTimeout(h, Some(0), tenantAdmin).left.toOption.map(_._2.error) shouldBe
+      Some("statement_timeout_above_ceiling")
+
+  it should "hold a tenant admin's limit to the manager's once the manager lowers it" in:
+    val (h, under) = timeoutWorld(managerSec = 3600)
+    val own        = setTimeout(h, Some(3000), tenantAdmin).toOption.get
+    own.statementTimeoutBySuperuser shouldBe false
+    own.effectiveStatementTimeoutSec shouldBe Some(3000)
+    // The operator lowers QOD_STATEMENT_TIMEOUT_SEC to 600: the stored 3000 stays, capped.
+    val shown = under(600)
+      .poolStatus("acme", "acme_default", "sales", None)(_ => tenantAdmin)
+      .unsafeRunSync()
+      .toOption
+      .get
+    shown.statementTimeoutSec shouldBe Some(3000)
+    shown.effectiveStatementTimeoutSec shouldBe Some(600)
+
+  it should "let a superuser's limit stand past a lowered manager limit" in:
+    val (h, under) = timeoutWorld(managerSec = 3600)
+    val own        = setTimeout(h, Some(7200), SessionScope.Superuser).toOption.get
+    own.statementTimeoutBySuperuser shouldBe true
+    own.effectiveStatementTimeoutSec shouldBe Some(7200)
+    under(600)
+      .poolStatus("acme", "acme_default", "sales", None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .map(_.effectiveStatementTimeoutSec) shouldBe Some(Some(7200))
+
+  it should "refuse a negative value from anyone" in:
+    val h = timeoutHandlers(managerSec = 3600)
+    setTimeout(h, Some(-1), SessionScope.Superuser).left.toOption.map(_._2.error) shouldBe
+      Some("invalid_statement_timeout")
+
+  it should "refuse an admin of another tenant and answer 404 for an unknown pool" in:
+    val h = timeoutHandlers(managerSec = 3600)
+    setTimeout(
+      h,
+      Some(60),
+      SessionScope(superuser = false, manageableTenants = Set("other"))
+    ).left.toOption
+      .map(_._2.error) shouldBe Some("tenant_forbidden")
+    h.setPoolStatementTimeout(
+      SetPoolStatementTimeoutRequest("acme", "acme_default", "nope", Some(60)),
+      None
+    )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .left
+      .toOption
+      .map(_._1) shouldBe Some(StatusCode.NotFound)
+
   "createPool" should "take the split setting and show it" in:
     val h   = freshHandlers
     val out = h

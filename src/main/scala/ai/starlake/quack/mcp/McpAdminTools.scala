@@ -22,6 +22,7 @@ import ai.starlake.quack.ondemand.api.{
   SetPoolInitSqlRequest,
   SetPoolResourcesRequest,
   SetPoolSplitRequest,
+  SetPoolStatementTimeoutRequest,
   SetPoolTemplateRequest,
   StopPoolRequest,
   SuspendPoolRequest,
@@ -91,6 +92,7 @@ final class McpAdminTools(
     setPoolPodTemplateTool,
     setPoolAutoscaleTool,
     setPoolSplitTool,
+    setPoolStatementTimeoutTool,
     setNodeMaxConcurrentTool,
     createDatabaseTool,
     listDatabasesAdminTool,
@@ -863,6 +865,37 @@ final class McpAdminTools(
           pools
             .setPoolSplit(
               SetPoolSplitRequest(tenant, database, pool, split),
+              keyOf(principal)
+            )(scopeOf)
+            .map(res => bridge(res).map(_.asJson))
+  )
+
+  private val setPoolStatementTimeoutTool = McpToolDef(
+    name = "set_pool_statement_timeout",
+    description =
+      "Set how long a pool's statements may run before they are stopped, or take the manager's " +
+        "limit.",
+    inputSchema = objectSchema(
+      required = List("database", "pool"),
+      props = "database" -> strProp("Database (tenant-db) name."),
+      "pool"                  -> strProp("Pool name."),
+      "statement_timeout_sec" -> intProp(
+        "Seconds a statement may run; 0 for no limit (superusers only). Leave out to take the " +
+          "manager's limit (QOD_STATEMENT_TIMEOUT_SEC)."
+      ),
+      tenantProp
+    ),
+    adminOnly = true,
+    run = (principal, args) =>
+      // A value that is not an integer is refused: read as left out, it would clear the limit.
+      poolTarget(principal, args).flatMap(target =>
+        McpToolArgs.optInt(args, "statement_timeout_sec").map((target, _))
+      ) match
+        case Left(err)                                => IO.pure(Left(err))
+        case Right(((tenant, database, pool), limit)) =>
+          pools
+            .setPoolStatementTimeout(
+              SetPoolStatementTimeoutRequest(tenant, database, pool, limit),
               keyOf(principal)
             )(scopeOf)
             .map(res => bridge(res).map(_.asJson))

@@ -723,6 +723,15 @@ final case class ManagerConfig(
     )
     nodeLeaseSec: Int = 30,
     @field @ConfigField(
+      envVar = "QOD_STATEMENT_TIMEOUT_SEC",
+      description =
+        "How long a statement may run on a node, in seconds: past it the node interrupts it and " +
+          "the client is answered that it timed out. A pool's own statementTimeoutSec replaces " +
+          "it for that pool. 0 is no limit; a negative value refuses boot. The manager's own work " +
+          "is bound by its own settings."
+    )
+    statementTimeoutSec: Int = 3600,
+    @field @ConfigField(
       envVar = "QOD_SPAWN_SCRIPT",
       description = "Path to spawn-quack-node.sh invoked by LocalQuackBackend on Unix."
     )

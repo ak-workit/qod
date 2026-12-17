@@ -173,6 +173,31 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
   }
 
+  // GHSA-5px6-7m8w-p99q: a value that is not an integer never reads as left out, which would
+  // clear the pool's limit.
+  "set_pool_statement_timeout" should "set the pool's limit and refuse a value that is not an integer" in {
+    val f                        = new Fixture
+    def set(value: Option[Json]) =
+      f.call(
+        "set_pool_statement_timeout",
+        McpSuperuserPat.principal,
+        (List(
+          "tenant"   -> Json.fromString(Tenant0),
+          "database" -> Json.fromString(TenantDb),
+          "pool"     -> Json.fromString(Pool)
+        ) ++ value.map("statement_timeout_sec" -> _))*
+      )
+    set(Some(Json.fromInt(120))).isRight shouldBe true
+    f.sup.statementTimeoutSec(Key) shouldBe Some(120)
+    for bad <- List(Json.fromString("120"), Json.fromDoubleOrNull(1.5), Json.fromLong(1L << 40))
+    do
+      set(Some(bad)).swap.toOption.get should include("must be an integer")
+      f.sup.statementTimeoutSec(Key) shouldBe Some(120)
+    // Left out, or null: the manager's limit.
+    set(Some(Json.Null)).isRight shouldBe true
+    f.sup.statementTimeoutSec(Key) shouldBe None
+  }
+
   // ------------------------------------------------------------------
   // caller attribution (Task 8, review round 2): the admin REST handlers an
   // MCP admin tool delegates to must attribute the ACTUAL audit row to the

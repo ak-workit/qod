@@ -210,15 +210,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
-      ) = IO(sent.add(sql)) *> IO.pure(answer())
-      override def queryInterruptible(
-          endpoint: String,
-          token: String,
-          sql: String,
           authorize: () => String,
-          interrupt: DeferredSource[IO, Unit]
-      ) = IO(interrupts.add(interrupt)) *> query(endpoint, token, sql, None, authorize)
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
+      ) = IO(interrupt.foreach(interrupts.add)) *> IO(sent.add(sql)) *> IO.pure(answer())
     }
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
@@ -273,11 +267,13 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     s.router.execute("run-i", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
     s.sent.asScala.toList shouldBe List(Combine)
     s.interrupts.asScala.toList.map(_ eq runner.interrupt) shouldBe List(true)
-    // A statement that does not split goes out with none.
-    val one = setup(new StubDecisions(None), new StubRunner(_ => IO.never))
+    // A statement that does not split goes out with the router's own interrupt (a kill or its
+    // deadline completes it, GHSA-5px6-7m8w-p99q), never the run's.
+    val other = new StubRunner(_ => IO.never)
+    val one   = setup(new StubDecisions(None), other)
     one.router.execute("run-j", "alice", poolKey, Sql).unsafeRunSync().foreach(_.close())
     one.sent.asScala.toList should have size 1
-    one.interrupts shouldBe empty
+    one.interrupts.asScala.toList.map(_ eq other.interrupt) shouldBe List(false)
   }
 
   it should "rerun the statement as written on the picked node after a run that ended before its first byte" in {

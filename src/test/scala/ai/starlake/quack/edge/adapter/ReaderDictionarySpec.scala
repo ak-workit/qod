@@ -28,6 +28,7 @@ class ReaderDictionarySpec extends AnyFlatSpec with Matchers:
         r,
         fetchSync = () => fail("no FETCH expected"),
         closeSync = () => (),
+        interruptSync = () => (),
         initialNeedsMoreFetch = false
       )
     )

@@ -25,6 +25,7 @@ import org.scalatest.matchers.should.Matchers
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.*
 
 /** #106: two independent, empirically-reproduced FlightSQL edge failures.
   *
@@ -91,7 +92,8 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         queryResponse(sql)
     val adapter =
@@ -317,6 +319,28 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
     ex shouldBe a[FlightRuntimeException]
     ex.asInstanceOf[FlightRuntimeException].status().code() shouldBe FlightStatusCode.UNAVAILABLE
     ex.getMessage should include("retry the statement")
+
+  // GHSA-5px6-7m8w-p99q: a stream a kill or a time limit stopped never ends as complete, and an
+  // update it stopped is never acknowledged (DoPut drains through the same mapping).
+  it should "answer a statement stopped past its time limit TIMED_OUT, and a killed one UNAUTHORIZED" in:
+    val (producer, _) = setupProducer(_ => IO.pure(TestArrow.okResponse()))
+    val timedOut      = producer.commitConflictOrInternal(
+      "streaming Arrow batches",
+      StatementStopped(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(3.seconds))))
+    )
+    timedOut.asInstanceOf[FlightRuntimeException].status().code() shouldBe
+      FlightStatusCode.TIMED_OUT
+    timedOut.getMessage should include("statement timed out")
+    val killed = producer.commitConflictOrInternal(
+      "draining an update",
+      new RuntimeException(
+        "wrapped",
+        StatementStopped(RouterFailure.AccessDenied(FlightSqlRouter.KilledReason))
+      )
+    )
+    killed.asInstanceOf[FlightRuntimeException].status().code() shouldBe
+      FlightStatusCode.UNAUTHORIZED
+    killed.getMessage should include("killed")
 
   it should "fail CLOSED to INTERNAL for DuckLake's generic (non-conflict) commit-failure wrapper" in:
     // This is the #106 report's own exemplar: reproduced by hammering concurrent DDL, it left the

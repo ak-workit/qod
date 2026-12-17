@@ -34,6 +34,10 @@ void ApplyCachePolicy(duckdb::DBConfig &config) {
 	config.SetOptionByName("enable_http_metadata_cache", duckdb::Value::BOOLEAN(false));
 }
 
+void ApplyIdentifierConversionPolicy(duckdb::DBConfig &config) {
+	config.SetOptionByName("table_function_identifier_conversion", duckdb::Value(kIdentifierConversion));
+}
+
 void ApplyOptimizerPolicy(duckdb::DBConfig &config) {
 	config.SetOptionByName("disabled_optimizers", duckdb::Value(kDisabledOptimizer));
 }

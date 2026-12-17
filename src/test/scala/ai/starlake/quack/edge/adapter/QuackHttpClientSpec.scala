@@ -1282,7 +1282,7 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
-  describe("queryInterruptible"):
+  describe("query's interrupt"):
     /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST
       * arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another error, so a
       * call that sends no cancel fails rather than hangs (the client runs the request masked).
@@ -1319,7 +1319,7 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         val stop    = cats.effect.Deferred.unsafe[IO, Unit]
         val started = System.nanoTime()
         val resp    = (IO.sleep(100.millis) *> stop.complete(())).background
-          .surround(client.queryInterruptible(endpoint, token, "SELECT 42", authorize, stop))
+          .surround(client.query(endpoint, token, "SELECT 42", None, authorize, Some(stop)))
           .timeout(5.seconds)
           .unsafeRunSync()
         resp match
@@ -1340,7 +1340,7 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         val stop   = cats.effect.Deferred.unsafe[IO, Unit]
         stop.complete(()).unsafeRunSync()
         client
-          .queryInterruptible(endpoint, token, "SELECT 42", authorize, stop)
+          .query(endpoint, token, "SELECT 42", None, authorize, Some(stop))
           .timeout(5.seconds)
           .unsafeRunSync() match
           case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
@@ -1349,5 +1349,65 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
           case other => unexpected(other, "Failed(Transient)")
         transport.statements.get shouldBe 0
         transport.cancels shouldBe empty
+      finally allocator.close()
+    }
+
+    // GHSA-5px6-7m8w-p99q: a call cancelled (a kill, a timeout) while its statement runs leaves the
+    // node working on it unless the node is told to stop: the DISCONNECT that follows does not stop
+    // a statement whose request is still in flight.
+    it("has the node interrupt the statement when the call is cancelled while it runs") {
+      val transport = InterruptingNode()
+      val allocator = new RootAllocator()
+      try
+        val client  = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val started = System.nanoTime()
+        client
+          .query(endpoint, token, "SELECT 42", None, authorize)
+          .timeout(100.millis)
+          .attempt
+          .timeout(5.seconds)
+          .unsafeRunSync()
+          .left
+          .toOption
+          .get shouldBe a[java.util.concurrent.TimeoutException]
+        transport.cancels.asScala.toList.distinct shouldBe List(connId)
+        transport.statements.get shouldBe 1
+        // The cancel ends with the node's answer to the interrupt, not its own 3 s one.
+        (System.nanoTime() - started).nanos should be < 3.seconds
+      finally allocator.close()
+    }
+
+    it("sends a CANCEL_REQUEST before the DISCONNECT when a result is closed unread") {
+      // A first chunk with more to fetch: the node is still producing the result.
+      val transport = ScriptedTransport(_ =>
+        IO(QuackTestFixtures.serializeSamplePrepareResponse(java.math.BigInteger.ONE, true, true))
+      )
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client.query(endpoint, token, "SELECT 42", None, authorize).unsafeRunSync() match
+          case ok: QuackResponse.Ok => ok.close()
+          case other                => unexpected(other, "Ok")
+        val cancel = ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest
+        val order  =
+          transport.seen.filter(t => t == cancel || t == MessageType.DisconnectMessage.wireOrdinal)
+        order shouldBe List(cancel, MessageType.DisconnectMessage.wireOrdinal)
+      finally allocator.close()
+    }
+
+    it("sends no CANCEL_REQUEST when the result was read to its end") {
+      val transport = ScriptedTransport(_ =>
+        IO(QuackTestFixtures.serializeSamplePrepareResponse(java.math.BigInteger.ONE, false, true))
+      )
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client.query(endpoint, token, "SELECT 42", None, authorize).unsafeRunSync() match
+          case ok: QuackResponse.Ok =>
+            drainCount(ok.rows) shouldBe 1
+            ok.close()
+          case other => unexpected(other, "Ok")
+        transport.seen should not contain ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest
+        transport.count(MessageType.DisconnectMessage) shouldBe 1
       finally allocator.close()
     }

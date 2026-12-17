@@ -7213,6 +7213,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/pool/setStatementTimeout:
+    post:
+      operationId: postApiPoolSetstatementtimeout
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPoolStatementTimeoutRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/pool/stop:
     post:
       operationId: postApiPoolStop
@@ -11668,6 +11708,12 @@ components:
           type: string
         split:
           type: boolean
+        statementTimeoutSec:
+          type: integer
+          format: int32
+        effectiveStatementTimeoutSec:
+          type: integer
+          format: int32
     PreviewColumn:
       title: PreviewColumn
       type: object
@@ -12362,6 +12408,23 @@ components:
           type: string
         split:
           type: boolean
+    SetPoolStatementTimeoutRequest:
+      title: SetPoolStatementTimeoutRequest
+      type: object
+      required:
+      - tenant
+      - tenantDb
+      - pool
+      properties:
+        tenant:
+          type: string
+        tenantDb:
+          type: string
+        pool:
+          type: string
+        statementTimeoutSec:
+          type: integer
+          format: int32
     SetPoolTemplateRequest:
       title: SetPoolTemplateRequest
       type: object

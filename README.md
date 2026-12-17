@@ -454,6 +454,7 @@ Every scalar in `application.conf` accepts a matching `QOD_*` env-var override. 
 | Session JWT secret | `QOD_SESSION_JWT_SECRET` | unset: the first boot generates one and stores it in the control-plane database, and every restart and HA replica reads it, so sessions survive restarts. Rotate it with `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and a restart |
 | Admin password | `QOD_ADMIN_PASSWORD` | none; used on first boot only (`qod start` / `qod serve` prompt for it). The Docker launchers default it to `admin` (`ADMIN_PASSWORD`) |
 | Maximum personal access token lifetime | `QOD_PAT_MAX_TTL_SEC` | `0`: none. Tenants and users can set a maximum of their own, at most the ceiling; set it to the same value on every replica |
+| Statement time limit, in seconds | `QOD_STATEMENT_TIMEOUT_SEC` | `3600`; `0`: none. A statement still running past it is stopped on its node and answered as timed out. A pool can set its own (`qod pool set-statement-timeout`): a tenant admin from 1 up to this value, and a tenant admin's never runs past this value as it stands, even once lowered; a superuser any, `0` for none. Set it to the same value on every replica |
 | Metastore password | `QOD_PG_PASSWORD` | `azizam` (change!) |
 | Read-only REST data edge (`/data/v1` on the manager port) | `QOD_DATA_EDGE_ENABLED` | `false` |
 

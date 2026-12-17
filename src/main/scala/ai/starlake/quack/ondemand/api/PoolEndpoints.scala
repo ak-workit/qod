@@ -180,3 +180,15 @@ object PoolEndpoints:
       .in(jsonBody[SetPoolSplitRequest])
       .in(authToken)
       .out(jsonBody[PoolResponse])
+
+  val setPoolStatementTimeout: PublicEndpoint[
+    (SetPoolStatementTimeoutRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    PoolResponse,
+    Any
+  ] =
+    base.post
+      .in("pool" / "setStatementTimeout")
+      .in(jsonBody[SetPoolStatementTimeoutRequest])
+      .in(authToken)
+      .out(jsonBody[PoolResponse])

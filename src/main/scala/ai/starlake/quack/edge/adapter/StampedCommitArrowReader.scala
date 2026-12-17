@@ -31,15 +31,25 @@ private[adapter] final class StampedCommitArrowReader(
     commitSync: () => Unit
 ) extends ArrowReader(allocator)
     with CommitOnClose
+    with InterruptsNode
     with LazyLogging:
 
-  private val commitAttempted = AtomicBoolean(false)
+  private val commitAttempted     = AtomicBoolean(false)
+  @volatile private var committed = false
 
   def disarm(): Unit = commitAttempted.set(true)
 
+  override def committedAtEnd: Boolean = committed
+
+  def interruptNode(): Unit = underlying match
+    case i: InterruptsNode => i.interruptNode()
+    case _                 => ()
+
   override def loadNextBatch(): Boolean =
     val more = underlying.loadNextBatch()
-    if !more && commitAttempted.compareAndSet(false, true) then commitSync()
+    if !more && commitAttempted.compareAndSet(false, true) then
+      commitSync()
+      committed = true
     more
 
   override def getVectorSchemaRoot: VectorSchemaRoot = underlying.getVectorSchemaRoot

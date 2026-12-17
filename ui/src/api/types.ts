@@ -120,6 +120,13 @@ export interface PoolResponse {
   initSqlWarning?: string | null;
   // Whether the pool's distributed queries are on. Absent from a manager older than 0.17.0.
   split?: boolean;
+  /** The pool's own statement time limit in seconds: null takes the manager's, 0 is none.
+    * Absent from an older manager. */
+  statementTimeoutSec?: number | null;
+  /** Whether a superuser set it: one a tenant admin set never runs past the manager's limit. */
+  statementTimeoutBySuperuser?: boolean;
+  /** The limit the pool's statements run under (the pool's, else the manager's); null: none. */
+  effectiveStatementTimeoutSec?: number | null;
 }
 
 // ----- Fleet backend: bare-metal / VM servers (QOD_RUNTIME_TYPE=fleet) -----
@@ -242,6 +249,14 @@ export interface SetPoolSplitRequest {
   tenantDb: string;
   pool: string;
   split: boolean;
+}
+
+/** Leave statementTimeoutSec out to take the manager's limit; 0 is none (superusers only). */
+export interface SetPoolStatementTimeoutRequest {
+  tenant: string;
+  tenantDb: string;
+  pool: string;
+  statementTimeoutSec?: number;
 }
 
 export interface SetMaxConcurrentRequest {

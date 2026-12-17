@@ -1,5 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.boot.BootPreflight
+import ai.starlake.quack.edge.FlightSqlRouter
 import ai.starlake.quack.edge.adapter.{EngineStatsTracker, NodeLoadTracker}
 import ai.starlake.quack.model.{AutoscaleBand, PoolKey, QuantitySyntax, SplitSettings}
 import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy}
@@ -30,7 +32,11 @@ final class PoolHandlers(
     // guarded (and logged) at the wiring site, where the failure can still be said out loud.
     attachFailuresOf: (String, java.time.Instant) => List[CatalogAttachFailureDto] = (_, _) => Nil,
     /** The write-time check of a tenant admin's initSql (see TenantDbHandlers). */
-    initSqlChecker: InitSqlChecker = InitSqlChecker.unavailable
+    initSqlChecker: InitSqlChecker = InitSqlChecker.unavailable,
+    /** The manager's statement time limit in seconds (`QOD_STATEMENT_TIMEOUT_SEC`), 0 for none:
+      * what a pool that sets none runs under, and the most a tenant admin may set.
+      */
+    statementTimeoutSec: Int = 0
 ) extends LazyLogging:
 
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
@@ -157,7 +163,18 @@ final class PoolHandlers(
         pendingReason = sup.pendingReason(key),
         pendingDetail = sup.pendingDetail(key),
         initSqlTrusted = sup.poolId(key).flatMap(sup.poolEntity).exists(_.initSqlTrusted),
-        split = split.enabled
+        split = split.enabled,
+        statementTimeoutSec = sup.statementTimeoutSec(key),
+        statementTimeoutBySuperuser = sup.statementTimeoutBySuperuser(key),
+        effectiveStatementTimeoutSec = FlightSqlRouter
+          .statementLimit(
+            system = false,
+            poolSec = sup.statementTimeoutSec(key),
+            global = BootPreflight.statementTimeout(statementTimeoutSec),
+            caller = None,
+            poolSetBySuperuser = sup.statementTimeoutBySuperuser(key)
+          )
+          .map(_.toSeconds.toInt)
       )
     }
 
@@ -1090,7 +1107,109 @@ final class PoolHandlers(
                   )
           }
 
+  /** Sets a pool's statement time limit (GHSA-5px6-7m8w-p99q), under the pool's lock. A tenant
+    * admin of the pool's tenant may set from 1 second up to the manager's limit, or clear the
+    * pool's own to take the manager's; only a superuser sets a longer one or none (0). Who set it
+    * is recorded: a tenant admin's never runs past the manager's limit as it stands when a
+    * statement runs.
+    */
+  def setPoolStatementTimeout(req: SetPoolStatementTimeoutRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PoolResponse] =
+    def denied(err: (StatusCode, ErrorResponse)): Out[PoolResponse] =
+      audit.rest(
+        apiKey,
+        "control-plane",
+        AuditActions.PoolSetStmtTimeout,
+        "denied",
+        tenant = Some(req.tenant)
+      )
+      IO.pure(Left(err))
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) => denied(err)
+      case None      =>
+        PoolHandlers.statementTimeoutRefusal(
+          req.statementTimeoutSec,
+          superuser = scopeOf(apiKey).superuser,
+          managerSec = statementTimeoutSec
+        ) match
+          case Some(err) => IO.pure(Left(err))
+          case None      =>
+            val key = PoolKey(req.tenant, req.tenantDb, req.pool)
+            sup
+              .setPoolStatementTimeout(
+                key,
+                req.statementTimeoutSec,
+                bySuperuser = scopeOf(apiKey).superuser
+              )
+              .map {
+                case Left(err: SupervisorError.NotFound) =>
+                  Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+                case Left(err) =>
+                  Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+                case Right(pool) =>
+                  audit.rest(
+                    apiKey,
+                    "control-plane",
+                    AuditActions.PoolSetStmtTimeout,
+                    "ok",
+                    tenant = Some(req.tenant),
+                    target = Some(key.toString),
+                    detail = Map(
+                      "statementTimeoutSec" -> pool.statementTimeoutSec.fold("manager")(_.toString)
+                    )
+                  )
+                  respond(key, Map.empty, scopeOf(apiKey)) match
+                    case Some(r) => Right(r)
+                    case None    =>
+                      Left(
+                        (
+                          StatusCode.NotFound,
+                          ErrorResponse("not_found", s"pool $key disappeared after update")
+                        )
+                      )
+              }
+
 object PoolHandlers:
+
+  /** Why a pool's statement time limit `value` is refused, None when it may be written: a negative
+    * value for anyone; for a caller who is not a superuser, no limit (0) or one longer than the
+    * manager's `managerSec` (0 when the manager has none, which leaves a tenant admin free).
+    */
+  def statementTimeoutRefusal(
+      value: Option[Int],
+      superuser: Boolean,
+      managerSec: Int
+  ): Option[(StatusCode, ErrorResponse)] =
+    value match
+      case Some(v) if v < 0 =>
+        Some(
+          (
+            StatusCode.BadRequest,
+            ErrorResponse(
+              "invalid_statement_timeout",
+              "statementTimeoutSec must be a number of seconds, 0 (no limit) or null (the " +
+                "manager's limit)"
+            )
+          )
+        )
+      // A tenant admin never sets none, even while the manager sets none either: the pool would
+      // then escape a limit the manager sets later.
+      case Some(v) if !superuser && (v == 0 || (managerSec > 0 && v > managerSec)) =>
+        val most =
+          if managerSec > 0 then
+            s"may be at most the manager's, $managerSec s (QOD_STATEMENT_TIMEOUT_SEC)"
+          else "must be at least 1 s"
+        Some(
+          (
+            StatusCode.BadRequest,
+            ErrorResponse(
+              "statement_timeout_above_ceiling",
+              s"a pool's statement time limit $most; only a superuser sets a longer one or none"
+            )
+          )
+        )
+      case _ => None
 
   /** Why a node is unhealthy, for the listing: only while it is, so a reason a later success
     * cleared never shows on a healthy node.

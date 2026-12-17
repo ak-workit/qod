@@ -132,10 +132,15 @@ final class McpDataTools(
       case Left(f)   => IO.pure(Left(routerFailureText(f)))
       case Right(qr) =>
         IO.blocking {
-          val (columns, rows, truncated) =
-            try ArrowRowsDecoder.decode(qr.rows, maxRows)
+          val decoded =
+            try Right(ArrowRowsDecoder.decode(qr.rows, maxRows))
+            catch
+              // A kill or the statement's limit stopped it while its rows were read
+              // (GHSA-5px6-7m8w-p99q): its failure, never the rows read so far.
+              case t: Throwable if ai.starlake.quack.edge.StatementStopped.in(t).isDefined =>
+                Left(routerFailureText(ai.starlake.quack.edge.StatementStopped.in(t).get.failure))
             finally qr.close()
-          Right(
+          decoded.map { (columns, rows, truncated) =>
             Json.obj(
               "columns"    -> columns.asJson,
               "rows"       -> Json.arr(rows.map(r => Json.arr(r*))*),
@@ -143,7 +148,7 @@ final class McpDataTools(
               "nodeId"     -> Json.fromString(qr.nodeId),
               "durationMs" -> Json.fromLong(qr.durationMs)
             )
-          )
+          }
         }
     }
 

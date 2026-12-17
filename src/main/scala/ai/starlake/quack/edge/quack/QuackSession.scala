@@ -19,7 +19,10 @@ import scala.collection.concurrent.TrieMap
   * router's close-and-deregister handle. `excerptWithheld`: the statement runs for a principal with
   * column or row policies, so an ERROR_RESPONSE the node answers a later FETCH or SEND_DATA with
   * reaches the client without DuckDB's excerpt of the statement
-  * ([[ai.starlake.quack.edge.policy.StatementExcerpt]]).
+  * ([[ai.starlake.quack.edge.policy.StatementExcerpt]]). `retire` ends the router's registration of
+  * a statement served in full (its kill handle and its deadline) and leaves the link open for the
+  * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
+  * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q).
   */
 final case class QuackStatement(
     link: QuackNodeLink,
@@ -27,11 +30,17 @@ final case class QuackStatement(
     kind: StatementKind,
     clientQueryId: Long,
     close: () => Unit,
-    excerptWithheld: Boolean
+    excerptWithheld: Boolean,
+    retire: () => Unit = () => ()
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val pendingCommit: AtomicBoolean                = new AtomicBoolean(false)
   val drainedAt: AtomicReference[Option[Instant]] = new AtomicReference(None)
+
+  /** Set once a kill or a time limit had the node interrupt the statement and released its link:
+    * finishing it later interrupts nothing more.
+    */
+  val stopped: AtomicBoolean = new AtomicBoolean(false)
 
 /** One client connection to the front door: the bound principal, the client's hello (its protocol
   * generation and DuckDB version drive what the relay may forward), the heartbeat lease, the

@@ -47,7 +47,19 @@ final case class Pool(
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None,
     // Distributed-query settings; off by default.
-    split: SplitSettings = SplitSettings.Default
+    split: SplitSettings = SplitSettings.Default,
+    /** The pool's own statement time limit, in seconds (GHSA-5px6-7m8w-p99q): past it a statement
+      * is interrupted on its node and answered as timed out. None takes the manager's
+      * `QOD_STATEMENT_TIMEOUT_SEC`; 0 is none. Written at INSERT and then only by
+      * `ControlPlaneStore.setPoolStatementTimeout`, as `split` is.
+      */
+    statementTimeoutSec: Option[Int] = None,
+    /** Whether a superuser (or a superuser's manifest) set [[statementTimeoutSec]]. A limit a
+      * tenant admin set never runs past the manager's `QOD_STATEMENT_TIMEOUT_SEC`, as it stands
+      * when the statement runs, so lowering the manager's limit lowers it too; a superuser's stands
+      * as set, longer or none ([[ai.starlake.quack.edge.FlightSqlRouter.statementLimit]]).
+      */
+    statementTimeoutBySuperuser: Boolean = false
 ):
   /** Effective scheduling plan: either the explicit cohorts, or one synthesized placement-less
     * cohort carrying the flat distribution.

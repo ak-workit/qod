@@ -98,7 +98,8 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
           token: String,
           sql: String,
           session: Option[String],
-          authorize: () => String
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
         respond()
     val router = new FlightSqlRouter(
@@ -170,8 +171,8 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
     val out = fx.executor(timedSystem("c-4", 50), poolKey, "SELECT 1").unsafeRunSync()
     (System.nanoTime() - t0).nanos should be < 1.second
     out match
-      case Left(RouterFailure.Unavailable(m)) => m should include("50ms")
-      case other                              => fail(s"expected Unavailable, got $other")
+      case Left(RouterFailure.TimedOut(m)) => m should include("50ms")
+      case other                           => fail(s"expected TimedOut, got $other")
     // The statement is still running on the node and still registered.
     fx.router.registry.list() should have size 1
     release.countDown()
@@ -180,7 +181,31 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
     while fx.router.registry.list().nonEmpty && System.nanoTime() < deadline do Thread.sleep(10)
     fx.router.registry.list() shouldBe empty
 
-  it should "hand a result delivered within the limit to the caller, still open" in:
+  it should "count the token's limit from the statement's arrival, the router's deadline too" in:
+    val sent = new java.util.concurrent.atomic.AtomicInteger(0)
+    val fx   = setup(respond = () => IO { sent.incrementAndGet(); TestArrow.okResponse() })
+    val out  = fx
+      .executor(
+        timedSystem("c-6", 1000).copy(arrivedAt = Some(java.time.Instant.now().minusSeconds(5))),
+        poolKey,
+        "SELECT 1"
+      )
+      .unsafeRunSync()
+    out match
+      case Left(RouterFailure.TimedOut(_)) => ()
+      case other                           => fail(s"expected TimedOut, got $other")
+    // The router refused it past its deadline: nothing was sent, nothing stays registered.
+    Thread.sleep(300)
+    sent.get shouldBe 0
+    fx.router.registry.list() shouldBe Nil
+
+  "RoutedExecutor.left" should "be what is left of the limit since the arrival, never negative" in:
+    val now = java.time.Instant.parse("2026-12-17T10:00:00Z")
+    RoutedExecutor.left(None, 500, now) shouldBe 500.millis
+    RoutedExecutor.left(Some(now.minusMillis(200)), 500, now) shouldBe 300.millis
+    RoutedExecutor.left(Some(now.minusSeconds(5)), 500, now) shouldBe Duration.Zero
+
+  "the routed executor" should "hand a result delivered within the limit to the caller, still open" in:
     val fx  = setup()
     val out = fx.executor(timedSystem("c-5", 5000), poolKey, "SELECT 1").unsafeRunSync()
     out shouldBe a[Right[?, ?]]

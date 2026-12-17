@@ -2308,12 +2308,25 @@ qod node restart --tenant acme --db acme_tpch --pool bi --node-id bi-1
 # In-flight statements (tenant admins see only their tenant).
 qod node active-statements
 
-# Best-effort kill by statement id from the list above. "accepted" is not a guarantee:
-# the manager closes the stream; a node that ignores disconnect keeps executing.
-# Response is "accepted" (stream closed, best-effort) or "already-completed" (statement finished before the kill arrived).
-# Escalate with node restart when the statement must die.
+# Kill by statement id from the list above: the node interrupts the statement, then the manager
+# disconnects. Response is "accepted" or "already-completed" (statement finished before the kill
+# arrived). History shows the statement as "killed". Escalate with node restart only when a node
+# from before the upgrade keeps it running (restart every node after upgrading).
 qod statement kill <statement-id>
+
+# Statement time limit: QOD_STATEMENT_TIMEOUT_SEC (default 3600 s, 0 = none) stops any statement
+# still running past it, counted from the statement's arrival (a wait for a suspended pool
+# included); history shows "timeout", Flight SQL answers TIMED_OUT, even mid-way through a result.
+# A pool's own limit (tenant admins: 1 s up to the manager's, and it never runs past the manager's
+# limit as it stands, even once lowered; superusers: longer, or 0 for none):
+qod pool set-statement-timeout --tenant acme --db acme_tpch --pool bi --seconds 600
+# Back to the manager's limit:
+qod pool set-statement-timeout --tenant acme --db acme_tpch --pool bi
 ```
+
+A table function argument must be a string literal or a subquery: nodes refuse a bare word
+(`read_csv(sales)`, `summary(orders)`: "Please use a string literal"). Write
+`read_csv('sales.csv')`, `summary((SELECT * FROM orders))` or `SUMMARIZE orders`.
 
 ## Audit log
 

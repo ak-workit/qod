@@ -122,7 +122,11 @@ final class QuackFrontDoor(
           )
         links.traverse_(_.forward(f).attempt.void).as(encodeSuccess())
       case Type.Disconnect =>
-        s.mutex.lock.surround(finishCurrent(s, commit = false) *> releaseTx(s)) *>
+        // A statement still producing is interrupted on its node before its link goes: a
+        // DISCONNECT alone does not stop it (GHSA-5px6-7m8w-p99q).
+        s.mutex.lock.surround(
+          finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.Always) *> releaseTx(s)
+        ) *>
           IO(unbind(s)).as(encodeSuccess())
       case _ => IO.pure(encodeError("Unsupported message type for server"))
 
@@ -221,8 +225,11 @@ final class QuackFrontDoor(
       case Left(e)     => IO.pure(encodeError(s"malformed PREPARE_REQUEST: ${e.message}"))
       case Right(prep) =>
         s.statementText.set(prep.sql)
-        // A new statement supersedes the previous one; an abandoned result is never committed.
-        finishCurrent(s, commit = false) *> {
+        // A new statement supersedes the previous one; an abandoned result is never committed,
+        // and one still producing on a link of its own is interrupted on its node. On a client
+        // transaction's link the node ends it when the new statement arrives there, and an
+        // interrupt would abort the transaction.
+        finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction) *> {
           s.txAborted.get() match
             case Some(answer) => fenced(s, f, prep, answer)
             case None         =>
@@ -388,7 +395,8 @@ final class QuackFrontDoor(
   ): IO[Array[Byte]] =
     val po        = routed.value
     val kind      = router.classifier.classify(sql)
-    val statement = QuackStatement(po.link, routed.nodeId, kind, cq, routed.close, excerptWithheld)
+    val statement =
+      QuackStatement(po.link, routed.nodeId, kind, cq, routed.close, excerptWithheld, routed.retire)
     statement.pendingCommit.set(po.stamped)
     val moreOpt: Option[Boolean] =
       if messageType(po.response) == Type.PrepareResponse then
@@ -483,14 +491,17 @@ final class QuackFrontDoor(
     * kill (a REST thread) and `finishStatement` (which runs it on the blocking pool) both need the
     * node to have seen the message when they return.
     *
-    * The handle kills with DISCONNECT (a run's final stage is interrupted with CANCEL_REQUEST
-    * instead, through [[QuackNodeLink.prepare]]'s interrupt): a streaming result cannot advance
-    * once its connection is gone, so a fresh link is simply DISCONNECTed, which both releases it
-    * and kills whatever runs on it. A link reused inside a client transaction must outlive the
-    * statement (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the
-    * statement is still the session's live one, that is, on an admin kill: it ends the transaction
-    * ([[abortTx]]), and the fence answers [[QuackFrontDoor.TxKilledMessage]]. Once
-    * `finishStatement` has retired the statement the same handle is a no-op.
+    * The router interrupts a statement whose PREPARE is in flight through
+    * [[QuackNodeLink.prepare]]'s interrupt. Once the node answered, the handle stops a statement
+    * that is still live (not finished) with a CANCEL_REQUEST before the DISCONNECT: a DISCONNECT
+    * alone does not stop a statement while a FETCH waits on it, as the node holds the connection
+    * for that FETCH (GHSA-5px6-7m8w-p99q). A fresh link is then DISCONNECTed, which also releases a
+    * finished statement's. A link reused inside a client transaction must outlive the statement
+    * (`releaseTx` disconnects it on COMMIT / ROLLBACK), so its handle only acts while the statement
+    * is still the session's live one, that is, on an admin kill or a deadline: it interrupts the
+    * statement and ends the transaction ([[abortTx]]), and the fence answers
+    * [[QuackFrontDoor.TxKilledMessage]]. Once `finishStatement` has retired the statement the same
+    * handle is a no-op.
     */
   private def closer(
       s: QuackSession,
@@ -498,13 +509,26 @@ final class QuackFrontDoor(
       cq: Long,
       reused: Boolean
   ): () => Unit =
+    // A statement served in full (`drainedAt`) waits only for late fetches: nothing runs to stop,
+    // and its client transaction goes on.
+    def running(st: QuackStatement) =
+      (st.link eq link) && !st.finished.get() && st.drainedAt.get().isEmpty
     if reused then
       () =>
         s.current.get() match
-          case Some(st) if (st.link eq link) && !st.finished.get() =>
-            abortTx(s, link, QuackFrontDoor.TxKilledMessage).unsafeRunSync()
+          case Some(st) if running(st) =>
+            st.stopped.set(true)
+            (link.interrupt(ai.starlake.quack.edge.adapter.NodeInterrupt.Within) *>
+              abortTx(s, link, QuackFrontDoor.TxKilledMessage)).unsafeRunSync()
           case _ => ()
-    else () => link.close().unsafeRunSync()
+    else
+      () =>
+        val live = s.current.get().filter(running)
+        live.foreach(_.stopped.set(true))
+        (IO.whenA(live.isDefined)(
+          link.interrupt(ai.starlake.quack.edge.adapter.NodeInterrupt.Within)
+        ) *>
+          link.close()).unsafeRunSync()
 
   /** Whether `node`'s process still serves its node id in the pool: what every link opened on it
     * checks before it sends anything ([[QuackNodeLink]]). False once a crash respawn, a restart or
@@ -695,7 +719,7 @@ final class QuackFrontDoor(
     * by the native bridge, as on the Arrow path, never encoded.
     */
   private[quack] def evaluateSend(s: QuackSession, cq: Long): FlightSqlRouter.NodeSend[NodeRows] =
-    (node, wrappedSql, _, recordLoad, principal, _) =>
+    (node, wrappedSql, _, recordLoad, principal, interrupt) =>
       IO.defer {
         val tx    = s.txLink.get()
         val stale = tx.collect {
@@ -728,7 +752,23 @@ final class QuackFrontDoor(
                 case Left(fail) =>
                   elapsed().map(ms => toOutcome[NodeRows](fail, ms, atOpen = true))
                 case Right((link, reused)) =>
-                  link.collect(wrappedSql, cq).flatMap {
+                  // A kill or a time limit has the node interrupt it (GHSA-5px6-7m8w-p99q). On a
+                  // client transaction's link that aborts the transaction on the node, so it is
+                  // ended here too, as a killed statement of it is: unless the interrupt came
+                  // before anything was sent, which leaves the transaction as it was.
+                  def stoppedOnTx(r: Either[LinkFailure, ?]): IO[Unit] =
+                    interrupt.fold(IO.unit)(i =>
+                      i.tryGet.flatMap { fired =>
+                        val unsent = r match
+                          case Left(LinkFailure.Transient(m)) =>
+                            m == ai.starlake.quack.edge.adapter.NodeInterrupt.Unsent
+                          case _ => false
+                        IO.whenA(reused && fired.isDefined && !unsent)(
+                          abortTx(s, link, QuackFrontDoor.TxKilledMessage)
+                        )
+                      }
+                    )
+                  link.collect(wrappedSql, cq, interrupt = interrupt).flatTap(stoppedOnTx).flatMap {
                     case Left(fail) =>
                       linkFailed[NodeRows](s, link, reused, fail, elapsed, clientCommit = false)
                     case Right(Left(nodeError)) =>
@@ -993,7 +1033,13 @@ final class QuackFrontDoor(
                 else IO.pure(None)
               commitIO.flatMap {
                 case Some(err) => finishStatement(s, st, commit = false).as(encodeError(err))
-                case None      => IO(st.drainedAt.compareAndSet(None, Some(Instant.now()))).as(resp)
+                case None      =>
+                  // Served in full: its registration ends (no kill or time limit reaches a
+                  // statement that ran to its end), and its link stays for the drain grace.
+                  IO {
+                    st.drainedAt.compareAndSet(None, Some(Instant.now()))
+                    st.retire()
+                  }.as(resp)
               }
             else if isFetch && messageType(resp) == Type.ErrorResponse then
               // The node closed or failed the result; release our side too.
@@ -1008,8 +1054,9 @@ final class QuackFrontDoor(
   private def finishStatement(
       s: QuackSession,
       st: QuackStatement,
-      commit: Boolean
-  ): IO[Option[String]] = IO.uncancelable(_ => finishStatement0(s, st, commit))
+      commit: Boolean,
+      stop: QuackFrontDoor.StopRunning = QuackFrontDoor.StopRunning.Never
+  ): IO[Option[String]] = IO.uncancelable(_ => finishStatement0(s, st, commit, stop))
 
   /** [[finishStatement]], which runs it uncancelable: once retired, a statement is always closed,
     * so its link and the link's hold on the node are never left behind.
@@ -1017,8 +1064,17 @@ final class QuackFrontDoor(
   private def finishStatement0(
       s: QuackSession,
       st: QuackStatement,
-      commit: Boolean
+      commit: Boolean,
+      stop: QuackFrontDoor.StopRunning
   ): IO[Option[String]] = IO.defer {
+    // Read before the statement is retired: whether it still produces on its node, and whether it
+    // runs on its client transaction's link.
+    val producing = !st.finished.get() && st.drainedAt.get().isEmpty && !st.stopped.get()
+    val onTxLink  = s.txLink.get().exists(_._2 eq st.link)
+    val interrupt = producing && (stop match
+      case QuackFrontDoor.StopRunning.Never              => false
+      case QuackFrontDoor.StopRunning.OutsideTransaction => !onTxLink
+      case QuackFrontDoor.StopRunning.Always             => true)
     if !st.finished.compareAndSet(false, true) then IO.pure(None)
     else
       // Clear only if this statement is still the current one (identity, not Option equality).
@@ -1030,7 +1086,12 @@ final class QuackFrontDoor(
             case Right(())  => None
           }
         else IO.pure(None)
-      commitIO.flatMap { err =>
+      // A DISCONNECT alone does not stop a statement while a FETCH of it waits on the node, so a
+      // statement that still produces is interrupted first (GHSA-5px6-7m8w-p99q).
+      (IO.whenA(interrupt)(
+        st.link.interrupt(ai.starlake.quack.edge.adapter.NodeInterrupt.Within)
+      ) *>
+        commitIO).flatMap { err =>
         IO.blocking(st.close()) *>
           (if st.kind == StatementKind.Commit || st.kind == StatementKind.Rollback then releaseTx(s)
            else IO.unit) *>
@@ -1038,9 +1099,13 @@ final class QuackFrontDoor(
       }
   }
 
-  private def finishCurrent(s: QuackSession, commit: Boolean): IO[Option[String]] =
+  private def finishCurrent(
+      s: QuackSession,
+      commit: Boolean,
+      stop: QuackFrontDoor.StopRunning = QuackFrontDoor.StopRunning.Never
+  ): IO[Option[String]] =
     s.current.get() match
-      case Some(st) => finishStatement(s, st, commit)
+      case Some(st) => finishStatement(s, st, commit, stop)
       case None     => IO.pure(None)
 
   private def releaseTx(s: QuackSession): IO[Unit] =
@@ -1061,7 +1126,11 @@ final class QuackFrontDoor(
     router.sessions.close(s.connectionId)
 
   private def expire(s: QuackSession): IO[Unit] =
-    s.mutex.lock.surround(finishCurrent(s, commit = false) *> releaseTx(s)).void *>
+    s.mutex.lock
+      .surround(
+        finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.Always) *> releaseTx(s)
+      )
+      .void *>
       IO(unbind(s)).void
 
   /** Finish and unbind every session past its lease or TTL, and release every statement drained
@@ -1148,9 +1217,12 @@ object QuackFrontDoor:
   def grantsRefusedCommitMessage(reason: String): String =
     s"$reason; the transaction was ended, nothing was committed"
 
-  /** Answer to every statement a client sends inside a transaction an admin kill tore down. */
+  /** Answer to every statement a client sends inside a transaction an admin kill or a statement's
+    * time limit tore down.
+    */
   val TxKilledMessage: String =
-    "transaction aborted: a statement was killed by an administrator; ROLLBACK to continue"
+    "transaction aborted: a statement was killed by an administrator or ran past its time " +
+      "limit; ROLLBACK to continue"
 
   /** Answer to a statement that failed (`f`) on its client transaction's link, and to every
     * statement after it until ROLLBACK. When the node says the transaction is aborted (DuckDB 2.0
@@ -1187,3 +1259,13 @@ object QuackFrontDoor:
     * releases it.
     */
   val DrainGraceSec: Long = 5L
+
+  /** Whether finishing a statement that still produces on its node interrupts it there first: a
+    * DISCONNECT alone does not stop it while a FETCH of it waits (GHSA-5px6-7m8w-p99q). `Always`
+    * when the session ends (the client's DISCONNECT, an expired lease, the manager's shutdown);
+    * `OutsideTransaction` when a new statement supersedes it, as on a client transaction's link the
+    * node ends it when the next statement arrives, and an interrupt would abort the transaction;
+    * `Never` when the result was served or failed.
+    */
+  enum StopRunning:
+    case Never, OutsideTransaction, Always

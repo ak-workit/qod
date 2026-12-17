@@ -1,0 +1,158 @@
+package ai.starlake.quack.edge
+
+import ai.starlake.quack.edge.adapter.{CommitOnClose, InterruptsNode}
+import cats.effect.IO
+import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
+import org.apache.arrow.vector.VectorSchemaRoot
+import org.apache.arrow.vector.dictionary.Dictionary
+import org.apache.arrow.vector.ipc.ArrowReader
+
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import scala.concurrent.duration.*
+
+/** What reading the answer of a statement a kill or its time limit stopped raises
+  * ([[StoppableReader]]): `failure` is what the statement answers, [[RouterFailure.TimedOut]] past
+  * its limit, else killed. Its message is that failure's fixed text, never a node's.
+  */
+final class StatementStopped(val failure: RouterFailure)
+    extends RuntimeException(failure.reason, null, false, false)
+
+object StatementStopped:
+
+  /** The stop `t` is or carries as a cause. */
+  def in(t: Throwable): Option[StatementStopped] =
+    Iterator
+      .iterate(t)(_.getCause)
+      .takeWhile(_ != null)
+      .take(16)
+      .collectFirst { case s: StatementStopped => s }
+
+/** The reader of a statement's answer as the router hands it out, which a kill or the statement's
+  * time limit stops in place (GHSA-5px6-7m8w-p99q): [[stop]] has the node interrupt the statement
+  * and disarms a stamped write's COMMIT, and the reading thread then gets [[StatementStopped]] from
+  * its next [[loadNextBatch]] (or from the one in flight, which ends with the node's answer). So a
+  * stopped answer never ends as if every row had been read, and a write it stopped is never
+  * acknowledged; the reader is closed by whoever reads it, never under a read.
+  *
+  * The one exception is a stream whose end the reading thread saw before the stop, or a stamped
+  * write whose COMMIT ran at its end first: the statement had completed, and its end stands.
+  *
+  * Delegation mirrors [[ai.starlake.quack.edge.adapter.StampedCommitArrowReader]]: the parent
+  * class's `ensureInitialized` machinery is never engaged.
+  */
+final class StoppableReader(underlying: ArrowReader)
+    extends ArrowReader(StoppableReader.NoAllocation)
+    with CommitOnClose:
+
+  private enum State:
+    case Running, Finished
+    case Stopped(failure: RouterFailure)
+
+  private val state = AtomicReference[State](State.Running)
+
+  /** Held by every read, so [[closeIfIdle]] never closes the reader under one. */
+  private val reading = new ReentrantLock()
+
+  @volatile private var lastRead = System.nanoTime()
+
+  def disarm(): Unit = underlying match
+    case c: CommitOnClose => c.disarm()
+    case _                => ()
+
+  override def committedAtEnd: Boolean = underlying match
+    case c: CommitOnClose => c.committedAtEnd
+    case _                => false
+
+  /** The failure the answer was stopped with, if it was. */
+  def stoppedWith: Option[RouterFailure] = state.get() match
+    case State.Stopped(f) => Some(f)
+    case _                => None
+
+  /** Stops the answer with `failure`: a stamped write's COMMIT is disarmed, then the node is asked
+    * to interrupt the statement (bounded), and every later read raises [[StatementStopped]]. False,
+    * and nothing done, when the reading thread already saw the stream's end or another stop came
+    * first.
+    */
+  def stop(failure: RouterFailure): Boolean =
+    if state.compareAndSet(State.Running, State.Stopped(failure)) then
+      disarm()
+      underlying match
+        case i: InterruptsNode => i.interruptNode()
+        case _                 => ()
+      true
+    else false
+
+  private def stopped(): Option[StatementStopped] = stoppedWith.map(StatementStopped(_))
+
+  override def loadNextBatch(): Boolean =
+    reading.lock()
+    try
+      stopped().foreach(s => throw s)
+      val more =
+        try underlying.loadNextBatch()
+        catch
+          case t: Throwable =>
+            // The node's answer to the interrupt, or a read the stop cut short: the stop's.
+            throw stopped().getOrElse(t)
+      if more then stopped().fold(true)(s => throw s)
+      else if state.compareAndSet(State.Running, State.Finished) then false
+      else
+        state.get() match
+          // The end of a stamped write whose COMMIT ran before the stop disarmed it: landed.
+          case State.Stopped(f) if !committedAtEnd => throw StatementStopped(f)
+          case _                                   => false
+    finally
+      lastRead = System.nanoTime()
+      reading.unlock()
+
+  /** Closes the answer with `close` when no read of it is under way and none ended within `idle`:
+    * an answer stopped while its consumer was not reading it, which nobody would otherwise close.
+    * True when it closed it.
+    */
+  def closeIfIdle(idle: FiniteDuration, close: () => Unit): Boolean =
+    if reading.tryLock() then
+      try
+        if System.nanoTime() - lastRead >= idle.toNanos then
+          close()
+          true
+        else false
+      finally reading.unlock()
+    else false
+
+  override def getVectorSchemaRoot: VectorSchemaRoot = underlying.getVectorSchemaRoot
+
+  override def getDictionaryVectors: java.util.Map[java.lang.Long, Dictionary] =
+    underlying.getDictionaryVectors
+
+  // The base class answers these only once it initialized itself, which this delegate never does.
+  override def lookup(id: Long): Dictionary = underlying.lookup(id)
+
+  override def getDictionaryIds: java.util.Set[java.lang.Long] = underlying.getDictionaryIds
+
+  override def bytesRead(): Long = underlying.bytesRead()
+
+  override def close(closeReadSource: Boolean): Unit = underlying.close(closeReadSource)
+
+  override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+    underlying.getVectorSchemaRoot.getSchema
+
+  override protected def closeReadSource(): Unit = ()
+
+object StoppableReader:
+
+  /** How long a stopped answer may go unread before the router closes it ([[closeIfIdle]]). */
+  val UnreadGrace: FiniteDuration = 30.seconds
+
+  /** Stops `reader` with `failure` ([[StoppableReader.stop]]) and, when that took, closes it with
+    * `close` past [[UnreadGrace]] unless it was read since ([[StoppableReader.closeIfIdle]]): what
+    * a kill, a statement's time limit and a distributed run's do to an answer already handed out.
+    */
+  def stopAndCloseUnread(reader: StoppableReader, failure: RouterFailure, close: () => Unit): Unit =
+    if reader.stop(failure) then
+      (IO.sleep(UnreadGrace) *> IO.blocking(reader.closeIfIdle(UnreadGrace, close)).void)
+        .handleError(_ => ())
+        .unsafeRunAndForget()(using cats.effect.unsafe.implicits.global)
+
+  /** The parent class's allocator, which a delegating reader never uses: a limit of 0 bytes. */
+  private val NoAllocation: BufferAllocator = new RootAllocator(0L)

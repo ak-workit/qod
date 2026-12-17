@@ -187,6 +187,8 @@ const STATUS_OPTIONS = [
   { label: 'no-node',      value: 'no-node' },
   { label: 'no-pool',      value: 'no-pool' },
   { label: 'pin-lost',     value: 'pin-lost' },
+  { label: 'killed',       value: 'killed' },
+  { label: 'timeout',      value: 'timeout' },
 ];
 
 export default function History() {

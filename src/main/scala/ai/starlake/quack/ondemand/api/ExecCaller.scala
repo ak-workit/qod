@@ -50,6 +50,16 @@ import ai.starlake.quack.ondemand.rbac.AuthzRequest
   * metering or audit. `preferredNode` is the router's SOFT pin: the REST edge sends its data
   * statement to the node that answered its schema probe, and a vanished node falls back to the
   * usual pick. All three default to what every call site had before they existed.
+  *
+  * `stmtTimeout` is the front door's own bound on the statement (the REST data edge's): the router
+  * has the node interrupt the statement past it, or past its pool's limit when that comes first
+  * (`FlightSqlRouter.statementLimit`, GHSA-5px6-7m8w-p99q), as it does past a token's
+  * `stmtTimeoutMs`. None leaves the token's and the pool's.
+  *
+  * `arrivedAt` is when the statement arrived, from which every one of those limits runs: the routed
+  * executor sets it for each statement (the REST data edge before its own bounded wait), so the
+  * router's deadline and the caller's wait end together. Never set it on a caller kept across
+  * statements.
   */
 final case class ExecCaller(
     connectionId: String,
@@ -61,8 +71,19 @@ final case class ExecCaller(
     commitMessage: Option[String] = None,
     source: String = "flightsql",
     edge: String = "mcp",
-    preferredNode: Option[String] = None
+    preferredNode: Option[String] = None,
+    stmtTimeout: Option[scala.concurrent.duration.FiniteDuration] = None,
+    arrivedAt: Option[java.time.Instant] = None
 ):
+  /** The caller's own bound on the statement: the least of the token's `stmtTimeoutMs` and
+    * `stmtTimeout`, what the router's limit takes for the caller's.
+    */
+  def statementBound: Option[scala.concurrent.duration.FiniteDuration] =
+    (restriction.stmtTimeoutMs
+      .filter(_ > 0)
+      .map(ms => scala.concurrent.duration.FiniteDuration(ms.toLong, "ms"))
+      .toList ++ stmtTimeout.toList).minOption
+
   /** The row cap actually applied: the server cap, the token's cap and the request's, smallest
     * wins. A token can lower the cap and can never raise it.
     */

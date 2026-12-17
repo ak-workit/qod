@@ -74,6 +74,9 @@ export default function PoolDetailBody({
   const [initSqlSaving, setInitSqlSaving] = useState(false);
   const [initSqlNote, setInitSqlNote]     = useState<string | null>(null);
   const [splitSaving, setSplitSaving]     = useState(false);
+  // Statement time limit edit (pool/setStatementTimeout). null = untouched.
+  const [stmtDraft, setStmtDraft]         = useState<string | null>(null);
+  const [stmtSaving, setStmtSaving]       = useState(false);
 
   // Pool resource edit state (Nodes tab). Checkbox enables; slider sets the value.
   const [resCpuEnabled, setResCpuEnabled] = useState(false);
@@ -201,8 +204,30 @@ export default function PoolDetailBody({
     }
   }
 
+  /** Sets the pool's statement time limit, or with `seconds` undefined takes the manager's. */
+  async function saveStatementTimeout(seconds: number | undefined) {
+    setStmtSaving(true);
+    setActionErr(null);
+    try {
+      setData(await api.setPoolStatementTimeout({
+        tenant, tenantDb, pool,
+        ...(seconds === undefined ? {} : { statementTimeoutSec: seconds }),
+      }));
+      setStmtDraft(null);
+    } catch (e) {
+      setActionErr(errorMessage(e));
+    } finally {
+      setStmtSaving(false);
+    }
+  }
+
   if (error) return <p style={{ color: 'red' }}>Error: {error}</p>;
   if (!data)  return <p>Loading…</p>;
+
+  const stmtLimit = data.effectiveStatementTimeoutSec;
+  const stmtOwn   = data.statementTimeoutSec;
+  const stmtValue = stmtDraft ?? (stmtOwn == null ? '' : String(stmtOwn));
+  const stmtParsed = /^\d+$/.test(stmtValue.trim()) ? Number(stmtValue.trim()) : null;
 
   async function toggleQuarantine(n: NodeInfo) {
     if (!data) return;
@@ -457,6 +482,41 @@ export default function PoolDetailBody({
           />
           Distributed queries
         </label>
+      </div>
+      <div style={{ marginBottom: '0.75rem' }}>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>Statement time limit</div>
+        <p className="subtle" style={{ marginTop: 0, marginBottom: 4 }}>
+          A statement still running past it is stopped on its node and answered as timed out.
+          {' '}{stmtLimit == null ? 'Now: no limit' : `Now: ${stmtLimit} s`}
+          {stmtOwn == null ? ", the manager's." : ', this pool\'s own.'} A tenant admin may set
+          up to the manager&rsquo;s limit, and what a tenant admin sets never runs past it, even
+          once the manager lowers it; only a superuser sets a longer one or none (0).
+        </p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <input
+            type="number"
+            min={0}
+            placeholder="manager's limit"
+            value={stmtValue}
+            onChange={e => setStmtDraft(e.target.value)}
+            style={{ width: '10rem' }}
+          />
+          <span className="subtle">seconds</span>
+          <button
+            type="button"
+            disabled={stmtSaving || stmtParsed == null}
+            onClick={() => stmtParsed != null && void saveStatementTimeout(stmtParsed)}
+          >
+            {stmtSaving ? 'Saving...' : 'Save'}
+          </button>
+          <button
+            type="button"
+            disabled={stmtSaving || stmtOwn == null}
+            onClick={() => void saveStatementTimeout(undefined)}
+          >
+            Use the manager&rsquo;s
+          </button>
+        </div>
       </div>
       <div style={{ marginBottom: '0.75rem' }}>
         <label>Init SQL

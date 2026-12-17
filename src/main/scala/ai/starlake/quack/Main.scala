@@ -389,6 +389,7 @@ object Main extends IOApp with LazyLogging:
     BootPreflight.checkAdminKind(mgrCfg0.admin.kind).left.foreach(sys.error)
     // The global token-lifetime ceiling: 0 or at least one hour, named on stdout.
     BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
+    BootPreflight.checkStatementTimeout(mgrCfg0.statementTimeoutSec).left.foreach(sys.error)
     println(BootPreflight.patCeilingLine(mgrCfg0.pat.maxTtlSec, env))
     // The Azure credential chain the nodes receive, and a default data path it cannot sign.
     BootPreflight
@@ -1097,6 +1098,7 @@ object Main extends IOApp with LazyLogging:
       autoscaleHardCap = mgrCfg.autoscale.hardCap,
       audit = auditRecorder,
       initSqlChecker = initSqlChecker,
+      statementTimeoutSec = mgrCfg.statementTimeoutSec,
       attachFailuresOf = (nodeId, startedAt) =>
         attachRegistry
           .failuresFor(nodeId, startedAt.toEpochMilli)
@@ -1897,7 +1899,8 @@ object Main extends IOApp with LazyLogging:
         protectedWriteGuard = protectedWriteGuard,
         adminExecutor = adminExecutor,
         splitDecisions = splitDecider,
-        splitRunner = splitRunner
+        splitRunner = splitRunner,
+        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec)
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -3015,6 +3018,20 @@ object Main extends IOApp with LazyLogging:
 
                 val journalFiber =
                   if telemetryStore.enabled then eventJournal.start else IO.unit.start
+                // The statement time limit (GHSA-5px6-7m8w-p99q): every second, the statements of
+                // this replica past their deadline are stopped on their nodes, each stop on a fiber
+                // of its own. Per replica, as the registry is: each replica stops the statements it
+                // runs.
+                val statementDeadlineFiber =
+                  (IO.sleep(scala.concurrent.duration.DurationInt(1).second) *>
+                    IO.blocking(
+                      activeStmtHandlers.expireOverdue(
+                        runStop = ai.starlake.quack.ondemand.api.ActiveStatementHandlers.stopApart
+                      )
+                    ).void
+                      .handleError(e =>
+                        logger.warn(s"statement deadline sweep: ${e.getClass.getSimpleName}")
+                      )).foreverM.void.start
                 val auditPurgeFiber = ai.starlake.quack.boot.TelemetryFibers.auditPurge(
                   telemetryStore,
                   mgrCfg.telemetry,
@@ -3049,18 +3066,21 @@ object Main extends IOApp with LazyLogging:
                                     branchExpiryFiber.flatMap { beFiber =>
                                       moduleDispatcherFibers.flatMap { modDispFibers =>
                                         moduleSingletonFibers.flatMap { modSingFibers =>
-                                          IO.never[Unit]
-                                            .guarantee(
-                                              fiber.cancel *> stopHaLoops *> jFiber.cancel *>
-                                                pFiber.cancel *>
-                                                rlFiber.cancel *> msFiber.cancel *>
-                                                mdFiber.cancel *> asFiber.cancel *>
-                                                hbFiber.cancel *> mpFiber.cancel *>
-                                                beFiber.cancel *>
-                                                modDispFibers.traverse_(_.cancel) *>
-                                                modSingFibers.traverse_(_.cancel) *>
-                                                gracefulShutdown
-                                            )
+                                          statementDeadlineFiber.flatMap { sdFiber =>
+                                            IO.never[Unit]
+                                              .guarantee(
+                                                fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                  sdFiber.cancel *>
+                                                  pFiber.cancel *>
+                                                  rlFiber.cancel *> msFiber.cancel *>
+                                                  mdFiber.cancel *> asFiber.cancel *>
+                                                  hbFiber.cancel *> mpFiber.cancel *>
+                                                  beFiber.cancel *>
+                                                  modDispFibers.traverse_(_.cancel) *>
+                                                  modSingFibers.traverse_(_.cancel) *>
+                                                  gracefulShutdown
+                                              )
+                                          }
                                         }
                                       }
                                     }

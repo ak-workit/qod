@@ -450,6 +450,10 @@ final class Connection private[adapter] (
           val fetchSync: () => Array[Byte] =
             () => fetch(resultUuid, nextBatch.incrementAndGet()).unsafeRunSync()
           val closeSync: () => Unit = () => close().unsafeRunSync()
+          // A result closed before its end: the node still runs the statement, and a DISCONNECT
+          // alone does not stop it while a FETCH waits on it (GHSA-5px6-7m8w-p99q).
+          val interruptSync: () => Unit =
+            () => interrupt(NodeInterrupt.Within).unsafeRunSync()
           // The import is lazy: the schema is exported only when the reader is built, and that
           // throws for a column type with no Arrow mapping. Until the reader exists nothing else
           // owns `initial`, whose close is the only release of the native result.
@@ -459,6 +463,7 @@ final class Connection private[adapter] (
               initial,
               fetchSync,
               closeSync,
+              interruptSync,
               needsMore
             )
           catch
@@ -577,8 +582,15 @@ private[adapter] final class ChainedQuackArrowReader(
     initial: ArrowReader,
     fetchSync: () => Array[Byte],
     closeSync: () => Unit,
+    /** Has the node interrupt the statement ([[Connection.interrupt]]): sent before `closeSync`
+      * when the reader is closed with its source and before the end of its stream, since the node
+      * runs the statement until its end, and a DISCONNECT does not stop it while a FETCH waits on
+      * it (GHSA-5px6-7m8w-p99q). Bounded, and never throws.
+      */
+    interruptSync: () => Unit,
     initialNeedsMoreFetch: Boolean
 ) extends ArrowReader(allocator)
+    with InterruptsNode
     with LazyLogging:
 
   private val currentRef: AtomicReference[ArrowReader] = AtomicReference(initial)
@@ -658,6 +670,15 @@ private[adapter] final class ChainedQuackArrowReader(
     // moreFetchPending dropped to false without producing a batch -- done.
     false
 
+  /** Has the node interrupt the statement while this reader stays open: a FETCH another thread has
+    * in flight then ends with the node's answer, read by that thread, which closes the reader
+    * itself. Nothing when the node already sent the whole result or the reader is closed.
+    */
+  def interruptNode(): Unit =
+    if !closed.get() && moreFetchPending.get() then
+      try interruptSync()
+      catch case _: Throwable => ()
+
   override def getVectorSchemaRoot(): VectorSchemaRoot = out
 
   override def getDictionaryVectors(): java.util.Map[java.lang.Long, Dictionary] =
@@ -679,6 +700,11 @@ private[adapter] final class ChainedQuackArrowReader(
 
   override def close(closeReadSource: Boolean): Unit =
     if closed.compareAndSet(false, true) then
+      // First, so a FETCH another thread has in flight ends with the node's interrupt.
+      if closeReadSource && moreFetchPending.get() then
+        try interruptSync()
+        catch
+          case _: Throwable => ()
       // Release the stable root first: it holds a reference to the last
       // loaded batch's buffers (shared from the current child), so it must
       // drop that reference before (or alongside) the child's own release.

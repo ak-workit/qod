@@ -14,6 +14,7 @@ import type {
   SetPoolResourcesRequest,
   SetPoolInitSqlRequest,
   SetPoolSplitRequest,
+  SetPoolStatementTimeoutRequest,
   SetTenantAuthRequest,
   SetTenantAclRequest,
   AddTenantLocationRequest,
@@ -327,6 +328,8 @@ export const api = {
   setPoolResources:  (req: SetPoolResourcesRequest) => post<PoolResponse>('/pool/setResources', req),
   setPoolInitSql:    (req: SetPoolInitSqlRequest)   => post<PoolResponse>('/pool/setInitSql', req),
   setPoolSplit:      (req: SetPoolSplitRequest)     => post<PoolResponse>('/pool/setSplit', req),
+  setPoolStatementTimeout: (req: SetPoolStatementTimeoutRequest) =>
+    post<PoolResponse>('/pool/setStatementTimeout', req),
 
   // Fleet backend (QOD_RUNTIME_TYPE=fleet only; other backends 400 fleet_disabled)
   listServers:   () => get<FleetServerListResponse>('/fleet/servers'),

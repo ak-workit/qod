@@ -46,6 +46,25 @@ object ManifestImporter extends LazyLogging:
 
   type ValidationResult = Either[List[String], Unit]
 
+  /** Whether a pool's statement time limit a manifest import writes (only superusers import) is a
+    * superuser's, as [[ai.starlake.quack.ondemand.initsql.InitSqlTrust.onImport]] decides for
+    * initSql: the manifest's own flag when it carries one (an exported pool says who set it, so
+    * export then import lifts no tenant admin's limit past the manager's), else a superuser's,
+    * except that a pool whose limit the manifest leaves unchanged keeps its stored flag. Never for
+    * no limit of the pool's own. `existing` is the stored pool's (limit, flag).
+    */
+  def statementTimeoutBySuperuser(
+      seconds: Option[Int],
+      declared: Option[Boolean],
+      existing: Option[(Option[Int], Boolean)]
+  ): Boolean =
+    seconds.isDefined && (declared match
+      case Some(flag) => flag
+      case None       =>
+        existing match
+          case Some((stored, flag)) if stored == seconds => flag
+          case _                                         => true)
+
   // ------------------------------------------------------------------
   // validate
   // ------------------------------------------------------------------
@@ -262,6 +281,11 @@ object ManifestImporter extends LazyLogging:
           .foreach { msg =>
             errs += s"tenant '${t.name}' pool '${p.name}': $msg"
           }
+        // A statement time limit is seconds, 0 for none, or absent for the manager's.
+        p.statementTimeoutSec.filter(_ < 0).foreach { v =>
+          errs += s"tenant '${t.name}' pool '${p.name}': statementTimeoutSec $v is negative " +
+            "(seconds, 0 for no limit, or absent for the manager's)"
+        }
         // Per-cohort sums must match the pool's roleDistribution and total.
         if p.cohorts.nonEmpty then
           val sumW = p.cohorts.map(_.distribution.writeonly).sum
@@ -1212,11 +1236,23 @@ object ManifestImporter extends LazyLogging:
               podTemplateYaml = mp.podTemplateYaml,
               minNodes = mp.minNodes,
               maxNodes = mp.maxNodes,
-              split = SplitSettings(enabled = mp.split)
+              split = SplitSettings(enabled = mp.split),
+              statementTimeoutSec = mp.statementTimeoutSec,
+              statementTimeoutBySuperuser = ManifestImporter.statementTimeoutBySuperuser(
+                mp.statementTimeoutSec,
+                mp.statementTimeoutBySuperuser,
+                existing.map(e => (e.statementTimeoutSec, e.statementTimeoutBySuperuser))
+              )
             )
             store.upsertPool(upserted)
-            // upsertPool leaves the split columns of an existing pool alone.
+            // upsertPool leaves the split columns and the statement time limit of an existing
+            // pool alone.
             store.setPoolSplit(upserted.id, upserted.split)
+            store.setPoolStatementTimeout(
+              upserted.id,
+              upserted.statementTimeoutSec,
+              upserted.statementTimeoutBySuperuser
+            )
             localPools.put(mp.name, upserted)
         }
       }

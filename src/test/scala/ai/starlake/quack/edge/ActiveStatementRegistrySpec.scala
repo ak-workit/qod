@@ -65,3 +65,123 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
     val r = new ActiveStatementRegistry()
     r.register("alice", "acme", "bi", "n1", "SELECT 1", patId = Some("pat-7"))
     r.list().map(_.patId) shouldBe List(Some("pat-7"))
+
+  // GHSA-5px6-7m8w-p99q: a statement's deadline is held by its entry, so the one sweep reaches it
+  // whatever phase it is in (its decision, its run, its node call, its stream).
+  "takeOverdue" should "record and remove the overdue entries without running their handles" in:
+    val r     = new ActiveStatementRegistry()
+    val t0    = Instant.parse("2026-12-17T10:00:00Z")
+    val ran   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val due   = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    val later =
+      r.register("bob", "acme", "bi", "n1", "SELECT 2", deadline = Some(t0.plusSeconds(9)))
+    r.attachCancel(due, () => { ran.incrementAndGet(); () })
+    val taken = r.takeOverdue(t0)
+    taken.map(_._1.id) shouldBe List(due)
+    ran.get shouldBe 0
+    r.timedOut(due) shouldBe true
+    r.isRegistered(due) shouldBe false
+    r.isRegistered(later) shouldBe true
+    taken.foreach((_, stop) => stop())
+    ran.get shouldBe 1
+
+  "expireIfOverdue" should "expire only a statement past its deadline, once" in:
+    val r   = new ActiveStatementRegistry()
+    val t0  = Instant.parse("2026-12-17T10:00:00Z")
+    val ran = new java.util.concurrent.atomic.AtomicInteger(0)
+    val id  = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    r.attachCancel(id, () => { ran.incrementAndGet(); () })
+    r.expireIfOverdue(id, t0.minusMillis(1)) shouldBe false
+    r.isRegistered(id) shouldBe true
+    r.expireIfOverdue(id, t0) shouldBe true
+    r.expireIfOverdue(id, t0) shouldBe false
+    ran.get shouldBe 1
+    r.timedOut(id) shouldBe true
+    val none = r.register("bob", "acme", "bi", "n1", "SELECT 2")
+    r.expireIfOverdue(none, t0.plusSeconds(3600)) shouldBe false
+
+  it should "not mark a killed statement timed out" in:
+    val r  = new ActiveStatementRegistry()
+    val t0 = Instant.parse("2026-12-17T10:00:00Z")
+    val id = r.register("alice", "acme", "bi", "n1", "SELECT 1", deadline = Some(t0))
+    r.kill(id) shouldBe defined
+    r.expireIfOverdue(id, t0) shouldBe false
+    r.timedOut(id) shouldBe false
+
+  "expire" should "kill only the entries past their deadline, running their cancel handles" in:
+    val r     = new ActiveStatementRegistry()
+    val t0    = Instant.parse("2026-12-17T10:00:00Z")
+    val calls = new AtomicInteger(0)
+    val due   = r.register("u1", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    val later =
+      r.register(
+        "u2",
+        "acme",
+        "bi",
+        "n1",
+        "SELECT 2",
+        now = t0,
+        deadline = Some(t0.plusSeconds(60))
+      )
+    val never = r.register("u3", "acme", "bi", "n1", "SELECT 3", now = t0)
+    r.attachCancel(due, () => { calls.incrementAndGet(); () })
+    r.attachCancel(later, () => { calls.incrementAndGet(); () })
+    r.expire(t0.plusSeconds(1)).map(_.id) shouldBe List(due)
+    calls.get() shouldBe 1
+    r.isRegistered(due) shouldBe false
+    r.timedOut(due) shouldBe true
+    r.list().map(_.id).toSet shouldBe Set(later, never)
+    r.expire(t0.plusSeconds(3600)).map(_.id) shouldBe List(later)
+    r.isRegistered(never) shouldBe true
+
+  it should "tell a timed-out entry from a killed or a deregistered one" in:
+    val r      = new ActiveStatementRegistry()
+    val t0     = Instant.parse("2026-12-17T10:00:00Z")
+    val killed = r.register("u1", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    val done   = r.register("u1", "acme", "bi", "n1", "SELECT 2", now = t0, deadline = Some(t0))
+    r.kill(killed)
+    r.deregister(done)
+    r.expire(t0.plusSeconds(1)) shouldBe Nil
+    r.timedOut(killed) shouldBe false
+    r.timedOut(done) shouldBe false
+    r.timedOut("unknown") shouldBe false
+
+  it should "forget a timed-out entry once its statement deregisters it" in:
+    val r  = new ActiveStatementRegistry()
+    val t0 = Instant.parse("2026-12-17T10:00:00Z")
+    val id = r.register("u1", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    r.expire(t0)
+    r.timedOut(id) shouldBe true
+    r.deregister(id)
+    r.timedOut(id) shouldBe false
+
+  it should "forget timed-out entries nobody deregistered after an hour" in:
+    val r  = new ActiveStatementRegistry()
+    val t0 = Instant.parse("2026-12-17T10:00:00Z")
+    val id = r.register("u1", "acme", "bi", "n1", "SELECT 1", now = t0, deadline = Some(t0))
+    r.expire(t0)
+    r.expire(t0.plusSeconds(3599))
+    r.timedOut(id) shouldBe true
+    r.expire(t0.plusSeconds(3601))
+    r.timedOut(id) shouldBe false
+
+  "an unlisted entry" should "stay out of the list but be killable, expirable and revocable" in:
+    val r     = new ActiveStatementRegistry()
+    val t0    = Instant.parse("2026-12-17T10:00:00Z")
+    val probe =
+      r.register(
+        "u1",
+        "acme",
+        "bi",
+        "n1",
+        "SELECT 1",
+        now = t0,
+        deadline = Some(t0),
+        listed = false
+      )
+    val revoked =
+      r.register("u1", "acme", "bi", "n1", "SELECT 2", patId = Some("pat-a"), listed = false)
+    r.list() shouldBe Nil
+    r.isRegistered(probe) shouldBe true
+    r.expire(t0).map(_.id) shouldBe List(probe)
+    r.killByPats(Set("pat-a")).map(_.id) shouldBe List(revoked)

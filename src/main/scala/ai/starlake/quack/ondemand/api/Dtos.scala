@@ -197,7 +197,13 @@ final case class PoolResponse(
     // local files off (QOD_NODE_ALLOW_LOCAL_FILES=false), and the fix. Replica-local too.
     statusDetail: Option[String] = None,
     // Whether the pool's distributed queries are on.
-    split: Boolean = false
+    split: Boolean = false,
+    // The pool's own statement time limit in seconds, null when it takes the manager's, 0 for none.
+    statementTimeoutSec: Option[Int] = None,
+    // Whether a superuser set it: one a tenant admin set never runs past the manager's limit.
+    statementTimeoutBySuperuser: Boolean = false,
+    // The limit its statements run under: the pool's, else the manager's. Null: no limit.
+    effectiveStatementTimeoutSec: Option[Int] = None
 )
 
 /** POST /api/pool/setInitSql: replace a pool's initSql (CONTRACT Addendum 4 item 27). A tenant
@@ -242,6 +248,18 @@ final case class SetPoolAutoscaleRequest(
   * next statement, on every replica.
   */
 final case class SetPoolSplitRequest(tenant: String, tenantDb: String, pool: String, split: Boolean)
+
+/** POST /api/pool/setStatementTimeout: the pool's own statement time limit, in seconds
+  * (GHSA-5px6-7m8w-p99q). Absent (null) takes the manager's `QOD_STATEMENT_TIMEOUT_SEC`; 0 is no
+  * limit. A tenant admin may set from 1 up to the manager's limit, or take the manager's; only a
+  * superuser sets more, or none. Applies from the pool's next statement, on every replica.
+  */
+final case class SetPoolStatementTimeoutRequest(
+    tenant: String,
+    tenantDb: String,
+    pool: String,
+    statementTimeoutSec: Option[Int] = None
+)
 
 final case class ScalePoolRequest(
     tenant: String,
@@ -2223,90 +2241,91 @@ object Dtos:
   // drift from its case class. DtosWireContractSpec pins the wire contract.
   private given Configuration = Configuration.default.withDefaults
 
-  given Codec[RoleDistribution]             = deriveCodec
-  given Codec[NodeTolerationDto]            = ConfiguredCodec.derived
-  given Codec[NodePlacementDto]             = ConfiguredCodec.derived
-  given Codec[PoolCohortDto]                = ConfiguredCodec.derived
-  given Codec[CreatePoolRequest]            = ConfiguredCodec.derived
-  given Codec[ScalePoolRequest]             = ConfiguredCodec.derived
-  given Codec[StopPoolRequest]              = ConfiguredCodec.derived
-  given Codec[DeletePoolRequest]            = ConfiguredCodec.derived
-  given Codec[SuspendPoolRequest]           = deriveCodec
-  given Codec[ResumePoolRequest]            = deriveCodec
-  given Codec[CatalogAttachFailureDto]      = deriveCodec
-  given Codec[NodeInfo]                     = ConfiguredCodec.derived
-  given Codec[PoolResponse]                 = deriveCodec
-  given Codec[SetPoolResourcesRequest]      = deriveCodec
-  given Codec[SetPoolInitSqlRequest]        = deriveCodec
-  given Codec[SetPoolTemplateRequest]       = deriveCodec
-  given Codec[SetPoolAutoscaleRequest]      = ConfiguredCodec.derived
-  given Codec[SetPoolSplitRequest]          = ConfiguredCodec.derived
-  given Codec[PoolListResponse]             = deriveCodec
-  given Codec[ProfilePool]                  = deriveCodec
-  given Codec[ProfilePoolsResponse]         = deriveCodec
-  given Codec[ProfileDatabase]              = deriveCodec
-  given Codec[ProfileDatabasesResponse]     = deriveCodec
-  given Codec[HealthResponse]               = deriveCodec
-  given Codec[SetMaxConcurrentRequest]      = deriveCodec
-  given Codec[NodeOpRequest]                = deriveCodec
-  given Codec[FleetNodeReportDto]           = deriveCodec
-  given Codec[FleetHeartbeatRequest]        = deriveCodec
-  given Codec[FleetPoolKeyDto]              = deriveCodec
-  given Codec[FleetNodeExtensionsDto]       = deriveCodec
-  given Codec[FleetNodeFilesDto]            = deriveCodec
-  given Codec[FleetNodeAuthzLimitsDto]      = deriveCodec
-  given Codec[FleetAssignmentDto]           = deriveCodec
-  given Codec[FleetHeartbeatResponse]       = deriveCodec
-  given Codec[FleetServerDto]               = deriveCodec
-  given Codec[FleetServerListResponse]      = deriveCodec
-  given Codec[FleetServerOpRequest]         = deriveCodec
-  given Codec[TenantRequest]                = ConfiguredCodec.derived
-  given Codec[TenantResponse]               = deriveCodec
-  given Codec[TenantListResponse]           = deriveCodec
-  given Codec[TenantOpRequest]              = deriveCodec
-  given Codec[SetTenantDisabledRequest]     = deriveCodec
-  given Codec[SetTenantAuthRequest]         = ConfiguredCodec.derived
-  given Codec[SetTenantAclRequest]          = ConfiguredCodec.derived
-  given Codec[SetTenantPatMaxTtlRequest]    = ConfiguredCodec.derived
-  given Codec[TenantPatMaxTtlResponse]      = deriveCodec
-  given Codec[OpaTestRequest]               = ConfiguredCodec.derived
-  given Codec[OpaTestResponse]              = deriveCodec
-  given Codec[TenantLocationDto]            = deriveCodec
-  given Codec[TenantLocationListRequest]    = deriveCodec
-  given Codec[TenantLocationListResponse]   = deriveCodec
-  given Codec[AddTenantLocationRequest]     = ConfiguredCodec.derived
-  given Codec[RemoveTenantLocationRequest]  = deriveCodec
-  given Codec[TenantLocationChangeResponse] = deriveCodec
-  given Codec[WorkloadIssuerDto]            = deriveCodec
-  given Codec[WorkloadPresetDto]            = deriveCodec
-  given Codec[WorkloadDefaultsDto]          = deriveCodec
-  given Codec[WorkloadIssuerListRequest]    = deriveCodec
-  given Codec[WorkloadIssuerListResponse]   = deriveCodec
-  given Codec[WorkloadIssuerCreateRequest]  = ConfiguredCodec.derived
-  given Codec[WorkloadIssuerUpdateRequest]  = ConfiguredCodec.derived
-  given Codec[WorkloadIssuerDeleteRequest]  = deriveCodec
-  given Codec[WorkloadIssuerResponse]       = deriveCodec
-  given Codec[WorkloadMappingDto]           = deriveCodec
-  given Codec[WorkloadMappingListRequest]   = ConfiguredCodec.derived
-  given Codec[WorkloadMappingListResponse]  = deriveCodec
-  given Codec[WorkloadMappingCreateRequest] = deriveCodec
-  given Codec[WorkloadMappingDeleteRequest] = deriveCodec
-  given Codec[WorkloadMappingResponse]      = deriveCodec
-  given Codec[WorkloadCheckRequest]         = deriveCodec
-  given Codec[WorkloadCheckResponse]        = deriveCodec
-  given Codec[S3CredentialDto]              = deriveCodec
-  given Codec[S3CredentialListResponse]     = deriveCodec
-  given Codec[ProfileS3ListRequest]         = deriveCodec
-  given Codec[ProfileS3AddRequest]          = ConfiguredCodec.derived
-  given Codec[ProfileS3RemoveRequest]       = deriveCodec
-  given Codec[UserS3ListRequest]            = deriveCodec
-  given Codec[UserS3RemoveRequest]          = deriveCodec
-  given Codec[SetPoolDisabledRequest]       = deriveCodec
-  given Codec[ConsoleLinkView]              = deriveCodec
-  given Codec[ClientConfigResponse]         = deriveCodec
-  given Codec[ConfigEntryView]              = deriveCodec
-  given Codec[ConfigListResponse]           = deriveCodec
-  given Codec[ManifestImportSummary]        = deriveCodec
+  given Codec[RoleDistribution]               = deriveCodec
+  given Codec[NodeTolerationDto]              = ConfiguredCodec.derived
+  given Codec[NodePlacementDto]               = ConfiguredCodec.derived
+  given Codec[PoolCohortDto]                  = ConfiguredCodec.derived
+  given Codec[CreatePoolRequest]              = ConfiguredCodec.derived
+  given Codec[ScalePoolRequest]               = ConfiguredCodec.derived
+  given Codec[StopPoolRequest]                = ConfiguredCodec.derived
+  given Codec[DeletePoolRequest]              = ConfiguredCodec.derived
+  given Codec[SuspendPoolRequest]             = deriveCodec
+  given Codec[ResumePoolRequest]              = deriveCodec
+  given Codec[CatalogAttachFailureDto]        = deriveCodec
+  given Codec[NodeInfo]                       = ConfiguredCodec.derived
+  given Codec[PoolResponse]                   = deriveCodec
+  given Codec[SetPoolResourcesRequest]        = deriveCodec
+  given Codec[SetPoolInitSqlRequest]          = deriveCodec
+  given Codec[SetPoolTemplateRequest]         = deriveCodec
+  given Codec[SetPoolAutoscaleRequest]        = ConfiguredCodec.derived
+  given Codec[SetPoolSplitRequest]            = ConfiguredCodec.derived
+  given Codec[SetPoolStatementTimeoutRequest] = ConfiguredCodec.derived
+  given Codec[PoolListResponse]               = deriveCodec
+  given Codec[ProfilePool]                    = deriveCodec
+  given Codec[ProfilePoolsResponse]           = deriveCodec
+  given Codec[ProfileDatabase]                = deriveCodec
+  given Codec[ProfileDatabasesResponse]       = deriveCodec
+  given Codec[HealthResponse]                 = deriveCodec
+  given Codec[SetMaxConcurrentRequest]        = deriveCodec
+  given Codec[NodeOpRequest]                  = deriveCodec
+  given Codec[FleetNodeReportDto]             = deriveCodec
+  given Codec[FleetHeartbeatRequest]          = deriveCodec
+  given Codec[FleetPoolKeyDto]                = deriveCodec
+  given Codec[FleetNodeExtensionsDto]         = deriveCodec
+  given Codec[FleetNodeFilesDto]              = deriveCodec
+  given Codec[FleetNodeAuthzLimitsDto]        = deriveCodec
+  given Codec[FleetAssignmentDto]             = deriveCodec
+  given Codec[FleetHeartbeatResponse]         = deriveCodec
+  given Codec[FleetServerDto]                 = deriveCodec
+  given Codec[FleetServerListResponse]        = deriveCodec
+  given Codec[FleetServerOpRequest]           = deriveCodec
+  given Codec[TenantRequest]                  = ConfiguredCodec.derived
+  given Codec[TenantResponse]                 = deriveCodec
+  given Codec[TenantListResponse]             = deriveCodec
+  given Codec[TenantOpRequest]                = deriveCodec
+  given Codec[SetTenantDisabledRequest]       = deriveCodec
+  given Codec[SetTenantAuthRequest]           = ConfiguredCodec.derived
+  given Codec[SetTenantAclRequest]            = ConfiguredCodec.derived
+  given Codec[SetTenantPatMaxTtlRequest]      = ConfiguredCodec.derived
+  given Codec[TenantPatMaxTtlResponse]        = deriveCodec
+  given Codec[OpaTestRequest]                 = ConfiguredCodec.derived
+  given Codec[OpaTestResponse]                = deriveCodec
+  given Codec[TenantLocationDto]              = deriveCodec
+  given Codec[TenantLocationListRequest]      = deriveCodec
+  given Codec[TenantLocationListResponse]     = deriveCodec
+  given Codec[AddTenantLocationRequest]       = ConfiguredCodec.derived
+  given Codec[RemoveTenantLocationRequest]    = deriveCodec
+  given Codec[TenantLocationChangeResponse]   = deriveCodec
+  given Codec[WorkloadIssuerDto]              = deriveCodec
+  given Codec[WorkloadPresetDto]              = deriveCodec
+  given Codec[WorkloadDefaultsDto]            = deriveCodec
+  given Codec[WorkloadIssuerListRequest]      = deriveCodec
+  given Codec[WorkloadIssuerListResponse]     = deriveCodec
+  given Codec[WorkloadIssuerCreateRequest]    = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerUpdateRequest]    = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerDeleteRequest]    = deriveCodec
+  given Codec[WorkloadIssuerResponse]         = deriveCodec
+  given Codec[WorkloadMappingDto]             = deriveCodec
+  given Codec[WorkloadMappingListRequest]     = ConfiguredCodec.derived
+  given Codec[WorkloadMappingListResponse]    = deriveCodec
+  given Codec[WorkloadMappingCreateRequest]   = deriveCodec
+  given Codec[WorkloadMappingDeleteRequest]   = deriveCodec
+  given Codec[WorkloadMappingResponse]        = deriveCodec
+  given Codec[WorkloadCheckRequest]           = deriveCodec
+  given Codec[WorkloadCheckResponse]          = deriveCodec
+  given Codec[S3CredentialDto]                = deriveCodec
+  given Codec[S3CredentialListResponse]       = deriveCodec
+  given Codec[ProfileS3ListRequest]           = deriveCodec
+  given Codec[ProfileS3AddRequest]            = ConfiguredCodec.derived
+  given Codec[ProfileS3RemoveRequest]         = deriveCodec
+  given Codec[UserS3ListRequest]              = deriveCodec
+  given Codec[UserS3RemoveRequest]            = deriveCodec
+  given Codec[SetPoolDisabledRequest]         = deriveCodec
+  given Codec[ConsoleLinkView]                = deriveCodec
+  given Codec[ClientConfigResponse]           = deriveCodec
+  given Codec[ConfigEntryView]                = deriveCodec
+  given Codec[ConfigListResponse]             = deriveCodec
+  given Codec[ManifestImportSummary]          = deriveCodec
 
   given Codec[TenantDbRequest]           = ConfiguredCodec.derived
   given Codec[TenantDbResponse]          = deriveCodec

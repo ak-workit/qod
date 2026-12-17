@@ -17,11 +17,20 @@ import org.apache.arrow.vector.ipc.ArrowReader
   */
 final class ExcerptWithheldReader(underlying: ArrowReader)
     extends ArrowReader(ExcerptWithheldReader.NoAllocation)
-    with CommitOnClose:
+    with CommitOnClose
+    with InterruptsNode:
 
   def disarm(): Unit = underlying match
     case c: CommitOnClose => c.disarm()
     case _                => ()
+
+  override def committedAtEnd: Boolean = underlying match
+    case c: CommitOnClose => c.committedAtEnd
+    case _                => false
+
+  def interruptNode(): Unit = underlying match
+    case i: InterruptsNode => i.interruptNode()
+    case _                 => ()
 
   override def loadNextBatch(): Boolean =
     try underlying.loadNextBatch()

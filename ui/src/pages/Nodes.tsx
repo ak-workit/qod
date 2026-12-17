@@ -551,6 +551,7 @@ function StatusBadge({ status }: { status: string }) {
             : status === 'denied' ? 'warn'
             : status === 'transient' ? 'warn'
             : status === 'killed' ? 'warn'
+            : status === 'timeout' ? 'warn'
             : 'bad';
   return <span className={`badge ${cls}`}>{status}</span>;
 }
