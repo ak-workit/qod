@@ -568,7 +568,9 @@ final case class TenantResponse(
     policyVersion: Long = 0L,
     // False when this manager refuses every tenant delete (QOD_TENANT_DELETE_ENABLED=false), so a
     // client can grey out its delete instead of asking for a name it will refuse.
-    deleteEnabled: Boolean = true
+    deleteEnabled: Boolean = true,
+    /** The maximum personal access token lifetime set on this row, in seconds; absent: none. */
+    patMaxTtlSec: Option[Long] = None
 )
 final case class TenantListResponse(tenants: List[TenantResponse])
 final case class TenantOpRequest(name: String)
@@ -603,6 +605,21 @@ final case class SetTenantAclRequest(
     opaToken: Option[String] = None,
     sendStatementText: Option[Boolean] = None
 )
+
+/** `POST /api/tenant/setPatMaxTtl`: the tenant's maximum personal access token lifetime in seconds,
+  * `0` clearing it. `dryRun` writes nothing and only answers what the value would stop.
+  */
+final case class SetTenantPatMaxTtlRequest(
+    tenant: String,
+    maxTtlSec: Long,
+    dryRun: Boolean = false
+)
+
+/** `stops`: the tokens live now, of the tenant's users holding no value of their own, that the
+  * value stops (at once, for a write). `stopsCaller`: whether the calling token is one of them
+  * (false for a session).
+  */
+final case class TenantPatMaxTtlResponse(tenant: String, stops: Int, stopsCaller: Boolean)
 
 /** One authorized local folder of a tenant (`POST /api/tenant/location/{list,add,remove}`).
   * `createdAt` is epoch milliseconds. S3 is per user (`/api/profile/s3/{list,add,remove}`).
@@ -1037,7 +1054,12 @@ final case class WhoamiResponse(
     /** Seconds until the presented session token expires (the console's idle deadline when it is
       * the browser's cookie); None for a personal access token.
       */
-    expiresInSec: Option[Long] = None
+    expiresInSec: Option[Long] = None,
+    /** The caller's maximum personal access token lifetime in seconds (the global ceiling capped by
+      * the user's value, else the tenant's), absent when none. The console caps its expiry picker
+      * with it; the server enforces it at creation either way.
+      */
+    patMaxTtlSec: Option[Long] = None
 )
 
 /** `POST /api/auth/refresh`'s answer: seconds until the renewed browser session expires. */
@@ -1144,7 +1166,12 @@ final case class PatEntry(
     revoked: Boolean = false,
     parentId: Option[String] = None,
     depth: Int = 0,
-    scope: Option[PatScope] = None
+    scope: Option[PatScope] = None,
+
+    /** Which bound ends the token: `token` (its own expiry), `user`, `tenant` or `global` (the
+      * owner's maximum and where it came from); absent when it never expires.
+      */
+    limitedBy: Option[String] = None
 )
 
 final case class PatListResponse(tokens: List[PatEntry] = Nil)
@@ -1330,7 +1357,11 @@ final case class UserCreateRequest(
     groups: Option[List[String]] = None,
     // Platform role NAMES (issue #274), for a `staff` user only (kind staff, no tenant); refused
     // with 400 invalid_kind on any other. Omitted = none.
-    platformRoles: Option[List[String]] = None
+    platformRoles: Option[List[String]] = None,
+    // The maximum lifetime of this user's personal access tokens, in seconds, replacing the
+    // tenant's value: at least 3600, at most QOD_PAT_MAX_TTL_SEC when set; absent or 0: none.
+    // Refused on a superuser or staff account.
+    patMaxTtlSec: Option[Long] = None
 )
 final case class UserUpdateRequest(
     id: String,
@@ -1357,7 +1388,10 @@ final case class UserUpdateRequest(
     enabled: Option[Boolean] = None,
     // Platform role NAMES (issue #274): omit = unchanged, [] = none, a list replaces them. Refused
     // with 400 invalid_kind unless the row is, or becomes, staff.
-    platformRoles: Option[List[String]] = None
+    platformRoles: Option[List[String]] = None,
+    // The maximum lifetime of this user's personal access tokens, in seconds.
+    // Omit = unchanged, 0 = clear, else as on create.
+    patMaxTtlSec: Option[Long] = None
 )
 final case class UserDeleteRequest(id: String)
 final case class UserResponse(
@@ -1370,8 +1404,11 @@ final case class UserResponse(
     groups: List[String] = Nil,     // group NAMES (a user's groups are all direct)
     poolGrants: List[String] = Nil, // human label "tenant/pool" or "tenant/*"
     email: Option[String] = None,
-    directRoles: List[String] = Nil,  // the role NAMES granted to the user itself, not via a group
-    platformRoles: List[String] = Nil // a staff user's platform role NAMES (issue #274); else empty
+    directRoles: List[String] = Nil, // the role NAMES granted to the user itself, not via a group
+    // a staff user's platform role NAMES (issue #274); else empty
+    platformRoles: List[String] = Nil,
+    /** The maximum personal access token lifetime set on this row, in seconds; absent: none. */
+    patMaxTtlSec: Option[Long] = None
 )
 final case class UserListResponse(users: List[UserResponse])
 
@@ -2230,6 +2267,8 @@ object Dtos:
   given Codec[SetTenantDisabledRequest]     = deriveCodec
   given Codec[SetTenantAuthRequest]         = ConfiguredCodec.derived
   given Codec[SetTenantAclRequest]          = ConfiguredCodec.derived
+  given Codec[SetTenantPatMaxTtlRequest]    = ConfiguredCodec.derived
+  given Codec[TenantPatMaxTtlResponse]      = deriveCodec
   given Codec[OpaTestRequest]               = ConfiguredCodec.derived
   given Codec[OpaTestResponse]              = deriveCodec
   given Codec[TenantLocationDto]            = deriveCodec

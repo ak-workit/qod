@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge
 
 import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.ondemand.auth.PatRecheck
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 
 import java.time.Instant
@@ -34,12 +35,22 @@ object ConnectionContext:
       user: String,
       grants: Option[SessionGrants],
       expiresAt: Instant,
-      /** The personal access token the session was opened with, if any. */
-      patId: Option[String],
+      /** The personal access token the session was opened with, if any: the session re-reads it
+        * through this lease before a statement ([[statementEntry]]).
+        */
+      patLease: Option[PatLease],
       /** The workload mapping the session was opened through, if any. */
       workloadMappingId: Option[String]
   ):
-    def expired(now: Instant = Instant.now()): Boolean = !now.isBefore(expiresAt)
+    /** The personal access token the session was opened with, if any. */
+    def patId: Option[String] = patLease.map(_.patId)
+
+    /** When the session ends: its handshake bound, or for a token session the deadline its last
+      * read of the token left (never later than the handshake bound).
+      */
+    def deadline: Instant = patLease.fold(expiresAt)(_.deadline)
+
+    def expired(now: Instant = Instant.now()): Boolean = !now.isBefore(deadline)
 
     /** Whether a claimed admin statement (CREATE USER, GRANT, ...) may run as the SQL admin
       * dialect: only on a password or session handshake. A token's or a workload's session sends it
@@ -74,11 +85,24 @@ object ConnectionContext:
     */
   private val DefaultTtlSec: Long = 3600
 
+  /** The token a session is opened with, and how to read it again (`PatStore.recheck`). */
+  final case class BoundPat(
+      id: String,
+      read: String => PatRecheck,
+      clock: () => Instant = () => Instant.now()
+  )
+
   /** `grants` is required: the FlightSQL handshake binds the [[SessionGrants]] it resolved, which
     * follow the tenant's policy version; None binds a session without handshake state, whose
     * statements bind no principal, so no session handle is minted and no node runs them.
     * `workloadMappingId` is required too: a caller that forgot it would bind a workload's session
-    * that the SQL admin dialect accepts ([[Entry.adminDialect]]).
+    * that the SQL admin dialect accepts ([[Entry.adminDialect]]). `pat` is required for the same
+    * reason, and because a token session bound without it would never read its token again: it
+    * names the personal access token the session was opened with: the session carries a
+    * [[PatLease]] over it, whose first read is the handshake's own, and [[statementEntry]] reads
+    * the token again before a statement at most every
+    * [[ai.starlake.quack.ondemand.auth.PatLifetime.RecheckSec]] seconds, so the session ends when
+    * its token stops (revoked, past its effective expiry, a lowered maximum).
     */
   def bind(
       peer: String,
@@ -87,13 +111,18 @@ object ConnectionContext:
       user: String,
       grants: Option[SessionGrants],
       ttlSec: Long = DefaultTtlSec,
-      patId: Option[String] = None,
+      pat: Option[BoundPat],
       notAfter: Option[Instant] = None,
       workloadMappingId: Option[String]
   ): Unit =
     val ttlEnd = Instant.now().plusSeconds(ttlSec)
     val exp    = notAfter.filter(_.isBefore(ttlEnd)).getOrElse(ttlEnd)
-    byPeer.put(peer, Entry(key, connectionId, user, grants, exp, patId, workloadMappingId)); ()
+    // The handshake read the token (verify): it counts as the lease's first read.
+    val lease = pat.map(p => new PatLease(p.id, p.read, exp, p.clock(), p.clock))
+    byPeer.put(
+      peer,
+      Entry(key, connectionId, user, grants, exp, lease, workloadMappingId)
+    ); ()
 
   /** Return the entry if present AND not expired. Expired entries are evicted lazily on access so a
     * long-idle peerId doesn't accumulate.
@@ -103,6 +132,28 @@ object ConnectionContext:
       if e.expired() then { drop(peer); false }
       else true
     }
+
+  /** The session bound to `peer`, for a statement: [[entry]], and for a session opened with a
+    * personal access token its lease's [[PatLease.check]]. Right(None): no session, or its token is
+    * revoked or past its effective expiry, in which case the session is dropped, so the statement
+    * is refused like an expired session's. Left(Unavailable): the token could not be read; the
+    * statement is retryable and the session stays.
+    */
+  def statementEntry(peer: String): Either[RouterFailure, Option[Entry]] =
+    entry(peer) match
+      case None    => Right(None)
+      case Some(e) =>
+        e.patLease.map(_.check()) match
+          case None | Some(PatRecheck.Live(_)) => Right(Some(e))
+          case Some(PatRecheck.Stopped)        =>
+            drop(peer)
+            Right(None)
+          case Some(PatRecheck.Unavailable) =>
+            Left(
+              RouterFailure.Unavailable(
+                "cannot check this session's personal access token right now; retry"
+              )
+            )
 
   /** Drop every expired entry now, whether or not its peer ever comes back. Returns how many were
     * dropped. Run periodically by the Flight edge, since a client that simply went away never

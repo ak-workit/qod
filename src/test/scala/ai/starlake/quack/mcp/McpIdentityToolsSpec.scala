@@ -8,10 +8,14 @@ import ai.starlake.quack.ondemand.api.{
   MembershipHandlers,
   RoleHandlers,
   TenantHandlers,
-  UserHandlers
+  UserCreateRequest,
+  UserHandlers,
+  UserUpdateRequest
 }
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser, UserStore}
+import ai.starlake.quack.ondemand.telemetry.AuditRecorder
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
 import io.circe.{Json, JsonObject}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -83,9 +87,14 @@ class McpIdentityToolsSpec extends AnyFlatSpec with Matchers:
           SessionScope(superuser = false, manageableTenants = Set(Tenant0))
         else McpSuperuserPat.scopeOf(t)
 
-    val userStore   = makeDuckDbUserStore()
-    val users       = new UserHandlers(sup, userStore)
-    val tenants     = new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => ())
+    val userStore = makeDuckDbUserStore()
+    val users     = new UserHandlers(sup, userStore, patCeilingSec = 0L)
+    val tenants   = new TenantHandlers(
+      sup,
+      patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+      tenantDeleteEnabled = true,
+      onAuthChanged = _ => ()
+    )
     val groups      = new GroupHandlers(sup, users)
     val roles       = new RoleHandlers(sup, users)
     val memberships = new MembershipHandlers(sup, users)
@@ -346,6 +355,239 @@ class McpIdentityToolsSpec extends AnyFlatSpec with Matchers:
     out.isRight shouldBe true
     out.toOption.get.hcursor.get[Boolean]("enabled").toOption.get shouldBe false
   }
+
+  private val NinetyDays = 7776000L
+
+  private def acmeUser(f: Fixture): String =
+    f.call("create_tenant", McpSuperuserPat.principal, "id" -> Json.fromString("acme"))
+    f.idOf(
+      f.call(
+        "create_user",
+        McpSuperuserPat.principal,
+        "tenant"          -> Json.fromString("acme"),
+        "username"        -> Json.fromString("svc"),
+        "password"        -> Json.fromString("s3cret-s3cret"),
+        "pat_max_ttl_sec" -> Json.fromLong(NinetyDays)
+      )
+    )
+
+  private def patMaxTtl(out: Either[String, Json]): Option[Long] =
+    out.toOption.get.hcursor.get[Option[Long]]("patMaxTtlSec").toOption.flatten
+
+  "the user token lifetime" should "be stored on create_user and shown" in {
+    val f  = new Fixture
+    val id = acmeUser(f)
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe Some(NinetyDays)
+    val listed =
+      f.call("list_users", McpSuperuserPat.principal, "tenant" -> Json.fromString("acme"))
+    listed.toOption.get.noSpaces should include("\"patMaxTtlSec\":7776000")
+  }
+
+  it should "be kept when update_user leaves it out and cleared with 0" in {
+    val f  = new Fixture
+    val id = acmeUser(f)
+    f.seedPasswordHash(Some("acme"), "svc")
+    val kept = f.call(
+      "update_user",
+      McpSuperuserPat.principal,
+      "id"      -> Json.fromString(id),
+      "enabled" -> Json.False
+    )
+    patMaxTtl(kept) shouldBe Some(NinetyDays)
+    val cleared = f.call(
+      "update_user",
+      McpSuperuserPat.principal,
+      "id"              -> Json.fromString(id),
+      "pat_max_ttl_sec" -> Json.fromLong(0L)
+    )
+    patMaxTtl(cleared) shouldBe None
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe None
+  }
+
+  it should "be refused under one hour and negative" in {
+    val f  = new Fixture
+    val id = acmeUser(f)
+    f.seedPasswordHash(Some("acme"), "svc")
+    for v <- List(3599L, -1L) do
+      val out = f.call(
+        "update_user",
+        McpSuperuserPat.principal,
+        "id"              -> Json.fromString(id),
+        "pat_max_ttl_sec" -> Json.fromLong(v)
+      )
+      out.left.toOption.get should include("invalid_pat_ttl")
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe Some(NinetyDays)
+  }
+
+  it should "be refused on create_user under one hour, creating nothing" in {
+    val f   = new Fixture
+    f.call("create_tenant", McpSuperuserPat.principal, "id" -> Json.fromString("acme"))
+    val out = f.call(
+      "create_user",
+      McpSuperuserPat.principal,
+      "tenant"          -> Json.fromString("acme"),
+      "username"        -> Json.fromString("svc"),
+      "password"        -> Json.fromString("s3cret-s3cret"),
+      "pat_max_ttl_sec" -> Json.fromLong(3599L)
+    )
+    out.left.toOption.get should include("invalid_pat_ttl")
+    f.sup.findUser(Some("acme"), "svc") shouldBe None
+  }
+
+  it should "be refused on a superuser" in {
+    val f   = new Fixture
+    val out = f.call(
+      "create_user",
+      McpSuperuserPat.principal,
+      "username"        -> Json.fromString("root2"),
+      "password"        -> Json.fromString("s3cret-s3cret"),
+      "pat_max_ttl_sec" -> Json.fromLong(NinetyDays)
+    )
+    out.left.toOption.get should include("invalid_pat_ttl")
+    f.sup.findUser(None, "root2") shouldBe None
+  }
+
+  it should "be refused on update_user of a superuser, writing nothing" in {
+    val f  = new Fixture
+    val id = f.idOf(
+      f.call(
+        "create_user",
+        McpSuperuserPat.principal,
+        "username" -> Json.fromString("root2"),
+        "password" -> Json.fromString("s3cret-s3cret")
+      )
+    )
+    f.seedPasswordHash(None, "root2")
+    val out = f.call(
+      "update_user",
+      McpSuperuserPat.principal,
+      "id"              -> Json.fromString(id),
+      "email"           -> Json.fromString("root2@example.com"),
+      "pat_max_ttl_sec" -> Json.fromLong(NinetyDays)
+    )
+    out.left.toOption.get should include("invalid_pat_ttl")
+    f.sup.findUserById(id).flatMap(_.email) shouldBe None
+  }
+
+  it should "be refused to another tenant's admin" in {
+    val f  = new Fixture
+    f.call("create_tenant", McpSuperuserPat.principal, "id" -> Json.fromString("acme"))
+    f.call("create_tenant", McpSuperuserPat.principal, "id" -> Json.fromString("umbrella"))
+    val id = f.idOf(
+      f.call(
+        "create_user",
+        McpSuperuserPat.principal,
+        "tenant"          -> Json.fromString("umbrella"),
+        "username"        -> Json.fromString("svc"),
+        "password"        -> Json.fromString("s3cret-s3cret"),
+        "pat_max_ttl_sec" -> Json.fromLong(NinetyDays)
+      )
+    )
+    val out = f.call(
+      "update_user",
+      adminPat(), // scoped to acme
+      "id"              -> Json.fromString(id),
+      "pat_max_ttl_sec" -> Json.fromLong(3600L)
+    )
+    out.left.toOption.get should include("tenant_forbidden")
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe Some(NinetyDays)
+  }
+
+  it should "be refused above the ceiling and audited on update" in {
+    val f  = new Fixture
+    val id = acmeUser(f)
+    f.seedPasswordHash(Some("acme"), "svc")
+    val telemetry = new RecordingTelemetryStore
+    val capped    = new UserHandlers(
+      f.sup,
+      f.userStore,
+      patCeilingSec = 2592000L,
+      audit = new AuditRecorder(telemetry, _ => None)
+    )
+    def update(v: Long) =
+      capped
+        .updateUser(UserUpdateRequest(id = id, patMaxTtlSec = Some(v)), Some("root"))(_ =>
+          SessionScope.Superuser
+        )
+        .unsafeRunSync()
+    update(NinetyDays).left.map(_._2.error) shouldBe Left("pat_ttl_above_ceiling")
+    update(604800L).isRight shouldBe true
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe Some(604800L)
+    telemetry.events.last.detail.get("patMaxTtlSec") shouldBe Some("7d")
+  }
+
+  "the user token lifetime over REST" should "refuse a value on a superuser or staff create, " +
+    "creating nothing and auditing nothing" in {
+      val f         = new Fixture
+      val telemetry = new RecordingTelemetryStore
+      val handlers  = new UserHandlers(
+        f.sup,
+        f.userStore,
+        patCeilingSec = 0L,
+        audit = new AuditRecorder(telemetry, _ => None)
+      )
+      for (name, kind) <- List("root3" -> "admin", "ops" -> "staff") do
+        val out = handlers
+          .createUser(
+            UserCreateRequest(
+              username = name,
+              password = "s3cret-s3cret",
+              kind = kind,
+              patMaxTtlSec = Some(NinetyDays)
+            ),
+            Some("root")
+          )(_ => SessionScope.Superuser)
+          .unsafeRunSync()
+        out.left.map(e => (e._1.code, e._2.error)) shouldBe Left((400, "invalid_pat_ttl"))
+        f.sup.findUser(None, name) shouldBe None
+      telemetry.events shouldBe empty
+    }
+
+  it should "refuse a value under one hour on create and update, writing nothing" in {
+    val f        = new Fixture
+    val handlers = new UserHandlers(f.sup, f.userStore, patCeilingSec = 0L)
+    f.call("create_tenant", McpSuperuserPat.principal, "id" -> Json.fromString("acme"))
+    val created  = handlers
+      .createUser(
+        UserCreateRequest(
+          tenant = Some("acme"),
+          username = "svc",
+          password = "s3cret-s3cret",
+          patMaxTtlSec = Some(60L)
+        ),
+        Some("root")
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    created.left.map(e => (e._1.code, e._2.error)) shouldBe Left((400, "invalid_pat_ttl"))
+    f.sup.findUser(Some("acme"), "svc") shouldBe None
+    val id = acmeUserIn(f)
+    f.seedPasswordHash(Some("acme"), "svc2")
+    val updated = handlers
+      .updateUser(
+        UserUpdateRequest(
+          id = id,
+          email = Some("svc2@example.com"),
+          patMaxTtlSec = Some(-5L)
+        ),
+        Some("root")
+      )(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+    updated.left.map(e => (e._1.code, e._2.error)) shouldBe Left((400, "invalid_pat_ttl"))
+    f.sup.findUserById(id).flatMap(_.email) shouldBe None
+    f.sup.findUserById(id).flatMap(_.patMaxTtlSec) shouldBe None
+  }
+
+  /** A user `svc2` of the existing tenant `acme`, with no token lifetime of its own. */
+  private def acmeUserIn(f: Fixture): String =
+    f.idOf(
+      f.call(
+        "create_user",
+        McpSuperuserPat.principal,
+        "tenant"   -> Json.fromString("acme"),
+        "username" -> Json.fromString("svc2"),
+        "password" -> Json.fromString("s3cret-s3cret")
+      )
+    )
 
   "delete_user" should "delete a user and surface handler guard errors verbatim" in {
     val f       = new Fixture

@@ -122,7 +122,7 @@ class PlatformRestSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
         )
         .unsafeRunSync()
         .fold(e => fail(s"seed superuser: $e"), identity)
-      val userHandlers = new UserHandlers(sup, us)
+      val userHandlers = new UserHandlers(sup, us, patCeilingSec = 0L)
       test(userHandlers, new PlatformHandlers(sup, userHandlers), us)
     finally
       users.foreach(u => Try(u.close()))

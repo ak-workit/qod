@@ -191,7 +191,7 @@ class UserMembershipsSpec extends AnyFlatSpec with Matchers:
         Some("acme"),
         UserMemberships.Requested(Some(List("analyst")), Some(List("team")))
       ).toOption.get
-      val handlers = new UserHandlers(sup, users)
+      val handlers = new UserHandlers(sup, users, patCeilingSec = 0L)
       val one      = handlers.toResponseFor(u.id).get
       one.roles should contain theSameElementsAs List(analyst.name, viewer.name)
       one.directRoles shouldBe List(analyst.name)
@@ -204,7 +204,7 @@ class UserMembershipsSpec extends AnyFlatSpec with Matchers:
   "REST user/create" should "answer 500 with a generic message when attaching fails" in withSup(
     (sup, store, users) =>
       val scopeOf: SessionScope.Resolver = _ => SessionScope.Superuser
-      val res                            = new UserHandlers(sup, users)
+      val res                            = new UserHandlers(sup, users, patCeilingSec = 0L)
         .createUser(UserCreateRequest(Some("acme"), "bob", "pw"), None)(scopeOf)
         .unsafeRunSync()
       val (status, body) = res.left.toOption.get

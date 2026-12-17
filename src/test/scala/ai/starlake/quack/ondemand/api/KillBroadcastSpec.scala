@@ -81,7 +81,10 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
         "c1",
         "agent",
         None,
-        patId = Some("pat-direct"),
+        pat = Some(
+          ConnectionContext
+            .BoundPat("pat-direct", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+        ),
         workloadMappingId = None
       )
       ConnectionContext.bind(
@@ -90,7 +93,10 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
         "c2",
         "agent",
         None,
-        patId = Some("pat-wire"),
+        pat = Some(
+          ConnectionContext
+            .BoundPat("pat-wire", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+        ),
         workloadMappingId = None
       )
       ConnectionContext.bind(
@@ -99,10 +105,21 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
         "c3",
         "agent",
         None,
-        patId = Some("pat-other"),
+        pat = Some(
+          ConnectionContext
+            .BoundPat("pat-other", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+        ),
         workloadMappingId = None
       )
-      ConnectionContext.bind("kb-password", poolKey, "c4", "alice", None, workloadMappingId = None)
+      ConnectionContext.bind(
+        "kb-password",
+        poolKey,
+        "c4",
+        "alice",
+        None,
+        pat = None,
+        workloadMappingId = None
+      )
       val h = freshHandlers(new ActiveStatementRegistry(), new StatementHistoryStore())
       h.killByPats(Set("pat-direct"))
       ConnectionContext.entry("kb-direct") shouldBe None

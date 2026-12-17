@@ -142,7 +142,8 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     // Branch merge is human-gated by design (Epic 1): the approver must be a different
     // principal than the proposing agent, and no agent tool may perform it.
     "POST /api/branch/merge",
-    "POST /api/tenant/opaTest",   // dry-run diagnostic for policy authors; CLI/REST only
+    "POST /api/tenant/opaTest",      // dry-run diagnostic for policy authors; CLI/REST only
+    "POST /api/tenant/setPatMaxTtl", // token lifetime policy: REST, CLI and the console only
     "POST /api/tenant/workload/", // workload identity: REST, CLI and console only (spec 2026-12-15)
     "POST /api/fleet/",           // fleet servers are operator infrastructure, no agent tool
     "POST /api/internal/",      // node-to-manager calls (CredentialsRoute, DecideRoute), never REST
@@ -229,9 +230,14 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(backend, tracker, store)
     sup.restore()
-    val userStore   = makeDuckDbUserStore("qod-mcp-coverage-identity-users")
-    val users       = new UserHandlers(sup, userStore)
-    val tenants     = new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => ())
+    val userStore = makeDuckDbUserStore("qod-mcp-coverage-identity-users")
+    val users     = new UserHandlers(sup, userStore, patCeilingSec = 0L)
+    val tenants   = new TenantHandlers(
+      sup,
+      patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+      tenantDeleteEnabled = true,
+      onAuthChanged = _ => ()
+    )
     val groups      = new GroupHandlers(sup, users)
     val roles       = new RoleHandlers(sup, users)
     val memberships = new MembershipHandlers(sup, users)
@@ -246,7 +252,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     sup.restore()
     sup.createTenant(Tenant(Tenant0)).unsafeRunSync()
     val userStore       = makeDuckDbUserStore("qod-mcp-coverage-access-users")
-    val users           = new UserHandlers(sup, userStore)
+    val users           = new UserHandlers(sup, userStore, patCeilingSec = 0L)
     val roleHandlers    = new RoleHandlers(sup, users)
     val columnPolicies  = new RoleColumnPolicyHandlers(sup)
     val rowPolicies     = new RoleRowPolicyHandlers(sup)
@@ -334,7 +340,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     try
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       val patsH = new PatHandlers(pats, new SessionTokenStore(), userOf = (_, _) => None)
 
       val boom: CatalogPreviewHandlers.PreviewExecutor =

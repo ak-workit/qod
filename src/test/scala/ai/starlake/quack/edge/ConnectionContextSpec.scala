@@ -23,6 +23,7 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
       "alice",
       None,
       ttlSec = 0,
+      pat = None,
       workloadMappingId = None
     )
     ConnectionContext.bind(
@@ -32,6 +33,7 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
       "bob",
       None,
       ttlSec = 3600,
+      pat = None,
       workloadMappingId = None
     )
     ConnectionContext.evictExpired() should be >= 1
@@ -50,6 +52,7 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
       "alice",
       None,
       ttlSec = 0,
+      pat = None,
       workloadMappingId = None
     )
     ConnectionContext.entry("peer-lazy") shouldBe None
@@ -60,6 +63,7 @@ class ConnectionContextSpec extends AnyFlatSpec with Matchers:
       "alice",
       None,
       ttlSec = 3600,
+      pat = None,
       workloadMappingId = None
     )
     ConnectionContext.unbind("peer-unbind")

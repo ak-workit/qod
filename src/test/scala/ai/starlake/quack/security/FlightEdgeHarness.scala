@@ -173,6 +173,10 @@ object FlightEdgeHarness:
       audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit =
         ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop,
       patOf: String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal] = _ => None,
+      /** How a token session reads its token again; FlightPatSpec passes its own. */
+      patRecheck: String => ai.starlake.quack.ondemand.auth.PatRecheck = _ =>
+        ai.starlake.quack.ondemand.auth.PatRecheck.Live(None),
+      leaseClock: () => java.time.Instant = () => java.time.Instant.now(),
       /** The workload identity sign-in the edge offers, built over the harness's supervisor; None
         * (the default) offers none, as the Quack front door does.
         */
@@ -258,8 +262,10 @@ object FlightEdgeHarness:
       sup.policyVersions,
       _ => ai.starlake.quack.ondemand.api.SessionTokenStore.LookupResult.Invalid,
       audit,
+      patRecheck,
       patOf = patOf,
-      workload = workload(sup)
+      workload = workload(sup),
+      leaseClock = leaseClock
     )
     srv.start()
 

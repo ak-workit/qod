@@ -112,7 +112,10 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       publicDenialAudit: AuditRateLimiter = new AuditRateLimiter(),
       // The live check of a staff session (`CredentialScopes.enrich` in Main). The identity unless
       // a test exercises staff permissions.
-      enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session] = s => Some(s)
+      enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session] = s => Some(s),
+      patMaximumFor: (Option[String], String) => Option[
+        ai.starlake.quack.ondemand.auth.PatMaximum
+      ] = (_, _) => None
   ): AuthHandlers =
     val fakeSvc = new AuthenticationService(emptyConfig, "x"):
       override val hasProviders: Boolean = true
@@ -137,7 +140,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       events = events,
       patSessionOf = patSessionOf,
       publicDenialAudit = publicDenialAudit,
-      enrichSession = enrichSession
+      enrichSession = enrichSession,
+      patMaximumFor = patMaximumFor
     )
 
   "login" should "forward tenant scope to the auth service and surface manageableTenants" in {
@@ -1515,6 +1519,23 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     )
     viaJwt.whoami(Some(session), None).unsafeRunSync().map(_.username) shouldBe Right("bob")
     asked.toList shouldBe List("qod_pat_live", "qod_pat_revoked")
+  }
+
+  it should "answer without the token maximum when reading it fails" in {
+    val profile =
+      AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, Some("t-abc123"))
+    val store    = new SessionTokenStore
+    val token    = store.mintWithScope(profile, SessionScope(superuser = false, Set("t-abc123")))
+    val handlers = makeHandlers(
+      Right(profile),
+      scala.collection.mutable.Buffer.empty,
+      store,
+      patMaximumFor = (_, _) => throw new java.sql.SQLException("control plane unreachable")
+    )
+    val result = handlers.whoami(Some(token), None).unsafeRunSync()
+    withClue(result)(result shouldBe a[Right[?, ?]])
+    val resp = result.toOption.get
+    (resp.username, resp.tenant, resp.patMaxTtlSec) shouldBe ("alice", Some("t-abc123"), None)
   }
 
   // ----- cookie Secure auto-derive from request scheme -----

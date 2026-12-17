@@ -52,7 +52,7 @@ class PatApiAdmissionSpec
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       // Row-only grants, the wiring PatAuthenticator's scaladoc requires: a PAT
       // is bound to one user row and must never fold in a same-named user's grants.
       patAuth = new PatAuthenticator(

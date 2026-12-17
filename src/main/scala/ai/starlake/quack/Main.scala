@@ -387,6 +387,9 @@ object Main extends IOApp with LazyLogging:
       .foreach(sys.error)
     // The seeded accounts are tenant-less: only kind admin makes them superusers.
     BootPreflight.checkAdminKind(mgrCfg0.admin.kind).left.foreach(sys.error)
+    // The global token-lifetime ceiling: 0 or at least one hour, named on stdout.
+    BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
+    println(BootPreflight.patCeilingLine(mgrCfg0.pat.maxTtlSec, env))
     // The Azure credential chain the nodes receive, and a default data path it cannot sign.
     BootPreflight
       .checkAzureStore(env, mgrCfg0.defaultMetastore.dataPath)
@@ -615,7 +618,11 @@ object Main extends IOApp with LazyLogging:
 
     // Personal access tokens live next to the user rows they reference (qodstate_pat
     // FKs qodstate_user); its own small Hikari pool, closed in the shutdown hook.
-    val patStore = PatStore.fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls)
+    val patStore = PatStore.fromDefaultMetastore(
+      mgrCfg.defaultMetastore.asMap,
+      maxTtlSec = mgrCfg.pat.maxTtlSec,
+      tls = pgTls
+    )
     // Resolves a PAT bearer to its owner's principal for /api admission. Grants are
     // row-only BY CONTRACT (PatAuthenticator's scaladoc): a PAT is bound to one
     // qodstate_user row, and an identity-keyed lookup would fold in the grants of a
@@ -1276,7 +1283,9 @@ object Main extends IOApp with LazyLogging:
       ssoTickets = ssoTicketStore,
       starlakeNotifier = starlakeNotifier,
       patSessionOf = patAuthenticator.sessionOf,
-      enrichSession = credentialScopes.enrich
+      enrichSession = credentialScopes.enrich,
+      patMaximumFor = (tenant, username) =>
+        userStore.userIdOf(tenant, username).flatMap(patStore.ownerMaximum)
     )
 
     // Public password-recovery handler. The reset token reuses the SESSION JWT
@@ -1894,6 +1903,7 @@ object Main extends IOApp with LazyLogging:
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
       val tenants = new TenantHandlers(
         sup,
+        patPolicy = patStore.policy,
         tenantDeleteEnabled = mgrCfg.tenantDeleteEnabled,
         onAuthChanged = tenantOidcRegistry.invalidate,
         audit = auditRecorder,
@@ -1969,6 +1979,8 @@ object Main extends IOApp with LazyLogging:
             sessionTokens.lookupResult,
             // Refused handshakes, as auth.login.failure (issue #202).
             handshakeAudit,
+            // A token session reads its token again before a statement, at most every 10 s.
+            patRecheck = patStore.recheck,
             // Branch targeting (Epic 1): the `branch` connection header.
             lookupBranch = (tenant, parentDb, branch) => branchLookup(tenant, parentDb, branch),
             patOf = patAuthenticator.resolve,
@@ -2040,7 +2052,13 @@ object Main extends IOApp with LazyLogging:
         )
 
       val userHandlers =
-        new UserHandlers(sup, userStore, audit = auditRecorder, sessionOf = bearerSessionOf)
+        new UserHandlers(
+          sup,
+          userStore,
+          patCeilingSec = mgrCfg.pat.maxTtlSec,
+          audit = auditRecorder,
+          sessionOf = bearerSessionOf
+        )
       val roleHandlers       = new RoleHandlers(sup, userHandlers, audit = auditRecorder)
       val groupHandlers      = new GroupHandlers(sup, userHandlers, audit = auditRecorder)
       val membershipHandlers = new MembershipHandlers(sup, userHandlers, audit = auditRecorder)
@@ -2174,7 +2192,8 @@ object Main extends IOApp with LazyLogging:
         federatedStore = manifestFedStore,
         audit = auditRecorder,
         requireEncryption = mgrCfg.requireEncryption,
-        tenantFilesRoot = mgrCfg.tenantFiles.rootOpt
+        tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
+        patCeilingSec = mgrCfg.pat.maxTtlSec
       )
 
       // The routed executor (see boot.RoutedExecutor): restriction checks, EffectiveSet

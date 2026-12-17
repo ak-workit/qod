@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../api/client';
 import type { PatEntry } from '../api/types';
+import { usePatMaximum } from '../auth/usePatMaximum';
 import type { ConnectCardProps } from '../components/ConnectCard';
 import {
   createdEntry, loadConnectDbs, poolAfterDbChange, quickTokenRequest, selectedPool,
@@ -33,6 +34,7 @@ export function useQuickConnect({ tenant, admin }: QuickConnectOptions): {
   const [token, setToken] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const patMax = usePatMaximum();
 
   useEffect(() => {
     let live = true;
@@ -65,7 +67,12 @@ export function useQuickConnect({ tenant, admin }: QuickConnectOptions): {
     setBusy(true);
     try {
       const now = new Date();
-      const req = quickTokenRequest(name, db, readOnly, now);
+      // A click before whoami answered must not ask for 90 days past a shorter maximum (the server
+      // would refuse a root token so far past it): read the maximum now in that case.
+      const max = patMax !== undefined
+        ? patMax
+        : await api.whoami().then(w => w.patMaxTtlSec ?? null).catch(() => null);
+      const req = quickTokenRequest(name, db, readOnly, now, max);
       const made = await api.createPat(req);
       setToken(made.token);
       // The new token now holds this name, and is offered the next time a token is picked.

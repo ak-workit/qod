@@ -54,7 +54,7 @@ class ScimSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers with B
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       // The PAT's owner, mirrored from the login fixture: qodstate_pat's FK is on this row.
       users.upsertUser(Some(TenantId), AliceUsername, AlicePassword, "admin")
 

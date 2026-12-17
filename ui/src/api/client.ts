@@ -32,6 +32,8 @@ import type {
   S3Credential,
   S3CredentialListResponse,
   SetTenantDisabledRequest,
+  SetTenantPatMaxTtlRequest,
+  TenantPatMaxTtlResponse,
   PoolResponse,
   FleetServerListResponse,
   HealthResponse,
@@ -340,6 +342,7 @@ export const api = {
   setTenantDisabled:(req: SetTenantDisabledRequest) => post<TenantResponse>('/tenant/setDisabled', req),
   setTenantAuth:    (req: SetTenantAuthRequest)     => post<TenantResponse>('/tenant/setAuth',     req),
   setTenantAcl:     (req: SetTenantAclRequest)      => post<TenantResponse>('/tenant/setAcl',      req),
+  setTenantPatMaxTtl: (req: SetTenantPatMaxTtlRequest) => post<TenantPatMaxTtlResponse>('/tenant/setPatMaxTtl', req),
   listTenantLocations:  (tenant: string) =>
     post<TenantLocationListResponse>('/tenant/location/list', { tenant }),
   addTenantLocation:    (req: AddTenantLocationRequest) =>

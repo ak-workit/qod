@@ -102,7 +102,7 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
     val sup     = new PoolSupervisor(stubBackend, tracker, fix.store)
     sup.restore()
     val userStore    = makeDuckDbUserStore()
-    val userHandlers = new UserHandlers(sup, userStore)
+    val userHandlers = new UserHandlers(sup, userStore, patCeilingSec = 0L)
     val roles        = new RoleHandlers(sup, userHandlers, audit)
     (roles, SecurityFixtures.TenantId)
 
@@ -158,7 +158,13 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
       val sup   = new PoolSupervisor(stubBackend, new NodeLoadTracker, fix.store)
       sup.restore()
       val tenants =
-        new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => (), audit = audit)
+        new TenantHandlers(
+          sup,
+          patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+          tenantDeleteEnabled = true,
+          onAuthChanged = _ => (),
+          audit = audit
+        )
       val req = SetTenantAuthRequest(
         SecurityFixtures.TenantId,
         "keycloak",
@@ -184,6 +190,7 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
     val changed = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val tenants = new TenantHandlers(
       sup,
+      patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
       tenantDeleteEnabled = true,
       onAuthChanged = id => { changed.add(id); () },
       audit = AuditRecorder.noop
@@ -218,7 +225,13 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
     val sup   = new PoolSupervisor(stubBackend, new NodeLoadTracker, fix.store)
     sup.restore()
     val tenants =
-      new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => (), audit = audit)
+      new TenantHandlers(
+        sup,
+        patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+        tenantDeleteEnabled = true,
+        onAuthChanged = _ => (),
+        audit = audit
+      )
     val req = SetTenantAuthRequest(
       SecurityFixtures.TenantId,
       "keycloak",
@@ -264,6 +277,7 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
     sup.restore()
     val tenants = new TenantHandlers(
       sup,
+      patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
       tenantDeleteEnabled = true,
       onAuthChanged = _ => (),
       audit = new AuditRecorder(store, rootLookup)

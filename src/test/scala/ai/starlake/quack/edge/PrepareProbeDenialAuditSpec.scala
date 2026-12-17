@@ -104,6 +104,7 @@ class PrepareProbeDenialAuditSpec extends AnyFlatSpec with Matchers:
       s"conn-${java.util.UUID.randomUUID()}",
       "alice",
       grants = None,
+      pat = None,
       workloadMappingId = None
     )
     (producer, router, journal, store, peer)

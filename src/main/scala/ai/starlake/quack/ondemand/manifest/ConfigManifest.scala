@@ -226,7 +226,11 @@ final case class ManifestTenant(
     // None: not in the manifest, the stored issuers stay as they are. Some(list): the tenant's
     // workload issuers and their mappings become exactly `list`. Exported only when the tenant
     // has some.
-    workloadIssuers: Option[List[ManifestWorkloadIssuer]] = None
+    workloadIssuers: Option[List[ManifestWorkloadIssuer]] = None,
+    // The tenant's maximum personal access token lifetime in seconds. Export always writes it, 0
+    // for none. On import: absent keeps the stored value (a manifest from an earlier release never
+    // loosens a limit), 0 clears it, 3600 or more sets it (above the ceiling: kept, capped at use).
+    patMaxTtlSec: Option[Long] = None
 ):
   /** Prints `clientSecret`, and the value of a `clientSecret` key inside `authConfig` (which the
     * importer refuses), as [[FederatedSecret.RedactedMarker]], the way
@@ -242,7 +246,7 @@ final case class ManifestTenant(
       s"authProvider=$authProvider,authConfig=$shownAuthConfig," +
       s"clientSecret=${clientSecret.map(_ => FederatedSecret.RedactedMarker)}," +
       s"tenantDbs=$tenantDbs,pools=$pools,acl=$acl,locations=$locations," +
-      s"workloadIssuers=$workloadIssuers)"
+      s"workloadIssuers=$workloadIssuers,patMaxTtlSec=$patMaxTtlSec)"
 
 final case class ManifestTablePermission(
     catalog: String,
@@ -327,7 +331,10 @@ final case class ManifestUser(
     poolGrants: List[ManifestPoolGrant] = Nil,
     // A tenant-less staff user's platform roles, by name (issue #274); matched ignoring case
     // against the manifest's `platformRoles`. Empty for every other user.
-    platformRoles: List[String] = Nil
+    platformRoles: List[String] = Nil,
+    // The user's maximum personal access token lifetime, as the tenant's; never on a tenant-less
+    // user (0 there is the export's "none" and accepted).
+    patMaxTtlSec: Option[Long] = None
 )
 
 /** A platform role (issue #274): a named bundle of permission names manager modules declare. Names

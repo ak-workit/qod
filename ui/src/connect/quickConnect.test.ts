@@ -69,7 +69,7 @@ describe('pools of a database', () => {
 describe('quickTokenRequest', () => {
   const now = new Date('2026-12-01T10:00:00Z');
   it('asks for one read-only token scoped to the database, under the name typed', () => {
-    expect(quickTokenRequest('dbt laptop', 'acme_default', true, now)).toEqual({
+    expect(quickTokenRequest('dbt laptop', 'acme_default', true, now, null)).toEqual({
       name: 'dbt laptop',
       databases: ['acme_default'],
       verbCeiling: 'RO',
@@ -78,10 +78,10 @@ describe('quickTokenRequest', () => {
     });
   });
   it('trims the name', () => {
-    expect(quickTokenRequest('  ci  ', 'sales', true, now).name).toBe('ci');
+    expect(quickTokenRequest('  ci  ', 'sales', true, now, null).name).toBe('ci');
   });
   it('sends no verb ceiling for read and write', () => {
-    const req = quickTokenRequest('etl', 'sales', false, now);
+    const req = quickTokenRequest('etl', 'sales', false, now, null);
     expect(req).toEqual({
       name: 'etl',
       databases: ['sales'],
@@ -92,6 +92,12 @@ describe('quickTokenRequest', () => {
   });
   it('expires after 90 days', () => {
     expect(QUICK_TOKEN_DAYS).toBe(90);
+  });
+  it('lives the shorter of 90 days and the caller\'s maximum', () => {
+    const now = new Date('2026-12-17T00:00:00Z');
+    expect(quickTokenRequest('ci', 'sales', true, now, 604800).expiresAt).toBe('2026-12-24T00:00:00.000Z');
+    expect(quickTokenRequest('ci', 'sales', true, now, 31536000).expiresAt).toBe('2027-03-17T00:00:00.000Z');
+    expect(quickTokenRequest('ci', 'sales', true, now, null).expiresAt).toBe('2027-03-17T00:00:00.000Z');
   });
 });
 
@@ -155,7 +161,7 @@ describe('an existing token', () => {
 describe('createdEntry', () => {
   it('lists a just-created token with its name, database and access', () => {
     const now = new Date('2026-12-01T10:00:00Z');
-    const req = quickTokenRequest('ci', 'sales', true, now);
+    const req = quickTokenRequest('ci', 'sales', true, now, null);
     const entry = createdEntry({ id: 'pat-1', name: 'ci', token: 'qod_pat_X', expiresAt: req.expiresAt }, req, now);
     expect(entry).toEqual({
       id: 'pat-1', name: 'ci', createdAt: '2026-12-01T10:00:00.000Z', expiresAt: '2027-03-01T10:00:00.000Z',

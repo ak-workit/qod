@@ -37,7 +37,11 @@ final case class Tenant(
     authProvider: String = "db",
     authConfig: Map[String, String] = Map.empty,
     acl: TenantAcl = TenantAcl(),
-    authClientSecret: Option[String] = None
+    authClientSecret: Option[String] = None,
+    /** The tenant's maximum personal access token lifetime, in seconds (Liquibase 0069); None:
+      * none. Written only by `ControlPlaneStore.updateTenantPatMaxTtl`.
+      */
+    patMaxTtlSec: Option[Long] = None
 ):
 
   /** Redact `authClientSecret` so no `s"$tenant"` log line (or exception message built from one)
@@ -48,7 +52,7 @@ final case class Tenant(
   override def toString: String =
     s"Tenant(id=$id,displayName=$displayName,disabled=$disabled,authProvider=$authProvider," +
       s"authConfig=$authConfig,acl=$acl,authClientSecret=${authClientSecret
-          .map(_ => FederatedSecret.RedactedMarker)})"
+          .map(_ => FederatedSecret.RedactedMarker)},patMaxTtlSec=$patMaxTtlSec)"
 
 object Tenant:
   val ValidAuthProviders: Set[String] =

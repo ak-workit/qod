@@ -448,7 +448,16 @@ final case class PatConfig(
         "Max depth of a PAT delegation chain (root = 0). Operational backstop on the revocation " +
           "cascade and row growth, not a security boundary -- narrow() already bounds privilege."
     )
-    maxDepth: Int = 8
+    maxDepth: Int = 8,
+    /** The global ceiling on a personal access token's lifetime, in seconds: every token's maximum
+      * is at most this. 0: no ceiling. Boot refuses a negative value and one under 3600. Every HA
+      * replica must set the same value.
+      */
+    @field @ConfigField(
+      envVar = "QOD_PAT_MAX_TTL_SEC",
+      description = "Global ceiling on personal access token lifetimes, in seconds (0 = none)"
+    )
+    maxTtlSec: Long = 0L
 )
 
 /** MCP server for AI agents at POST /mcp. Auth: a personal access token as Bearer; session JWTs and

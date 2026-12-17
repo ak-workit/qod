@@ -343,6 +343,10 @@ final class McpIdentityTools(
       "groups" -> strListProp(
         "Group names in the tenant. Omit for the default qod_all_pools; must be non-empty."
       ),
+      "pat_max_ttl_sec" -> intProp(
+        "Maximum lifetime of this user's personal access tokens, in seconds (at least 3600), " +
+          "replacing the tenant's value; never past the manager's ceiling. Not for a superuser."
+      ),
       tenantProp
     ),
     adminOnly = true,
@@ -365,7 +369,8 @@ final class McpIdentityTools(
                 mustChangePassword = bool(args, "must_change_password").getOrElse(false),
                 email = str(args, "email"),
                 roles = roles,
-                groups = groups
+                groups = groups,
+                patMaxTtlSec = long(args, "pat_max_ttl_sec")
               ),
               keyOf(principal)
             )(scopeOf)
@@ -384,7 +389,11 @@ final class McpIdentityTools(
       "kind"                 -> strProp("user or admin."),
       "email"                -> strProp("New email; empty string clears it."),
       "must_change_password" -> boolProp("Mark the password temporary."),
-      "enabled"              -> boolProp("false locks the account, true unlocks.")
+      "enabled"              -> boolProp("false locks the account, true unlocks."),
+      "pat_max_ttl_sec"      -> intProp(
+        "Maximum lifetime of this user's personal access tokens, in seconds (at least 3600); " +
+          "0 clears it; omit to keep it."
+      )
     ),
     adminOnly = true,
     run = (principal, args) =>
@@ -399,7 +408,8 @@ final class McpIdentityTools(
                 kind = str(args, "kind"),
                 mustChangePassword = bool(args, "must_change_password"),
                 email = args("email").flatMap(_.asString), // preserve "" = clear
-                enabled = bool(args, "enabled")
+                enabled = bool(args, "enabled"),
+                patMaxTtlSec = long(args, "pat_max_ttl_sec")
               ),
               keyOf(principal)
             )(scopeOf)

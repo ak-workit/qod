@@ -25,7 +25,13 @@ class NameRuleWritersSpec extends AnyFlatSpec with Matchers:
     sup.restore()
     private val audit = new AuditRecorder(new RecordingTelemetryStore, _ => None)
     val tenants       =
-      new TenantHandlers(sup, tenantDeleteEnabled = true, onAuthChanged = _ => (), audit = audit)
+      new TenantHandlers(
+        sup,
+        patPolicy = ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens,
+        tenantDeleteEnabled = true,
+        onAuthChanged = _ => (),
+        audit = audit
+      )
     val tenantDbs = new TenantDbHandlers(sup, audit = audit, requireEncryption = false)
     val pools     = new PoolHandlers(sup, new NodeLoadTracker, audit = audit)
     sup.createTenant(Tenant("acme")).unsafeRunSync()

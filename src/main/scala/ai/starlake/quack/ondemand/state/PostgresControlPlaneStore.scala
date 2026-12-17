@@ -150,7 +150,7 @@ final class PostgresControlPlaneStore(
   private val SelectTenants: String =
     "SELECT id, display_name, disabled, auth_provider, auth_config, " +
       "acl_mode, opa_url, opa_policy_path, opa_token, opa_send_statement_text, " +
-      "auth_client_secret FROM qodstate_tenant ORDER BY display_name"
+      "auth_client_secret, pat_max_ttl_sec FROM qodstate_tenant ORDER BY display_name"
 
   def upsertTenant(t: Tenant): Unit = withConn { c =>
     val ps = c.prepareStatement(
@@ -195,6 +195,24 @@ final class PostgresControlPlaneStore(
       ps.executeUpdate()
     finally ps.close()
   }
+
+  def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit = withConn { c =>
+    val ps = c.prepareStatement("UPDATE qodstate_tenant SET pat_max_ttl_sec = ? WHERE id = ?")
+    try
+      bindPatMaxTtl(ps, 1, sec)
+      ps.setString(2, tenantId)
+      ps.executeUpdate()
+      ()
+    finally ps.close()
+  }
+
+  /** A stored maximum token lifetime is a positive number of seconds or NULL: a 0 would read as a
+    * maximum of 0 and stop every token at once, so anything under 1 is written as NULL (cleared).
+    */
+  private def bindPatMaxTtl(ps: PreparedStatement, at: Int, sec: Option[Long]): Unit =
+    sec.filter(_ > 0) match
+      case Some(v) => ps.setLong(at, v)
+      case None    => ps.setNull(at, java.sql.Types.BIGINT)
 
   private def bindAcl(ps: PreparedStatement, from: Int, acl: TenantAcl): Unit =
     ps.setString(from, acl.mode.orNull)
@@ -533,7 +551,8 @@ final class PostgresControlPlaneStore(
         opaToken = Option(rs.getString("opa_token")),
         sendStatementText = rs.getBoolean("opa_send_statement_text")
       ),
-      authClientSecret = Option(rs.getString("auth_client_secret"))
+      authClientSecret = Option(rs.getString("auth_client_secret")),
+      patMaxTtlSec = Option(rs.getObject("pat_max_ttl_sec")).map(_.asInstanceOf[Number].longValue)
     )
 
   // ---------------- TenantDb ----------------
@@ -1060,7 +1079,7 @@ final class PostgresControlPlaneStore(
 
   def getUserById(id: String): Option[RbacUser] = withConn { c =>
     val ps = c.prepareStatement(
-      "SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id FROM qodstate_user WHERE id = ?"
+      "SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec FROM qodstate_user WHERE id = ?"
     )
     try
       ps.setString(1, id)
@@ -1074,7 +1093,7 @@ final class PostgresControlPlaneStore(
     val ps = tenant match
       case Some(t) =>
         val p = c.prepareStatement(
-          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
             |FROM qodstate_user WHERE tenant = ? AND username = ?""".stripMargin
         )
         p.setString(1, t)
@@ -1082,7 +1101,7 @@ final class PostgresControlPlaneStore(
         p
       case None =>
         val p = c.prepareStatement(
-          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
             |FROM qodstate_user WHERE tenant IS NULL AND username = ?""".stripMargin
         )
         p.setString(1, username)
@@ -1098,14 +1117,14 @@ final class PostgresControlPlaneStore(
     val ps = tenant match
       case Some(t) =>
         val p = c.prepareStatement(
-          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
             |FROM qodstate_user WHERE tenant = ? ORDER BY username""".stripMargin
         )
         p.setString(1, t)
         p
       case None =>
         c.prepareStatement(
-          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+          """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
             |FROM qodstate_user ORDER BY COALESCE(tenant, ''), username""".stripMargin
         )
     try
@@ -1117,7 +1136,7 @@ final class PostgresControlPlaneStore(
 
   def listSuperusers(): List[RbacUser] = withConn { c =>
     val ps = c.prepareStatement(
-      """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+      """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
         |FROM qodstate_user WHERE tenant IS NULL ORDER BY username""".stripMargin
     )
     try
@@ -1132,7 +1151,7 @@ final class PostgresControlPlaneStore(
     // the wildcard NULL superuser row when both exist with the same
     // username. Mirrors application.conf's auth.database.query.
     val ps = c.prepareStatement(
-      """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id
+      """SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec
         |FROM qodstate_user
         |WHERE (tenant IS NULL OR tenant = ?) AND username = ?
         |ORDER BY (tenant IS NOT NULL) DESC
@@ -1161,8 +1180,24 @@ final class PostgresControlPlaneStore(
       email = Option(rs.getString("email")),
       createdAt = Option(rs.getTimestamp("created_at")).map(_.toInstant),
       updatedAt = Option(rs.getTimestamp("updated_at")).map(_.toInstant),
-      externalId = Option(rs.getString("external_id"))
+      externalId = Option(rs.getString("external_id")),
+      patMaxTtlSec = Option(rs.getObject("pat_max_ttl_sec")).map(_.asInstanceOf[Number].longValue)
     )
+
+  def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit = withConn { c =>
+    // A tenant-less row (a superuser or staff account) takes no value of its own: setting one
+    // there matches no row, while clearing is always allowed.
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_user SET pat_max_ttl_sec = ? WHERE id = ? AND (? OR tenant IS NOT NULL)"
+    )
+    try
+      bindPatMaxTtl(ps, 1, sec)
+      ps.setString(2, userId)
+      ps.setBoolean(3, sec.forall(_ <= 0))
+      ps.executeUpdate()
+      ()
+    finally ps.close()
+  }
 
   def setUserExternalId(id: String, externalId: Option[String]): Unit = withConn { c =>
     val ps = c.prepareStatement("UPDATE qodstate_user SET external_id = ? WHERE id = ?")
@@ -2245,7 +2280,7 @@ final class PostgresControlPlaneStore(
       ),
       users = selectAll(
         c,
-        "SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id FROM qodstate_user ORDER BY COALESCE(tenant, ''), username",
+        "SELECT id, tenant, username, kind, enabled, must_change_password, email, created_at, updated_at, external_id, pat_max_ttl_sec FROM qodstate_user ORDER BY COALESCE(tenant, ''), username",
         readRbacUser
       ),
       roles = selectAll(

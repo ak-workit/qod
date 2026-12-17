@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import java.util.Locale
+import scala.util.control.NonFatal
 import ai.starlake.quack.edge.auth.{
   AuthFailure,
   AuthScope,
@@ -19,6 +20,7 @@ import ai.starlake.quack.ondemand.auth.{
   ManagementAuthMode,
   ManagementAuthModeResolver,
   ManagementIdentitySource,
+  PatMaximum,
   SessionScope
 }
 import ai.starlake.quack.ondemand.state.{UserGrant, UserStore}
@@ -157,7 +159,11 @@ final class AuthHandlers(
       * qualifies (answered as a revoked session); any other session unchanged. No default, so no
       * wiring can skip the live staff check.
       */
-    enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session]
+    enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session],
+    /** The owner's maximum token lifetime, by tenant and user name (`PatStore.ownerMaximum`), for
+      * [[whoami]]. Display only, so it has a default: creation enforces the maximum itself.
+      */
+    patMaximumFor: (Option[String], String) => Option[PatMaximum] = (_, _) => None
 ) extends LazyLogging:
 
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
@@ -1095,10 +1101,25 @@ final class AuthHandlers(
             staff =
               s.profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff),
             permissions = s.scope.platformPermissions.toList.sorted,
-            expiresInSec = expiresInSec
+            expiresInSec = expiresInSec,
+            patMaxTtlSec = patMaxTtlSecOf(s)
           )
         )
       case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+
+  /** The caller's maximum token lifetime for [[whoami]], best effort: the field is display only
+    * (creation enforces the maximum), so a failed read answers without it rather than failing the
+    * console's session probe.
+    */
+  private def patMaxTtlSecOf(s: SessionTokenStore.Session): Option[Long] =
+    try patMaximumFor(s.profile.tenant, s.profile.username).map(_.seconds)
+    catch
+      case NonFatal(e) =>
+        logger.warn(
+          s"whoami: could not read the caller's maximum token lifetime " +
+            s"(${e.getClass.getName}: ${e.getMessage}); answering without it"
+        )
+        None
 
   /** Why a session lookup found no session ([[whoami]], [[refresh]]). An `Ok` lookup reaches here
     * only when the session was refused after it (a staff row that no longer qualifies), which reads

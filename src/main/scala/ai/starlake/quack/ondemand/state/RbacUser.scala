@@ -23,7 +23,11 @@ final case class RbacUser(
     updatedAt: Option[Instant] = None,
     // SCIM 2.0 externalId: the provisioning IdP's identifier, set only through the
     // /api/scim surface (never by REST/CLI/manifest). None = not IdP-managed.
-    externalId: Option[String] = None
+    externalId: Option[String] = None,
+    /** This user's maximum personal access token lifetime, in seconds, replacing the tenant's
+      * (Liquibase 0069); None: none. Always None on a tenant-less row.
+      */
+    patMaxTtlSec: Option[Long] = None
 ):
   /** [[UserKind.isSuperuser]] of this row. */
   def isSuperuser: Boolean = UserKind.isSuperuser(tenant, kind)

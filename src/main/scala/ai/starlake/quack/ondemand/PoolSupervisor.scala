@@ -3826,6 +3826,27 @@ final class PoolSupervisor(
     }
   }
 
+  /** Set (Some) or clear (None) a tenant's maximum personal access token lifetime. The caller
+    * validated the value (`PatLifetime.valueError`); a value under 1 clears, as the store writes
+    * it. Column-scoped, so it never reverts a concurrent tenant write. Moves no policy version: a
+    * token's lifetime changes no node verdict. Fires topologyChanged so HA replicas reload the row
+    * (only responses read it there: the token checks read the column in SQL).
+    */
+  def setTenantPatMaxTtl(name: String, sec: Option[Long]): IO[Either[SupervisorError, Tenant]] =
+    IO.blocking {
+      withCacheRecovery("setTenantPatMaxTtl") {
+        getTenant(name) match
+          case None    => Left(SupervisorError.NotFound(s"tenant not found: $name"))
+          case Some(t) =>
+            val stored = sec.filter(_ > 0)
+            store.updateTenantPatMaxTtl(t.id, stored)
+            val updated = t.copy(patMaxTtlSec = stored)
+            tenants.put(updated.id, updated)
+            publish.topologyChanged()
+            Right(updated)
+      }
+    }
+
   /** Tenant-scoped user lookup, same query as handshake gate 2 (superuser rows included). */
   def findUserForLogin(
       tenantId: String,
@@ -6892,6 +6913,15 @@ final class PoolSupervisor(
     */
   def setUserExternalId(id: String, externalId: Option[String]): Unit =
     store.setUserExternalId(id, externalId)
+
+  /** Set (Some) or clear (None) a user's maximum personal access token lifetime. The caller
+    * validated it and refused a tenant-less row (the store also leaves a value off such a row, and
+    * stores a value under 1 as cleared). The cached effective sets carry the user row (user
+    * responses read it), so they are dropped.
+    */
+  def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit =
+    store.setUserPatMaxTtl(userId, sec)
+    invalidateEffectiveCache()
 
   def setGroupExternalId(id: String, externalId: Option[String]): Unit =
     store.setGroupExternalId(id, externalId)

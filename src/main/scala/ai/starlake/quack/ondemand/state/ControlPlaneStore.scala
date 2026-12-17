@@ -50,6 +50,12 @@ trait ControlPlaneStore:
     * sendStatementText); every other column is untouched. A missing id is a no-op.
     */
   def updateTenantAcl(tenantId: String, acl: TenantAcl): Unit
+
+  /** Column-scoped write of a tenant's maximum token lifetime (None clears it); every other column
+    * is untouched, so a concurrent full-row tenant write cannot revert it. A missing id is a no-op.
+    * A value under 1 is stored as NULL (cleared), never 0, which would stop every token.
+    */
+  def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit
   def listTenants(): List[Tenant]
 
   /** Every tenant's policy version (tenant id -> version), which Liquibase 0050's triggers bump on
@@ -371,6 +377,12 @@ trait ControlPlaneStore:
 
   /** Set or clear the SCIM externalId on a user row. Only the /api/scim surface writes this. */
   def setUserExternalId(id: String, externalId: Option[String]): Unit
+
+  /** Column-scoped write of a user's maximum token lifetime (None clears it). A value under 1 is
+    * stored as NULL (cleared); a tenant-less row never takes a value (the write leaves it as it is,
+    * while a clear applies). A missing id is a no-op.
+    */
+  def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit
 
   // ---------------- RBAC: roles ------------------------------------------
 

@@ -22,7 +22,10 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
       "alice",
       None,
       ttlSec = 3600,
-      Some("pat-1"),
+      Some(
+        ConnectionContext
+          .BoundPat("pat-1", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+      ),
       Some(soon),
       workloadMappingId = None
     )
@@ -39,7 +42,10 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
       "alice",
       None,
       ttlSec = 60,
-      Some("pat-2"),
+      Some(
+        ConnectionContext
+          .BoundPat("pat-2", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+      ),
       None,
       workloadMappingId = None
     )
@@ -57,7 +63,10 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
       "ca",
       "alice",
       None,
-      patId = Some("pat-1"),
+      pat = Some(
+        ConnectionContext
+          .BoundPat("pat-1", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+      ),
       workloadMappingId = None
     )
     ConnectionContext.bind(
@@ -66,10 +75,13 @@ class ConnectionContextPatSpec extends AnyFlatSpec with Matchers with BeforeAndA
       "cb",
       "alice",
       None,
-      patId = Some("pat-2"),
+      pat = Some(
+        ConnectionContext
+          .BoundPat("pat-2", _ => ai.starlake.quack.ondemand.auth.PatRecheck.Live(None))
+      ),
       workloadMappingId = None
     )
-    ConnectionContext.bind("c", poolKey, "cc", "alice", None, workloadMappingId = None)
+    ConnectionContext.bind("c", poolKey, "cc", "alice", None, pat = None, workloadMappingId = None)
     ConnectionContext.dropByPats(Set("pat-1")) shouldBe 1
     ConnectionContext.entry("a") shouldBe None
     ConnectionContext.entry("b").isDefined shouldBe true

@@ -67,7 +67,7 @@ class StatementIdentitySpec
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
-      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       // Row-only grants, as Main wires it: a PAT is bound to its owner's row.
       patAuth = new PatAuthenticator(
         pats,

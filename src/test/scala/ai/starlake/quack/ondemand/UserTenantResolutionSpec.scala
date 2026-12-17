@@ -58,7 +58,7 @@ class UserTenantResolutionSpec extends AnyFlatSpec with Matchers:
       List("alpha" -> "ann", "beta" -> "ben").foreach((tenant, name) =>
         store.upsertUserWithHash(Some(tenant), name, "h", "user")
       )
-      try test(World(sup, store, users, new UserHandlers(sup, users)))
+      try test(World(sup, store, users, new UserHandlers(sup, users, patCeilingSec = 0L)))
       finally
         users.close()
         store.close()

@@ -31,7 +31,9 @@ final class ManifestHandlers(
       */
     requireEncryption: Boolean,
     /** QOD_TENANT_FILES_ROOT: an imported local location must lie under it, as on location/add. */
-    tenantFilesRoot: Option[String] = None
+    tenantFilesRoot: Option[String] = None,
+    /** QOD_PAT_MAX_TTL_SEC, for the import's report of values above it. */
+    patCeilingSec: Long = 0L
 ):
   private val Yaml = Printer.builder.withDropNullKeys(true).build()
 
@@ -151,7 +153,8 @@ final class ManifestHandlers(
           store,
           federatedStore,
           requireEncryption,
-          tenantFilesRoot
+          tenantFilesRoot,
+          patCeilingSec = patCeilingSec
         ) match
           case Left(errs) =>
             Left(

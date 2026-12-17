@@ -488,7 +488,8 @@ object ManagerServerHarness:
     val bearerSessionOf
         : String => Option[ai.starlake.quack.ondemand.api.SessionTokenStore.Session] =
       credentials.sessionOf
-    val userHandlers         = new UserHandlers(sup, userStore, sessionOf = bearerSessionOf)
+    val userHandlers =
+      new UserHandlers(sup, userStore, patCeilingSec = 0L, sessionOf = bearerSessionOf)
     val roleHandlers         = new RoleHandlers(sup, userHandlers)
     val groupHandlers        = new GroupHandlers(sup, userHandlers)
     val membershipHandlers   = new MembershipHandlers(sup, userHandlers)
@@ -521,7 +522,14 @@ object ManagerServerHarness:
       events = events,
       patSessionOf = t => livePatAuth.flatMap(_.sessionOf(t)),
       // Mirror Main: whoami checks a staff session against its live row.
-      enrichSession = credentials.enrich
+      enrichSession = credentials.enrich,
+      // The spec's token store, when it has one, resolving the owner as the PAT routes do.
+      patMaximumFor = (tenant, username) =>
+        patStore.flatMap(pats =>
+          patUserOf
+            .getOrElse((t: Option[String], u: String) => store.findUser(t, u))(tenant, username)
+            .flatMap(u => pats.ownerMaximum(u.id))
+        )
     )
 
     // Public password-recovery handler over the harness's DuckDB UserStore. The
@@ -569,6 +577,8 @@ object ManagerServerHarness:
     // spec's recorder; the default noop recorder keeps every other spec's boot unchanged.
     val tenants = new TenantHandlers(
       sup,
+      // The harness's token store, when it has one, so the dry run counts real tokens.
+      patPolicy = patStore.fold(ai.starlake.quack.ondemand.auth.PatPolicy.NoTokens)(_.policy),
       tenantDeleteEnabled = true,
       onAuthChanged = _ => (),
       audit = audit,

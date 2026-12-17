@@ -5,7 +5,7 @@ import ai.starlake.quack.edge.adapter.TestArrow
 import ai.starlake.quack.edge.admin.AdminStatementExecutor
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.edge.policy.ProtectedWriteGuard
-import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
+import ai.starlake.quack.ondemand.auth.{PatPrincipal, PatRecheck, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.SupervisorError
 import ai.starlake.quack.ondemand.state.RbacUser
 import cats.effect.IO
@@ -13,18 +13,34 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.sql.{Connection, DriverManager, SQLException}
+import java.time.Instant
 import java.util.Properties
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 /** A tenant user's personal access token on the FlightSQL wire, through the real edge. */
 class FlightPatSpec extends AnyFlatSpec with Matchers:
 
   private val Token = "qod_pat_flight_spec"
 
-  private def withEdge(body: (String, Int) => Unit): Unit = withEdgeWired(identity)(body)
+  /** What the token reads return, how many there were, and the lease clock: set per test. */
+  private final class TokenState:
+    val answer                   = new AtomicReference[PatRecheck](PatRecheck.Live(None))
+    val reads                    = new AtomicInteger(0)
+    val now                      = new AtomicReference[Instant](Instant.now())
+    def advance(sec: Long): Unit =
+      now.updateAndGet(_.plusSeconds(sec))
+      ()
+
+  private def withEdge(body: (String, Int) => Unit): Unit =
+    withEdgeWired(identity, new TokenState)(body)
+
+  private def withToken(state: TokenState)(body: (String, Int) => Unit): Unit =
+    withEdgeWired(identity, state)(body)
 
   /** The edge with `wire` applied to its statement-pipeline wiring. */
   private def withEdgeWired(
-      wire: FlightEdgeHarness.RouterWiring => FlightEdgeHarness.RouterWiring
+      wire: FlightEdgeHarness.RouterWiring => FlightEdgeHarness.RouterWiring,
+      state: TokenState = new TokenState
   )(body: (String, Int) => Unit): Unit =
     val fix   = SecurityFixtures.freshStore()
     val alice = fix.store
@@ -46,7 +62,12 @@ class FlightPatSpec extends AnyFlatSpec with Matchers:
           protectedWriteGuard = ProtectedWriteGuard.disabled
         )
       ),
-      patOf = t => Option.when(t == Token)(pat)
+      patOf = t => Option.when(t == Token)(pat),
+      patRecheck = _ =>
+        state.reads.incrementAndGet()
+        state.answer.get()
+      ,
+      leaseClock = () => state.now.get()
     )
     try body(h.host, h.port)
     finally h.shutdown()
@@ -58,6 +79,20 @@ class FlightPatSpec extends AnyFlatSpec with Matchers:
         s"&tenant=${SecurityFixtures.TenantId}&pool=${SecurityFixtures.PoolName}",
       props
     )
+
+  /** The Flight status code and message under a JDBC failure. The driver shades Arrow Flight, so
+    * its `FlightRuntimeException` is found by name and read by reflection.
+    */
+  private def flightError(e: SQLException): (String, String) =
+    Iterator
+      .iterate[Throwable](e)(_.getCause)
+      .takeWhile(_ != null)
+      .find(_.getClass.getSimpleName == "FlightRuntimeException")
+      .map { t =>
+        val status = t.getClass.getMethod("status").invoke(t)
+        (status.getClass.getMethod("code").invoke(status).toString, String.valueOf(t.getMessage))
+      }
+      .getOrElse(fail(s"no Flight error under $e"))
 
   "a PAT" should "run statements with JDBC's token= property" in withEdge { (host, port) =>
     val p = new Properties(); p.setProperty("token", Token)
@@ -87,6 +122,61 @@ class FlightPatSpec extends AnyFlatSpec with Matchers:
     finally
       // Closing replays the dropped session too, so the driver's own close is refused as well.
       scala.util.Try(c.close())
+  }
+
+  it should "be refused once stopped, on a session it already opened, with no kill delivered" in {
+    val state = new TokenState
+    withToken(state) { (host, port) =>
+      val p = new Properties(); p.setProperty("token", Token)
+      val c = jdbc(host, port, p)
+      try
+        c.createStatement().executeQuery("SELECT 1").next() shouldBe true
+        state.answer.set(PatRecheck.Stopped)
+        state.advance(11)
+        val e = intercept[SQLException](c.createStatement().executeQuery("SELECT 1"))
+        // Refused as a session the edge no longer holds: the lease's read ended it.
+        val (code, message) = flightError(e)
+        code shouldBe "UNAUTHENTICATED"
+        message should include("no connection context for peer")
+        state.reads.get() shouldBe 1
+      finally scala.util.Try(c.close())
+    }
+  }
+
+  it should "read its token at most once per 10 s" in {
+    val state = new TokenState
+    withToken(state) { (host, port) =>
+      val p = new Properties(); p.setProperty("token", Token)
+      val c = jdbc(host, port, p)
+      try
+        (1 to 3).foreach(_ => c.createStatement().executeQuery("SELECT 1").next() shouldBe true)
+        state.reads.get() shouldBe 0
+        state.advance(11)
+        c.createStatement().executeQuery("SELECT 1").next() shouldBe true
+        c.createStatement().executeQuery("SELECT 1").next() shouldBe true
+        state.reads.get() shouldBe 1
+      finally c.close()
+    }
+  }
+
+  it should "answer a retryable UNAVAILABLE and keep the session when its token cannot be read" in {
+    val state = new TokenState
+    withToken(state) { (host, port) =>
+      val p = new Properties(); p.setProperty("token", Token)
+      val c = jdbc(host, port, p)
+      try
+        c.createStatement().executeQuery("SELECT 1").next() shouldBe true
+        state.answer.set(PatRecheck.Unavailable)
+        state.advance(11)
+        val e               = intercept[SQLException](c.createStatement().executeQuery("SELECT 1"))
+        val (code, message) = flightError(e)
+        code shouldBe "UNAVAILABLE"
+        message should include("cannot check this session's personal access token")
+        state.answer.set(PatRecheck.Live(None))
+        c.createStatement().executeQuery("SELECT 1").next() shouldBe true
+        state.reads.get() shouldBe 2
+      finally c.close()
+    }
   }
 
   it should "be refused when unknown" in withEdge { (host, port) =>
