@@ -165,7 +165,14 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
     val (store, _)                           = seeded()
     def refused(is: ManifestWorkloadIssuer*) =
       run(withIssuers(exported(store), Some(is.toList)), store).left.toOption.get.mkString("; ")
-    refused(issuer().copy(kind = "azure")) should include("unsupported_kind")
+    refused(issuer().copy(kind = "azure")) should include("invalid_config")
+    refused(
+      issuer(ManifestWorkloadMapping(Reader, "alice")).copy(
+        kind = "azure",
+        config =
+          Json.obj("entraTenantId" -> Json.fromString("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"))
+      )
+    ) should include("invalid_subject")
     refused(issuer().copy(kind = "gcp")) should include("unsupported_kind")
     refused(issuer().copy(kind = "oidc")) should include("unsupported_kind")
     refused(issuer().copy(kind = "ldap")) should include("invalid_kind")
@@ -186,6 +193,36 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
     ) should include("duplicate")
     store.listWorkloadIssuers("acme").map(i => (i.id, i.updatedAt)) shouldBe List(("1" * 32, 1L))
     store.listWorkloadMappings("acme").map(_.mapping.id) shouldBe List("2" * 32)
+  }
+
+  it should "round-trip an Azure issuer and its object-id mappings" in {
+    val (store, _) = seeded()
+    val tid        = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    val oid        = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9"
+    val azure      = ManifestWorkloadIssuer(
+      "corp-azure",
+      "azure",
+      Json.obj("entraTenantId" -> Json.fromString(tid.toUpperCase)),
+      Some("api://wh.example.com"),
+      List(ManifestWorkloadMapping(oid.toUpperCase, "bob"))
+    )
+    val both = Some(List(issuer(ManifestWorkloadMapping(Reader, "alice")), azure))
+    run(withIssuers(exported(store), both), store) shouldBe Right(())
+    val stored = store.listWorkloadIssuers("acme").find(_.name == "corp-azure").get
+    (stored.kind, stored.issuerKey, stored.config) shouldBe
+      ((WorkloadKind.Azure, s"azure:$tid", Json.obj("entraTenantId" -> Json.fromString(tid))))
+    store.listWorkloadMappings("acme").map(_.mapping.subject) should contain(oid)
+    exported(store).tenants
+      .find(_.name == "acme")
+      .get
+      .workloadIssuers
+      .get
+      .find(_.name == "corp-azure") shouldBe Some(
+      azure.copy(
+        config = Json.obj("entraTenantId" -> Json.fromString(tid)),
+        mappings = List(ManifestWorkloadMapping(oid, "bob"))
+      )
+    )
   }
 
   it should "map only a user of the issuer's own tenant, never another tenant's or a tenant-less row" in {

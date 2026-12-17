@@ -12,16 +12,23 @@ from ..registry import covers
 from ._run import call
 
 app = typer.Typer(
-    help="Workload identities: cloud identities (an AWS IAM role) that sign in to Flight SQL as a "
-    "tenant user, with no password."
+    help="Workload identities: cloud identities (an AWS IAM role, an Azure managed identity) that "
+    "sign in to Flight SQL as a tenant user, with no password."
 )
-issuer_app = typer.Typer(help="Issuers: which cloud accounts or regions a tenant trusts.")
+issuer_app = typer.Typer(help="Issuers: which cloud partitions or Entra tenants a tenant trusts.")
 mapping_app = typer.Typer(help="Mappings: which cloud identity signs in as which tenant user.")
 app.add_typer(issuer_app, name="issuer")
 app.add_typer(mapping_app, name="mapping")
 
 
-def _aws_config(regions: list[str] | None) -> dict:
+def _config(kind: str, regions: list[str] | None, entra_tenant_id: str | None) -> dict:
+    """The issuer config of `kind` from its own options; another kind's option is a usage error."""
+    if kind == "azure":
+        if regions:
+            raise typer.BadParameter("--region is for aws issuers")
+        return {"entraTenantId": entra_tenant_id or ""}
+    if entra_tenant_id:
+        raise typer.BadParameter("--entra-tenant-id is for azure issuers")
     return {"regions": list(regions or [])}
 
 
@@ -36,18 +43,32 @@ def issuer_list(ctx: typer.Context, tenant: str = typer.Argument(..., metavar="T
 @covers(
     "POST",
     "/api/tenant/workload/issuer/create",
-    {"tenant": "TENANT", "name": "NAME", "kind": "--kind", "config": "--region", "audience": "--audience"},
+    {
+        "tenant": "TENANT",
+        "name": "NAME",
+        "kind": "--kind",
+        "config": "--region/--entra-tenant-id",
+        "audience": "--audience",
+    },
 )
 def issuer_add(
     ctx: typer.Context,
     tenant: str = typer.Argument(..., metavar="TENANT"),
     name: str = typer.Argument(..., metavar="NAME"),
-    kind: str = typer.Option(..., "--kind", help="The provider: aws."),
+    kind: str = typer.Option(..., "--kind", help="The provider: aws or azure."),
     region: list[str] = typer.Option(None, "--region", help="An AWS region whose STS may answer (repeatable)."),
+    entra_tenant_id: str = typer.Option(
+        None, "--entra-tenant-id", help="An azure issuer's directory (tenant) id, a GUID."
+    ),
     audience: str = typer.Option(None, "--audience", help="The audience proofs must name (default: the deployment's)."),
 ):
     """Add an issuer."""
-    body: dict = {"tenant": tenant, "name": name, "kind": kind, "config": _aws_config(region)}
+    body: dict = {
+        "tenant": tenant,
+        "name": name,
+        "kind": kind,
+        "config": _config(kind.strip().lower(), region, entra_tenant_id),
+    }
     if audience is not None:
         body["audience"] = audience
     call(ctx, "POST", "/api/tenant/workload/issuer/create", body=body)
@@ -57,22 +78,42 @@ def issuer_add(
 @covers(
     "POST",
     "/api/tenant/workload/issuer/update",
-    {"tenant": "TENANT", "name": "NAME", "config": "--region", "audience": "--audience"},
+    {
+        "tenant": "TENANT",
+        "name": "NAME",
+        "config": "--region/--entra-tenant-id",
+        "audience": "--audience",
+    },
 )
 def issuer_update(
     ctx: typer.Context,
     tenant: str = typer.Argument(..., metavar="TENANT"),
     name: str = typer.Argument(..., metavar="NAME"),
     region: list[str] = typer.Option(None, "--region", help="Replaces the regions (repeatable)."),
+    entra_tenant_id: str = typer.Option(
+        None,
+        "--entra-tenant-id",
+        help="An azure issuer's directory (tenant) id, a GUID. An issuer's Entra tenant never "
+        "changes: the server refuses another one (create a new issuer to trust another tenant).",
+    ),
     audience: str = typer.Option(None, "--audience", help="Replaces the issuer's audience."),
     clear_audience: bool = typer.Option(False, "--clear-audience", help="Use the deployment's audience."),
 ):
-    """Change an issuer's regions or audience. Omitted options keep their value."""
+    """Change an issuer's config or audience. Omitted options keep their value.
+
+    An issuer's Entra tenant never changes: create a new issuer to trust another tenant.
+    """
     if audience is not None and clear_audience:
         raise typer.BadParameter("pass --audience or --clear-audience, not both")
+    if region and entra_tenant_id:
+        raise typer.BadParameter("pass --region or --entra-tenant-id, not both")
     body: dict = {"tenant": tenant, "name": name}
+    # The server refuses a config of the wrong shape for the issuer's kind, and an update never
+    # moves the issuer's key.
     if region:
-        body["config"] = _aws_config(region)
+        body["config"] = {"regions": list(region)}
+    elif entra_tenant_id:
+        body["config"] = {"entraTenantId": entra_tenant_id}
     if audience is not None:
         body["audience"] = audience
     if clear_audience:
@@ -119,7 +160,12 @@ def mapping_add(
         ...,
         metavar="SUBJECT",
         help="For aws, the role ARN (arn:aws:iam::<account>:role/<name>) or the assumed-role ARN "
-        "`aws sts get-caller-identity` prints.",
+        "`aws sts get-caller-identity` prints; for azure, the identity's object (principal) id, "
+        "not an application (client) id: a user-assigned managed identity's from "
+        "`az identity show --name <identity> --resource-group <group> --query principalId -o tsv`, "
+        "a system-assigned one's from its resource (for example `az vm identity show --name <vm> "
+        "--resource-group <group> --query principalId -o tsv`), a service principal's from "
+        "`az ad sp show --id <app id> --query id -o tsv`.",
     ),
     user: str = typer.Option(..., "--user", help="The tenant user the identity signs in as."),
 ):
@@ -170,8 +216,14 @@ def _piped_proof() -> str:
 def check(
     ctx: typer.Context,
     tenant: str = typer.Argument(..., metavar="TENANT"),
-    kind: str = typer.Option(None, "--workload", help="Sign a proof here with this kind's local credentials (aws)."),
-    audience: str = typer.Option(None, "--audience", help="Default: QOD_WORKLOAD_AUDIENCE, else the edge host."),
+    kind: str = typer.Option(
+        None, "--workload", help="Sign a proof here with this kind's local credentials (aws, azure)."
+    ),
+    audience: str = typer.Option(
+        None,
+        "--audience",
+        help="Default: QOD_WORKLOAD_AUDIENCE, else the edge host (aws only: azure needs one).",
+    ),
     region: str = typer.Option(None, "--region", help="Default: QOD_WORKLOAD_AWS_REGION, else the AWS profile's."),
 ):
     """Say which issuer, identity, mapping and user a proof resolves to, or why it is refused.
@@ -192,10 +244,12 @@ def check(
         try:
             proof = workload.authorization(
                 kind,
-                audience=audience or settings.workload_audience or settings.edge_host,
+                audience=workload.audience_for(
+                    kind, audience or settings.workload_audience, settings.edge_host
+                ),
                 aws_region=region or settings.workload_aws_region,
             )
-        except Exception as exc:  # the AWS SDK raises its own types (an expired SSO session)
+        except Exception as exc:  # the SDKs raise their own types (an expired SSO session)
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(1)
     else:

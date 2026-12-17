@@ -5,6 +5,7 @@ import ai.starlake.quack.edge.config.{WorkloadIdentityConfig, WorkloadPreset}
 import ai.starlake.quack.edge.workload.{
   AwsWorkloadVerifier,
   AwsWorkloadVerifierSpec,
+  JwtWorkloadVerifierSpec,
   WorkloadCategory,
   WorkloadDirectory,
   WorkloadSignIn
@@ -65,6 +66,7 @@ class WorkloadIdentityHandlersSpec extends AnyFlatSpec with Matchers:
           stsCalls.incrementAndGet()
           sts(request)
       ),
+      JwtWorkloadVerifierSpec.noKeys(),
       tlsEnabled = true,
       WorkloadAudit.noop
     )
@@ -116,8 +118,30 @@ class WorkloadIdentityHandlersSpec extends AnyFlatSpec with Matchers:
       audience = Some(Audience),
       awsRegions = List("us-east-1", "eu-west-3"),
       presets = List(WorkloadPresetDto("corp-aws", "aws", Regions, None)),
-      kinds = List("aws")
+      kinds = List("aws", "azure")
     )
+  }
+
+  it should "create an Azure issuer for its Entra tenant" in {
+    val f   = new Fixture
+    val tid = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    val i   = f.h
+      .createIssuer(
+        WorkloadIssuerCreateRequest(
+          "acme",
+          "corp-azure",
+          "azure",
+          Json.obj("entraTenantId" -> Json.fromString(tid)),
+          Some("api://warehouse.example.com")
+        ),
+        None
+      )(AcmeAdmin)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .issuer
+    (i.kind, i.issuerKey, i.effectiveAudience) shouldBe
+      (("azure", s"azure:$tid", Some("api://warehouse.example.com")))
   }
 
   it should "stay within the caller's tenant" in {
@@ -140,7 +164,7 @@ class WorkloadIdentityHandlersSpec extends AnyFlatSpec with Matchers:
     error(f.createIssuer(Su, tenant = "nope")) shouldBe Left((StatusCode.NotFound, "not_found"))
     error(
       f.h
-        .createIssuer(WorkloadIssuerCreateRequest("acme", "az", "azure", Json.obj(), None), None)(
+        .createIssuer(WorkloadIssuerCreateRequest("acme", "gc", "gcp", Json.obj(), None), None)(
           Su
         )
         .unsafeRunSync()

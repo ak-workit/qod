@@ -3,13 +3,14 @@ import { api, errorMessage } from '../api/client';
 import type { UserResponse, WorkloadCheckResponse, WorkloadDefaults, WorkloadIssuer, WorkloadMapping } from '../api/types';
 import {
   audienceNote,
+  azureAudienceNote,
   checkLine,
+  issuerConfigText,
   issuerCreateRequest,
   issuerFormReady,
   issuerPresets,
   mappableUsers,
   mayCarryProofs,
-  regionsOf,
   subjectHint,
   type IssuerForm,
 } from '../api/workloadIdentity';
@@ -126,7 +127,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
     }
   }
 
-  const roleArn = mappingForm ? subjectHint(issuers?.find(i => i.name === mappingForm.issuer)) : null;
+  const hint = mappingForm ? subjectHint(issuers?.find(i => i.name === mappingForm.issuer)) : null;
 
   return (
     <>
@@ -144,7 +145,10 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
             <button onClick={() => setIssuerForm(issuerPresets(defaults)[0].form)}>Add issuer</button>
           )}
         </div>
-        <p className="subtle">The cloud accounts this tenant trusts. For AWS, the regions whose STS may vouch for a caller.</p>
+        <p className="subtle">
+          The cloud accounts this tenant trusts: for AWS, the regions whose STS may vouch for a caller; for Azure, the
+          Entra tenant whose tokens it accepts.
+        </p>
         {issuers === null
           ? <div className="loading">Loading...</div>
           : issuers.length === 0
@@ -155,7 +159,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
                   <tr>
                     <th style={{ textAlign: 'left' }}>Name</th>
                     <th style={{ textAlign: 'left' }}>Kind</th>
-                    <th style={{ textAlign: 'left' }}>Regions</th>
+                    <th style={{ textAlign: 'left' }}>Trusts</th>
                     <th style={{ textAlign: 'left' }}>Audience</th>
                     <th />
                   </tr>
@@ -165,7 +169,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
                     <tr key={i.name}>
                       <td>{i.name}</td>
                       <td>{i.kind}</td>
-                      <td><code>{regionsOf(i.config).join(', ')}</code></td>
+                      <td><code>{issuerConfigText(i)}</code></td>
                       <td>
                         {i.effectiveAudience ? <code>{i.effectiveAudience}</code> : null}
                         {audienceNote(i) && <div className="login-err">{audienceNote(i)}</div>}
@@ -230,7 +234,9 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
           Paste a proof (the <code>Bearer qod_wi_v1_...</code> value a workload sends, which{' '}
           <code>qod_cli.workload.authorization</code> makes) to see which user it signs in as, or why it is refused.
           Nothing opens and the proof is not kept. On the workload itself,{' '}
-          <code>qod tenant workload check {tenant} --workload aws</code> checks one without pasting it.
+          <code>qod tenant workload check {tenant} --workload aws</code> (or{' '}
+          <code>--workload azure --audience &lt;the issuer's audience&gt;</code> for an Azure workload) checks one
+          without pasting it.
         </p>
         {!proofsTravelSafely && (
           <div className="login-err">
@@ -245,7 +251,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
               value={proof}
               onChange={ev => setProof(ev.target.value)}
               rows={3}
-              placeholder="qod_wi_v1_aws_..."
+              placeholder="qod_wi_v1_aws_... or qod_wi_v1_jwt_..."
               autoComplete="off"
               spellCheck={false}
               disabled={checking}
@@ -273,18 +279,36 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
               Name
               <input value={issuerForm.name} onChange={ev => setIssuerForm({ ...issuerForm, name: ev.target.value })} autoFocus />
             </label>
-            <label>
-              Regions
-              <input value={issuerForm.regions} onChange={ev => setIssuerForm({ ...issuerForm, regions: ev.target.value })} placeholder="us-east-1, eu-west-3" />
-            </label>
+            {issuerForm.kind === 'azure'
+              ? (
+                <label>
+                  Entra tenant id
+                  <input
+                    value={issuerForm.entraTenantId}
+                    onChange={ev => setIssuerForm({ ...issuerForm, entraTenantId: ev.target.value })}
+                    placeholder="the directory (tenant) id, a GUID"
+                  />
+                </label>
+              )
+              : (
+                <label>
+                  Regions
+                  <input value={issuerForm.regions} onChange={ev => setIssuerForm({ ...issuerForm, regions: ev.target.value })} placeholder="us-east-1, eu-west-3" />
+                </label>
+              )}
             <label>
               Audience
               <input
                 value={issuerForm.audience}
                 onChange={ev => setIssuerForm({ ...issuerForm, audience: ev.target.value })}
-                placeholder={defaults.audience ?? 'required: the deployment sets none'}
+                placeholder={
+                  issuerForm.kind === 'azure'
+                    ? 'the App ID URI (api://...) or client id of the app registration'
+                    : (defaults.audience ?? 'required: the deployment sets none')
+                }
               />
             </label>
+            {issuerForm.kind === 'azure' && <p className="subtle">{azureAudienceNote(defaults.audience)}</p>}
             {formError && <div className="login-err">Error: {formError}</div>}
             <div className="row" style={{ gap: 8, marginTop: '1rem', justifyContent: 'flex-end' }}>
               <button type="button" className="cancel-button" style={{ minWidth: '7rem' }} onClick={closeForms}>Cancel</button>
@@ -308,10 +332,9 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
               Identity
               <input value={mappingForm.subject} onChange={ev => setMappingForm({ ...mappingForm, subject: ev.target.value })} autoFocus />
             </label>
-            {roleArn && (
+            {hint && (
               <p className="subtle">
-                The role ARN, <code>{roleArn}</code>, or the Arn that <code>aws sts get-caller-identity</code> prints
-                on the workload.
+                {hint.where}, for example <code>{hint.example}</code>.
               </p>
             )}
             {users.length === 0

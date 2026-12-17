@@ -172,7 +172,7 @@ object OidcBearerAuthenticator extends LazyLogging:
     * which is a probe of the network behind the manager. So the answer says one thing, and the log
     * gets the cause, cut.
     */
-  private[auth] val JwksUnavailable = "JWKS unavailable"
+  private[edge] val JwksUnavailable = "JWKS unavailable"
 
   /** The shape of [[BoundedHttp.send]], so that a spec can see what the retriever asks of it. */
   private[auth] type Send =
@@ -218,7 +218,7 @@ object OidcBearerAuthenticator extends LazyLogging:
         logger.warn(s"JWKS read failed: $why")
         throw new IOException(JwksUnavailable)
 
-  private[auth] val jwksRetriever: ResourceRetriever =
+  private[edge] val jwksRetriever: ResourceRetriever =
     retrieverOver((request, cap, timeoutMs, what, exchanges, redirects) =>
       BoundedHttp.send(request, cap, timeoutMs, what, exchanges, redirects, secret = None)
     )

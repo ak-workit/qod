@@ -13,7 +13,7 @@ object WorkloadKind:
   def parse(s: String): Option[WorkloadKind] = values.find(_.wire == s)
 
   /** The kinds this release verifies; the others come with later releases. */
-  val Supported: Set[WorkloadKind] = Set(Aws)
+  val Supported: Set[WorkloadKind] = Set(Aws, Azure)
 
 /** An issuer a tenant trusts for workload sign-in (Liquibase 0068). `config` holds the kind's own
   * settings ([[WorkloadRules]]); `issuerKey` is what an identity resolves through, unique per

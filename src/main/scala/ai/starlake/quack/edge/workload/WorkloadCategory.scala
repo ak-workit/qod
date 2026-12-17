@@ -16,13 +16,21 @@ object WorkloadCategory:
   val UserDisabled     = "user_disabled"
   val Disabled         = "disabled"
   val StsUnavailable   = "sts_unavailable"
+  val BadSignature     = "bad_signature"
+  val WrongAudience    = "wrong_audience"
+  val MissingClaim     = "missing_claim"
+  val TenantMismatch   = "tenant_mismatch"
+  val KeysUnavailable  = "keys_unavailable"
 
   private val Explanations: Map[String, String] = Map(
-    MalformedProof -> ("the proof is not a presigned STS GetCallerIdentity request signed for the " +
-      "x-qod-workload-audience header; sign it with the qod CLI (qod_cli.workload)"),
-    ExpiredProof -> ("the proof's signature expired (at most 60 s) or was made more than 5 minutes " +
-      "ahead of this server's clock: sign a fresh one and check the client's clock"),
-    UnknownIssuer    -> "the tenant has no issuer of this kind for this cloud partition",
+    MalformedProof -> ("the proof is neither a presigned STS GetCallerIdentity request signed for " +
+      "the x-qod-workload-audience header (aws) nor a signed JWT (qod_wi_v1_jwt_<token>, at most " +
+      "16384 characters); make it with the qod CLI (qod_cli.workload)"),
+    ExpiredProof -> ("the proof expired or is not valid yet: an aws proof lives at most 60 s and may " +
+      "be signed up to 5 minutes ahead of this server's clock; a token is accepted from its nbf to " +
+      "its exp, with 60 s of skew. Make a fresh one and check the client's clock"),
+    UnknownIssuer -> ("the tenant has no issuer for this proof: no aws issuer for its cloud " +
+      "partition, or no azure issuer for the Entra tenant its token names (iss)"),
     RegionNotAllowed -> "the proof was signed for a region the issuer does not list",
     NoAudience -> ("neither the issuer nor the deployment (QOD_WORKLOAD_AUDIENCE) names an audience, " +
       "so no proof can be checked: set one"),
@@ -32,7 +40,17 @@ object WorkloadCategory:
     NoMapping    -> "the identity is not mapped to a user of the tenant",
     UserDisabled -> "the mapped user is disabled",
     Disabled -> "workload identity sign-in is turned off on this server (QOD_WORKLOAD_IDENTITY_ENABLED)",
-    StsUnavailable -> "STS could not be reached or answered with an error; retry"
+    StsUnavailable -> "STS could not be reached or answered with an error; retry",
+    BadSignature -> ("the token's signature does not verify against its issuer's published keys, " +
+      "or it is signed with an algorithm other than RS256/384/512 or ES256/384/512"),
+    WrongAudience -> ("the token's audience (aud) is not the issuer's effective audience: an azure " +
+      "v2 token carries the resource app's client id, a v1 token the App ID URI the client asked " +
+      "for (api://...); set the issuer's audience to that value"),
+    MissingClaim -> ("the token lacks a claim sign-in needs: an expiry (exp), and for azure the " +
+      "object id (oid) and the tenant id (tid)"),
+    TenantMismatch  -> "the token's tenant id (tid) is not the issuer's Entra tenant",
+    KeysUnavailable -> ("the issuer's signing keys could not be fetched (retry), or the Entra " +
+      "tenant id is not one Microsoft knows (check it)")
   )
 
   def explain(category: String): String = Explanations.getOrElse(category, category)

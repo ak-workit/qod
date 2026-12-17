@@ -2,7 +2,12 @@
 package ai.starlake.quack.security
 
 import ai.starlake.quack.edge.config.WorkloadIdentityConfig
-import ai.starlake.quack.edge.workload.{AwsWorkloadVerifier, WorkloadDirectory, WorkloadSignIn}
+import ai.starlake.quack.edge.workload.{
+  AwsWorkloadVerifier,
+  JwtWorkloadVerifierSpec,
+  WorkloadDirectory,
+  WorkloadSignIn
+}
 import ai.starlake.quack.mcp.McpRoutes
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.WorkloadIdentityHandlers
@@ -95,6 +100,7 @@ class ReadOnlyCeilingTokenSpec
           cfg,
           WorkloadDirectory(sup),
           new AwsWorkloadVerifier(Clock.systemUTC(), _ => Left("no STS in this spec")),
+          JwtWorkloadVerifierSpec.noKeys(),
           tlsEnabled = true,
           WorkloadAudit.noop
         ),

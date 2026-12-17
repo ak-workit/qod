@@ -8,6 +8,7 @@ import ai.starlake.quack.edge.policy.ProtectedWriteGuard
 import ai.starlake.quack.edge.workload.{
   AwsWorkloadVerifier,
   AwsWorkloadVerifierSpec,
+  JwtWorkloadVerifierSpec,
   WorkloadDirectory,
   WorkloadSignIn
 }
@@ -31,8 +32,9 @@ import java.time.{Clock, Instant, ZoneId, ZoneOffset}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
-/** A workload's AWS identity on the FlightSQL wire, through the real edge: the proof verified once
-  * at the handshake, the mapped user's pool gate, its session following the mapping and grants.
+/** A workload's AWS or Azure identity on the FlightSQL wire, through the real edge: the proof
+  * verified once at the handshake, the mapped user's pool gate, its session following the mapping
+  * and grants.
   */
 class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
   import AwsWorkloadVerifierSpec.*
@@ -49,7 +51,8 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       exchanges: AtomicInteger,
       clock: MutableClock,
       events: ConcurrentLinkedQueue[AuditEvent],
-      harness: FlightEdgeHarness.Harness
+      harness: FlightEdgeHarness.Harness,
+      keys: JwtWorkloadVerifierSpec.Keys
   ):
     def session: CallOption = middleware.getCredentialCallOption
 
@@ -60,6 +63,31 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
 
   private val IssuerId = "1" * 32
 
+  private val Jwt = JwtWorkloadVerifierSpec
+
+  /** One issuer of the edge and the subject its mapping names. */
+  private final case class Trust(issuer: WorkloadIssuer, subject: String)
+
+  private val AwsTrust = Trust(
+    WorkloadIssuer(
+      IssuerId,
+      TenantId,
+      "corp-aws",
+      WorkloadKind.Aws,
+      Json.obj("regions" -> Json.arr(Json.fromString(Region))),
+      "aws:aws",
+      None,
+      0L,
+      0L
+    ),
+    Subject
+  )
+  private val AzureTrust =
+    Trust(Jwt.azureIssuer(IssuerId, TenantId, audience = Some(Jwt.Audience)), Jwt.Oid)
+
+  private def azureBearer(c: com.nimbusds.jwt.JWTClaimsSet = Jwt.claims()) =
+    s"Bearer ${Jwt.proof(c)}"
+
   private def withEdge(
       mapTo: Option[String] = Some(AliceUsername),
       mapRoot: Boolean = false,
@@ -67,7 +95,9 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       config: WorkloadIdentityConfig = WorkloadIdentityConfig.default.copy(audience = Audience),
       configured: Boolean = true,
       wire: FlightEdgeHarness.RouterWiring => FlightEdgeHarness.RouterWiring = w => w,
-      stsAnswer: () => Either[String, (Int, String)] = () => Right(200 -> identity())
+      stsAnswer: () => Either[String, (Int, String)] = () => Right(200 -> identity()),
+      trust: Trust = AwsTrust,
+      keysUp: Boolean = true
   )(check: World => Unit): Unit =
     val fix = freshStore()
     addGlobexTenant(fix.store)
@@ -75,25 +105,15 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       val user = fix.store.findUser(Some(TenantId), AliceUsername).get
       val hash = fix.store.getPasswordHash(user.tenant, user.username).get
       fix.store.upsertUserWithHash(user.tenant, user.username, hash, user.kind, enabled = false)
-    fix.store.insertWorkloadIssuer(
-      WorkloadIssuer(
-        IssuerId,
-        TenantId,
-        "corp-aws",
-        WorkloadKind.Aws,
-        Json.obj("regions" -> Json.arr(Json.fromString(Region))),
-        "aws:aws",
-        None,
-        0L,
-        0L
-      )
-    )
+    fix.store.insertWorkloadIssuer(trust.issuer)
     val userId =
       if mapRoot then Some(fix.rootUserId)
       else mapTo.map(u => fix.store.findUser(Some(TenantId), u).get.id)
     userId.foreach(id =>
-      fix.store.insertWorkloadMapping(WorkloadMapping("2" * 32, IssuerId, id, Subject, 0L))
+      fix.store.insertWorkloadMapping(WorkloadMapping("2" * 32, IssuerId, id, trust.subject, 0L))
     )
+    val keys = new Jwt.Keys()
+    keys.up = keysUp
     val exchanges = new AtomicInteger()
     val clock     = new MutableClock(Instant.parse("2026-01-02T03:04:30Z"))
     val events    = new ConcurrentLinkedQueue[AuditEvent]()
@@ -117,6 +137,7 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
             config,
             WorkloadDirectory(sup),
             new AwsWorkloadVerifier(clock, sts),
+            Jwt.verifier(keys, clock),
             tlsEnabled = true,
             new WorkloadAudit(events.add(_), new AuditRateLimiter())
           )
@@ -129,7 +150,7 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       .verifyServer(false)
       .intercept(middleware)
       .build()
-    try check(World(client, middleware, exchanges, clock, events, harness))
+    try check(World(client, middleware, exchanges, clock, events, harness, keys))
     finally
       client.close()
       harness.shutdown()
@@ -163,6 +184,8 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       w.clock.at = w.clock.at.plusSeconds(600)
       selectOne(w)
       w.exchanges.get() shouldBe 1
+      // The AWS proof fetches no Entra signing key.
+      w.keys.fetches.get() shouldBe 0
     }
 
   it should "write one auth.login row naming the issuer, the role and the caller" in
@@ -189,7 +212,7 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
     withEdge(stsAnswer = () => Right(503 -> "")) { w =>
       val e = refusal(w.client.getInfo(sqlInfo, headers()))
       (e.status().code(), e.getMessage) shouldBe
-        ((FlightStatusCode.UNAVAILABLE, WorkloadSignIn.StsUnavailableMessage))
+        ((FlightStatusCode.UNAVAILABLE, WorkloadSignIn.UnavailableMessage))
       w.exchanges.get() shouldBe 1
       w.events.size shouldBe 0
     }
@@ -281,6 +304,14 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
     val password = java.util.Base64.getEncoder.encodeToString(
       s"$AliceUsername:$AlicePassword".getBytes(java.nio.charset.StandardCharsets.UTF_8)
     )
+    withEdge(wire = wire, trust = AzureTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = azureBearer()))
+      run(w, "wi_azure")
+      created.toArray.toList shouldBe Nil
+      atNode.toArray.toList.map(_.toString).exists(_.contains("CREATE USER wi_azure")) shouldBe
+        true
+      atNode.clear()
+    }
     withEdge(wire = wire) { w =>
       w.client.getInfo(sqlInfo, headers())
       run(w, "wi_minted")
@@ -312,3 +343,66 @@ class FlightWorkloadSpec extends AnyFlatSpec with Matchers:
       w.exchanges.get() shouldBe 0
     }
   }
+
+  "an Azure workload" should "verify its token once and keep its session past the token's expiry" in
+    withEdge(trust = AzureTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = azureBearer())) should not be null
+      selectOne(w)
+      w.clock.at = w.clock.at.plusSeconds(2 * 3600)
+      selectOne(w)
+      w.keys.fetches.get() shouldBe 1
+      w.exchanges.get() shouldBe 0
+    }
+
+  it should "write one auth.login row naming the issuer, the object id and the client app" in
+    withEdge(trust = AzureTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = azureBearer()))
+      w.events.size shouldBe 1
+      val e = w.events.peek()
+      (e.action, e.actor, e.outcome, e.origin, e.target) shouldBe
+        (("auth.login", AliceUsername, "ok", "flightsql", Some(PoolName)))
+      (e.detail("issuer"), e.detail("subject"), e.detail("caller")) shouldBe
+        (("corp-azure", Jwt.Oid, Jwt.ClientId))
+    }
+
+  it should "refuse a token for another audience generically, and a superuser before any key" in
+    withEdge(trust = AzureTrust) { w =>
+      val su = refusal(
+        w.client.getInfo(sqlInfo, headers(superuser = true, authorization = azureBearer()))
+      )
+      (su.status().code(), su.getMessage) shouldBe
+        ((FlightStatusCode.UNAUTHENTICATED, WorkloadSignIn.NotForSuperusers))
+      w.keys.fetches.get() shouldBe 0
+      val aud = refusal(
+        w.client.getInfo(
+          sqlInfo,
+          headers(authorization = azureBearer(Jwt.claims(aud = List("api://another"))))
+        )
+      )
+      (aud.status().code(), aud.getMessage) shouldBe
+        ((FlightStatusCode.UNAUTHENTICATED, WorkloadSignIn.Refused))
+      w.events.size shouldBe 0
+    }
+
+  it should "answer UNAVAILABLE, retryable, while its issuer's keys cannot be fetched" in
+    withEdge(trust = AzureTrust, keysUp = false) { w =>
+      val e = refusal(w.client.getInfo(sqlInfo, headers(authorization = azureBearer())))
+      (e.status().code(), e.getMessage) shouldBe
+        ((FlightStatusCode.UNAVAILABLE, WorkloadSignIn.UnavailableMessage))
+      w.keys.fetches.get() should be > 0
+      w.exchanges.get() shouldBe 0
+      w.events.size shouldBe 0
+    }
+
+  it should "lose its session's next statement once its mapping is removed" in
+    withEdge(trust = AzureTrust) { w =>
+      w.client.getInfo(sqlInfo, headers(authorization = azureBearer()))
+      selectOne(w)
+      w.harness.supervisor
+        .deleteWorkloadMapping(TenantId, "corp-azure", Jwt.Oid)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      val e = refusal(selectOne(w))
+      e.status().code() shouldBe FlightStatusCode.UNAUTHORIZED
+      e.getMessage should include("no longer mapped")
+    }

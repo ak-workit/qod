@@ -3,6 +3,7 @@
 import json
 
 import httpx
+import pytest
 import respx
 
 from qod_cli.main import app
@@ -162,3 +163,73 @@ def test_check_sends_a_proof_to_an_https_manager(runner, monkeypatch):
     result = runner.invoke(app, ["--json", "tenant", "workload", "check", "acme"], input="qod_wi_v1_aws_abc\n")
     assert result.exit_code == 0, result.output
     assert route.called
+
+
+@respx.mock
+def test_issuer_add_azure_sends_its_tenant_id(runner):
+    route = respx.post(BASE + "/api/tenant/workload/issuer/create").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    result = runner.invoke(
+        app,
+        ["tenant", "workload", "issuer", "add", "acme", "corp-azure", "--kind", "azure",
+         "--entra-tenant-id", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "--audience", "api://wh"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(route.calls.last.request.content) == {
+        "tenant": "acme", "name": "corp-azure", "kind": "azure",
+        "config": {"entraTenantId": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}, "audience": "api://wh",
+    }
+
+
+def test_issuer_add_refuses_the_other_kinds_option(runner):
+    result = runner.invoke(
+        app,
+        ["tenant", "workload", "issuer", "add", "acme", "x", "--kind", "aws",
+         "--entra-tenant-id", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"],
+    )
+    assert result.exit_code == 2
+    assert "--entra-tenant-id" in result.output
+
+
+def test_check_with_azure_needs_an_audience(runner, monkeypatch):
+    from qod_cli import workload
+
+    monkeypatch.delenv("QOD_WORKLOAD_AUDIENCE", raising=False)
+    monkeypatch.setattr(workload, "authorization", lambda *a, **k: pytest.fail("signed"))
+    result = runner.invoke(app, ["tenant", "workload", "check", "acme", "--workload", "azure"])
+    assert result.exit_code == 1
+    assert "QOD_WORKLOAD_AUDIENCE" in result.output
+
+
+def test_issuer_add_azure_refuses_a_region(runner):
+    result = runner.invoke(
+        app,
+        ["tenant", "workload", "issuer", "add", "acme", "x", "--kind", "azure", "--region", "us-east-1",
+         "--entra-tenant-id", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"],
+    )
+    assert result.exit_code == 2
+    assert "--region" in result.output
+
+
+@respx.mock
+def test_issuer_update_sends_an_entra_tenant_id_and_refuses_it_with_regions(runner):
+    route = respx.post(BASE + "/api/tenant/workload/issuer/update").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    tid = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    result = runner.invoke(
+        app, ["tenant", "workload", "issuer", "update", "acme", "corp-azure", "--entra-tenant-id", tid]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(route.calls.last.request.content) == {
+        "tenant": "acme", "name": "corp-azure", "config": {"entraTenantId": tid},
+    }
+    both = runner.invoke(
+        app,
+        ["tenant", "workload", "issuer", "update", "acme", "corp-azure", "--entra-tenant-id", tid,
+         "--region", "us-east-1"],
+    )
+    assert both.exit_code == 2
+    assert "not both" in both.output
+    assert route.call_count == 1

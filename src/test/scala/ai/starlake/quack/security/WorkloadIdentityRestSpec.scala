@@ -1,7 +1,12 @@
 package ai.starlake.quack.security
 
 import ai.starlake.quack.edge.config.WorkloadIdentityConfig
-import ai.starlake.quack.edge.workload.{AwsWorkloadVerifier, WorkloadDirectory, WorkloadSignIn}
+import ai.starlake.quack.edge.workload.{
+  AwsWorkloadVerifier,
+  JwtWorkloadVerifierSpec,
+  WorkloadDirectory,
+  WorkloadSignIn
+}
 import ai.starlake.quack.ondemand.api.WorkloadIdentityHandlers
 import ai.starlake.quack.ondemand.telemetry.{AuditRecorder, WorkloadAudit}
 import io.circe.parser.parse
@@ -50,6 +55,7 @@ class WorkloadIdentityRestSpec extends AnyFlatSpec with Matchers with SecurityHt
             cfg,
             WorkloadDirectory(sup),
             new AwsWorkloadVerifier(Clock.systemUTC(), _ => Left("no STS in this spec")),
+            JwtWorkloadVerifierSpec.noKeys(),
             tlsEnabled = true,
             WorkloadAudit.noop
           ),

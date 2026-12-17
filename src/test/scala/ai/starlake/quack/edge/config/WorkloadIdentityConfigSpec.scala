@@ -45,6 +45,35 @@ class WorkloadIdentityConfigSpec extends AnyFlatSpec with Matchers:
       List(("corp-aws", "aws", Json.obj("regions" -> Json.arr(Json.fromString("us-east-1"))), None))
   }
 
+  it should "read an azure preset's Entra tenant id as written, and refuse one that is no GUID" in {
+    val tid   = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
+    val lower = tid.toLowerCase(java.util.Locale.ROOT)
+    val c     = load(
+      s"""quack-flightsql.workloadIdentity.presets = [
+         |  { name = "corp-azure", kind = "azure", config { entraTenantId = "$tid" },
+         |    audience = "api://warehouse.example.com" }
+         |]""".stripMargin
+    ).toOption.get
+    // The preset path keeps the value as written; an issuer created from it stores it lowercase
+    // (the console lowercases it, and the issuer write's rule does).
+    c.presets.map(p => (p.name, p.kind, p.configJson, p.audience)) shouldBe List(
+      (
+        "corp-azure",
+        "azure",
+        Json.obj("entraTenantId" -> Json.fromString(tid)),
+        Some("api://warehouse.example.com")
+      )
+    )
+    ai.starlake.quack.model.WorkloadRules.azureConfig(c.presets.head.configJson) shouldBe Right(
+      (Json.obj("entraTenantId" -> Json.fromString(lower)), s"azure:$lower")
+    )
+    val refusal = load(
+      """quack-flightsql.workloadIdentity.presets = [{ name = "corp-azure", kind = "azure", config { entraTenantId = "not-a-guid" } }]"""
+    ).left.toOption.get
+    refusal should include("presets[0]")
+    refusal should include("invalid_config")
+  }
+
   it should "refuse a bad audience, an unknown region and a bad preset, naming the setting" in {
     load("""quack-flightsql.workloadIdentity.audience = "a b"""").left.toOption.get should include(
       "QOD_WORKLOAD_AUDIENCE"

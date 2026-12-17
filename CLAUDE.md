@@ -108,7 +108,7 @@ An out-of-memory error is fatal to the manager, so what connections hold before 
 
 A tenant admin picks an issuer, and anyone can then call the routes that talk to it, so nothing an issuer serves may halt the manager (a hanging one can hold FlightSQL's threads: "Known and accepted" below). `BoundedHttp` reads its answers, and OPA's, under a size limit and a deadline over the whole exchange, over HTTP/1.1 only (the JDK's HTTP/2 reader queues frames with no bound: one anonymous request halted the manager), with a client of its own for each exchange, shut down when the exchange ends (the JDK keeps a connection whose response headers it refuses for as long as the client lives, the pool of a kept client has no size limit so a key set redirecting to new addresses left a connection per hop, and a client shut down under exchanges still running on it leaks their sockets; so a client kept for its origin let anonymous callbacks exhaust descriptors and halt the manager), and at most 128 exchanges at once, half to any one origin (256 for OPA; past that it fails at once, and `OidcDiscovery` does not remember that as a failure). The known price is a TIME_WAIT on the manager's host for each exchange: on Linux, sustained exchanges to one identity provider or OPA instance above about 470 a second run out of local ports unless `net.ipv4.tcp_tw_reuse=1`. Errors quote no status line or body of a server's answer, only its status code, as the status line of whatever a URL names would be a network probe; a discovery body that is no JSON is answered with one fixed text (`OidcDiscovery.NotJson`), since the parser's own failure quotes the start of it. `shutdownNow` needs JDK 21: `BootPreflight.checkHttpClientShutdown` prints a warning on stderr at boot on an older one (`BoundedHttp.canShutdownNow`). `OidcDiscovery` refuses a document whose `jwks_uri`, `token_endpoint` or `authorization_endpoint` is not an absolute http(s) URL (`isHttpUrl`), or whose field, or the issuer URL, is over 2048 characters (`MaxFieldChars`, `MaxIssuerUrlChars`), as a failure naming the field and never its value; a failure is remembered for 10 s and a document for a day. `OidcBearerAuthenticator.authenticate` runs under `TooDeep`, since a signed token can nest a claim deep enough to overflow its printing. Its JWKS retriever has 50 KiB and 5 s, and no `file:`. A logout writes a row and calls Starlake only for a live session; a refused `sso_required` login writes one row a minute per tenant, and a denied SSO redeem one a minute (`publicDenialAudit`); `AuditRecorder.restAs` strips control characters (a tab or line break reads as a space) and caps `actor`, `tenant` and `target` at 256 characters (`MaxNameChars`) and each `detail` value at 1024 (`MaxDetailChars`).
 
-Known and accepted (spec section 12): a connection flood can still fill the slots of :20900 and :9494 (4 to 17 requests or, on a TLS :9494, handshake packets per second), which in fleet mode also stops the servers' heartbeats (they stay on REST; their nodes are unroutable after `heartbeatTimeoutSec`, 30 s); a tenant admin rotating several hanging issuers and an anonymous flood can make another tenant's SSO login fail while they last; a YAML manifest nested about 1000 levels overflows its parser and halts the manager, but `manifest/import` is superuser-only. On :31338: about 1.3 silent connections a second (60 s each) keep new connections out at a 2 GiB heap with TLS; a flood of wrong passwords holds Flight threads in bcrypt (password checks have no gate), and bearer tokens naming a tenant whose identity provider hangs park them on one JWKS lock (Nimbus' `CachingJWKSetSource`, up to 15 s each, the lock held 10 s in every 30), so either stalls FlightSQL for every tenant while it lasts, `maxBacklog` keeping it off the heap; `DatabaseAuthenticator.verifyPassword` holds one of its 5 connections through bcrypt and gives up after 5 s, so clients retrying a wrong password keep a correct login from being checked (it reads `AuthFailure.Unavailable`: Flight `UNAVAILABLE`, REST `503 auth_unavailable`, never a failed login, as a `SQLException` says nothing about the password), and those 5 connections are also all that limits bcrypt today, so removing the hold needs a gate on the checks; a client with a valid login is held to none of these limits and can still fill the heap; behind an HTTP/2 proxy probation applies per upstream connection, so once that one has shown a credential only `AnonymousCallGuard` binds calls with no credentials, and what waits for a thread has no limit there; no refusal here is logged or counted.
+Known and accepted (spec section 12): a connection flood can still fill the slots of :20900 and :9494 (4 to 17 requests or, on a TLS :9494, handshake packets per second), which in fleet mode also stops the servers' heartbeats (they stay on REST; their nodes are unroutable after `heartbeatTimeoutSec`, 30 s); a tenant admin rotating several hanging issuers and an anonymous flood can make another tenant's SSO login fail while they last; a YAML manifest nested about 1000 levels overflows its parser and halts the manager, but `manifest/import` is superuser-only. On :31338: about 1.3 silent connections a second (60 s each) keep new connections out at a 2 GiB heap with TLS; a flood of wrong passwords holds Flight threads in bcrypt (password checks have no gate), and bearer tokens naming a tenant whose identity provider hangs park them on one JWKS lock (Nimbus' `CachingJWKSetSource`, up to 15 s each, the lock held 10 s in every 30), as do workload JWT proofs through an azure issuer whose Microsoft key host, `login.microsoftonline.com`, cannot be reached (a fetch holds that issuer's key set lock up to 5 s and its other sign-ins wait up to 15 s, Nimbus' `cacheRefreshTimeout`; forged tokens with fresh key ids can keep it so), so any of these stalls FlightSQL for every tenant while it lasts, `maxBacklog` keeping it off the heap; `DatabaseAuthenticator.verifyPassword` holds one of its 5 connections through bcrypt and gives up after 5 s, so clients retrying a wrong password keep a correct login from being checked (it reads `AuthFailure.Unavailable`: Flight `UNAVAILABLE`, REST `503 auth_unavailable`, never a failed login, as a `SQLException` says nothing about the password), and those 5 connections are also all that limits bcrypt today, so removing the hold needs a gate on the checks; a client with a valid login is held to none of these limits and can still fill the heap; behind an HTTP/2 proxy probation applies per upstream connection, so once that one has shown a credential only `AnonymousCallGuard` binds calls with no credentials, and what waits for a thread has no limit there; no refusal here is logged or counted.
 
 A FlightSQL request flows: `client → FlightProducerImpl → AuthenticationService → FlightSqlRouter.execute (policy holders' guard, metadata filter; column and row policies are signed into the handle and applied by the node) → StatementClassifier (READ/WRITE/DDL) → Router.pick(snapshot, kind) → QuackHttpAdapter (session handle, then the statement) → child node's /quack HTTP endpoint → qod-node's parse screen and plan decision (verdict from the replica's DecideRoute / AuthzDecider) → Arrow stream back through Flight`. The node's verdict is the only table, function, setting and file check: the gateway has none of its own (in-engine authorization Phase D). Every FlightSQL request (and every REST / MCP statement through `FlightSqlRouter.execute`) runs on a node connection of its own, so a transaction lives within one request: `execute` refuses a request that leaves a transaction open or commits / rolls back one it did not open (`FlightSqlRouter.transactionControl`, `400`-class `BadRequest` naming the native front door), and `BEGIN; ...; COMMIT` sent as one request runs and leaves the session with no transaction state. Interactive transactions are the native front door's (it holds the link). A transport failure outside a client transaction is retried once on another node only when the statement never left (`notSent` on `QuackError.Transient` / `NodeOutcome.Transient`: no connection, a refused or unanswered session handle, a draining node) or is a lone read (`FlightSqlRouter.repeatable`); any other statement (a write, DDL, a batch, `BEGIN; ...; COMMIT`) may have committed before its answer was lost and is answered INTERNAL "outcome is unknown" (`FlightSqlRouter.outcomeUnknown`), never sent twice. Prepare never runs an `EXPLAIN ANALYZE` or a write answering with rows (`RETURNING`, a WITH-headed write): their schema is advertised absent (`PrepareStrategy.Unprobed`). A dictionary-encoded column (DuckDB exports every ENUM so, at any depth) is streamed and announced as its values (`DictionaryDecoding`, `FlightProducerImpl.shownSchema`), as the Flight SQL JDBC driver reads indexes as values (#420), with the Flight SQL type name `ENUM` (only the driver's `getColumns` reads it); a reader that wraps a node's result must forward `lookup` and `getDictionaryIds`, which Arrow's base class answers only once it initialized itself. A metadata call's stream carries the schema its FlightInfo announced (`FlightProducerImpl.underAnnounced`), as ADBC refuses a difference; `getStreamCatalogs` lists no `memory` catalog, so a client that starts from the catalog list, as Power BI does, shows nothing of a memory database. Tests for the routing core ([RouterSpec.scala](src/test/scala/ai/starlake/quack/route/RouterSpec.scala), [StatementClassifierSpec.scala](src/test/scala/ai/starlake/quack/route/StatementClassifierSpec.scala), [FlightSqlRouterSpec.scala](src/test/scala/ai/starlake/quack/edge/FlightSqlRouterSpec.scala)) exercise this without the Flight wire.
 
@@ -1912,8 +1912,9 @@ A tenant's workloads sign in to the Flight SQL edge with a cloud identity and no
 (examples/python/WORKLOAD_IDENTITY.md; design: docs/superpowers/specs/2026-12-15-workload-identity-design.md).
 The client sends `authorization: Bearer <proof>`, the proof being `qod_wi_v1_aws_<base64url query>`
 (at most 12288 characters, counted from `qod_wi_v1_`), a presigned STS `GetCallerIdentity` query
-(SigV4, `X-Amz-Expires` 1 to 60, signing exactly `host` and `x-qod-workload-audience`), with the
-`tenant` and `pool` headers. `EdgeHandshake.decideWorkload`
+(SigV4, `X-Amz-Expires` 1 to 60, signing exactly `host` and `x-qod-workload-audience`), or
+`qod_wi_v1_jwt_<compact JWS>` (at most 16384 characters, prefix included) for an `azure` issuer,
+with the `tenant` and `pool` headers. `EdgeHandshake.decideWorkload`
 takes any bearer starting `qod_wi_v1_` (`EdgeHandshake.workloadProofOf`, ahead of a PAT and the
 provider chain) and calls `WorkloadSignIn.signIn` (`edge/workload/`), in order: the request
 (`QOD_WORKLOAD_IDENTITY_ENABLED`, `quack-flightsql.workloadIdentity`; the edge's TLS; no
@@ -1932,42 +1933,74 @@ to that region's STS through `BoundedHttp` (32 exchanges, 8 KiB, 5 s), read the 
 `arn:<p>:iam::<account>:role/<name lowercased>` (`WorkloadRules.awsRoleSubject`, the subject
 mappings are stored under) and look it up in `qodstate_workload_mapping` (read from the store after
 STS answered, never cached), which must name a user of the issuer's tenant. Only roles sign in (an
-IAM user or root is `not_a_role`). Every credential failure answers one text,
-`WorkloadSignIn.Refused` (`UNAUTHENTICATED`), its category (`WorkloadCategory`) at DEBUG. STS
-unreachable, a 429 or 5xx, or a 400 naming a throttling code (`AwsWorkloadVerifier`'s
-`ThrottlingCodes`, botocore's list) is `UNAVAILABLE` and a WARN (a full exchange pool,
-`BoundedHttp.Busy`, at DEBUG); any other STS refusal is `rejected_by_sts`. Then the pool gate as for
-any tenant user (`superuserAdmissible = false`): no grant or a disabled user is `UNAUTHORIZED`. A
-proof is verified once per connection: the session rides the Flight bearer,
+IAM user or root is `not_a_role`).
+
+A JWT proof (`JwtWorkloadVerifier`, `edge/workload/`) is read with no network call: its compact
+shape and its unverified `iss`, which a `JwtKind` maps to an issuer key (`AzureIssuers`:
+`https://login.microsoftonline.com/<tid>/v2.0` and `https://sts.windows.net/<tid>/`, the GUID
+lowercase, to `azure:<tid>`); then the tenant's issuer for that key and an effective audience; only
+then the signature (RS256/384/512, ES256/384/512) with that issuer's keys, read from
+`https://login.microsoftonline.com/<tid>/discovery/v2.0/keys` only through
+`OidcBearerAuthenticator.jwksRetriever` (50 KiB, 5 s), one Nimbus key set per issuer row (Caffeine,
+1024, an hour idle, no refresh-ahead, rate-limited to two fetches per 30 s); then `exp` (required)
+and `nbf`, each with 60 s of skew, and `aud` against the verifier's own clock (Nimbus' claims verifier
+is off); then `tid` equal to the issuer's (`tenant_mismatch`) and `oid` (a GUID) as the subject,
+lowercased (mappings store it; `WorkloadRules.azureConfig` stores `{entraTenantId}` lowercase; no
+`exp`, `tid` or `oid` is `missing_claim`). A key set that cannot be fetched is `keys_unavailable`,
+`UNAVAILABLE` and logged at DEBUG by the sign-in (the retriever logged its cause); a refetch the
+rate limit refuses is an outage only when the key set's last fetch failed, else `bad_signature`. The
+audit row's caller is `azp`, else `appid`, else the `oid`.
+
+Every credential failure answers one text, `WorkloadSignIn.Refused` (`UNAUTHENTICATED`), its
+category (`WorkloadCategory`) at DEBUG. STS unreachable, a 429 or 5xx, or a 400 naming a
+throttling code (`AwsWorkloadVerifier`'s `ThrottlingCodes`, botocore's list) is `UNAVAILABLE` and
+a WARN (a full exchange pool, `BoundedHttp.Busy`, at DEBUG); any other STS refusal is
+`rejected_by_sts`. Then the pool gate as for any tenant user (`superuserAdmissible = false`): no
+grant or a disabled user is `UNAUTHORIZED`. A proof is verified once per connection: the session
+rides the Flight bearer,
 `HandshakeBound.workloadMappingId` and `ConnectionContext.Entry.workloadMappingId` record the
 mapping, and `SessionGrants` re-runs the gates with `WorkloadSignIn.stillMaps` whenever the
 tenant's policy version or the replica's policy generation moves (both tables move it: `0068` gives
 `qod_bump_policy_version()` an `issuer_id` arm), so a removed mapping or issuer or a disabled user
 is refused at the next statement. A workload session never runs the SQL admin dialect
 (`Entry.adminDialect`, false for a PAT's session too). One `auth.login` audit row (method
-`workload`) a minute per edge, tenant, issuer, role, pool and client address (`WorkloadAudit`,
-naming the caller ARN). The Quack front door refuses proofs (`EdgeHandshake.WorkloadUnavailableHere`),
-and the feature never satisfies `BootPreflight.checkEdgeAuthAvailable`. Management: `POST
-/api/tenant/workload/{issuer,mapping}/...` and `/api/tenant/workload/check` (a dry run naming the
-issuer, role, mapping and user a proof resolves to, or the category it fails on, with
-`WorkloadCategory.explain`; it opens nothing and reads no pool: tenant admins debug there, since
-sign-in errors stay generic), superusers and the tenant's admins only (`TenantScopeCheck` first),
-audited, no MCP tool; the manager's REST port is plain HTTP, so the senders hold the proof to TLS
-there: `qod tenant workload check` refuses, before it signs or reads one, a manager URL that is not
-`https://` or a plain `http://` loopback one (`workload.may_carry_proofs`), and the console's card
+`workload`) a minute per edge, tenant, issuer, subject, pool and client address (`WorkloadAudit`,
+naming the subject and the caller: for aws the role and the assumed-role ARN STS answered, for
+azure the `oid` and `azp`, else `appid`, else the `oid`). The Quack front door refuses proofs
+(`EdgeHandshake.WorkloadUnavailableHere`), and the feature never satisfies
+`BootPreflight.checkEdgeAuthAvailable`. Management: `POST /api/tenant/workload/{issuer,mapping}/...`
+and `/api/tenant/workload/check` (a dry run naming the issuer, subject, caller, mapping and user a
+proof resolves to, or the category it fails on, with `WorkloadCategory.explain`; it opens nothing
+and reads no pool: tenant admins debug there, since sign-in errors stay generic), superusers and the
+tenant's admins only (`TenantScopeCheck` first), audited, no MCP tool; the manager's REST port is
+plain HTTP, so the senders hold the proof to TLS there: `qod tenant workload check` refuses, before
+it signs or reads one, a manager URL that is not `https://` or a plain `http://` loopback one
+(`workload.may_carry_proofs`), and the console's card
 takes a proof only on a page served the same way (`mayCarryProofs`, the same rule); `qod tenant workload ...`; the console's Tenant > Workload identities
 (`QOD_WORKLOAD_AWS_REGIONS` and `quack-flightsql.workloadIdentity.presets` only fill its form; boot
 refuses values no issuer could take); manifest `tenants[].workloadIssuers` (a listed set replaces
 the tenant's issuers). Client: `qod_cli.workload.authorization`, `qod sql --workload aws` (extra
-`qod[aws]`, verified TLS only). Residuals, documented in the guide: `readProof` checks shape, date
-and region but no signature (only STS can), so a forged but well-formed proof naming a tenant with a
+`qod[aws]`) or `--workload azure` (extra `qod[azure]`, `DefaultAzureCredential`; Azure has no
+default audience: `QOD_WORKLOAD_AUDIENCE` or the profile's `workload_audience`), verified TLS only.
+Residuals, documented in the guide: `AwsWorkloadVerifier.readProof` checks shape, date and region
+but no signature (only STS can), so a forged but well-formed AWS proof naming a tenant with a
 matching issuer makes the manager call STS, and a flood of them (32 exchanges in flight, 16 to one
 regional STS host) can slow genuine AWS sign-ins or get them throttled (`UNAVAILABLE`) while it
-lasts; a proof is a bearer for its window, up to 60 s after its signing time, which may be up to
-5 minutes ahead of the manager's clock; and with a forged well-formed proof, no AWS credentials
+lasts; an AWS proof is a bearer for its window, up to 60 s after its signing time, which may be up
+to 5 minutes ahead of the manager's clock; with a forged well-formed AWS proof, no AWS credentials
 needed, answer time or an `UNAVAILABLE` during an STS outage tells an anonymous caller whether a
-tenant has an AWS issuer accepting the proof's region with an audience. Azure, Google Cloud and the
-`oidc` kind (Kubernetes service accounts) come in later releases.
+tenant has an AWS issuer accepting the proof's region with an audience; an Azure token is a bearer
+until its `exp` plus 60 s (a managed identity's lives up to 24 h), and deleting or disabling the
+identity in Azure stops neither it nor open sessions (verification is offline; removing the mapping
+refuses it at once); a forged token naming an Entra tenant tells, by answer time (a fetch of keys
+not yet held) or an `UNAVAILABLE` while the keys cannot be fetched, whether a tenant has an azure
+issuer for that Entra tenant with an audience (a replica refetches an issuer's keys at most twice
+per 30 s); and a manager that cannot reach `login.microsoftonline.com` parks the sign-ins through an
+azure issuer on that issuer's key set lock (a fetch holds it up to 5 s, the others wait up to 15 s,
+Nimbus' `cacheRefreshTimeout`; forged tokens with fresh key ids can keep it so), holding Flight
+threads meanwhile ("Known and accepted" above). Not supported: apps whose tokens are signed with
+custom signing keys (claims-mapping policies) and Azure sovereign clouds. Google Cloud and the
+`oidc` kind (Kubernetes) come in later releases.
 
 ### SCIM 2.0 provisioning (`/api/scim/v2/{tenant}`)
 

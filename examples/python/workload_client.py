@@ -9,7 +9,12 @@ from qod_cli.sql import SqlClient
 def main() -> None:
     parser = argparse.ArgumentParser(description="Query QoD Flight SQL with a workload identity.")
     parser.add_argument("--profile", required=True, help="QoD connection profile")
-    parser.add_argument("--workload", default="aws", help="The identity's kind (aws)")
+    parser.add_argument(
+        "--workload",
+        default="aws",
+        help="The identity's kind (aws, azure; azure needs QOD_WORKLOAD_AUDIENCE or the "
+        "profile's workload_audience)",
+    )
     args = parser.parse_args()
 
     settings = load_settings(args.profile, overrides={"workload": args.workload})

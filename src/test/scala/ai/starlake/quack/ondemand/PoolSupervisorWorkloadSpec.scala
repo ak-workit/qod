@@ -81,7 +81,7 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
     val (sup, _) = fixture()
     code(create(sup, name = "1x")) shouldBe "invalid_name"
     code(
-      sup.createWorkloadIssuer("acme", "x", "azure", Json.obj(), None, Audience).unsafeRunSync()
+      sup.createWorkloadIssuer("acme", "x", "gcp", Json.obj(), None, Audience).unsafeRunSync()
     ) shouldBe
       "unsupported_kind"
     code(create(sup, config = regions("us-iso-east-1"))) shouldBe "invalid_config"
@@ -90,6 +90,47 @@ class PoolSupervisorWorkloadSpec extends AnyFlatSpec with Matchers:
       .createWorkloadIssuer("nope", "x", "aws", regions("us-east-1"), None, Audience)
       .unsafeRunSync() shouldBe
       Left(SupervisorError.NotFound("tenant not found: nope"))
+  }
+
+  it should "take an Azure issuer keyed by its Entra tenant, once per tenant, and its object ids" in {
+    val (sup, _)         = fixture()
+    val tid              = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    def entra(t: String) = Json.obj("entraTenantId" -> Json.fromString(t))
+    val i                = sup
+      .createWorkloadIssuer("acme", "corp-azure", "azure", entra(tid.toUpperCase), None, Audience)
+      .unsafeRunSync()
+      .toOption
+      .get
+    (i.issuerKey, i.config) shouldBe ((s"azure:$tid", entra(tid)))
+    code(
+      sup.createWorkloadIssuer("acme", "again", "azure", entra(tid), None, Audience).unsafeRunSync()
+    ) shouldBe "issuer_key_taken"
+    sup
+      .createWorkloadIssuer("globex", "corp-azure", "azure", entra(tid), None, Audience)
+      .unsafeRunSync()
+      .isRight shouldBe true
+    code(
+      sup
+        .updateWorkloadIssuer(
+          "acme",
+          "corp-azure",
+          Some(entra("00000000-0000-4000-8000-000000000000")),
+          None,
+          Audience
+        )
+        .unsafeRunSync()
+    ) shouldBe "issuer_key_fixed"
+    val oid = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9"
+    sup
+      .createWorkloadMapping("acme", "corp-azure", oid.toUpperCase, "alice")
+      .unsafeRunSync()
+      .toOption
+      .get
+      .mapping
+      .subject shouldBe oid
+    code(
+      sup.createWorkloadMapping("acme", "corp-azure", "not-a-guid", "alice").unsafeRunSync()
+    ) shouldBe "invalid_subject"
   }
 
   "updateWorkloadIssuer" should "change regions within the partition and the audience" in {

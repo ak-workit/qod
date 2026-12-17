@@ -78,7 +78,7 @@ def test_a_region_no_partition_serves_is_refused(region):
 
 def test_unsupported_kind_and_missing_audience_are_refused():
     with pytest.raises(ValueError, match="unsupported workload kind"):
-        workload.authorization("azure", audience="a.example.com")
+        workload.authorization("gcp", audience="a.example.com")
     with pytest.raises(ValueError, match="audience"):
         workload.authorization("aws", audience="", session=_session())
 
@@ -130,7 +130,8 @@ def test_a_failure_answers_no_secret(monkeypatch, arrange, kwargs, error, messag
 def test_the_wire_names_are_the_servers():
     assert workload.PREFIX == "qod_wi_v1_"
     assert workload.AUDIENCE_HEADER == "x-qod-workload-audience"
-    assert workload.KINDS == ("aws",)
+    assert workload.KINDS == ("aws", "azure")
+    assert workload.MAX_JWT_PROOF_CHARS == 16384
     assert workload.EXPIRES_SEC == 60
 
 
