@@ -235,6 +235,8 @@ qod --profile warehouse sql 'SELECT 1'
 uv run --project cli --extra aws examples/python/workload_client.py --profile warehouse
 QOD_WORKLOAD_AUDIENCE=api://warehouse.example.com uv run --project cli --extra azure \
   examples/python/workload_client.py --profile warehouse --workload azure
+uv run --project cli --extra gcp \
+  examples/python/workload_client.py --profile warehouse --workload gcp
 ```
 
 The example script signs with the kind its `--workload` names (`aws` unless told otherwise),
@@ -334,20 +336,19 @@ The other answers:
   the qod CLI does. Apps whose tokens are signed with custom signing keys (claims-mapping policies)
   are not supported, nor are Azure sovereign clouds.
 - A Google ID token is a bearer credential until its `exp` (one hour after it is minted) plus
-  60 s: whoever holds one opens sessions as its mapped user until then. Deleting or disabling the
-  service account stops no token Google already issued (the manager verifies it offline, against
-  the published keys); removing its mapping refuses those sign-ins at once. A Google account's
-  (a person's) ID token carries the same issuer: it signs in only if a mapping names its subject,
-  so map service accounts' unique ids only.
+  60 s: whoever holds one opens sessions as its mapped user until then. A Google account's (a
+  person's) ID token carries the same issuer: it signs in only if a mapping names its subject, so
+  map service accounts' unique ids only.
 - A workload session, opened from one proof, runs until the edge's session lifetime ends:
   `QOD_SESSION_TTL_SEC` (`quack-flightsql.sessionTtlSec`, default 3600 s) after its sign-in.
   Revoking the role's sessions in AWS (an `aws:TokenIssueTime` deny, deleting the role, changing its
   trust policy), or deleting or disabling the identity in Azure or the service account in Google
   Cloud, ends no open QoD session: removing the mapping or the issuer, disabling the user or
   revoking its grants does, at the session's next statement.
-- Deleting or disabling an identity in Azure does not stop new sign-ins with a token Entra already
-  issued either: the manager verifies a token offline, against the published keys, so the token
-  signs in until its `exp` plus 60 s. Removing its mapping refuses those sign-ins at once.
+- Deleting or disabling an identity in Azure, or a service account in Google Cloud, does not stop
+  new sign-ins with a token Entra or Google already issued either: the manager verifies a token
+  offline, against the published keys, so the token signs in until its `exp` plus 60 s. Removing
+  its mapping refuses those sign-ins at once.
 - The manager checks an AWS proof's shape, date and region before it calls STS, but not its
   signature, which only STS can check. So a forged but well-formed AWS proof naming a tenant with a
   matching issuer makes the manager call STS, and a flood of them (at most 32 STS calls in flight,

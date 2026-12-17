@@ -17,6 +17,37 @@ import {
 import { DeleteIcon } from './Icons';
 import { Modal } from './Modal';
 
+/** The issuer form's fields that depend on its kind: the Entra tenant for azure, the regions for
+  * aws, and for gcp, whose config is empty, a note. */
+export function IssuerKindFields({ form, onChange }: { form: IssuerForm; onChange: (form: IssuerForm) => void }) {
+  return (
+    <>
+      {form.kind === 'azure' && (
+        <label>
+          Entra tenant id
+          <input
+            value={form.entraTenantId}
+            onChange={ev => onChange({ ...form, entraTenantId: ev.target.value })}
+            placeholder="the directory (tenant) id, a GUID"
+          />
+        </label>
+      )}
+      {form.kind === 'aws' && (
+        <label>
+          Regions
+          <input value={form.regions} onChange={ev => onChange({ ...form, regions: ev.target.value })} placeholder="us-east-1, eu-west-3" />
+        </label>
+      )}
+      {form.kind === 'gcp' && (
+        <p className="subtle">
+          A Google Cloud issuer accepts ID tokens Google signs for the issuer's audience; map each service
+          account by its unique id. A tenant holds one.
+        </p>
+      )}
+    </>
+  );
+}
+
 /** Workload identities of one tenant (`/t/:tenant/workload-identities`): the cloud accounts it
   * trusts (issuers), which cloud identity signs in as which tenant user (mappings), and a check
   * that says what a proof resolves to. A workload then connects over ADBC with no password
@@ -281,28 +312,7 @@ export function WorkloadIdentitiesSection({ tenant }: { tenant: string }) {
               Name
               <input value={issuerForm.name} onChange={ev => setIssuerForm({ ...issuerForm, name: ev.target.value })} autoFocus />
             </label>
-            {issuerForm.kind === 'azure' && (
-              <label>
-                Entra tenant id
-                <input
-                  value={issuerForm.entraTenantId}
-                  onChange={ev => setIssuerForm({ ...issuerForm, entraTenantId: ev.target.value })}
-                  placeholder="the directory (tenant) id, a GUID"
-                />
-              </label>
-            )}
-            {issuerForm.kind === 'aws' && (
-              <label>
-                Regions
-                <input value={issuerForm.regions} onChange={ev => setIssuerForm({ ...issuerForm, regions: ev.target.value })} placeholder="us-east-1, eu-west-3" />
-              </label>
-            )}
-            {issuerForm.kind === 'gcp' && (
-              <p className="subtle">
-                A Google Cloud issuer accepts ID tokens Google signs for the issuer's audience; map each service
-                account by its unique id. A tenant holds one.
-              </p>
-            )}
+            <IssuerKindFields form={issuerForm} onChange={setIssuerForm} />
             <label>
               Audience
               <input

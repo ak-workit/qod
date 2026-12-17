@@ -1,7 +1,6 @@
 package ai.starlake.quack.edge.workload
 
 import ai.starlake.quack.model.{WorkloadIssuer, WorkloadKind, WorkloadRules}
-import com.nimbusds.jwt.JWTClaimsSet
 
 /** Google-signed ID tokens (spec section 4): a service account's token for the audience it asked
   * for, from the metadata server (Compute Engine, Cloud Run, Cloud Functions, GKE workload identity
@@ -29,9 +28,10 @@ object GcpIssuers extends JwtKind:
 
   /** The service account's unique id (`sub`, digits) as the subject, never its email; the caller is
     * the email when the token carries one (the metadata server's `format=full`), else the id. The
-    * claim is matched exactly as signed, never trimmed, so no `" 123\n"` reads as `123`.
+    * claim is matched exactly as signed: a JSON string, never trimmed, so neither `" 123\n"` nor
+    * the number `123` reads as `123`.
     */
-  def caller(issuer: WorkloadIssuer, claims: JWTClaimsSet): Either[String, JwtCaller] =
+  def caller(issuer: WorkloadIssuer, claims: JwtKind.Signed): Either[String, JwtCaller] =
     text(claims, "sub").filter(WorkloadRules.isGcpUniqueId) match
       case Some(id) => Right(JwtCaller(id, text(claims, "email").getOrElse(id)))
       case None     => Left(WorkloadCategory.MissingClaim)

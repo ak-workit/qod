@@ -288,8 +288,13 @@ class JwtWorkloadVerifierSpec extends AnyFlatSpec with Matchers:
       withClue(sub.flatMap(c => if c.isDigit then c.toString else f"\\u${c.toInt}%04x"))(
         gcp(v, gcpClaims(sub = Some(sub))) shouldBe refused(MissingClaim)
       )
+    // A subject signed as a JSON number is no unique id, whatever its digits: Google signs text.
+    for sub <- List(java.lang.Long.valueOf(123L), new java.math.BigInteger(GcpUniqueId)) do
+      withClue(sub)(gcp(v, gcpClaims(sub = Some(sub))) shouldBe refused(MissingClaim))
     gcp(v, gcpClaims(aud = List("another.example.com"))) shouldBe refused(WrongAudience)
     gcp(v, gcpClaims(exp = Some(Start.minusSeconds(61)))) shouldBe refused(ExpiredProof)
+    gcp(v, gcpClaims(nbf = Some(Start.plusSeconds(61)))) shouldBe refused(ExpiredProof)
+    gcp(v, gcpClaims(nbf = Some(Start.plusSeconds(30)))).isRight shouldBe true
     gcp(v, gcpClaims(exp = None)) shouldBe refused(MissingClaim)
   }
 
@@ -421,13 +426,15 @@ object JwtWorkloadVerifierSpec:
       iss: String = GoogleIssuer,
       aud: List[String] = List(GcpAudience),
       exp: Option[Instant] = Some(Start.plusSeconds(3600)),
-      sub: Option[String] = Some(GcpUniqueId),
+      nbf: Option[Instant] = None,
+      sub: Option[AnyRef] = Some(GcpUniqueId),
       email: Option[String] = Some(GcpEmail)
   ): JWTClaimsSet =
     claims(
       iss = iss,
       aud = aud,
       exp = exp,
+      nbf = nbf,
       extra =
         Map[String, AnyRef]("azp" -> GcpUniqueId, "email_verified" -> java.lang.Boolean.TRUE) ++
           sub.map("sub" -> _) ++ email.map("email" -> _)

@@ -1946,10 +1946,11 @@ issuer's keys, read from `https://login.microsoftonline.com/<tid>/discovery/v2.0
 and `nbf`, each with 60 s of skew, and `aud` against the verifier's own clock (Nimbus' claims verifier
 is off); then `tid` equal to the issuer's (`tenant_mismatch`) and `oid` (a GUID) as the subject,
 lowercased (mappings store it; `WorkloadRules.azureConfig` stores `{entraTenantId}` lowercase; no
-`exp`, `tid` or `oid` is `missing_claim`). For gcp, `sub` (1 to 32 ASCII digits,
-`WorkloadRules.isGcpUniqueId`, matched as signed, never trimmed) is the subject, the service
-account's unique id, never its email, and the audit row's caller is `email`, else the unique id; no
-`sub` of digits is `missing_claim`. `JwtWorkloadVerifier.Kinds` lists the kinds a token's `iss` is
+`exp`, `tid` or `oid` is `missing_claim`). The kinds read claims as the token's JSON holds them
+(`JwtKind.Signed`), never Nimbus' `JWTClaimsSet`, which turns a numeric `sub` into text. For gcp,
+`sub` (a JSON string of 1 to 32 ASCII digits, `WorkloadRules.isGcpUniqueId`, never trimmed) is the
+subject, the service account's unique id, never its email, and the audit row's caller is `email`,
+else the unique id; no `sub` of digits is `missing_claim`. `JwtWorkloadVerifier.Kinds` lists the kinds a token's `iss` is
 offered to. A key set that cannot be fetched is `keys_unavailable`, `UNAVAILABLE` and logged at
 DEBUG by the sign-in (the retriever logged its cause); a refetch the rate limit refuses is an outage
 only when the key set's last fetch failed, else `bad_signature`. For azure, the audit row's caller
