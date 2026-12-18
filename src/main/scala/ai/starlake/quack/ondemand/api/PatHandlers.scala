@@ -351,9 +351,12 @@ final class PatHandlers(
   }
 
   def list(token: Option[String]): Out[PatListResponse] = IO.blocking {
-    callerOf(token).map {
-      case Caller.Session(uid)    => PatListResponse(pats.list(uid).map(entryOf))
-      case Caller.Pat(uid, patId) => PatListResponse(pats.listSubtree(uid, patId).map(entryOf))
+    callerOf(token).map { caller =>
+      val now = Instant.now()
+      caller match
+        case Caller.Session(uid)    => PatListResponse(pats.list(uid).map(entryOf(_, now)))
+        case Caller.Pat(uid, patId) =>
+          PatListResponse(pats.listSubtree(uid, patId).map(entryOf(_, now)))
     }
   }
 
@@ -457,7 +460,8 @@ final class PatHandlers(
       branchOnly = r.restriction.branchOnly
     )
 
-  private def entryOf(r: PatRecord): PatEntry =
+  /** One listing row as of `now`, which decides its `expiring` mark. */
+  private def entryOf(r: PatRecord, now: Instant): PatEntry =
     PatEntry(
       id = r.id,
       name = r.name,
@@ -468,7 +472,8 @@ final class PatHandlers(
       parentId = r.parentId,
       depth = r.depth,
       scope = Some(scopeOf(r)),
-      limitedBy = r.limitedBy.map(_.wire)
+      limitedBy = r.limitedBy.map(_.wire),
+      expiring = PatLifetime.expiring(r.life, now)
     )
 
 object PatHandlers:

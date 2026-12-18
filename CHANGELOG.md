@@ -25,7 +25,10 @@
   expiry has not passed, so revoke a stopped token to make its end final.
   While `0069` runs, replicas still on an earlier release pause every call made with a personal
   access token until its backfill commits (a single pass over the tokens); session and password
-  sign-ins are unaffected.
+  sign-ins are unaffected. With SMTP configured, the leader emails token owners from the first
+  scheduled time after the upgrade (`QOD_PAT_EXPIRY_MAIL_CRON`), its first run also naming the
+  tokens it warns of (see Added) that were already expiring; set it empty to keep the email off. A
+  value that does not parse refuses boot.
 - **Statements now stop after an hour by default.** Liquibase `0070` adds `statement_timeout_sec`
   and `statement_timeout_by_superuser` to pools. `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
   any statement still running past it, on its node; set it to `0` to keep statements unbounded, or
@@ -109,6 +112,24 @@
   last read the token (it reads it again at most every 10 seconds). Token lists say what ends
   each token (`limitedBy`), Quick Connect's tokens live the shorter of 90 days and the maximum,
   and manifests carry `patMaxTtlSec` on tenants and users.
+- **Replace a personal access token in one step, and hear before one ends.** `qod auth pat replace
+  <id>` and Replace on Profile > Access tokens create a token with the old one's name, settings and
+  lifetime (at most the maximum), never wider than the old one, and revoke the old one on request
+  (`--revoke-old`, which also revokes the tokens made from it and says how many). A token in both
+  the last quarter of its lifetime and its last 7 days is named by an email (with SMTP, at
+  `QOD_PAT_EXPIRY_MAIL_CRON`, default daily at 08:00 UTC; empty turns it off), a console banner,
+  and `X-QoD-Token-*` response headers on `/api` and `/data/v1` that the CLI prints as a warning on
+  stderr; token lists mark it `expiring`. The email and the banner name tokens created from a
+  sign-in, living at least a day and used in the last 7 days, until they are replaced, and also
+  report a token a lowered maximum stopped. The console's token form gains Writes only on a branch,
+  which Replace copies. Maintenance schedules accept cron ranges (`1-5`) and lists (`8,14`).
+
+### Fixed
+
+- **An SMTP relay that stops answering no longer holds a send for good.** Every email, the password
+  reset's included, now gives up after 10 seconds connecting to the relay or 30 seconds waiting on
+  a read or a write. A failed send is logged without the recipient's address, and the error it
+  returns no longer carries it either (a relay's refusal often quotes it).
 
 ### Security
 

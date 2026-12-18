@@ -7,18 +7,17 @@ import jakarta.mail.{Address, Authenticator, Message, PasswordAuthentication, Se
 
 import java.util.Properties
 
-/** Real SMTP sender backing account-lockout reset emails. `send` never throws -- every exception
-  * from session setup, message building, or `Transport.send` is caught and folded into
-  * `Left(reason)` so a request thread can't be killed by a relay outage.
+/** Real SMTP sender backing account-lockout reset emails and the token expiry email. `send` never
+  * throws -- every exception from session setup, message building, or `Transport.send` is caught
+  * and folded into `Left(reason)` so a request thread can't be killed by a relay outage. Every
+  * connect, read and write is bounded ([[SmtpMailSender.properties]]), so a relay that accepts and
+  * never answers fails the send rather than holding its thread. A failure is logged, and answered,
+  * with the recipient replaced ([[MailText.withoutAddress]]).
   */
 final class SmtpMailSender(cfg: SmtpConfig) extends MailSender, LazyLogging:
   def send(to: String, subject: String, body: String): Either[String, Unit] =
     try
-      val props = new Properties()
-      props.put("mail.smtp.host", cfg.host.getOrElse(""))
-      props.put("mail.smtp.port", cfg.port.toString)
-      props.put("mail.smtp.starttls.enable", cfg.starttls.toString)
-      props.put("mail.smtp.auth", cfg.user.isDefined.toString)
+      val props = SmtpMailSender.properties(cfg)
 
       val session = cfg.user match
         case Some(u) =>
@@ -42,6 +41,29 @@ final class SmtpMailSender(cfg: SmtpConfig) extends MailSender, LazyLogging:
       Right(())
     catch
       case e: Exception =>
-        val reason = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-        logger.warn(s"[SmtpMailSender] send to=$to failed: $reason")
+        val reason =
+          MailText.withoutAddress(Option(e.getMessage).getOrElse(e.getClass.getSimpleName), to)
+        logger.warn(s"[SmtpMailSender] send failed: $reason")
         Left(reason)
+
+object SmtpMailSender:
+
+  /** Milliseconds a send waits to connect to the relay. */
+  val ConnectTimeoutMs: Int = 10000
+
+  /** Milliseconds a send waits on each read from, and each write to, the relay. */
+  val IoTimeoutMs: Int = 30000
+
+  /** The session properties of a send to `cfg`'s relay. Angus Mail waits forever on a connect, a
+    * read or a write unless told otherwise, so each is bounded here.
+    */
+  def properties(cfg: SmtpConfig): Properties =
+    val props = new Properties()
+    props.put("mail.smtp.host", cfg.host.getOrElse(""))
+    props.put("mail.smtp.port", cfg.port.toString)
+    props.put("mail.smtp.starttls.enable", cfg.starttls.toString)
+    props.put("mail.smtp.auth", cfg.user.isDefined.toString)
+    props.put("mail.smtp.connectiontimeout", ConnectTimeoutMs.toString)
+    props.put("mail.smtp.timeout", IoTimeoutMs.toString)
+    props.put("mail.smtp.writetimeout", IoTimeoutMs.toString)
+    props

@@ -6,6 +6,7 @@ session `qod login` writes, or a personal access token in QOD_TOKEN.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import httpx
@@ -29,6 +30,21 @@ _CREDENTIAL_PATHS = frozenset(
 
 # Every other 401: no token, an expired or revoked session, or a revoked PAT.
 LOGIN_HINT = "run qod login, or set QOD_TOKEN to a personal access token"
+
+# The token headers (PatTokenHeaders on the manager): one stderr line per run when the token is ending.
+_warned_expiring = False
+
+
+def _warn_if_expiring(response: httpx.Response) -> None:
+    global _warned_expiring
+    if not _warned_expiring and response.headers.get("X-QoD-Token-Expiring") == "1":
+        _warned_expiring = True
+        token_id = response.headers.get("X-QoD-Token-Id", "<id>")
+        expires = response.headers.get("X-QoD-Token-Expires", "soon")
+        sys.stderr.write(
+            f"warning: your access token {token_id} expires {expires}; "
+            f"replace it with: qod auth pat replace {token_id}\n"
+        )
 
 
 class ApiError(Exception):
@@ -76,6 +92,7 @@ class RestClient:
             response = httpx.request(method, settings.manager_url + path, **kwargs)
         except httpx.HTTPError as exc:
             raise ApiError(0, "connection_error", f"{settings.manager_url}: {exc}")
+        _warn_if_expiring(response)
         if response.is_success:
             if text:
                 return response.text

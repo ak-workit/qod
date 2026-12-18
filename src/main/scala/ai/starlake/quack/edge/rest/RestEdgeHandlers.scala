@@ -160,9 +160,8 @@ final class RestEdgeHandlers(
   // ---- the four routes -----------------------------------------------------------------------
 
   def schemas(tenant: String, tenantDb: String, req: RestRequest): Out =
-    respond(Route.Schemas, req) {
+    respond(Route.Schemas, req, tenant) { p =>
       for
-        p   <- authenticate(tenant, req)
         _   <- lift(segment(tenantDb))
         q   <- lift(parseQuery(Route.Schemas, req.rawQuery))
         fmt <- lift(RestFormat.negotiate(q.format, req.accept))
@@ -175,9 +174,8 @@ final class RestEdgeHandlers(
     }
 
   def tables(tenant: String, tenantDb: String, schema: String, req: RestRequest): Out =
-    respond(Route.Tables, req) {
+    respond(Route.Tables, req, tenant) { p =>
       for
-        p   <- authenticate(tenant, req)
         _   <- lift(segment(tenantDb))
         sch <- lift(schemaSegment(schema))
         q   <- lift(parseQuery(Route.Tables, req.rawQuery))
@@ -199,9 +197,8 @@ final class RestEdgeHandlers(
     }
 
   def table(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
-    respond(Route.Table, req) {
+    respond(Route.Table, req, tenant) { p =>
       for
-        p      <- authenticate(tenant, req)
         _      <- lift(segment(tenantDb))
         sch    <- lift(schemaSegment(schema))
         tbl    <- lift(objectSegment(name))
@@ -235,9 +232,8 @@ final class RestEdgeHandlers(
     }
 
   def rows(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
-    respond(Route.Rows, req) {
+    respond(Route.Rows, req, tenant) { p =>
       for
-        p   <- authenticate(tenant, req)
         _   <- lift(segment(tenantDb))
         sch <- lift(schemaSegment(schema))
         tbl <- lift(objectSegment(name))
@@ -287,11 +283,13 @@ final class RestEdgeHandlers(
 
   // ---- step 2: authentication ----------------------------------------------------------------
 
-  private def authenticate(tenant: String, req: RestRequest): Step[PatPrincipal] =
-    for
-      p <- EitherT(IO.blocking(RestAuth.authenticate(req.authorization, resolvePat)))
-      _ <- lift(RestAuth.admit(p, tenant))
-    yield p
+  /** The token behind the request, or 401, NOT YET ADMITTED: whether it may reach the path's tenant
+    * and the REST edge ([[RestAuth.admit]]) is checked only in [[respond]], so that refusal carries
+    * the token's headers. Every route must therefore go through [[respond]], never use this
+    * principal directly.
+    */
+  private def unadmittedPrincipal(req: RestRequest): Step[PatPrincipal] =
+    EitherT(IO.blocking(RestAuth.authenticate(req.authorization, resolvePat)))
 
   // ---- path segments and parameters ----------------------------------------------------------
 
@@ -733,13 +731,34 @@ final class RestEdgeHandlers(
       logger.debug(s"rest [$rid] upstream failure: ${other.reason}")
       RestError.UpstreamError
 
+  /** Authenticates, then runs `step` as that token, after its tenant binding and tools axis
+    * ([[RestAuth.admit]]); every answer after authentication, that binding's 403 included, carries
+    * the token's headers ([[ai.starlake.quack.ondemand.auth.PatTokenHeaders]]). An answer to a
+    * request no token authenticated (the 401) carries none.
+    */
+  private def respond(route: Route, req: RestRequest, tenant: String)(
+      step: PatPrincipal => Step[RestOk]
+  ): Out =
+    unadmittedPrincipal(req).value.attempt.flatMap {
+      case Right(Right(p)) =>
+        val extra = ai.starlake.quack.ondemand.auth.PatTokenHeaders
+          .of(p.life, Instant.now())
+          .map((k, v) => Header(k, v))
+        outcome(route, req)(lift(RestAuth.admit(p, tenant)).flatMap(_ => step(p))).map {
+          case Right(ok)          => Right(ok.copy(headers = ok.headers ++ extra))
+          case Left((s, hs, err)) => Left((s, hs ++ extra, err))
+        }
+      case Right(Left(e)) => outcome(route, req)(fail(e))
+      case Left(t)        => outcome(route, req)(EitherT.liftF(IO.raiseError[RestOk](t)))
+    }
+
   /** Runs one route, turns its outcome into the boundary shape and writes the access log line: the
     * route TEMPLATE and the sanitised parameter NAMES, never a value, since filter values are often
     * personal data.
     */
-  private def respond(route: Route, req: RestRequest)(step: Step[RestOk]): Out =
-    step.value.attempt.map { outcome =>
-      val result = outcome match
+  private def outcome(route: Route, req: RestRequest)(step: Step[RestOk]): Out =
+    step.value.attempt.map { attempted =>
+      val result = attempted match
         case Right(Right(ok)) => Right(ok)
         case Right(Left(e))   => Left(failure(e, req.requestId))
         case Left(t)          =>

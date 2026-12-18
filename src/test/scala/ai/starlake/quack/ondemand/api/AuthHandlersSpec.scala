@@ -115,7 +115,9 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session] = s => Some(s),
       patMaximumFor: (Option[String], String) => Option[
         ai.starlake.quack.ondemand.auth.PatMaximum
-      ] = (_, _) => None
+      ] = (_, _) => None,
+      patNoticesFor: (Option[String], String) => ai.starlake.quack.ondemand.auth.PatNotices =
+        (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty
   ): AuthHandlers =
     val fakeSvc = new AuthenticationService(emptyConfig, "x"):
       override val hasProviders: Boolean = true
@@ -141,7 +143,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       patSessionOf = patSessionOf,
       publicDenialAudit = publicDenialAudit,
       enrichSession = enrichSession,
-      patMaximumFor = patMaximumFor
+      patMaximumFor = patMaximumFor,
+      patNoticesFor = patNoticesFor
     )
 
   "login" should "forward tenant scope to the auth service and surface manageableTenants" in {
@@ -1536,6 +1539,29 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     withClue(result)(result shouldBe a[Right[?, ?]])
     val resp = result.toOption.get
     (resp.username, resp.tenant, resp.patMaxTtlSec) shouldBe ("alice", Some("t-abc123"), None)
+  }
+
+  it should "answer empty token warnings when reading them fails" in {
+    val profile =
+      AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, Some("t-abc123"))
+    val store    = new SessionTokenStore
+    val token    = store.mintWithScope(profile, SessionScope(superuser = false, Set("t-abc123")))
+    val asked    = scala.collection.mutable.Buffer.empty[(Option[String], String)]
+    val handlers = makeHandlers(
+      Right(profile),
+      scala.collection.mutable.Buffer.empty,
+      store,
+      patNoticesFor = (tenant, username) => {
+        asked += ((tenant, username))
+        throw new java.sql.SQLException("control plane unreachable")
+      }
+    )
+    val result = handlers.whoami(Some(token), None).unsafeRunSync()
+    withClue(result)(result shouldBe a[Right[?, ?]])
+    val resp = result.toOption.get
+    (resp.username, resp.expiringTokens, resp.stoppedTokens) shouldBe ("alice", Nil, Nil)
+    // The read was attempted for the session's caller, and its failure did not fail whoami.
+    asked.toList shouldBe List((Some("t-abc123"), "alice"))
   }
 
   // ----- cookie Secure auto-derive from request scheme -----

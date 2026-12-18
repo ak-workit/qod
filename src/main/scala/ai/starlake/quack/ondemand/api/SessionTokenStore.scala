@@ -68,7 +68,11 @@ object SessionTokenStore:
       scope: SessionScope,
       createdAt: Instant,
       /** True for a PAT with a ceiling of `RO`; a login session never is. */
-      readOnly: Boolean = false
+      readOnly: Boolean = false,
+      /** The personal access token behind a PAT's session, for its response headers only (never
+        * written into a JWT); None for a login.
+        */
+      pat: Option[ai.starlake.quack.ondemand.auth.PatTokenLife] = None
   )
 
   /** Differentiated outcome of a token lookup. The legacy `get`/`isAdmin`/etc. callers collapse

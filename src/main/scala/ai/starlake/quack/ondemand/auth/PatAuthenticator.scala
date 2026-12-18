@@ -17,8 +17,14 @@ final case class PatPrincipal(
     patId: String,
     scope: SessionScope,
     isAdmin: Boolean,
-    restriction: TokenRestriction
-)
+    restriction: TokenRestriction,
+    /** The token's creation, for the response headers ([[PatTokenHeaders]]) only: no access
+      * decision reads it. `resolve` fills it from the token's row.
+      */
+    createdAt: Instant = Instant.EPOCH
+):
+  /** The token as the response headers read it; `restriction.expiresAt` is its effective expiry. */
+  def life: PatTokenLife = PatTokenLife(patId, createdAt, restriction.expiresAt)
 
 /** Turns a raw PAT bearer token into a principal, mirroring what `AuthHandlers.mintSessionFor`
   * derives from a password login so a PAT is accepted wherever a session JWT is.
@@ -107,7 +113,7 @@ final class PatAuthenticator(
             if rec.restriction.dropAdmin then
               SessionScope(superuser = false, manageableTenants = Set.empty)
             else withStaff
-          PatPrincipal(user, rec.id, scope, adminOf(scope), rec.restriction)
+          PatPrincipal(user, rec.id, scope, adminOf(scope), rec.restriction, rec.createdAt)
         }
 
   /** This authenticator with `lookup` as its staff row lookup, everything else the same. Lets a
@@ -151,7 +157,8 @@ final class PatAuthenticator(
         ),
         scope = p.scope,
         createdAt = Instant.now(),
-        readOnly = p.restriction.readOnly
+        readOnly = p.restriction.readOnly,
+        pat = Some(p.life)
       )
     }
 

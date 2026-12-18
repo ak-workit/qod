@@ -486,6 +486,14 @@ legend { color: var(--text-soft); padding: 0 .4rem; font-weight: 500; }
   margin-bottom: 1rem;
   font-size: .85rem;
 }
+/* The caller's tokens that expire soon or that a maximum stopped, above every page. */
+.token-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 16px; padding: 10px 14px;
+  background: var(--bg-card); border: 1px solid var(--warn); border-radius: var(--radius);
+  color: var(--text);
+}
+.token-banner .link-button { margin-left: auto; }
 .login-card button { width: 100%; margin-top: .5rem; }
 .login-hint { color: var(--text-mute); font-size: .75rem; text-align: center; margin: 1rem 0 0; }
 

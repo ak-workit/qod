@@ -454,6 +454,7 @@ Every scalar in `application.conf` accepts a matching `QOD_*` env-var override. 
 | Session JWT secret | `QOD_SESSION_JWT_SECRET` | unset: the first boot generates one and stores it in the control-plane database, and every restart and HA replica reads it, so sessions survive restarts. Rotate it with `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and a restart |
 | Admin password | `QOD_ADMIN_PASSWORD` | none; used on first boot only (`qod start` / `qod serve` prompt for it). The Docker launchers default it to `admin` (`ADMIN_PASSWORD`) |
 | Maximum personal access token lifetime | `QOD_PAT_MAX_TTL_SEC` | `0`: none. Tenants and users can set a maximum of their own, at most the ceiling; set it to the same value on every replica |
+| When the token expiry email runs | `QOD_PAT_EXPIRY_MAIL_CRON` | `0 8 * * *` (daily, 08:00 UTC; a 5-field cron, ranges and lists allowed, day of week 0 to 6 with Sunday 0). Used only with SMTP (`QOD_SMTP_HOST`), by the HA leader with its own value: set it the same on every replica. Empty, or a schedule that matches no minute within a year, turns the email off (boot says so); a value that does not parse refuses boot |
 | Statement time limit, in seconds | `QOD_STATEMENT_TIMEOUT_SEC` | `3600`; `0`: none. A statement still running past it is stopped on its node and answered as timed out. A pool can set its own (`qod pool set-statement-timeout`): a tenant admin from 1 up to this value, and a tenant admin's never runs past this value as it stands, even once lowered; a superuser any, `0` for none. Set it to the same value on every replica |
 | Metastore password | `QOD_PG_PASSWORD` | `azizam` (change!) |
 | Read-only REST data edge (`/data/v1` on the manager port) | `QOD_DATA_EDGE_ENABLED` | `false` |
@@ -471,8 +472,33 @@ is not final: a token's expiry is computed each time it is read, so raising or c
 brings back every token it stopped whose own expiry has not passed. Revoke a token the maximum
 stopped (`qod auth pat revoke --id <id>`) to end it for good.
 
-- No token renews itself: before a service token reaches its maximum, create its successor, put it
-  in place, then revoke the old one.
+- **Rotation.** No token renews itself: only a sign-in mints a token with a full lifetime, so a
+  person replaces each service token once per maximum. `qod auth pat replace <id>` (or Replace on
+  Profile > Access tokens) creates a token with the old one's name and settings and a lifetime equal
+  to the old one's, at most the maximum (`--name` and `--expires-in` change the name and the
+  lifetime; the console's form can change anything). The copy never widens a setting: an axis the
+  old token reached nothing on stays empty. `--revoke-old` (or the form's checkbox) revokes the old
+  one once the new one exists, else it keeps working until it expires so the app can be switched
+  over. Sign in with `qod login` first: replaced from a token, the new one is that token's child and
+  ends no later than it, and a token sees only the tokens made from it. Revoking the old token also
+  revokes every token made from it; the checkbox and `--revoke-old` say how many.
+- **Warnings.** A token is expiring once less than a quarter of its lifetime and less than 7 days
+  remain. Three channels name it: an email (only with SMTP, at `QOD_PAT_EXPIRY_MAIL_CRON`, on one
+  replica, once per token and expiry, also for a token a lowered maximum stopped; each run names the
+  tokens that become expiring before the next run), a banner in the console, and the response
+  headers `X-QoD-Token-Id`, `X-QoD-Token-Expires` and `X-QoD-Token-Expiring` on every answer under
+  `/api` and `/data/v1` to a request a token authenticated, its refusals and a route's error answers
+  included (not on an unmatched path's 404, nor on a 500 for an error raised outside any route),
+  which the CLI turns into one line on stderr. MCP and Flight SQL clients get no warning on the
+  wire; their owners still get the email and the banner. The email and the banner name only tokens
+  created from a sign-in (not tokens made from a token, which get the headers), living at least a
+  day, used in the last 7 days, of an enabled user, and not already replaced (the owner holds a
+  newer live token of the same name that ends later, or never). Users have no opt-out; an operator
+  turns the email off by emptying `QOD_PAT_EXPIRY_MAIL_CRON`. A send that fails is logged at ERROR,
+  without the recipient's address, and retried at the next run. Every email the manager sends, the
+  password reset's included, gives up after 10 s connecting to the relay or 30 s waiting on it. Give
+  a dedicated application user the email address of the team that runs the app: an owner with no
+  address gets no email, and nobody is emailed in their place.
 - **SCIM.** An identity provider's SCIM connector signs in with a tenant admin's token, often an old
   one with no expiry. A tenant maximum stops it at once and provisioning fails until it is
   replaced: give the provisioning admin a value of their own, or put a token minted under the new

@@ -391,6 +391,14 @@ object Main extends IOApp with LazyLogging:
     BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
     BootPreflight.checkStatementTimeout(mgrCfg0.statementTimeoutSec).left.foreach(sys.error)
     println(BootPreflight.patCeilingLine(mgrCfg0.pat.maxTtlSec, env))
+    // The token expiry email: refused at boot only when its schedule does not parse; an empty or
+    // never-firing schedule turns it off, said on this line.
+    BootPreflight
+      .patExpirySchedule(mgrCfg0.pat.expiryMailCron, java.time.Instant.now())
+      .fold(
+        sys.error,
+        s => println(BootPreflight.patExpiryLine(s, mgrCfg0.smtp.host.exists(_.trim.nonEmpty)))
+      )
     // The Azure credential chain the nodes receive, and a default data path it cannot sign.
     BootPreflight
       .checkAzureStore(env, mgrCfg0.defaultMetastore.dataPath)
@@ -1287,7 +1295,17 @@ object Main extends IOApp with LazyLogging:
       patSessionOf = patAuthenticator.sessionOf,
       enrichSession = credentialScopes.enrich,
       patMaximumFor = (tenant, username) =>
-        userStore.userIdOf(tenant, username).flatMap(patStore.ownerMaximum)
+        userStore.userIdOf(tenant, username).flatMap(patStore.ownerMaximum),
+      // The owner's row as pat/list resolves it (PatHandlers' userOf): a disabled account's
+      // session is refused there, so it is warned of nothing here either.
+      patNoticesFor = (tenant, username) =>
+        store
+          .findUser(tenant, username)
+          .filter(_.enabled)
+          .fold(ai.starlake.quack.ondemand.auth.PatNotices.Empty)(u =>
+            ai.starlake.quack.ondemand.auth.PatNotices
+              .of(patStore.list(u.id), java.time.Instant.now())
+          )
     )
 
     // Public password-recovery handler. The reset token reuses the SESSION JWT
@@ -3009,6 +3027,33 @@ object Main extends IOApp with LazyLogging:
                 )
                 val managedPurgeFiber = managedStoreWiring.fiber
 
+                // The token expiry email (leader only). Not started without SMTP, so no token is
+                // marked warned while nothing is sent, nor when its schedule is empty or never
+                // fires (owner, 2026-12-17): then no run row is created either. Boot already
+                // refused a schedule that does not parse and printed the job's state, reading
+                // SMTP with this same predicate.
+                val patExpiryMailFiber =
+                  BootPreflight.patExpirySchedule(
+                    mgrCfg.pat.expiryMailCron,
+                    java.time.Instant.now()
+                  ) match
+                    case Right(ai.starlake.quack.boot.PatExpirySchedule.On(expr, text))
+                        if mgrCfg.smtp.host.exists(_.trim.nonEmpty) =>
+                      new ai.starlake.quack.ondemand.auth.PatExpiryMailer(
+                        cron = expr,
+                        cronText = text,
+                        runs = ai.starlake.quack.ondemand.state.ScheduledRunStore
+                          .fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, tls = pgTls),
+                        tokens = patStore,
+                        mail = mailSender,
+                        publicBaseUrl = mgrCfg.publicBaseUrl.trim,
+                        isLeader = () => coordinator.forall(_.isLeader),
+                        now = () => java.time.Instant.now()
+                      ).fiber
+                    case Right(_) => IO.unit.start
+                    // Unreachable while boot refuses such a schedule above: loud if that moves.
+                    case Left(e) => IO.raiseError(new IllegalStateException(e))
+
                 // Branch TTL expiry sweep (Epic 1), leader-only, inert when branching is off.
                 val branchExpiryFiber = ai.starlake.quack.boot.BranchWiring.expiryFiber(
                   mgrCfg.branching,
@@ -3064,22 +3109,25 @@ object Main extends IOApp with LazyLogging:
                                 hibernationFiber.flatMap { hbFiber =>
                                   managedPurgeFiber.flatMap { mpFiber =>
                                     branchExpiryFiber.flatMap { beFiber =>
-                                      moduleDispatcherFibers.flatMap { modDispFibers =>
-                                        moduleSingletonFibers.flatMap { modSingFibers =>
-                                          statementDeadlineFiber.flatMap { sdFiber =>
-                                            IO.never[Unit]
-                                              .guarantee(
-                                                fiber.cancel *> stopHaLoops *> jFiber.cancel *>
-                                                  sdFiber.cancel *>
-                                                  pFiber.cancel *>
-                                                  rlFiber.cancel *> msFiber.cancel *>
-                                                  mdFiber.cancel *> asFiber.cancel *>
-                                                  hbFiber.cancel *> mpFiber.cancel *>
-                                                  beFiber.cancel *>
-                                                  modDispFibers.traverse_(_.cancel) *>
-                                                  modSingFibers.traverse_(_.cancel) *>
-                                                  gracefulShutdown
-                                              )
+                                      patExpiryMailFiber.flatMap { pxFiber =>
+                                        moduleDispatcherFibers.flatMap { modDispFibers =>
+                                          moduleSingletonFibers.flatMap { modSingFibers =>
+                                            statementDeadlineFiber.flatMap { sdFiber =>
+                                              IO.never[Unit]
+                                                .guarantee(
+                                                  fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                    sdFiber.cancel *>
+                                                    pFiber.cancel *>
+                                                    rlFiber.cancel *> msFiber.cancel *>
+                                                    mdFiber.cancel *> asFiber.cancel *>
+                                                    hbFiber.cancel *> mpFiber.cancel *>
+                                                    beFiber.cancel *>
+                                                    pxFiber.cancel *>
+                                                    modDispFibers.traverse_(_.cancel) *>
+                                                    modSingFibers.traverse_(_.cancel) *>
+                                                    gracefulShutdown
+                                                )
+                                            }
                                           }
                                         }
                                       }

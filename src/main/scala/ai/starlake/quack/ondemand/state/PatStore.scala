@@ -3,6 +3,7 @@ package ai.starlake.quack.ondemand.state
 import ai.starlake.quack.model.Names
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.auth.{
+  PatLife,
   PatLifetime,
   PatLimit,
   PatMaximum,
@@ -26,8 +27,9 @@ import java.util.Base64
   * parent (see `TokenRestriction.narrow`). `expiresAt` is the token's EFFECTIVE expiry on every
   * read: the earlier of its stored `expires_at` and its chain's creation plus the owner's maximum
   * (spec 2026-12-16-pat-max-lifetime-design.md), and `restriction.expiresAt` always holds the same
-  * value (see [[PatStore.rowOf]]). [[PatStore.mint]] returns the stored expiry. `limitedBy` says
-  * which bound ends it (`None`: neither, the token never expires).
+  * value (see [[PatStore.rowOf]]). [[PatStore.mint]] returns the stored expiry, in both `expiresAt`
+  * and `storedExpiresAt`. `limitedBy` says which bound ends it (`None`: neither, the token never
+  * expires).
   */
 final case class PatRecord(
     id: String,
@@ -41,10 +43,45 @@ final case class PatRecord(
     depth: Int = 0,
     restriction: TokenRestriction = TokenRestriction.Unrestricted,
     chainCreatedAt: Option[Instant] = None,
-    limitedBy: Option[PatLimit] = None
+    limitedBy: Option[PatLimit] = None,
+    /** The stored `expires_at`, before any maximum (`expiresAt` is the effective one). */
+    storedExpiresAt: Option[Instant] = None
 ):
   /** The creation of this token's chain (its root's), which the owner's maximum counts from. */
   def chainStart: Instant = chainCreatedAt.getOrElse(createdAt)
+
+  /** What the expiry warnings read of this token. */
+  def life: PatLife =
+    PatLife(createdAt, expiresAt, storedExpiresAt, limitedBy, lastUsedAt, revokedAt.isDefined)
+
+/** A token the expiry email may name, with its owner's name, tenant and address, and the expiry it
+  * was last warned for.
+  */
+final case class PatWarnCandidate(
+    record: PatRecord,
+    username: String,
+    tenant: Option[String],
+    email: Option[String],
+    warnedFor: Option[Instant]
+)
+
+/** The token side of the expiry email (`PatExpiryMailer`). */
+trait PatWarningSource:
+  /** Every token created from a sign-in (no parent) of an enabled user, not revoked, with an
+    * effective expiry no later than `nextRun` plus [[PatLifetime.WarnWindowCap]], used since
+    * `runAt` minus [[PatLifetime.RecentUse]], and not yet warned for its effective expiry. The job
+    * decides which of them to name.
+    */
+  def warningCandidates(runAt: Instant, nextRun: Instant): List[PatWarnCandidate]
+
+  /** Every token of `userId`, live and dead, as the replaced rule `PatNotices.replaced` reads. */
+  def tokensOf(userId: String): List[PatRecord]
+
+  /** Marks `patId` warned for `warnedFor` when its mark is still `previous`; false otherwise. */
+  def claimWarning(patId: String, previous: Option[Instant], warnedFor: Instant): Boolean
+
+  /** Puts `previous` back when the mark is still `warnedFor` (a send that failed). */
+  def releaseWarning(patId: String, warnedFor: Instant, previous: Option[Instant]): Unit
 
 /** Manages the `qodstate_pat` table -- personal access tokens, long-lived bearer credentials for
   * agents (MCP) and scripts that authenticate as a `qodstate_user` row without a password.
@@ -64,7 +101,8 @@ final class PatStore(
     maxTtlSec: Long,
     poolSize: Int = 5,
     clock: () => Instant = () => Instant.now()
-) extends LazyLogging:
+) extends LazyLogging,
+      PatWarningSource:
 
   require(
     maxTtlSec == 0 || maxTtlSec >= PatLifetime.MinSec,
@@ -207,7 +245,8 @@ final class PatStore(
       revokedAt = None,
       parentId = parentId,
       depth = depth,
-      restriction = effective
+      restriction = effective,
+      storedExpiresAt = effective.expiresAt
     )
     // A root mint has no parent a revoke could race; a child mint takes the user's PAT lock. The
     // trigger qod_pat_chain_created_at (Liquibase 0069) sets chain_created_at; RETURNING reads it
@@ -410,6 +449,72 @@ final class PatStore(
       finally ps.close()
     }
 
+  def warningCandidates(runAt: Instant, nextRun: Instant): List[PatWarnCandidate] =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"""SELECT ${PatStore.ReadCols}, pe.expiry_warned_for, wu.username AS owner_name,
+           |  wu.tenant AS owner_tenant, wu.email AS owner_email
+           |FROM ($Effective) pe JOIN qodstate_user wu ON wu.id = pe.user_id
+           |WHERE pe.revoked_at IS NULL AND pe.parent_id IS NULL AND wu.enabled
+           |  AND pe.effective_expires_at IS NOT NULL AND pe.effective_expires_at <= ?
+           |  AND pe.last_used_at >= ?
+           |  AND pe.expiry_warned_for IS DISTINCT FROM pe.effective_expires_at
+           |ORDER BY pe.user_id, pe.effective_expires_at, pe.id""".stripMargin
+      )
+      try
+        ps.setTimestamp(1, Timestamp.from(nextRun.plus(PatLifetime.WarnWindowCap)))
+        ps.setTimestamp(2, Timestamp.from(runAt.minus(PatLifetime.RecentUse)))
+        val rs  = ps.executeQuery()
+        val buf = scala.collection.mutable.ListBuffer.empty[PatWarnCandidate]
+        try
+          while rs.next() do
+            buf += PatWarnCandidate(
+              record = rowOf(rs),
+              username = rs.getString("owner_name"),
+              tenant = Option(rs.getString("owner_tenant")),
+              email = Option(rs.getString("owner_email")).map(_.trim).filter(_.nonEmpty),
+              warnedFor = Option(rs.getTimestamp("expiry_warned_for")).map(_.toInstant)
+            )
+        finally rs.close()
+        buf.toList
+      finally ps.close()
+    }
+
+  def tokensOf(userId: String): List[PatRecord] = list(userId)
+
+  def claimWarning(patId: String, previous: Option[Instant], warnedFor: Instant): Boolean =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        "UPDATE qodstate_pat SET expiry_warned_for = ? WHERE id = ? " +
+          "AND expiry_warned_for IS NOT DISTINCT FROM CAST(? AS TIMESTAMPTZ)"
+      )
+      try
+        ps.setTimestamp(1, Timestamp.from(warnedFor))
+        ps.setString(2, patId)
+        previous match
+          case Some(p) => ps.setTimestamp(3, Timestamp.from(p))
+          case None    => ps.setNull(3, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+        ps.executeUpdate() == 1
+      finally ps.close()
+    }
+
+  def releaseWarning(patId: String, warnedFor: Instant, previous: Option[Instant]): Unit =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        "UPDATE qodstate_pat SET expiry_warned_for = CAST(? AS TIMESTAMPTZ) " +
+          "WHERE id = ? AND expiry_warned_for = ?"
+      )
+      try
+        previous match
+          case Some(p) => ps.setTimestamp(1, Timestamp.from(p))
+          case None    => ps.setNull(1, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+        ps.setString(2, patId)
+        ps.setTimestamp(3, Timestamp.from(warnedFor))
+        ps.executeUpdate()
+        ()
+      finally ps.close()
+    }
+
   /** This store's ceiling and [[stoppedBy]], for the tenant handlers. */
   def policy: PatPolicy = PatPolicy(maxTtlSec, stoppedBy)
 
@@ -578,7 +683,8 @@ final class PatStore(
         branchOnly = rs.getBoolean("branch_only")
       ),
       chainCreatedAt = Option(rs.getTimestamp("chain_created_at")).map(_.toInstant),
-      limitedBy = Option(rs.getString("limited_by")).flatMap(PatLimit.fromWire)
+      limitedBy = Option(rs.getString("limited_by")).flatMap(PatLimit.fromWire),
+      storedExpiresAt = Option(rs.getTimestamp("expires_at")).map(_.toInstant)
     )
 
 object PatStore:
@@ -653,13 +759,14 @@ object PatStore:
        |  CASE WHEN o.sec IS NOT NULL AND ($g = 0 OR o.sec <= $g) THEN o.src
        |       WHEN $g > 0 THEN 'global' END AS max_source) m""".stripMargin
 
-  /** Every token row with `chain_created_at` (guarded), the owner's maximum, the effective expiry
-    * (`LEAST` ignores NULL) and `limited_by`. The one expression every statement reading a token's
-    * life uses, so `verify`, `list`, `findById`, `listSubtree`, `delete`, the child mint, `recheck`
-    * and `stoppedBy` cannot drift.
+  /** Every token row with `chain_created_at` (guarded), the expiry email's mark
+    * (`expiry_warned_for`), the owner's maximum, the effective expiry (`LEAST` ignores NULL) and
+    * `limited_by`. The one expression every statement reading a token's life uses, so `verify`,
+    * `list`, `findById`, `listSubtree`, `delete`, the child mint, `recheck`, `stoppedBy` and
+    * `warningCandidates` cannot drift.
     */
   private[state] def effectiveSelect(ceilingSec: Long, tenantSec: String): String =
-    s"""SELECT ${colsOf("p")}, p.token_hash,
+    s"""SELECT ${colsOf("p")}, p.token_hash, p.expiry_warned_for,
        |  COALESCE(p.chain_created_at, p.created_at) AS chain_created_at,
        |  m.max_sec, m.max_source,
        |  LEAST(p.expires_at, b.policy_end) AS effective_expires_at,

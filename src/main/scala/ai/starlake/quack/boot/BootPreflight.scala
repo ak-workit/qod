@@ -19,6 +19,14 @@ import com.typesafe.scalalogging.LazyLogging
 
 import javax.sql.DataSource
 
+/** Whether the token expiry email runs, from `QOD_PAT_EXPIRY_MAIL_CRON`. */
+enum PatExpirySchedule:
+  /** It runs on `expr`; `text` is the setting as `CronExpr.due` reads it. */
+  case On(expr: ai.starlake.quack.ondemand.maintenance.CronExpr, text: String)
+
+  /** It does not run, and why (said on the boot line). */
+  case Off(reason: String)
+
 /** Boot-time gates and seeding that must run before the manager wires its components. Extracted
   * from Main.bootManager; every check keeps its original fail-fast behavior (sys.error aborts the
   * boot with a clean config-error framing instead of a raw stack trace).
@@ -487,6 +495,36 @@ object BootPreflight extends LazyLogging:
       else "from quack-on-demand.pat.maxTtlSec"
     if v == 0 then s"personal access token lifetimes: no ceiling ($source)"
     else s"personal access token lifetimes: ceiling ${PatLifetime.show(v)} ($v s, $source)"
+
+  private val PatExpiryCronName = "QOD_PAT_EXPIRY_MAIL_CRON (quack-on-demand.pat.expiryMailCron)"
+
+  /** The token expiry email's schedule (owner, 2026-12-17): empty, or a schedule with no matching
+    * minute within a year, turns the job off and never stops the manager; only a value that does
+    * not parse refuses boot, as it is a typo rather than a choice.
+    */
+  def patExpirySchedule(cron: String, now: java.time.Instant): Either[String, PatExpirySchedule] =
+    val text = cron.trim
+    if text.isEmpty then Right(PatExpirySchedule.Off("QOD_PAT_EXPIRY_MAIL_CRON is empty"))
+    else
+      ai.starlake.quack.ondemand.maintenance.CronExpr.parse(text) match
+        case Left(reason) => Left(s"$PatExpiryCronName is '$text': $reason")
+        case Right(expr)  =>
+          if expr.next(now).isEmpty then
+            Right(
+              PatExpirySchedule.Off(
+                s"QOD_PAT_EXPIRY_MAIL_CRON '$text' matches no minute within a year"
+              )
+            )
+          else Right(PatExpirySchedule.On(expr, text))
+
+  /** The one boot line naming the expiry email's state (stdout: the default log level is ERROR). */
+  def patExpiryLine(schedule: PatExpirySchedule, smtpOn: Boolean): String =
+    schedule match
+      case PatExpirySchedule.Off(reason) =>
+        s"personal access token expiry email: off ($reason)"
+      case PatExpirySchedule.On(_, text) =>
+        if smtpOn then s"personal access token expiry email: on, schedule '$text' (UTC)"
+        else "personal access token expiry email: off (no SMTP relay: QOD_SMTP_HOST is unset)"
 
   /** Refuses settings that contradict each other about a node's local files. Reads the
     * configuration alone, before any socket opens. The default data path is not judged: rows may

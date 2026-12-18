@@ -457,7 +457,15 @@ final case class PatConfig(
       envVar = "QOD_PAT_MAX_TTL_SEC",
       description = "Global ceiling on personal access token lifetimes, in seconds (0 = none)"
     )
-    maxTtlSec: Long = 0L
+    maxTtlSec: Long = 0L,
+    /** When the token expiry email runs (5-field cron, UTC), on the HA leader, only with SMTP. */
+    @field @ConfigField(
+      envVar = "QOD_PAT_EXPIRY_MAIL_CRON",
+      description =
+        "When the personal access token expiry email runs: a 5-field cron in UTC, used only " +
+          "with SMTP (QOD_SMTP_HOST). Empty turns the email off"
+    )
+    expiryMailCron: String = "0 8 * * *"
 )
 
 /** MCP server for AI agents at POST /mcp. Auth: a personal access token as Bearer; session JWTs and
