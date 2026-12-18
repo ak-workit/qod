@@ -11656,6 +11656,7 @@ components:
       - pending
       - initSqlTrusted
       - split
+      - statementTimeoutBySuperuser
       properties:
         tenant:
           type: string
@@ -11711,6 +11712,8 @@ components:
         statementTimeoutSec:
           type: integer
           format: int32
+        statementTimeoutBySuperuser:
+          type: boolean
         effectiveStatementTimeoutSec:
           type: integer
           format: int32
