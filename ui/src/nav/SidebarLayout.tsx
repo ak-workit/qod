@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import TokenExpiryBanner from '../components/TokenExpiryBanner';
 import { NavIcon } from './NavIcons';
 import type { ResolvedNavItem } from './navModel';
 import { readCollapsed, writeCollapsed } from './sidebarPrefs';
@@ -95,7 +96,7 @@ export default function SidebarLayout({ items, switcher, children }: {
           </div>
         </div>
       </aside>
-      <main>{children}</main>
+      <main><TokenExpiryBanner />{children}</main>
     </div>
   );
 }

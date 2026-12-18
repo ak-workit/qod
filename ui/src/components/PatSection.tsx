@@ -3,24 +3,17 @@ import { api, errorMessage } from '../api/client';
 import type { PatEntry, PatScope, PatToolEntry, ProfilePool } from '../api/types';
 import {
   TOOL_GROUPS, clearGroup, missesRest, pickedIn, replaceGroup, selectAllInGroup, toolOptions,
-  toolsRequest,
 } from '../api/patTools';
 import { useAuth } from '../auth/AuthContext';
-import { latestExpiryLocal, limitDuration, limitReason, patActions, patStatus } from '../auth/patLifetime';
+import {
+  type PatFormValues, latestExpiryLocal, limitDuration, limitReason, liveDescendantCount, patActions,
+  patCreateRequest, patStatus, replaceFormValues, revokeOldLabel,
+} from '../auth/patLifetime';
 import { usePatMaximum } from '../auth/usePatMaximum';
 import ConnectTabs from './ConnectTabs';
 import MultiSelectDropdown from './MultiSelectDropdown';
 
 const VERB_CEILINGS = ['RO', 'RW', 'DDL', 'ALL'] as const;
-
-// Comma-separated free text -> trimmed, non-empty array, or undefined when the
-// field was left blank. `undefined` (an omitted key) means unrestricted on the
-// server; sending `[]` for a blank field would instead mint a token that can
-// reach nothing on that axis, so blank must stay omitted.
-function parseCsv(raw: string): string[] | undefined {
-  const items = raw.split(',').map(s => s.trim()).filter(Boolean);
-  return items.length > 0 ? items : undefined;
-}
 
 // Compact scope summary for a listing row, e.g. "RO · acme_db · 3 tools".
 // An axis the server left unrestricted arrives as JSON `null`, not as a missing
@@ -49,6 +42,7 @@ function scopeSummary(scope: PatScope | null | undefined): string {
   if (tool) parts.push(tool);
   if (scope?.stmtTimeoutMs != null) parts.push(`${scope.stmtTimeoutMs} ms timeout`);
   if (scope?.maxRows != null) parts.push(`${scope.maxRows} row cap`);
+  if (scope?.branchOnly) parts.push('branch only');
   return parts.length > 0 ? parts.join(' · ') : 'unrestricted';
 }
 
@@ -83,7 +77,14 @@ function scopeDetail(scope: PatScope | null | undefined): string {
     `Statement timeout: ${
       scope.stmtTimeoutMs != null ? `${scope.stmtTimeoutMs} ms` : 'unrestricted'
     }`,
+    `Writes: ${scope.branchOnly ? 'only on a branch' : 'as your own permissions allow'}`,
   ].join('\n');
+}
+
+// A listed token's row: dimmed once it no longer works, marked while the Replace form copies it.
+function rowClass(live: boolean, replacing: boolean): string | undefined {
+  const classes = [live ? null : 'cred-inactive', replacing ? 'cred-editing' : null].filter(Boolean);
+  return classes.length > 0 ? classes.join(' ') : undefined;
 }
 
 function shortTs(iso: string): string {
@@ -93,31 +94,20 @@ function shortTs(iso: string): string {
   } catch { return iso; }
 }
 
-interface PatForm {
-  name: string;
-  expiry: string;
-  roles: string;
-  databases: string;
-  pools: string;
-  // Free text, used only when the tool catalog failed to load.
-  tools: string;
-  // The names picked in the tool picker, across its groups.
-  toolPicks: string[];
-  verbCeiling: string;
-  dropAdmin: boolean;
-  stmtTimeoutMs: string;
-  maxRows: string;
-}
+type PatForm = PatFormValues;
 
 const EMPTY_PAT_FORM: PatForm = {
   name: '', expiry: '', roles: '', databases: '', pools: '', tools: '', toolPicks: [],
-  verbCeiling: '', dropAdmin: false, stmtTimeoutMs: '', maxRows: '',
+  verbCeiling: '', dropAdmin: false, stmtTimeoutMs: '', maxRows: '', branchOnly: false,
 };
+
+type ListAxis = 'roles' | 'databases' | 'pools' | 'tools';
 
 /** The caller's personal access tokens, on the profile page: the list first, a create form opened
   * on demand, and a just-created token shown once with a copy action. A token is immutable once
   * minted, so a listed token can only be revoked (active, or expired by a maximum that a later
-  * raise would lift) or deleted from the list (revoked or expired). */
+  * raise would lift) or deleted from the list (revoked or expired), or replaced: Replace opens the
+  * create form filled from the token, and can revoke the old one once the new one exists. */
 export function PatSection() {
   const [pats, setPats] = useState<PatEntry[] | null>(null);
   const [form, setForm] = useState<PatForm>(EMPTY_PAT_FORM);
@@ -125,7 +115,10 @@ export function PatSection() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [minted, setMinted] = useState<{ name: string; token: string; scope: Pick<PatScope, 'pools' | 'databases'> } | null>(null);
-  const { tenant, superuser, staff, clientConfig } = useAuth();
+  const { tenant, superuser, staff, clientConfig, refreshTokenNotices } = useAuth();
+  // The token a Replace copies, while its form is open; null for a plain create.
+  const [replacing, setReplacing] = useState<PatEntry | null>(null);
+  const [revokeOld, setRevokeOld] = useState(false);
   const patMax = usePatMaximum();
   // The caller's pools, for the SQL setups shown under a freshly created token.
   const [profilePools, setProfilePools] = useState<ProfilePool[]>([]);
@@ -164,9 +157,33 @@ export function PatSection() {
 
   function openCreate() {
     setForm({ ...EMPTY_PAT_FORM, expiry: latestExpiryLocal(new Date(), patMax) });
+    setReplacing(null);
     setCreating(true);
     setErr('');
     setMinted(null);
+  }
+
+  function openReplace(p: PatEntry) {
+    setForm({ ...EMPTY_PAT_FORM, ...replaceFormValues(p, new Date(), patMax) });
+    setReplacing(p);
+    setRevokeOld(false);
+    setCreating(true);
+    setErr('');
+    setMinted(null);
+  }
+
+  function cancelForm() {
+    setCreating(false);
+    setReplacing(null);
+  }
+
+  // An axis the replaced token reached nothing on: a blank field keeps it so (replaceAxis).
+  function noneOnOld(axis: ListAxis): boolean {
+    return replacing?.scope?.[axis]?.length === 0;
+  }
+
+  function listPlaceholder(axis: ListAxis, otherwise: string): string {
+    return noneOnOld(axis) ? 'none, as on the old token' : otherwise;
   }
 
   async function submit(e: FormEvent) {
@@ -175,24 +192,25 @@ export function PatSection() {
     setCopied(false);
     setBusy(true);
     try {
-      const req = {
-        name: form.name.trim(),
-        // datetime-local yields a zone-less local timestamp; send it as ISO UTC.
-        expiresAt: form.expiry ? new Date(form.expiry).toISOString() : null,
-        roles: parseCsv(form.roles),
-        databases: parseCsv(form.databases),
-        pools: parseCsv(form.pools),
-        tools: toolCatalog ? toolsRequest(form.toolPicks) : parseCsv(form.tools),
-        verbCeiling: form.verbCeiling ? (form.verbCeiling as (typeof VERB_CEILINGS)[number]) : undefined,
-        dropAdmin: form.dropAdmin,
-        stmtTimeoutMs: form.stmtTimeoutMs ? Number(form.stmtTimeoutMs) : undefined,
-        maxRows: form.maxRows ? Number(form.maxRows) : undefined,
-      };
+      // A Replace never widens and never renames: see patCreateRequest.
+      const req = patCreateRequest(form, replacing, toolCatalog != null);
       const resp = await api.createPat(req);
       setMinted({ name: resp.name, token: resp.token, scope: { pools: req.pools, databases: req.databases } });
       setForm(EMPTY_PAT_FORM);
       setCreating(false);
+      const replaced = replacing;
+      setReplacing(null);
+      // The old token is revoked only once the new one exists; a failure here leaves the new token
+      // created and shown, so the form is not offered again.
+      if (replaced && revokeOld) {
+        try {
+          await api.revokePat(replaced.id);
+        } catch (e) {
+          setErr(`The new token was created, but the old one was not revoked: ${errorMessage(e)}`);
+        }
+      }
       await load();
+      void refreshTokenNotices();
     } catch (e) {
       setErr(errorMessage(e));
     } finally {
@@ -206,6 +224,7 @@ export function PatSection() {
     try {
       await api.revokePat(p.id);
       await load();
+      void refreshTokenNotices();
     } catch (e) {
       setErr(errorMessage(e));
     }
@@ -217,6 +236,7 @@ export function PatSection() {
     try {
       await api.deletePat(p.id);
       await load();
+      void refreshTokenNotices();
     } catch (e) {
       setErr(errorMessage(e));
     }
@@ -233,6 +253,10 @@ export function PatSection() {
   }
 
   const active = pats?.filter(p => patStatus(p, new Date()) === 'active').length ?? 0;
+  // Revoking a token revokes every token made from it (Q10): the Replace form's checkbox names them.
+  const alsoRevoked = replacing ? liveDescendantCount(replacing.id, pats ?? [], new Date()) : 0;
+  // The old token can still be revoked: live, or stopped by a maximum that a raise would lift.
+  const oldRevocable = replacing ? patActions(replacing, new Date()).includes('revoke') : false;
   return (
     <div className="card cred-section" style={{ marginBottom: 16 }}>
       <div className="cred-head">
@@ -295,7 +319,7 @@ export function PatSection() {
               const actions = patActions(p, now);
               const reason = limitReason(p.limitedBy, patMax);
               return (
-                <tr key={p.id} className={status === 'active' ? undefined : 'cred-inactive'}>
+                <tr key={p.id} className={rowClass(status === 'active', replacing?.id === p.id)}>
                   <td><code>{p.name}</code></td>
                   <td className="subtle">
                     <div title={scopeDetail(p.scope)} style={{ cursor: 'help' }}>
@@ -315,8 +339,12 @@ export function PatSection() {
                   <td className="subtle">{p.lastUsedAt ? shortTs(p.lastUsedAt) : 'never'}</td>
                   <td>
                     <span className={`badge ${status === 'active' ? 'good' : 'bad'}`}>{status}</span>
+                    {p.expiring && status === 'active' && (
+                      <span className="badge warn" style={{ marginLeft: 6 }}>expiring</span>
+                    )}
                   </td>
                   <td className="cred-actions">
+                    <button type="button" className="secondary" onClick={() => openReplace(p)}>Replace</button>
                     {actions.includes('revoke') && (
                       <button className="danger" type="button" onClick={() => { void revoke(p); }}>Revoke</button>
                     )}
@@ -333,7 +361,7 @@ export function PatSection() {
 
       {creating && (
         <form onSubmit={submit} className="cred-form">
-          <div className="cred-form-title">New token</div>
+          <div className="cred-form-title">{replacing ? `Replace token ${replacing.name}` : 'New token'}</div>
           <div className="cred-grid">
             <label>
               Name
@@ -353,21 +381,24 @@ export function PatSection() {
           <div className="cred-grid">
             <label>
               Databases
-              <input value={form.databases} onChange={e => set('databases', e.target.value)} placeholder="comma-separated" />
+              <input value={form.databases} onChange={e => set('databases', e.target.value)}
+                placeholder={listPlaceholder('databases', 'comma-separated')} />
             </label>
             <label>
               Pools
-              <input value={form.pools} onChange={e => set('pools', e.target.value)} placeholder="comma-separated" />
+              <input value={form.pools} onChange={e => set('pools', e.target.value)}
+                placeholder={listPlaceholder('pools', 'comma-separated')} />
             </label>
             <label>
               Roles
-              <input value={form.roles} onChange={e => set('roles', e.target.value)} placeholder="comma-separated" />
+              <input value={form.roles} onChange={e => set('roles', e.target.value)}
+                placeholder={listPlaceholder('roles', 'comma-separated')} />
             </label>
             {!toolCatalog && toolsFailed && (
               <label>
                 Tools
                 <input value={form.tools} onChange={e => set('tools', e.target.value)}
-                  placeholder="comma-separated (tool list unavailable)" />
+                  placeholder={listPlaceholder('tools', 'comma-separated (tool list unavailable)')} />
               </label>
             )}
             <label>
@@ -389,6 +420,10 @@ export function PatSection() {
               <input type="checkbox" checked={form.dropAdmin} onChange={e => set('dropAdmin', e.target.checked)} />
               {' '}Drop admin standing on this token
             </label>
+            <label className="checkbox-label cred-check">
+              <input type="checkbox" checked={form.branchOnly} onChange={e => set('branchOnly', e.target.checked)} />
+              {' '}Writes only on a branch
+            </label>
             {toolCatalog && (
               <div className="cred-wide">
                 <div className="cred-tools">
@@ -406,7 +441,9 @@ export function PatSection() {
                   ))}
                 </div>
                 <div className="subtle">
-                  Tools: nothing selected leaves the tools axis as your own permissions allow.
+                  {noneOnOld('tools')
+                    ? 'Tools: the old token reached no tool, and nothing selected keeps it so.'
+                    : 'Tools: nothing selected leaves the tools axis as your own permissions allow.'}
                 </div>
                 {missesRest(toolCatalog, form.toolPicks) && (
                   <div className="cred-tools-note">
@@ -417,11 +454,19 @@ export function PatSection() {
               </div>
             )}
           </div>
+          {replacing && oldRevocable && (
+            <label className="checkbox-label" style={{ marginTop: '1rem' }}>
+              <input type="checkbox" checked={revokeOld} onChange={e => setRevokeOld(e.target.checked)} />
+              {' '}{revokeOldLabel(replacing, new Date())}
+              {alsoRevoked > 0 &&
+                `; this also revokes the ${alsoRevoked} live ${alsoRevoked === 1 ? 'token' : 'tokens'} made from it`}
+            </label>
+          )}
           <div className="cred-form-actions">
             <button type="submit" disabled={busy || !form.name.trim()}>
               {busy ? 'Creating...' : 'Create token'}
             </button>
-            <button type="button" className="secondary" onClick={() => setCreating(false)} disabled={busy}>Cancel</button>
+            <button type="button" className="secondary" onClick={cancelForm} disabled={busy}>Cancel</button>
           </div>
         </form>
       )}

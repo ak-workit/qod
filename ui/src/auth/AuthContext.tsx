@@ -1,8 +1,9 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import { ApiError, api } from '../api/client';
-import type { ClientConfigResponse, ConsoleLinkView } from '../api/types';
+import type { ClientConfigResponse, ConsoleLinkView, PatNoticeEntry, WhoamiResponse } from '../api/types';
 import { parseScope } from '../nav/scope';
 import { ACTIVITY_EVENTS, onReportedActivity, startIdleSession } from './idleSession';
+import { readTokenNoticeDismissed, writeTokenNoticeDismissed } from './patLifetime';
 
 interface AuthState {
   username: string | null;
@@ -31,6 +32,15 @@ interface AuthState {
   // True once the session ended for inactivity (the idle timeout), until the next sign-in: the
   // login form says why it is back.
   sessionEnded: boolean;
+  // The caller's tokens worth a warning (whoami); empty while signed out.
+  expiringTokens: PatNoticeEntry[];
+  stoppedTokens: PatNoticeEntry[];
+  // The expiry banner was dismissed in this sign-in.
+  tokenNoticeDismissed: boolean;
+  dismissTokenNotice: () => void;
+  // Reads the two lists again (whoami), after the caller created, revoked or deleted a token;
+  // keeps them as they are when whoami fails.
+  refreshTokenNotices: () => Promise<void>;
   login: (username: string, password: string, tenant?: string) => Promise<void>;
   logout: () => Promise<void>;
   // Redirect the browser to the OIDC start endpoint (oidc mode only).
@@ -70,6 +80,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // for a session the server names no deadline for. The idle watcher below starts from it.
   const [expiresInSec, setExpiresInSec] = useState<number | null>(null);
   const [sessionEnded, setSessionEnded] = useState(false);
+  const [expiringTokens, setExpiringTokens] = useState<PatNoticeEntry[]>([]);
+  const [stoppedTokens, setStoppedTokens] = useState<PatNoticeEntry[]>([]);
+  // localStorage, not sessionStorage (owner, Q5): a dismissal holds in every tab until the next
+  // sign-in, which clears it, as does a sign-out.
+  const [tokenNoticeDismissed, setTokenNoticeDismissed] = useState(() => readTokenNoticeDismissed());
+
+  function applyTokenNotices(w: WhoamiResponse) {
+    setExpiringTokens(w.expiringTokens ?? []);
+    setStoppedTokens(w.stoppedTokens ?? []);
+  }
+
+  function clearTokenNoticeDismissal() {
+    writeTokenNoticeDismissed(false);
+    setTokenNoticeDismissed(false);
+  }
+
+  function dismissTokenNotice() {
+    writeTokenNoticeDismissed(true);
+    setTokenNoticeDismissed(true);
+  }
+
+  async function refreshTokenNotices() {
+    try {
+      applyTokenNotices(await api.whoami());
+    } catch {
+      /* best effort: the banner keeps what it showed */
+    }
+  }
 
   function clearIdentity() {
     setUsername(null);
@@ -80,6 +118,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setStaff(false);
     setPermissions([]);
     setExpiresInSec(null);
+    setExpiringTokens([]);
+    setStoppedTokens([]);
+    clearTokenNoticeDismissal();
   }
 
   // The idle timeout: renew the session cookie while the user is active, sign out once the server
@@ -162,8 +203,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setStaff(w.staff ?? false);
         setPermissions(w.permissions ?? []);
         setExpiresInSec(w.expiresInSec ?? null);
+        applyTokenNotices(w);
       } catch {
-        /* no live session; render login */
+        // No live session; render login. The next session is a new sign-in, so a dismissal of
+        // the expiry banner ends here: an SSO sign-in comes back through this probe, not login().
+        clearTokenNoticeDismissal();
       } finally {
         setLoading(false);
       }
@@ -175,6 +219,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // the JS-visible `token` field in the body is for CLI callers, not us.
     const r = await api.login({ username: u, password: p, tenant: t?.trim() || undefined });
     setSessionEnded(false);
+    clearTokenNoticeDismissal();
     setUsername(r.username);
     setTenant(r.tenant ?? null);
     setSuperuser(r.superuser ?? false);
@@ -195,6 +240,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStaff(w.staff ?? false);
       setPermissions(w.permissions ?? []);
       setExpiresInSec(w.expiresInSec ?? null);
+      applyTokenNotices(w);
     } catch {
       setRole(r.admin === false ? 'user' : 'admin');
     }
@@ -213,6 +259,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function logout() {
+    // A sign-out ends the banner's dismissal, in both modes (the OIDC one leaves the page).
+    clearTokenNoticeDismissal();
     // OIDC mode: redirect to the IdP logout endpoint; the server clears the
     // session cookie there.
     if (identitySource === 'oidc') { ssoLogout(); return; }
@@ -224,7 +272,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, sessionEnded, login, logout, ssoLogin }}>
+    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, sessionEnded, expiringTokens, stoppedTokens, tokenNoticeDismissed, dismissTokenNotice, refreshTokenNotices, login, logout, ssoLogin }}>
       {children}
     </AuthContext.Provider>
   );

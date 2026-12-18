@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory
 import pureconfig.ConfigSource
 import sttp.model.{Header, StatusCode}
 
+import java.time.Instant
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable.ListBuffer
@@ -604,6 +605,47 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     )
     bob._1 shouldBe StatusCode.Forbidden
     fx.calls shouldBe empty
+  }
+
+  // ---- the token headers ------------------------------------------------------------------------
+
+  "every answer to a token" should "carry its id and expiry, and the expiring mark inside the window" in {
+    // The fixture's principal is created at the epoch, so its window is the 7-day cap: one hour
+    // left is expiring, 400 days is not.
+    val soon = TokenRestriction.Unrestricted.copy(expiresAt = Some(Instant.now().plusSeconds(3600)))
+    val ok   = okOf(rows(fixture(restriction = soon), "customer"))
+    header(ok.headers, "X-QoD-Token-Id") shouldBe Some("pat-1")
+    header(ok.headers, "X-QoD-Token-Expires") shouldBe
+      soon.expiresAt.map(_.truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString)
+    header(ok.headers, "X-QoD-Token-Expiring") shouldBe Some("1")
+    val far =
+      TokenRestriction.Unrestricted.copy(expiresAt = Some(Instant.now().plusSeconds(400L * 86400)))
+    header(
+      okOf(rows(fixture(restriction = far), "customer")).headers,
+      "X-QoD-Token-Expiring"
+    ) shouldBe
+      None
+    // A refusal after authentication carries them too: a missing table, another tenant's path.
+    val (_, hs, _) = errOf(rows(fixture(restriction = soon), "ghost"))
+    header(hs, "X-QoD-Token-Id") shouldBe Some("pat-1")
+    val other = errOf(
+      fixture(restriction = soon).handlers
+        .rows("globex", "globex_x", "main", "t", req())
+        .unsafeRunSync()
+    )
+    other._1 shouldBe StatusCode.Forbidden
+    header(other._2, "X-QoD-Token-Id") shouldBe Some("pat-1")
+    header(other._2, "X-QoD-Token-Expiring") shouldBe Some("1")
+  }
+
+  it should "leave them off an answer to a credential that names no token" in {
+    val e = errOf(
+      fixture().handlers
+        .rows("acme", "acme_lake", "main", "customer", req(auth = List(s"Bearer $SuperToken")))
+        .unsafeRunSync()
+    )
+    e._1 shouldBe StatusCode.Unauthorized
+    header(e._2, "X-QoD-Token-Id") shouldBe None
   }
 
   // ---- identical 404s ---------------------------------------------------------------------------

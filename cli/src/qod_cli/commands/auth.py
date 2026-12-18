@@ -1,10 +1,13 @@
 import sys
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import typer
 
 from ..config import save_profile
+from ..durations import parse_duration
 from ..output import render
+from ..pat_replace import live_descendants, not_revocable, replacement_body
 from ..registry import covers
 from ..rest import ApiError, RestClient
 from ._run import call
@@ -267,6 +270,81 @@ def revoke(ctx: typer.Context, id: str = typer.Option(..., "--id")):
 def delete(ctx: typer.Context, id: str = typer.Option(..., "--id")):
     """Delete a revoked or expired PAT from the listing (revoke live ones first)."""
     call(ctx, "POST", "/api/auth/pat/delete", body={"id": id})
+
+
+@pat_app.command()
+def replace(
+    ctx: typer.Context,
+    id: str = typer.Argument(..., help="The token to replace (see `qod auth pat list`)."),
+    name: str = typer.Option(None, "--name", help="Name of the new token; the old one's by default."),
+    expires_in: str = typer.Option(
+        None,
+        "--expires-in",
+        help="Lifetime of the new token (90d, 12h, 45m, 30s); the old one's by default, at most "
+        "your maximum.",
+    ),
+    revoke_old: bool = typer.Option(
+        False, "--revoke-old", help="Revoke the old token once the new one exists."
+    ),
+):
+    """Create a token with the settings of an existing one, to put in its place.
+
+    The old token keeps working until it expires unless --revoke-old is given, so the app can be
+    switched over first. Signed in with a token (QOD_TOKEN), the new one is that token's child and
+    ends no later than it: run `qod login` for a full lifetime. Revoking the old token also revokes
+    every token made from it; --revoke-old says how many.
+    """
+    # Every route it calls is covered by its own command (pat list, whoami, pat create, pat revoke).
+    seconds = parse_duration(expires_in) if expires_in is not None else None
+    if seconds is not None and seconds <= 0:
+        # 0 means "no maximum" to `set-pat-max-ttl`, never "no expiry" here: refused before any request.
+        typer.echo("error: --expires-in must be a positive duration", err=True)
+        raise typer.Exit(1)
+    by_token = (ctx.obj.settings.token or "").startswith("qod_pat_")
+    tokens = (call(ctx, "POST", "/api/auth/pat/list", quiet=True) or {}).get("tokens", [])
+    entry = next((t for t in tokens if t.get("id") == id), None)
+    if entry is None:
+        if by_token:
+            # pat/list shows a token only the tokens made from it, never itself (owner, Q8).
+            typer.echo(
+                "error: signed in with a token, you see only the tokens made from it; to replace "
+                "this token or any other, sign in with `qod login` and run this again",
+                err=True,
+            )
+        else:
+            typer.echo(f"error: no token {id}; see `qod auth pat list`", err=True)
+        raise typer.Exit(1)
+    now = datetime.now(timezone.utc)
+    # Decided before anything is created: an old token with nothing left to revoke is not sent to
+    # pat/revoke, whose 404 would exit 1 with the new token already made.
+    skip_revoke = not_revocable(entry, now) if revoke_old else None
+    me = call(ctx, "GET", "/api/auth/whoami", quiet=True) or {}
+    body = replacement_body(entry, now, me.get("patMaxTtlSec"), seconds, name)
+    call(ctx, "POST", "/api/auth/pat/create", body=body)
+    if by_token:
+        typer.echo(
+            "note: it ends no later than the token you signed in with; "
+            "run `qod login` for a full lifetime",
+            err=True,
+        )
+    if revoke_old and skip_revoke:
+        typer.echo(f"note: {id} {skip_revoke}; nothing more to revoke", err=True)
+    elif revoke_old:
+        also = live_descendants(id, tokens, now)
+        # Quiet: the create answer, which shows the new secret once, stays the only document on stdout.
+        revoked = call(ctx, "POST", "/api/auth/pat/revoke", body={"id": id}, quiet=True) or {}
+        typer.echo(f"note: revoked {id}", err=True)
+        if also:
+            noun = "live token" if also == 1 else "live tokens"
+            typer.echo(f"note: also revoked {also} {noun} made from {id}", err=True)
+        killed = revoked.get("killedStatements") or 0
+        if killed:
+            stopped = (
+                "1 running statement of the revoked tokens was stopped"
+                if killed == 1
+                else f"{killed} running statements of the revoked tokens were stopped"
+            )
+            typer.echo(f"note: {stopped}", err=True)
 
 
 @covers("POST", "/api/auth/logout")

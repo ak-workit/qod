@@ -420,6 +420,33 @@ seconds, at least one hour and at most the ceiling (`400 pat_ttl_above_ceiling` 
 `QOD_PAT_MAX_TTL_SEC` to the same value on every replica; the manager prints the ceiling it applies
 at boot (`personal access token lifetimes: ...`).
 
+**Rotate a token before it ends.** `qod auth pat replace <id>` makes a token with the same name,
+settings and lifetime (at most the maximum), never wider than the old one (`--name` and
+`--expires-in`, a positive duration, change those two); add `--revoke-old` to revoke the old one
+once the new one exists, or revoke it later with `qod auth pat revoke --id <id>` once the app uses
+the new one. Sign in with `qod login` first for a full lifetime: signed in with a token
+(`QOD_TOKEN`), the new one is that token's child, ends no later than it, and only the tokens made
+from it can be replaced. `--revoke-old` also revokes the tokens made from the old one and says how
+many; under `--json`, stdout holds only the new token's document. The console's Profile > Access
+tokens has the same Replace.
+
+```bash
+# Same name, settings and lifetime; the new secret prints once, store it now
+qod auth pat replace pat-...
+# ... and revoke the old one (and the tokens made from it) once the new one exists
+qod auth pat replace pat-... --revoke-old
+```
+
+A token is expiring once less than a quarter of its lifetime and less than 7 days remain;
+`qod auth pat list` marks it `expiring`. A CLI run whose token is ending prints a warning on stderr
+(MCP and `qod sql` get none). The console shows the token's owner a banner, with or without SMTP. With SMTP
+set, owners are also emailed at `QOD_PAT_EXPIRY_MAIL_CRON` (default `0 8 * * *`, daily 08:00 UTC;
+empty turns it off); a value that does not parse refuses boot, SMTP or not. Of the tokens created
+from a sign-in, living at least a day, used in the last 7 days and not yet replaced, the banner and
+the email name those expiring and those a lowered maximum stopped. An owner with no email address
+gets no email: give a dedicated application user the address of the team that runs the app. A failed
+send is logged at ERROR, without the address, and retried at the next run.
+
 `qod auth pat tools` (`GET /api/auth/pat/tools`, any signed-in caller) lists the names
 valid for `--tool`: every MCP tool, grouped `data` or `admin` (an `admin` tool is only
 offered to an admin-owned token), with `readOnly` (kept by a `--verb-ceiling RO` token),

@@ -783,6 +783,8 @@ export interface PatCreateRequest {
   dropAdmin?: boolean;
   stmtTimeoutMs?: number;
   maxRows?: number;
+  // Writes only on a branch (reads unchanged); every child token inherits it.
+  branchOnly?: boolean;
 }
 
 export interface PatCreateResponse {
@@ -806,6 +808,7 @@ export interface PatScope {
   dropAdmin?: boolean | null;
   stmtTimeoutMs?: number | null;
   maxRows?: number | null;
+  branchOnly?: boolean | null;
 }
 
 export interface PatEntry {
@@ -820,9 +823,19 @@ export interface PatEntry {
   scope?: PatScope | null;
   // What ends the token: its own expiry, or the user's, tenant's or manager's maximum.
   limitedBy?: 'token' | 'user' | 'tenant' | 'global' | null;
+  // Live and in its last stretch (the server decides): the list marks it.
+  expiring?: boolean;
 }
 
 export interface PatListResponse { tokens: PatEntry[]; }
+
+// A token named by a warning (whoami's expiringTokens / stoppedTokens).
+export interface PatNoticeEntry {
+  id: string;
+  name: string;
+  expiresAt: string;
+  limitedBy?: 'token' | 'user' | 'tenant' | 'global' | null;
+}
 
 // One name valid on a token's `tools` axis (GET /api/auth/pat/tools). `data`: an MCP tool any
 // token may be offered; `admin`: an MCP tool offered only to an admin-owned token; `surface`: a
@@ -1033,6 +1046,10 @@ export interface WhoamiResponse {
   expiresInSec?: number | null;
   // The caller's maximum token lifetime in seconds; absent when none.
   patMaxTtlSec?: number | null;
+  // The caller's own tokens worth a warning that expire soon, and those a maximum stopped (the
+  // console's banner). Empty for a token's whoami, and when the server could not read them.
+  expiringTokens?: PatNoticeEntry[];
+  stoppedTokens?: PatNoticeEntry[];
 }
 
 /** POST /api/auth/refresh: seconds until the renewed console session expires. */

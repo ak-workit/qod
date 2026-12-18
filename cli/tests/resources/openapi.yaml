@@ -11363,6 +11363,7 @@ components:
       - createdAt
       - revoked
       - depth
+      - expiring
       properties:
         id:
           type: string
@@ -11388,6 +11389,8 @@ components:
           $ref: '#/components/schemas/PatScope'
         limitedBy:
           type: string
+        expiring:
+          type: boolean
     PatListResponse:
       title: PatListResponse
       type: object
@@ -11396,6 +11399,23 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PatEntry'
+    PatNoticeEntry:
+      title: PatNoticeEntry
+      type: object
+      required:
+      - id
+      - name
+      - expiresAt
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+        limitedBy:
+          type: string
     PatRevokeRequest:
       title: PatRevokeRequest
       type: object
@@ -11656,6 +11676,7 @@ components:
       - pending
       - initSqlTrusted
       - split
+      - statementTimeoutBySuperuser
       properties:
         tenant:
           type: string
@@ -11711,6 +11732,8 @@ components:
         statementTimeoutSec:
           type: integer
           format: int32
+        statementTimeoutBySuperuser:
+          type: boolean
         effectiveStatementTimeoutSec:
           type: integer
           format: int32
@@ -13472,6 +13495,14 @@ components:
         patMaxTtlSec:
           type: integer
           format: int64
+        expiringTokens:
+          type: array
+          items:
+            $ref: '#/components/schemas/PatNoticeEntry'
+        stoppedTokens:
+          type: array
+          items:
+            $ref: '#/components/schemas/PatNoticeEntry'
     WorkloadCheckRequest:
       title: WorkloadCheckRequest
       type: object

@@ -88,11 +88,8 @@ final class MaintenanceHandlers(
       Some(("invalid_value", "rewriteDeleteThreshold must be within [0, 1]"))
     else
       req.cron match
-        case Some(c) =>
-          CronExpr.parse(c) match
-            case Left(msg) => Some(("invalid_cron", msg))
-            case Right(_)  => None
-        case None => None
+        case Some(c) => MaintenanceHandlers.cronError(c)
+        case None    => None
 
   private def validateOperations(operations: Option[String]): Option[String] =
     operations.flatMap { csv =>
@@ -345,3 +342,11 @@ final class MaintenanceHandlers(
                 )
                 Right(MaintenanceRunResponse(run.id))
   }
+
+object MaintenanceHandlers:
+
+  /** Why a policy's cron is refused: `("invalid_cron", reason)`, or None. */
+  private[api] def cronError(c: String): Option[(String, String)] =
+    CronExpr.parse(c) match
+      case Left(msg) => Some(("invalid_cron", msg))
+      case Right(_)  => None

@@ -1059,6 +1059,14 @@ final case class LoginResponse(
     // system login. Neither admin nor superuser; its rights are its platform permissions.
     staff: Boolean = false
 )
+
+/** A personal access token named by a warning (whoami's `expiringTokens` and `stoppedTokens`). */
+final case class PatNoticeEntry(
+    id: String,
+    name: String,
+    expiresAt: java.time.Instant,
+    limitedBy: Option[String] = None
+)
 final case class WhoamiResponse(
     username: String,
     role: String,
@@ -1077,7 +1085,11 @@ final case class WhoamiResponse(
       * the user's value, else the tenant's), absent when none. The console caps its expiry picker
       * with it; the server enforces it at creation either way.
       */
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    /** The caller's own tokens worth a warning that are expiring (the console's banner). */
+    expiringTokens: List[PatNoticeEntry] = Nil,
+    /** The caller's tokens a maximum stopped, used in the last 7 days. */
+    stoppedTokens: List[PatNoticeEntry] = Nil
 )
 
 /** `POST /api/auth/refresh`'s answer: seconds until the renewed browser session expires. */
@@ -1189,7 +1201,9 @@ final case class PatEntry(
     /** Which bound ends the token: `token` (its own expiry), `user`, `tenant` or `global` (the
       * owner's maximum and where it came from); absent when it never expires.
       */
-    limitedBy: Option[String] = None
+    limitedBy: Option[String] = None,
+    /** Live and in its last stretch (`PatLifetime.expiring`): the list marks it. */
+    expiring: Boolean = false
 )
 
 final case class PatListResponse(tokens: List[PatEntry] = Nil)
@@ -2358,6 +2372,7 @@ object Dtos:
   given Codec[PatCreateResponse] = ConfiguredCodec.derived
   given Codec[PatScope]          = ConfiguredCodec.derived
   given Codec[PatEntry]          = ConfiguredCodec.derived
+  given Codec[PatNoticeEntry]    = ConfiguredCodec.derived
   given Codec[PatListResponse]   = ConfiguredCodec.derived
   given Codec[PatToolEntry]      = ConfiguredCodec.derived
   given Codec[PatToolsResponse]  = ConfiguredCodec.derived

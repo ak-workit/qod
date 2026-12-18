@@ -529,7 +529,21 @@ object ManagerServerHarness:
           patUserOf
             .getOrElse((t: Option[String], u: String) => store.findUser(t, u))(tenant, username)
             .flatMap(u => pats.ownerMaximum(u.id))
-        )
+        ),
+      // Mirror Main: the warnings over the owner's tokens, resolved as above, none for a disabled
+      // owner (pat/list refuses that owner's session).
+      patNoticesFor = (tenant, username) =>
+        patStore
+          .flatMap(pats =>
+            patUserOf
+              .getOrElse((t: Option[String], u: String) => store.findUser(t, u))(tenant, username)
+              .filter(_.enabled)
+              .map(u =>
+                ai.starlake.quack.ondemand.auth.PatNotices
+                  .of(pats.list(u.id), java.time.Instant.now())
+              )
+          )
+          .getOrElse(ai.starlake.quack.ondemand.auth.PatNotices.Empty)
     )
 
     // Public password-recovery handler over the harness's DuckDB UserStore. The

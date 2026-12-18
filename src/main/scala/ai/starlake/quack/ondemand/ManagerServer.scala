@@ -533,84 +533,43 @@ final class ManagerServer(
         // then an absent scope skipped the tenant check. A PAT's synthetic session carries
         // role "admin" exactly when PatAuthenticator.isAdmin holds.
         OptionT.liftF(resolveCredential(provided)).flatMap { resolved =>
-          val sessionAdmin = resolved.exists(_.profile.role.equalsIgnoreCase("admin"))
-          // A staff session or PAT (issue #274): its own allowlist, never the tenant user's.
-          val staffSession    = resolved.exists(ManagerServer.isStaffSession)
-          val tokenScope      = resolved.map(_.scope)
-          val nonAdminSession = resolved.isDefined && !sessionAdmin && !staffSession
+          withTokenHeaders(resolved) {
+            val sessionAdmin = resolved.exists(_.profile.role.equalsIgnoreCase("admin"))
+            // A staff session or PAT (issue #274): its own allowlist, never the tenant user's.
+            val staffSession    = resolved.exists(ManagerServer.isStaffSession)
+            val tokenScope      = resolved.map(_.scope)
+            val nonAdminSession = resolved.isDefined && !sessionAdmin && !staffSession
 
-          // A tenant user reads the console page list too, and gets no page.
-          val admitted =
-            sessionAdmin ||
-              (staffSession && isStaffApi(req.method, path, segments)) ||
-              (nonAdminSession &&
-                (isProfileApi(path, segments) || branchApi ||
-                  ManagerServer.isConsolePages(req.method, path, segments)))
-          // A session of a disabled tenant's user (every tenant it holds disabled) is refused
-          // everything but signing out, until a superuser enables the tenant. A PAT of one already
-          // resolves to nothing (PatAuthenticator).
-          val disabledTenant: Option[String] =
-            resolved.filterNot(_.scope.superuser).flatMap { s =>
-              val own = s.scope.manageableTenants ++ s.profile.tenant
-              Option.when(own.nonEmpty && own.forall(tenants.tenantDisabled))(own.min)
-            }
-          // Strip control characters -- jsonb rejects NUL (0x00); cap length so
-          // detail stays bounded. An unsanitized `%00` in the path would make
-          // the insert throw and the attacker would erase their own trail.
-          // Shared by both denial arms below.
-          val safePath = path.filter(c => c >= ' ' && c != 0x7f).take(200)
-          if disabledTenant.isDefined && !isExactly(logoutSegments, path, segments) then
-            val username = resolved.map(_.profile.username).getOrElse("unknown")
-            auditDenial("disabled:" + username)(
-              audit.restAs(
-                username,
-                "tenant",
-                "auth",
-                AuditActions.AuthTenantDisabled,
-                "denied",
-                tenant = disabledTenant,
-                detail = Map("path" -> safePath)
-              )
-            )
-              .flatMap(_ =>
-                refuse(
-                  req,
-                  Response[IO](Status.Forbidden)
-                    .withEntity(
-                      """{"error":"tenant_disabled","message":"this tenant is disabled"}"""
-                    )
-                    .withContentType(
-                      org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
-                    )
-                )
-              )
-          else if !admitted then
-            if nonAdminSession || staffSession then
-              // A real, valid session without an admin grant. Answer with the
-              // same stable code the login gate uses so clients treat both alike
-              // -- and not with the anonymous 401, which would send a browser
-              // back to the login screen it just came from.
-              //
-              // Audited under the caller's REAL identity (recoverable from the
-              // session), so a low-privilege insider sweeping admin endpoints
-              // leaves a trail.
-              val caller   = resolved.map(_.profile)
-              val username = caller.map(_.username).getOrElse("unknown")
-              // Rate-limited per principal, not per host: the recorder writes
-              // synchronously on the request path, so one authenticated session
-              // could otherwise insert an audit row per request at line rate.
-              // Collapsing a flood to one row per interval is deliberate -- the
-              // first row is the signal; the rest are the attacker's volume.
-              // The write blocks on the database, so it runs off the compute threads.
-              auditDenial("session:" + username)(
+            // A tenant user reads the console page list too, and gets no page.
+            val admitted =
+              sessionAdmin ||
+                (staffSession && isStaffApi(req.method, path, segments)) ||
+                (nonAdminSession &&
+                  (isProfileApi(path, segments) || branchApi ||
+                    ManagerServer.isConsolePages(req.method, path, segments)))
+            // A session of a disabled tenant's user (every tenant it holds disabled) is refused
+            // everything but signing out, until a superuser enables the tenant. A PAT of one already
+            // resolves to nothing (PatAuthenticator).
+            val disabledTenant: Option[String] =
+              resolved.filterNot(_.scope.superuser).flatMap { s =>
+                val own = s.scope.manageableTenants ++ s.profile.tenant
+                Option.when(own.nonEmpty && own.forall(tenants.tenantDisabled))(own.min)
+              }
+            // Strip control characters -- jsonb rejects NUL (0x00); cap length so
+            // detail stays bounded. An unsanitized `%00` in the path would make
+            // the insert throw and the attacker would erase their own trail.
+            // Shared by both denial arms below.
+            val safePath = path.filter(c => c >= ' ' && c != 0x7f).take(200)
+            if disabledTenant.isDefined && !isExactly(logoutSegments, path, segments) then
+              val username = resolved.map(_.profile.username).getOrElse("unknown")
+              auditDenial("disabled:" + username)(
                 audit.restAs(
                   username,
-                  // A staff caller has no tenant: it signs in through the system login.
-                  if staffSession then "system" else "tenant",
+                  "tenant",
                   "auth",
-                  AuditActions.AuthAdminRequired,
+                  AuditActions.AuthTenantDisabled,
                   "denied",
-                  tenant = caller.flatMap(_.tenant),
+                  tenant = disabledTenant,
                   detail = Map("path" -> safePath)
                 )
               )
@@ -619,7 +578,89 @@ final class ManagerServer(
                     req,
                     Response[IO](Status.Forbidden)
                       .withEntity(
-                        """{"error":"admin_required","message":"this endpoint requires an admin session"}"""
+                        """{"error":"tenant_disabled","message":"this tenant is disabled"}"""
+                      )
+                      .withContentType(
+                        org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
+                      )
+                  )
+                )
+            else if !admitted then
+              if nonAdminSession || staffSession then
+                // A real, valid session without an admin grant. Answer with the
+                // same stable code the login gate uses so clients treat both alike
+                // -- and not with the anonymous 401, which would send a browser
+                // back to the login screen it just came from.
+                //
+                // Audited under the caller's REAL identity (recoverable from the
+                // session), so a low-privilege insider sweeping admin endpoints
+                // leaves a trail.
+                val caller   = resolved.map(_.profile)
+                val username = caller.map(_.username).getOrElse("unknown")
+                // Rate-limited per principal, not per host: the recorder writes
+                // synchronously on the request path, so one authenticated session
+                // could otherwise insert an audit row per request at line rate.
+                // Collapsing a flood to one row per interval is deliberate -- the
+                // first row is the signal; the rest are the attacker's volume.
+                // The write blocks on the database, so it runs off the compute threads.
+                auditDenial("session:" + username)(
+                  audit.restAs(
+                    username,
+                    // A staff caller has no tenant: it signs in through the system login.
+                    if staffSession then "system" else "tenant",
+                    "auth",
+                    AuditActions.AuthAdminRequired,
+                    "denied",
+                    tenant = caller.flatMap(_.tenant),
+                    detail = Map("path" -> safePath)
+                  )
+                )
+                  .flatMap(_ =>
+                    refuse(
+                      req,
+                      Response[IO](Status.Forbidden)
+                        .withEntity(
+                          """{"error":"admin_required","message":"this endpoint requires an admin session"}"""
+                        )
+                        .withContentType(
+                          org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
+                        )
+                    )
+                  )
+              else
+                val source = req.remote.map(_.host.toString).getOrElse("unknown")
+                auditDenial(source)(
+                  audit.restAs(
+                    "anonymous",
+                    "system",
+                    "auth",
+                    AuditActions.AuthApiKeyFailure,
+                    "denied",
+                    detail = Map("path" -> safePath, "source" -> source)
+                  )
+                )
+                  .flatMap(_ => refuse(req, Response[IO](Status.Unauthorized)))
+            else if resolved
+                .exists(_.readOnly) && !ReadOnlyCeilingRoutes.admits(req.method, segments)
+            then
+              val username = resolved.map(_.profile.username).getOrElse("unknown")
+              auditDenial("readonly:" + username)(
+                audit.restAs(
+                  username,
+                  "tenant",
+                  "auth",
+                  AuditActions.AuthTokenReadOnly,
+                  "denied",
+                  tenant = resolved.flatMap(_.profile.tenant),
+                  detail = Map("path" -> safePath)
+                )
+              )
+                .flatMap(_ =>
+                  refuse(
+                    req,
+                    Response[IO](Status.Forbidden)
+                      .withEntity(
+                        """{"error":"token_read_only","message":"this token is read-only"}"""
                       )
                       .withContentType(
                         org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
@@ -627,100 +668,79 @@ final class ManagerServer(
                   )
                 )
             else
-              val source = req.remote.map(_.host.toString).getOrElse("unknown")
-              auditDenial(source)(
-                audit.restAs(
-                  "anonymous",
-                  "system",
-                  "auth",
-                  AuditActions.AuthApiKeyFailure,
-                  "denied",
-                  detail = Map("path" -> safePath, "source" -> source)
-                )
-              )
-                .flatMap(_ => refuse(req, Response[IO](Status.Unauthorized)))
-          else if resolved.exists(_.readOnly) && !ReadOnlyCeilingRoutes.admits(req.method, segments)
-          then
-            val username = resolved.map(_.profile.username).getOrElse("unknown")
-            auditDenial("readonly:" + username)(
-              audit.restAs(
-                username,
-                "tenant",
-                "auth",
-                AuditActions.AuthTokenReadOnly,
-                "denied",
-                tenant = resolved.flatMap(_.profile.tenant),
-                detail = Map("path" -> safePath)
-              )
-            )
-              .flatMap(_ =>
-                refuse(
-                  req,
-                  Response[IO](Status.Forbidden)
-                    .withEntity(
-                      """{"error":"token_read_only","message":"this token is read-only"}"""
-                    )
-                    .withContentType(
-                      org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
-                    )
-                )
-              )
-          else
-            // Per-request tenant scope check on the admitted credential's scope.
-            // Body-tenant endpoints do their own check via TenantScopeCheck.reject, and the branch
-            // routes through their one gate: a plain member reaches their own tenant there, which
-            // holds no admin grant for this check to find.
-            //
-            // A staff caller on a module's staff prefix is left to the module too: staff hold no
-            // tenant, and their platform permissions cross tenants by design (issue #274), so the
-            // module's own permission check decides which tenant a `?tenant=` may name. Only that
-            // caller on that path: an admin there, and staff anywhere else, keep the check.
-            val staffOnStaffPrefix = staffSession && underStaffPrefix(segments)
-            val queryTenant        = req.uri.query.params.get("tenant")
-            val pathTenant         =
-              if branchApi || staffOnStaffPrefix then None
-              else
-                TenantScopeGuard
-                  .extractTenant(segments, queryTenant)
-                  .map(t => canonicalTenantIdOf(t).getOrElse(t))
-            (tokenScope, pathTenant) match
-              case (Some(scope), Some(t))
-                  if !scope.superuser && !scope.manageableTenants.contains(t) =>
-                refuse(
-                  req,
-                  Response[IO](Status.Forbidden)
-                    .withEntity(
-                      s"""{"error":"tenant_forbidden","message":"session has no admin grant on tenant '$t'"}"""
-                    )
-                    .withContentType(
-                      org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
-                    )
-                )
-              case _ =>
-                if tokenScope.exists(_.superuser) then
-                  withBoundedBody(req, limits.maxBodyBytes)(routes)
+              // Per-request tenant scope check on the admitted credential's scope.
+              // Body-tenant endpoints do their own check via TenantScopeCheck.reject, and the branch
+              // routes through their one gate: a plain member reaches their own tenant there, which
+              // holds no admin grant for this check to find.
+              //
+              // A staff caller on a module's staff prefix is left to the module too: staff hold no
+              // tenant, and their platform permissions cross tenants by design (issue #274), so the
+              // module's own permission check decides which tenant a `?tenant=` may name. Only that
+              // caller on that path: an admin there, and staff anywhere else, keep the check.
+              val staffOnStaffPrefix = staffSession && underStaffPrefix(segments)
+              val queryTenant        = req.uri.query.params.get("tenant")
+              val pathTenant         =
+                if branchApi || staffOnStaffPrefix then None
                 else
-                  // The request as read (its body is in memory by now): what the caller wrote,
-                  // which the bucket mask leaves as written in the answer.
-                  val shownToTenant = HttpRoutes[IO] { read =>
-                    OptionT.liftF(read.body.compile.to(Array)).flatMap { bytes =>
-                      val said = ManagerServer.requestText(read, bytes)
-                      routes(BoundedBody.replay(read, bytes))
-                        .semiflatMap(
-                          ManagerServer.withServerTextWithheld(pools.textForTenant, safePath)
-                        )
-                        .semiflatMap(
-                          ManagerServer.withManagedBucketMasked(
-                            pools.managedBucketMask,
-                            read.method,
-                            said
+                  TenantScopeGuard
+                    .extractTenant(segments, queryTenant)
+                    .map(t => canonicalTenantIdOf(t).getOrElse(t))
+              (tokenScope, pathTenant) match
+                case (Some(scope), Some(t))
+                    if !scope.superuser && !scope.manageableTenants.contains(t) =>
+                  refuse(
+                    req,
+                    Response[IO](Status.Forbidden)
+                      .withEntity(
+                        s"""{"error":"tenant_forbidden","message":"session has no admin grant on tenant '$t'"}"""
+                      )
+                      .withContentType(
+                        org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
+                      )
+                  )
+                case _ =>
+                  if tokenScope.exists(_.superuser) then
+                    withBoundedBody(req, limits.maxBodyBytes)(routes)
+                  else
+                    // The request as read (its body is in memory by now): what the caller wrote,
+                    // which the bucket mask leaves as written in the answer.
+                    val shownToTenant = HttpRoutes[IO] { read =>
+                      OptionT.liftF(read.body.compile.to(Array)).flatMap { bytes =>
+                        val said = ManagerServer.requestText(read, bytes)
+                        routes(BoundedBody.replay(read, bytes))
+                          .semiflatMap(
+                            ManagerServer.withServerTextWithheld(pools.textForTenant, safePath)
                           )
-                        )
+                          .semiflatMap(
+                            ManagerServer.withManagedBucketMasked(
+                              pools.managedBucketMask,
+                              read.method,
+                              said
+                            )
+                          )
+                      }
                     }
-                  }
-                  withBoundedBody(req, limits.maxBodyBytes)(shownToTenant)
+                    withBoundedBody(req, limits.maxBodyBytes)(shownToTenant)
+          }
         }
     }
+
+  /** Every answer to a request a token authenticated carries the token's headers
+    * ([[ai.starlake.quack.ondemand.auth.PatTokenHeaders]]): the route's, and the guard's own
+    * refusals of that token. A session's carries none. A path no API route matches (the 404 of the
+    * outer `orNotFound`) and an uncaught error's 500 carry none either.
+    */
+  private def withTokenHeaders(resolved: Option[SessionTokenStore.Session])(
+      answer: OptionT[IO, Response[IO]]
+  ): OptionT[IO, Response[IO]] =
+    resolved.flatMap(_.pat) match
+      case None    => answer
+      case Some(t) =>
+        answer.map { resp =>
+          ai.starlake.quack.ondemand.auth.PatTokenHeaders
+            .of(t, java.time.Instant.now())
+            .foldLeft(resp)((r, h) => r.putHeaders(org.http4s.Header.Raw(CIString(h._1), h._2)))
+        }
 
   def serve: Resource[IO, org.http4s.server.Server] =
     val interpreter = Http4sServerInterpreter[IO]()

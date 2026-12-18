@@ -21,6 +21,8 @@ import ai.starlake.quack.ondemand.auth.{
   ManagementAuthModeResolver,
   ManagementIdentitySource,
   PatMaximum,
+  PatNotice,
+  PatNotices,
   SessionScope
 }
 import ai.starlake.quack.ondemand.state.{UserGrant, UserStore}
@@ -163,7 +165,11 @@ final class AuthHandlers(
     /** The owner's maximum token lifetime, by tenant and user name (`PatStore.ownerMaximum`), for
       * [[whoami]]. Display only, so it has a default: creation enforces the maximum itself.
       */
-    patMaximumFor: (Option[String], String) => Option[PatMaximum] = (_, _) => None
+    patMaximumFor: (Option[String], String) => Option[PatMaximum] = (_, _) => None,
+    /** The caller's token warnings, by tenant and user name (`PatNotices.of` over the caller's
+      * tokens), for [[whoami]]. Display only, so it has a default.
+      */
+    patNoticesFor: (Option[String], String) => PatNotices = (_, _) => PatNotices.Empty
 ) extends LazyLogging:
 
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
@@ -1074,23 +1080,28 @@ final class AuthHandlers(
     IO.blocking {
       val token = apiKey.orElse(cookie).getOrElse("")
       tokens.lookupResult(token) match
-        case SessionTokenStore.LookupResult.Ok(s) => whoamiOf(s, tokens.secondsLeft(token))
+        case SessionTokenStore.LookupResult.Ok(s) =>
+          whoamiOf(s, tokens.secondsLeft(token), byToken = false)
         // No PAT is ever a JWT: a value without the PAT prefix costs no store call.
         case failure =>
           patSessionOf(token) match
-            case Some(s) => whoamiOf(s, None)
+            case Some(s) => whoamiOf(s, None, byToken = true)
             case None    => Left(sessionFailure(failure))
     }
 
   /** Whoami's answer for a session, through [[enrichSession]]: a staff session whose row no longer
-    * qualifies gets the 401 a revoked session gets.
+    * qualifies gets the 401 a revoked session gets. `byToken`: the credential was a personal access
+    * token, whose `pat/list` shows only the tokens made from it, never warned (owner, Q9), so its
+    * answer names none and reads no token.
     */
   private def whoamiOf(
       raw: SessionTokenStore.Session,
-      expiresInSec: Option[Long]
+      expiresInSec: Option[Long],
+      byToken: Boolean
   ): Either[(StatusCode, ErrorResponse), WhoamiResponse] =
     enrichSession(raw) match
       case Some(s) =>
+        val notices = if byToken then PatNotices.Empty else patNoticesOf(s)
         Right(
           WhoamiResponse(
             username = s.profile.username,
@@ -1102,7 +1113,9 @@ final class AuthHandlers(
               s.profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff),
             permissions = s.scope.platformPermissions.toList.sorted,
             expiresInSec = expiresInSec,
-            patMaxTtlSec = patMaxTtlSecOf(s)
+            patMaxTtlSec = patMaxTtlSecOf(s),
+            expiringTokens = notices.expiring.map(noticeEntry),
+            stoppedTokens = notices.stopped.map(noticeEntry)
           )
         )
       case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
@@ -1120,6 +1133,22 @@ final class AuthHandlers(
             s"(${e.getClass.getName}: ${e.getMessage}); answering without it"
         )
         None
+
+  /** The caller's token warnings for [[whoami]], best effort like [[patMaxTtlSecOf]]: display only,
+    * so a failed read answers empty lists rather than failing the console's session probe.
+    */
+  private def patNoticesOf(s: SessionTokenStore.Session): PatNotices =
+    try patNoticesFor(s.profile.tenant, s.profile.username)
+    catch
+      case NonFatal(e) =>
+        logger.warn(
+          s"whoami: could not read the caller's token warnings " +
+            s"(${e.getClass.getName}: ${e.getMessage}); answering without them"
+        )
+        PatNotices.Empty
+
+  private def noticeEntry(n: PatNotice): PatNoticeEntry =
+    PatNoticeEntry(n.id, n.name, n.expiresAt, n.limitedBy.map(_.wire))
 
   /** Why a session lookup found no session ([[whoami]], [[refresh]]). An `Ok` lookup reaches here
     * only when the session was refused after it (a staff row that no longer qualifies), which reads

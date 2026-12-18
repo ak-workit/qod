@@ -156,3 +156,54 @@ def test_error_response_keeps_details_actions_and_retryable():
     assert exc.value.details == {"server": "a"}
     assert exc.value.actions == [{"where": "manager", "command": "qod fleet drain a"}]
     assert exc.value.retryable is False
+
+
+@respx.mock
+def test_an_expiring_token_is_named_once_on_stderr(capsys):
+    # conftest's fresh_expiry_warning starts every test with the warning unset.
+    headers = {
+        "X-QoD-Token-Id": "pat-1",
+        "X-QoD-Token-Expires": "2026-12-20T08:00:00Z",
+        "X-QoD-Token-Expiring": "1",
+    }
+    respx.get(f"{BASE}/api/tenant/list").mock(
+        return_value=httpx.Response(200, json={"tenants": []}, headers=headers)
+    )
+    c = client(token="qod_pat_x")
+    c.request("GET", "/api/tenant/list")
+    c.request("GET", "/api/tenant/list")
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.count("expires 2026-12-20T08:00:00Z") == 1
+    assert "qod auth pat replace pat-1" in out.err
+
+
+@respx.mock
+def test_no_warning_outside_the_window(capsys):
+    respx.get(f"{BASE}/api/tenant/list").mock(
+        return_value=httpx.Response(
+            200, json={"tenants": []}, headers={"X-QoD-Token-Id": "pat-1"}
+        )
+    )
+    client(token="qod_pat_x").request("GET", "/api/tenant/list")
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@respx.mock
+def test_a_refusal_still_names_the_expiring_token(capsys, status):
+    headers = {
+        "X-QoD-Token-Id": "pat-1",
+        "X-QoD-Token-Expires": "2026-12-20T08:00:00Z",
+        "X-QoD-Token-Expiring": "1",
+    }
+    respx.get(f"{BASE}/api/tenant/list").mock(
+        return_value=httpx.Response(
+            status, json={"error": "forbidden", "message": "no"}, headers=headers
+        )
+    )
+    with pytest.raises(ApiError):
+        client(token="qod_pat_x").request("GET", "/api/tenant/list")
+    err = capsys.readouterr().err
+    assert err.count("warning: your access token pat-1 expires 2026-12-20T08:00:00Z") == 1
+    assert "qod auth pat replace pat-1" in err

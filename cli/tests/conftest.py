@@ -52,6 +52,15 @@ def isolated_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_expiry_warning(monkeypatch):
+    """`rest._warned_expiring` is process-global (one warning per run): every test starts with it
+    unset, so a test that warned cannot silence the next one's warning."""
+    from qod_cli import rest
+
+    monkeypatch.setattr(rest, "_warned_expiring", False)
+
+
+@pytest.fixture(autouse=True)
 def no_real_demo_store(tmp_path, monkeypatch):
     """perform_stop sweeps the demo's store record: never the one on this developer's machine,
     where a demo may be running."""
