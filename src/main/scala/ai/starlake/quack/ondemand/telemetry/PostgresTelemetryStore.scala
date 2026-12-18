@@ -315,6 +315,21 @@ final class PostgresTelemetryStore(
       q.afterId.foreach { v =>
         parts += (("id > ?", (ps, i) => { ps.setLong(i, v); i + 1 }))
       }
+      // A statement a login session ran has no token: an empty set matches nothing.
+      q.patIds.foreach { ids =>
+        val list = ids.toList
+        parts += (
+          if list.isEmpty then ("FALSE", (_, i) => i)
+          else
+            (
+              s"pat_id IN (${list.map(_ => "?").mkString(", ")})",
+              (ps, i) => {
+                list.zipWithIndex.foreach { case (id, o) => ps.setString(i + o, id) }
+                i + list.size
+              }
+            )
+        )
+      }
 
       val builtParts = parts.result()
       val whereSql   =

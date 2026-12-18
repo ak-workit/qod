@@ -163,6 +163,14 @@
   longer aborts the client's transaction for it.
   No limit applied to a statement unless its token or the data edge set one: see
   `QOD_STATEMENT_TIMEOUT_SEC` under Upgrading.
+- **A personal access token reads only the statements it ran** (GHSA-h5q2-39xx-c9g7). MCP
+  `my_usage`, `GET /api/profile/statements` (`qod profile statements`) and
+  `GET /api/profile/statements/{id}/run` matched a token's history on its owner's user name, so a
+  token narrowed to some roles, databases or tools listed every statement its owner ran from the
+  console or with another token, with their SQL and errors, which can name tables and values the
+  token may not read. A token now reads the statements run with it or with a token minted from it;
+  a console session still reads every statement of its user. The per-day usage counts stay the
+  owner's: they carry no SQL and are not kept per token.
 
 ## 0.17.2
 

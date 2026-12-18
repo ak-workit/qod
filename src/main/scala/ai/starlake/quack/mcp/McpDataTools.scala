@@ -639,8 +639,8 @@ final class McpDataTools(
   private val myUsageTool = McpToolDef(
     name = "my_usage",
     description =
-      "Your own recent usage: per-day statement counts and your latest statements. Self-scoped " +
-        "to the PAT's owning user.",
+      "Your own recent usage: per-day statement counts of the PAT's owning user, and the latest " +
+        "statements run with this token or a token minted from it.",
     inputSchema = objectSchema(required = Nil, props = Seq.empty*),
     adminOnly = false,
     run = (principal, _) =>

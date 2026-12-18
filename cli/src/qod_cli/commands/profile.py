@@ -19,7 +19,7 @@ def usage(ctx: typer.Context, days: int = typer.Option(None, "--days", help="Win
 @app.command()
 @covers("GET", "/api/profile/statements", {"limit": "--limit"})
 def statements(ctx: typer.Context, limit: int = typer.Option(None, "--limit", help="Max rows (default 50).")):
-    """Your own most recent statements, from statement history."""
+    """Your own most recent statements, from statement history (with a personal access token, only those run with it or a token minted from it)."""
     call(ctx, "GET", "/api/profile/statements", params={"limit": limit})
 
 

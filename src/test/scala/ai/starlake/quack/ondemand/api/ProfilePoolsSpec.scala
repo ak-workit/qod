@@ -171,6 +171,7 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
       sup.getTenantById,
       sup,
       RestCaller(sessionOf = tokens.get, patOf = pats.get),
+      tokensMintedFrom = (_, _) => Nil,
       tableCountOf = (tenant, td) =>
         counted = counted :+ s"$tenant/${td.name}"
         Option.when(td.name == "acme_sales")(4)

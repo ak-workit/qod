@@ -135,6 +135,7 @@ class RecordingTelemetryStore extends TelemetryStore:
     q.pool.foreach { p => filtered = filtered.filter(_._2.pool == p) }
     q.user.foreach { u => filtered = filtered.filter(_._2.username == u) }
     q.status.foreach { s => filtered = filtered.filter(_._2.status == s) }
+    q.patIds.foreach { ids => filtered = filtered.filter(_._2.patId.exists(ids.contains)) }
 
     // Substring match on sql
     q.q.foreach { search => filtered = filtered.filter(_._2.sql.contains(search)) }

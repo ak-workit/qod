@@ -4,9 +4,9 @@ import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.PoolSupervisor
-import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
-import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
+import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry._
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
@@ -74,11 +74,13 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
 
   private def handlers(
       tokens: SessionTokenStore,
-      telemetry: TelemetryStore = new StubTelemetry(Nil)
+      telemetry: TelemetryStore = new StubTelemetry(Nil),
+      pats: Map[String, PatPrincipal] = Map.empty
   ): ProfileHandlers =
-    // usage and statements read neither the supervisor nor the caller resolver.
+    // usage and statements read neither the supervisor nor the pool decision. A bearer resolves
+    // as production composes it: a session JWT first, then a personal access token.
     new ProfileHandlers(
-      tokens.get,
+      t => tokens.get(t).orElse(pats.get(t).map(patSession)),
       telemetry,
       tenantById,
       new PoolSupervisor(
@@ -86,9 +88,48 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
         new NodeLoadTracker,
         new InMemoryControlPlaneStore()
       ),
-      RestCaller(sessionOf = tokens.get),
-      () => Now
+      RestCaller(sessionOf = tokens.get, patOf = pats.get),
+      tokensMintedFrom = (userId, patId) =>
+        if userId == Carol.id then Minted.getOrElse(patId, Nil) else Nil,
+      now = () => Now
     )
+
+  // Carol's personal access tokens: `pat-a`, `pat-a1` minted from it, `pat-a2` minted from
+  // `pat-a1`, and `pat-b`, minted from none of them.
+  private val Carol =
+    RbacUser(id = "u-carol", tenant = Some("t1"), username = "carol", kind = "user")
+  private val Minted: Map[String, List[String]] =
+    Map("pat-a" -> List("pat-a1", "pat-a2"), "pat-a1" -> List("pat-a2"))
+
+  private def patOf(id: String): PatPrincipal =
+    PatPrincipal(
+      Carol,
+      id,
+      SessionScope(superuser = false, manageableTenants = Set.empty),
+      isAdmin = false,
+      TokenRestriction.Unrestricted
+    )
+
+  private val CarolsPats: Map[String, PatPrincipal] =
+    List("pat-a", "pat-a1", "pat-a2", "pat-b").map(id => s"qod_pat_$id" -> patOf(id)).toMap
+
+  /** The session `PatAuthenticator.sessionOf` makes of a token: its owner's, no restriction. */
+  private def patSession(p: PatPrincipal): SessionTokenStore.Session =
+    SessionTokenStore.Session(
+      profile = AuthenticatedProfile(
+        username = p.user.username,
+        role = "user",
+        groups = Set.empty,
+        claims = Map.empty,
+        authMethod = "pat",
+        tenant = p.user.tenant
+      ),
+      scope = p.scope,
+      createdAt = Now
+    )
+
+  private def byToken(sql: String, patId: String): StatementEvent =
+    record("carol", "t1", sql).copy(patId = Some(patId))
 
   private def sessionFor(
       tokens: SessionTokenStore,
@@ -173,6 +214,50 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     floored.lastQuery
       .getOrElse(fail("no usage query issued"))
       .from shouldBe Now.minusSeconds(1L * 86400L)
+  }
+
+  /** One statement by Carol's login session, then one by each of her tokens. */
+  private def carolsHistory(): RecordingTelemetryStore =
+    val history = new RecordingTelemetryStore
+    history.appendStatements(List(record("carol", "t1", "by the console")))
+    List("pat-a", "pat-a1", "pat-a2", "pat-b").foreach(id =>
+      history.appendStatements(List(byToken(s"by $id", id)))
+    )
+    history
+
+  private def statementsOf(h: ProfileHandlers, token: String): List[String] =
+    h.statements(None, Some(token))
+      .unsafeRunSync()
+      .getOrElse(fail("expected a statements response"))
+      .statements
+      .map(_.sql)
+
+  it should "show a personal access token only what it and the tokens minted from it ran" in {
+    val h = handlers(new SessionTokenStore(), telemetry = carolsHistory(), pats = CarolsPats)
+    statementsOf(h, "qod_pat_pat-a") shouldBe List("by pat-a2", "by pat-a1", "by pat-a")
+    statementsOf(h, "qod_pat_pat-a1") shouldBe List("by pat-a2", "by pat-a1")
+    statementsOf(h, "qod_pat_pat-a2") shouldBe List("by pat-a2")
+    statementsOf(h, "qod_pat_pat-b") shouldBe List("by pat-b")
+  }
+
+  it should "still show a login session every statement of its user" in {
+    val tokens = new SessionTokenStore()
+    val h      = handlers(tokens, telemetry = carolsHistory(), pats = CarolsPats)
+    statementsOf(h, sessionFor(tokens, "carol", Some("t1"))) shouldBe List(
+      "by pat-b",
+      "by pat-a2",
+      "by pat-a1",
+      "by pat-a",
+      "by the console"
+    )
+  }
+
+  it should "find a token's statements behind more recent ones its owner ran another way" in {
+    val history = new RecordingTelemetryStore
+    (1 to 3).foreach(i => history.appendStatements(List(byToken(s"by pat-b $i", "pat-b"))))
+    (1 to 60).foreach(i => history.appendStatements(List(record("carol", "t1", s"console $i"))))
+    val h = handlers(new SessionTokenStore(), telemetry = history, pats = CarolsPats)
+    statementsOf(h, "qod_pat_pat-b") shouldBe List("by pat-b 3", "by pat-b 2", "by pat-b 1")
   }
 
   it should "answer 400 no_session_identity for an unknown token" in {
@@ -450,6 +535,25 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .getOrElse(fail("expected a run"))
     (resp.shapeShown, resp.profile) shouldBe (false, None)
+  }
+
+  it should "answer a personal access token only the runs it and the tokens minted from it ran" in {
+    val history = new RecordingTelemetryStore
+    history.appendStatements(
+      List(
+        distributed("carol", "t1"),
+        distributed("carol", "t1").copy(patId = Some("pat-a1")),
+        distributed("carol", "t1").copy(patId = Some("pat-b"))
+      )
+    )
+    val ids = history.searchStatements(StatementQuery()).map(_.id).sorted
+    val h   = handlers(new SessionTokenStore(), telemetry = history, pats = CarolsPats)
+    def answered(token: String): List[Long] =
+      ids.filter(id => h.statementRun(id.toString, Some(token)).unsafeRunSync().isRight)
+    answered("qod_pat_pat-a") shouldBe List(ids(1))
+    answered("qod_pat_pat-b") shouldBe List(ids(2))
+    h.statementRun(ids.head.toString, Some("qod_pat_pat-a")).unsafeRunSync() shouldBe
+      Left(HistoryHandlers.NoRun)
   }
 
   it should "answer 400 no_session_identity with no session" in {

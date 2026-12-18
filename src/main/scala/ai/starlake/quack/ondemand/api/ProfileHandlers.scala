@@ -20,7 +20,11 @@ import java.time.temporal.ChronoUnit
   *   - `username`, exactly as recorded by the FlightSQL router, and
   *   - the session tenant's ALIAS SET (`{id, displayName}`), because telemetry and the statement
   *     ring carry whichever shape the router held at execution time. This mirrors the allow-set
-  *     that [[StatementHistoryHandlers]] builds for tenant admins.
+  *     that [[StatementHistoryHandlers]] builds for tenant admins;
+  *   - for a personal access token, the token that ran the statement: the caller's own, or one
+  *     minted from it (`tokensMintedFrom`: the owner's tokens below that one, not it). A token
+  *     never reads what its owner ran from the console or with another token. The usage counts are
+  *     kept per user and day with no token, carry no SQL, and stay the owner's.
   *
   * The tenant scope is keyed off the session SCOPE, not `profile.tenant`: only a superuser matches
   * on username alone across tenants. A non-superuser whose profile carries no tenant (a
@@ -44,6 +48,9 @@ final class ProfileHandlers(
     // turns the bearer into the caller the routed executor would run (session or PAT).
     sup: PoolSupervisor,
     callers: RestCaller,
+    // The ids of the tokens minted from a token, at any depth, by owner id and token id
+    // (`PatStore.listSubtree` in production): a token reads their statements too.
+    tokensMintedFrom: (String, String) => List[String],
     now: () => Instant = () => Instant.now(),
     // The table count the database list shows for a row (`TenantDbHandlers.tableCountFor` in
     // production), keyed by tenant id; None when it cannot be read.
@@ -99,38 +106,73 @@ final class ProfileHandlers(
   }
 
   /** `GET /api/profile/statements`: the caller's own statements from statement history, newest
-    * first: their user name, within the tenants the session may see (every tenant for a superuser).
-    * History is written through the telemetry journal, so a statement shows here seconds after it
-    * ran, the same on every replica.
+    * first: their user name, within the tenants the session may see (every tenant for a superuser),
+    * and for a personal access token only those it ran ([[ranWith]]). History is written through
+    * the telemetry journal, so a statement shows here seconds after it ran, the same on every
+    * replica.
     */
   def statements(limit: Option[Int], token: Option[String]): Out[StatementSearchResponse] =
     IO.blocking {
-      requireSession(token).map { s =>
+      for
+        s      <- requireSession(token)
+        tokens <- ranWith(token)
+      yield
+        // The store filters before its limit, so a token's statements are found behind newer
+        // ones its owner ran another way; the filter below is the contract, as in `usage`.
         val rows = telemetry.searchStatements(
           StatementQuery(
             tenants = visibleTenantAliases(s),
             user = Some(s.profile.username),
-            limit = clamp(limit, DefaultLimit, MaxStatements)
+            limit = clamp(limit, DefaultLimit, MaxStatements),
+            patIds = tokens
           )
         )
-        StatementSearchResponse(rows.map(HistoryHandlers.rowEntry), nextBefore = None)
-      }
+        StatementSearchResponse(
+          rows.filter(r => ranBy(tokens, r.event.patId)).map(HistoryHandlers.rowEntry),
+          nextBefore = None
+        )
     }
 
   /** `GET /api/profile/statements/{id}/run`: how one of the caller's own distributed statements
-    * ran. A row of another user or of a tenant the session does not see answers the same 404 as a
-    * missing one.
+    * ran. A row of another user, of a tenant the session does not see, or, for a personal access
+    * token, of a statement it did not run ([[ranWith]]) answers the same 404 as a missing one.
     */
   def statementRun(id: String, token: Option[String]): Out[StatementRunResponse] =
     IO.blocking {
-      requireSession(token).flatMap { s =>
-        val aliases = visibleTenantAliases(s)
-        HistoryHandlers.runOf(
-          id.toLongOption.flatMap(telemetry.statementById),
-          r => r.event.username == s.profile.username && aliases.forall(_.contains(r.event.tenant))
-        )
-      }
+      for
+        s      <- requireSession(token)
+        tokens <- ranWith(token)
+        run    <- {
+          val aliases = visibleTenantAliases(s)
+          HistoryHandlers.runOf(
+            id.toLongOption.flatMap(telemetry.statementById),
+            r =>
+              r.event.username == s.profile.username &&
+                aliases.forall(_.contains(r.event.tenant)) &&
+                ranBy(tokens, r.event.patId)
+          )
+        }
+      yield run
     }
+
+  /** The personal access tokens whose statements a credential reads: None for a login session,
+    * which reads every statement of its user; for a token, itself and every token minted from it,
+    * at any depth. A token never reads what its owner ran another way, from the console or with
+    * another token, which may hold other roles, databases or tools: their SQL and errors can name
+    * tables and values the token itself may not read.
+    */
+  private def ranWith(
+      token: Option[String]
+  ): Either[(StatusCode, ErrorResponse), Option[Set[String]]] =
+    callers.resolve(token) match
+      case Right(RestCaller.Principal.Pat(p)) =>
+        Right(Some(tokensMintedFrom(p.user.id, p.patId).toSet + p.patId))
+      case Right(RestCaller.Principal.Session(_)) => Right(None)
+      case Left(_)                                => Left(NoSessionIdentity)
+
+  /** Whether a statement run with `patId` (None: by a login session) is one `tokens` reads. */
+  private def ranBy(tokens: Option[Set[String]], patId: Option[String]): Boolean =
+    tokens.forall(ids => patId.exists(ids.contains))
 
   /** `GET /api/profile/pools`: the pools the caller may connect to.
     *
