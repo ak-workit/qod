@@ -82,9 +82,21 @@ class JwtBearerAuthenticator(config: JwtAuthConfig, roleClaim: String)
       else Right(())
     else Right(())
 
+  // A token must say when it expires: one with no `exp` stayed a credential for good once it
+  // leaked (GHSA-6jgf-mwgm-8wxv). With a maximum lifetime, one that expires further away than it
+  // is refused too, whatever its `iat` says, since the signer writes both.
   private def checkExpiry(claims: JWTClaimsSet, now: Date): Either[String, Unit] =
-    val exp = Option(claims.getExpirationTime)
-    if exp.exists(_.before(now)) then Left("JWT token has expired") else Right(())
+    Option(claims.getExpirationTime) match
+      case None                         => Left(JwtBearerAuthenticator.NoExpiry)
+      case Some(exp) if exp.before(now) => Left("JWT token has expired")
+      case Some(exp)
+          if config.maxLifetimeSec > 0 &&
+            exp.getTime - now.getTime > config.maxLifetimeSec * 1000L =>
+        Left(
+          s"JWT: the token expires further away than JWT_MAX_LIFETIME_SEC " +
+            s"(${config.maxLifetimeSec} s) allows"
+        )
+      case Some(_) => Right(())
 
   // Not before (RFC 7519 4.1.5), with the clock skew the OIDC path's nimbus processor allows,
   // so an issuer whose clock runs a little ahead still signs usable tokens.
@@ -144,3 +156,8 @@ object JwtBearerAuthenticator:
     * `DefaultJWTClaimsVerifier`'s default, which the OIDC bearer path applies.
     */
   val NotBeforeSkewMs: Long = 60_000L
+
+  /** The refusal of a JWT with no `exp` claim (the OIDC bearers say the same, after their
+    * provider's name).
+    */
+  val NoExpiry: String = "JWT: the token has no expiry (exp)"

@@ -103,10 +103,13 @@ class OidcBearerAuthenticator(
       else Right(())
     else Right(())
 
+  // An identity provider always sets `exp`; a token without one would never expire
+  // (GHSA-6jgf-mwgm-8wxv), so it is refused rather than trusted for good.
   private def checkExpiry(claims: JWTClaimsSet): Either[String, Unit] =
-    val exp = Option(claims.getExpirationTime)
-    if exp.exists(_.before(new Date())) then Left(s"$providerName: token has expired")
-    else Right(())
+    Option(claims.getExpirationTime) match
+      case None => Left(s"$providerName: the token has no expiry (exp)")
+      case Some(exp) if exp.before(new Date()) => Left(s"$providerName: token has expired")
+      case Some(_)                             => Right(())
 
   private def profileOf(claims: JWTClaimsSet, username: String): AuthenticatedProfile =
     val claimedRole = RoleExtractor.claimed(claims, roleClaim)

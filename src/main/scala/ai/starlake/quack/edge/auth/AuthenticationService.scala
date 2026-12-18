@@ -38,6 +38,14 @@ class AuthenticationService(
     */
   val hasProviders: Boolean = basicProviders.nonEmpty || bearerProviders.nonEmpty
 
+  /** Whether a bearer token these providers validate may sign in as a superuser on the data plane
+    * (`QOD_AUTH_BEARER_SUPERUSER`, off by default; GHSA-6jgf-mwgm-8wxv). Whoever holds a signing
+    * key, or runs an identity provider, names any user, so `EdgeHandshake` refuses such a token the
+    * `superuser` flag unless the operator turned this on. A superuser's own QoD session is not one
+    * of these tokens.
+    */
+  val bearerSuperuser: Boolean = config.bearerSuperuser
+
   /** Whether the basic chain holds a password provider (database, or Keycloak / Azure ROPC). With
     * none and no system-scope OIDC, nothing can create a session, and
     * `BootPreflight.checkLoginAvailable` refuses to boot (it reads
