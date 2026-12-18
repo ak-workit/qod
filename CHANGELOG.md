@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.4
+
+### Fixed
+
+- **A FlightSQL read stops on its node when its client goes away.** A client that cancels a read,
+  whose connection closes or whose deadline passes now has the node interrupt the statement, also
+  before its first batch, so its slot, CPU and temporary storage are freed at once. Writes and
+  multi-statement batches are not stopped this way.
+
 ## 0.17.3
 
 ### Upgrading
