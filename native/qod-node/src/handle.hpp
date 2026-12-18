@@ -202,8 +202,12 @@ struct Handle {
 //! `__qod_` named by any principal but the system one, so a node that still attaches that catalog, or
 //! lets a superuser attach one, never serves. Version 12 is protocol 14's: a stage graph may hold range
 //! exchanges and a stage directive names its compression, and a protocol 13 node refuses range exchanges,
-//! ignores a directive's compression and answers no wire column, so such a node never serves.
-constexpr int64_t kHandleVersion = 12;
+//! ignores a directive's compression and answers no wire column, so such a node never serves. Version 13 is
+//! protocol 15's: PRAGMA show_tables and show_tables_expanded are refused to every principal but a superuser
+//! and the system one, and a bare word is never a table function's string argument, and a protocol 14 node
+//! admits both (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare word>)`),
+//! so such a node never serves.
+constexpr int64_t kHandleVersion = 13;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

@@ -4,9 +4,14 @@
 
 ### Upgrading
 
-- **Replace the manager; nodes need no restart.** Liquibase `0068` adds the tables
-  `qodstate_workload_issuer` and `qodstate_workload_mapping` and teaches the policy-version
-  function about them.
+- **Restart every node after upgrading: this release speaks node protocol 15** (session handle
+  version 13). A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts; on Kubernetes pull this release's node
+  image, and fleet servers need this release's `qod fleet join`. Only a node of this protocol
+  refuses `PRAGMA show_tables` to tenant users (see Security) and bare words as table function
+  arguments (see Breaking), which is why an older one may not serve.
+- Liquibase `0068` adds the tables `qodstate_workload_issuer` and `qodstate_workload_mapping` and
+  teaches the policy-version function about them.
 - **Personal access tokens can have a maximum lifetime; nothing changes until one is set.**
   Liquibase `0069` adds `pat_max_ttl_sec` to tenants and users, two token columns
   (`chain_created_at`, filled for every existing token from its chain's first token, and
@@ -21,13 +26,10 @@
   While `0069` runs, replicas still on an earlier release pause every call made with a personal
   access token until its backfill commits (a single pass over the tokens); session and password
   sign-ins are unaffected.
-- **Statements now stop after an hour by default, and every node must be restarted.** Liquibase
-  `0070` adds `statement_timeout_sec` and `statement_timeout_by_superuser` to pools.
-  `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
+- **Statements now stop after an hour by default.** Liquibase `0070` adds `statement_timeout_sec`
+  and `statement_timeout_by_superuser` to pools. `QOD_STATEMENT_TIMEOUT_SEC` (default 3600) stops
   any statement still running past it, on its node; set it to `0` to keep statements unbounded, or
-  give a pool a longer limit (see Security). Set the same value on every replica. Restart every node
-  so it refuses bare words as table function arguments (see Breaking); a node started before the
-  upgrade still accepts them, and still loops on `summary(<bare word>)`.
+  give a pool a longer limit (see Security). Set the same value on every replica.
 
 ### Breaking
 
@@ -110,6 +112,17 @@
 
 ### Security
 
+- **`PRAGMA show_tables` no longer lists tables a user has no grant on** (GHSA-2q4r-2pfw-3pmr).
+  `SHOW TABLES` and `SHOW ALL TABLES` bind to `PRAGMA show_tables` and `show_tables_expanded`, and
+  nodes refused the `SHOW` forms to tenant users but admitted both pragmas. `PRAGMA show_tables`
+  reads `duckdb_tables()` and `duckdb_views()` unfiltered, so a user with grants on some tables
+  listed every table and view name of the catalog. Nodes now refuse both pragmas to everyone but
+  superusers, and the gateway answers a lone `PRAGMA show_tables` or `show_tables_expanded` from a
+  tenant user as it answers `SHOW TABLES` and `SHOW ALL TABLES`: the tables and views the user's
+  grants cover.
+  `SHOW TABLES` now lists them across DuckDB's search path, as DuckDB does (the session schema,
+  the catalog's `main` schema and temporary tables), where it listed the session schema alone.
+  The two pragmas leave the tenant initSql allowlist. Restart every node (see Upgrading).
 - **A kill or a time limit now stops the statement on its node** (GHSA-5px6-7m8w-p99q). `qod
   statement kill`, `POST /api/statement/kill`, a revoked token's kill and every statement time
   limit answered at once but only disconnected from the node, which kept running the statement

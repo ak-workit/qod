@@ -238,8 +238,9 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 12 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 14), and such a node
-refuses every handle of another version, the probe's included (and a protocol 14 node refuses theirs).
+`v` is 13 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 15), and such a node
+refuses every handle of another version, the probe's included (and a protocol 15 node refuses theirs).
+A change to what a node admits or refuses bumps both, so an older node never serves after an upgrade.
 The handle carries a required `task` (`NodeTask`): `""` for an ordinary statement, and `"facts"` for
 the facts call of the distributed engine ("Distributed queries" below), which qod-node answers with the
 statement's plan facts (format 6, `kPlanFactsVersion`: each filter operator's
@@ -330,7 +331,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 14).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 15).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs
@@ -2535,6 +2536,17 @@ Every scalar in [src/main/resources/application.conf](src/main/resources/applica
   scalar macro whose body reaches a catalog listing superuser-class (`pg_get_viewdef`: with the
   gateway screens gone it would print every view's SQL); that rule reads scalar macros only, so
   review any new built-in table macro that reads a listing by hand (DuckDB 2.0.1 has none).
+- **Bump the node protocol and the handle version when a node admits or refuses something new.** A
+  node an earlier release started keeps serving a manager whose handles it still reads, so a node fix
+  that ships without a bump is not in force until someone restarts every node. Bump together
+  `QOD_NODE_PROTOCOL` (native/qod-node/CMakeLists.txt), `QodNodeBinary.Protocol`,
+  `qod_node.NODE_PROTOCOL`, the node image's `ARG QOD_NODE_PROTOCOL`, the marker in
+  `process_test.sh`, `kHandleVersion` and `NodeHandles.Version` (with what the new version means in
+  both comments), the golden `native/qod-node/tests/golden/handle-v<N>.txt` (renamed and re-signed:
+  its `handle` and `prelude`) and the handles the C++ tests mint (`handle_test.cpp`, which also
+  refuses the previous version, `handle_tool.cpp`, `test_credentials.hpp`, `test_handles.hpp`), then
+  say "Restart every node" under the release's Upgrading in CHANGELOG.md and as an `after` step of
+  its entry in `upgrades.json`.
 - **Add every new RBAC table to the policy-version trigger.** `qod_bump_policy_version()` (Liquibase
   `0050`, extended by `0051` and `0052`) bumps `qodstate_tenant.policy_version` on writes to the
   tables it is attached to, and `qod_bump_every_policy_version()` (`0054`) bumps every tenant on a
