@@ -78,6 +78,21 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
     s.searchStatements(StatementQuery(tenants = Some(Set.empty))).size shouldBe 0
   }
 
+  it should "filter by the personal access tokens that ran a statement" in withStore { s =>
+    s.appendStatements(
+      List(
+        ev("by a").copy(patId = Some("pat-a")),
+        ev("by b").copy(patId = Some("pat-b")),
+        ev("by a login session")
+      )
+    )
+    s.searchStatements(StatementQuery(patIds = Some(Set("pat-a", "pat-c"))))
+      .map(_.event.sql) shouldBe List("by a")
+    // A login session's statement has no token: an empty set matches nothing.
+    s.searchStatements(StatementQuery(patIds = Some(Set.empty))) shouldBe empty
+    s.searchStatements(StatementQuery()).size shouldBe 3
+  }
+
   it should "filter by pool" in withStore { s =>
     s.appendStatements(List(ev(pool = "bi"), ev(pool = "etl")))
     val result = s.searchStatements(StatementQuery(pool = Some("bi")))

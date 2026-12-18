@@ -695,6 +695,9 @@ object ManagerServerHarness:
       id => sup.getTenantById(id),
       sup,
       restCaller,
+      // Mirror Main: the tokens minted from a token, from the PAT store when wired.
+      tokensMintedFrom = (userId, patId) =>
+        patStore.toList.flatMap(_.listSubtree(userId, patId).map(_.id)),
       tableCountOf = tenantDbs.tableCountFor
     )
     // Mirror Main: users' own S3 credentials; no data folder in this harness.

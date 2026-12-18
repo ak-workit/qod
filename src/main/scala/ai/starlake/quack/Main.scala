@@ -2351,6 +2351,8 @@ object Main extends IOApp with LazyLogging:
         id => sup.getTenantById(id),
         sup,
         restCaller,
+        // A token reads the history of the tokens minted from it, at any depth.
+        tokensMintedFrom = (userId, patId) => patStore.listSubtree(userId, patId).map(_.id),
         // The table counts the database list shows, for the databases a member may connect to.
         tableCountOf = tenantDbs.tableCountFor
       )

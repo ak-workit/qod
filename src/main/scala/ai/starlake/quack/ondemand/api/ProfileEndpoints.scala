@@ -38,7 +38,8 @@ object ProfileEndpoints:
       .out(jsonBody[UsageResponse])
 
   /** The calling user's own statements from statement history, newest first (default 50, capped at
-    * 500), in the rows the admin history list answers.
+    * 500), in the rows the admin history list answers. A personal access token gets only those run
+    * with it or a token minted from it.
     */
   val statements: PublicEndpoint[
     (Option[Int], Option[String]),
@@ -52,8 +53,9 @@ object ProfileEndpoints:
       .in(authToken)
       .out(jsonBody[StatementSearchResponse])
 
-  /** How one of the caller's own distributed statements ran. Another user's row and a one-node row
-    * answer the same 404 as a missing one.
+  /** How one of the caller's own distributed statements ran. Another user's row, a one-node row
+    * and, for a personal access token, a statement it did not run answer the same 404 as a missing
+    * one.
     */
   val statementRun: PublicEndpoint[
     (String, Option[String]),

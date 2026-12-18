@@ -140,7 +140,9 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       sessionOf: String => Option[SessionTokenStore.Session] = _ => None,
       telemetry: TelemetryStore = NoopTelemetryStore,
       store: InMemoryControlPlaneStore = new InMemoryControlPlaneStore(),
-      executorOf: Option[PoolSupervisor => CatalogPreviewHandlers.PreviewExecutor] = None
+      executorOf: Option[PoolSupervisor => CatalogPreviewHandlers.PreviewExecutor] = None,
+      // The PAT lookup behind the profile handlers (`my_usage`), as Main's `RestCaller` holds it.
+      patOf: String => Option[PatPrincipal] = _ => None
   ): McpDataTools =
     require(
       executorOf.isEmpty || (executor eq NoExecutor),
@@ -183,7 +185,8 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       telemetry,
       _ => None,
       sup,
-      RestCaller()
+      RestCaller(patOf = patOf),
+      tokensMintedFrom = (_, _) => Nil
     )
     new McpDataTools(
       cfg,
@@ -392,7 +395,8 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
       NoopTelemetryStore,
       _ => None,
       sup,
-      RestCaller()
+      RestCaller(),
+      tokensMintedFrom = (_, _) => Nil
     )
     new McpDataTools(
       McpConfig(),
@@ -590,7 +594,8 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     )
     val tools = fixture(
       rangeExecutor(1),
-      sessionOf = t => Option.when(t == McpSuperuserPat.Token)(session)
+      sessionOf = t => Option.when(t == McpSuperuserPat.Token)(session),
+      patOf = t => Option.when(t == McpSuperuserPat.Token)(McpSuperuserPat.Principal)
     )
     val out = call(tools, "my_usage", McpSuperuserPat.principal)
     withClue(out)(out.isRight shouldBe true)
@@ -609,26 +614,10 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     val telemetry = new RecordingTelemetryStore
     telemetry.appendStatements(
       List(("alice", Tenant), ("bob", Tenant), ("alice", "globex")).map { (user, tenant) =>
-        ai.starlake.quack.ondemand.telemetry.StatementEvent(
-          java.time.Instant.now(),
-          user,
-          tenant,
-          "sales",
-          "n1",
-          s"SELECT '$user@$tenant'",
-          1L,
-          None,
-          "ok",
-          None
-        )
+        statementBy(user, tenant, s"SELECT '$user@$tenant'", Some("pat-1"))
       }
     )
-    val tools = fixture(
-      rangeExecutor(1),
-      sessionOf = t => Option.when(t == patToken)(session),
-      telemetry = telemetry
-    )
-    val out = call(tools, "my_usage", patFor(Some(Tenant), admin = false))
+    val out = call(myUsageTools(session, telemetry), "my_usage", alicesPat)
     withClue(out)(out.isRight shouldBe true)
     val statements = out.toOption.get.hcursor.downField("statements").downField("statements")
     val seen       = statements.values.toList.flatten.map { s =>
@@ -637,6 +626,70 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     // bob's statement in the same tenant and alice's namesake in another tenant stay out.
     seen shouldBe List((Some("alice"), Some(Tenant)))
   }
+
+  it should "list only the statements the calling token ran, never its owner's others" in {
+    val session = SessionTokenStore.Session(
+      AuthenticatedProfile("alice", "user", Set.empty, Map.empty, "pat", Some(Tenant)),
+      SessionScope(superuser = false, manageableTenants = Set.empty),
+      java.time.Instant.now()
+    )
+    val telemetry = new RecordingTelemetryStore
+    telemetry.appendStatements(
+      List(
+        statementBy("alice", Tenant, "SELECT 'with this token'", Some("pat-1")),
+        statementBy("alice", Tenant, "SELECT 'with another token'", Some("pat-2")),
+        statementBy("alice", Tenant, "SELECT 'from the console'", None)
+      )
+    )
+    val out = call(myUsageTools(session, telemetry), "my_usage", alicesPat)
+    withClue(out)(out.isRight shouldBe true)
+    val sql = out.toOption.get.hcursor
+      .downField("statements")
+      .downField("statements")
+      .values
+      .toList
+      .flatten
+      .flatMap(_.hcursor.get[String]("sql").toOption)
+    sql shouldBe List("SELECT 'with this token'")
+  }
+
+  /** alice's token `pat-1`, a tenant user's, as the MCP route resolves it. */
+  private def alicesPat: McpPrincipal = patFor(Some(Tenant), admin = false)
+
+  private def myUsageTools(
+      session: SessionTokenStore.Session,
+      telemetry: TelemetryStore
+  ): McpDataTools =
+    val pat = alicesPat match
+      case p: McpPrincipal.Pat => p.p
+      case other               => fail(s"expected a PAT principal, got $other")
+    fixture(
+      rangeExecutor(1),
+      sessionOf = t => Option.when(t == patToken)(session),
+      telemetry = telemetry,
+      patOf = t => Option.when(t == patToken)(pat)
+    )
+
+  private def statementBy(
+      user: String,
+      tenant: String,
+      sql: String,
+      patId: Option[String]
+  ): ai.starlake.quack.ondemand.telemetry.StatementEvent =
+    ai.starlake.quack.ondemand.telemetry
+      .StatementEvent(
+        java.time.Instant.now(),
+        user,
+        tenant,
+        "sales",
+        "n1",
+        sql,
+        1L,
+        None,
+        "ok",
+        None
+      )
+      .copy(patId = patId)
 
   it should "carry the PAT owner's realm as superuserAdmissible: true only for a tenant-less owner" in {
     val captured = ListBuffer.empty[ExecCaller]

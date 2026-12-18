@@ -177,7 +177,11 @@ final case class StatementQuery(
     limit: Int = 50,
     beforeId: Option[Long] = None,
     /** Ascending keyset cursor: rows with a greater id, oldest first. Exclusive with `beforeId`. */
-    afterId: Option[Long] = None
+    afterId: Option[Long] = None,
+    /** Only the rows run with one of these personal access tokens (`pat_id`). A row a login session
+      * ran has none, so an empty set matches nothing. None: whoever ran it.
+      */
+    patIds: Option[Set[String]] = None
 )
 
 /** One row returned by [[TelemetryStore.searchStatements]]. */
