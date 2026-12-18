@@ -171,6 +171,20 @@
   token may not read. A token now reads the statements run with it or with a token minted from it;
   a console session still reads every statement of its user. The per-day usage counts stay the
   owner's: they carry no SQL and are not kept per token.
+- **A tenant admin's user list and user creation act on the tenant they were checked against.**
+  A request names its tenant by id or by display name. The user list checked the caller's scope on
+  the name as sent and the user creation on one reading of it, while the action read it again, id
+  or display name, whichever matched first. When a superuser had given one tenant a display name
+  equal to another tenant's id, an admin of the first could list and create users in the second,
+  and the second's own admins were refused. The name is now resolved once, an id first, and the
+  scope is checked on the tenant the action uses; a tenant admin can also list their users by their
+  tenant's display name (#487).
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@danielzurawski](https://github.com/danielzurawski) (#482)
 
 ## 0.17.2
 
