@@ -241,7 +241,9 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       val is = current.sameProcessAs(n)
       if n.sameProcessAs(before) && lookups.incrementAndGet() == 2 then
         lookedUp.countDown()
-        resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        // Marked as blocking, so the runtime hands this compute thread's queue and timers to
+        // another thread: a plain wait here can hold the first-check loop's sleep with it.
+        scala.concurrent.blocking(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
       is
     val fiber = probe.start(() => List(current), listed).unsafeRunSync()
     lookedUp.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
@@ -271,7 +273,9 @@ class HealthProbeSpec extends AnyFlatSpec with Matchers:
       val is = current.sameProcessAs(n)
       if n.sameProcessAs(before) && lookups.incrementAndGet() == 2 then
         lookedUp.countDown()
-        resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        // Marked as blocking, so the runtime hands this compute thread's queue and timers to
+        // another thread: a plain wait here can hold the first-check loop's sleep with it.
+        scala.concurrent.blocking(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
       is
     val probe = new HealthProbe(
       tracker = tracker,
