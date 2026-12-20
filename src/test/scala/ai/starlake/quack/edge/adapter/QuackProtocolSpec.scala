@@ -104,7 +104,8 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
         val ex       = intercept[QuackWireError.Transient] {
           protocol.open(endpoint, token).unsafeRunSync()
         }
-        ex.getMessage shouldBe "Invalid Input Error: Database was closed"
+        // The manager's words, never the node's: an invalidated node quotes another session's error.
+        ex.getMessage shouldBe QuackProtocol.DatabaseClosed
         transport.requests.size shouldBe 1
       finally allocator.close()
     }

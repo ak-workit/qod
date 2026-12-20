@@ -2280,7 +2280,9 @@ Per-node fields surfaced via `/api/pool/list`:
 - `p50Ms`/`p95Ms`/`p99Ms` - rolling 256-sample window
 - `healthy` / `draining` - tracker flags
 - `unhealthyReason` / `unhealthyDetail` / `unhealthySince` - while a node is unhealthy, why
-  (`unreachable`: nothing answers at its address; `probe_lost` / `probe_refused`: the health probe's
+  (`unreachable`: nothing answers at its address; `database_closed`: it answers with its database
+  closed, as it does while it stops, or invalidated by an internal error, when only a restart brings
+  it back; `probe_lost` / `probe_refused`: the health probe's
   statement was lost, or answered with an error, often a catalog that cannot be reached;
   `handle_refused`: it refuses the manager's session handles, the detail says whether a node-key
   secret or the clocks disagree; `unenforced`; `local_files_on`; `probe_error`; `statement_failed`:

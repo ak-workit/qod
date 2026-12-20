@@ -37,6 +37,21 @@ class ProbeVerdictCauseSpec extends AnyFlatSpec with Matchers:
     c.get.detail should include("127.0.0.1:23901")
   }
 
+  it should "tell a node whose database is closed from one where nothing answers" in {
+    // The probe's own connect, then a statement's: both read the manager's fixed text, never the
+    // node's, so neither can be spelled by a node error.
+    val probed =
+      cause(ProbeVerdict.Failed(QuackError.Transient(QuackProtocol.DatabaseClosed, true)))
+    probed shouldBe Some(NodeUnhealthy.databaseClosed(n.host, n.port))
+    probed.get.code shouldBe "database_closed"
+    probed.get.detail should include("127.0.0.1:23901")
+    ProbeVerdict.sendCause(n, QuackProtocol.DatabaseClosed, notSent = true).code shouldBe
+      "database_closed"
+    ProbeVerdict.sendCause(n, "Connection refused", notSent = true).code shouldBe "unreachable"
+    ProbeVerdict.sendCause(n, s"x ${QuackProtocol.DatabaseClosed}", notSent = true).code shouldBe
+      "unreachable"
+  }
+
   it should "tell a lost probe from one the node refused, quoting neither error" in {
     val secret  = "password authentication failed for user qod_owner at pg.internal:5432"
     val lost    = cause(ProbeVerdict.Failed(QuackError.Transient(secret))).get

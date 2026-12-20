@@ -120,6 +120,7 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
     out should matchPattern { case QuackResponse.Failed(QuackError.Transient(_, true), _) => }
     tracker.snapshot("closed").healthy shouldBe false
     tracker.snapshot("closed").routable shouldBe false
+    tracker.snapshot("closed").unhealthy.map(_.code) shouldBe Some("database_closed")
 
   "QuackHttpAdapter" should "delegate to client, track load on success" in:
     val client  = new FakeClient(Map("quack:127.0.0.1:0" -> (() => TestArrow.okResponse(42L))))

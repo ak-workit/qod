@@ -72,8 +72,10 @@ object ProbeVerdict:
           else if NodeHandles.ClockRefusals.exists(nodeText.contains) then NodeUnhealthy.HandleClock
           else NodeUnhealthy.HandleRefused
         )
-      case Unenforced                            => Some(NodeUnhealthy.Unenforced)
-      case LocalFilesNotOff(reason)              => Some(NodeUnhealthy.localFilesOn(reason))
+      case Unenforced               => Some(NodeUnhealthy.Unenforced)
+      case LocalFilesNotOff(reason) => Some(NodeUnhealthy.localFilesOn(reason))
+      case Failed(QuackError.Transient(m, _)) if m == QuackProtocol.DatabaseClosed =>
+        Some(NodeUnhealthy.databaseClosed(node.host, node.port))
       case Failed(QuackError.Transient(_, true)) =>
         Some(NodeUnhealthy.unreachable(node.host, node.port))
       case Failed(QuackError.Transient(_, _)) => Some(NodeUnhealthy.ProbeLost)
@@ -92,13 +94,16 @@ object ProbeVerdict:
 
   /** Why `node` is unhealthy after a statement sent to it failed in transport (`message`, as
     * [[QuackError.Transient]] carries it), read as the probe reads its own failure: a refused
-    * session handle by its markers, a statement that never left (`notSent`: no connection) as
-    * unreachable, and only one that may have reached the node as a statement lost.
+    * session handle by its markers, a connection the node refused with its database closed
+    * ([[QuackProtocol.DatabaseClosed]]) as such, any other statement that never left (`notSent`: no
+    * connection) as unreachable, and only one that may have reached the node as a statement lost.
     */
   def sendCause(node: RunningNode, message: String, notSent: Boolean): NodeUnhealthy.Cause =
     QuackError.Transient(message, notSent) match
       case QuackHttpClient.HandleRefused(nodeText) =>
         cause(node, HandleRefused(nodeText)).getOrElse(NodeUnhealthy.HandleRefused)
+      case _ if message == QuackProtocol.DatabaseClosed =>
+        NodeUnhealthy.databaseClosed(node.host, node.port)
       case _ if notSent => NodeUnhealthy.unreachable(node.host, node.port)
       case _            => NodeUnhealthy.StatementLost
 

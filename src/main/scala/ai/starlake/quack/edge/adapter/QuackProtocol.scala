@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
+import ai.starlake.quack.edge.quack.QuackWire
 import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.IORuntime
 import com.typesafe.scalalogging.LazyLogging
@@ -195,16 +196,29 @@ final class QuackProtocol(
       }
     }
 
-object QuackProtocol:
+object QuackProtocol extends LazyLogging:
+
+  /** The message of the Transient a node's database closed or invalidated fails as
+    * ([[connectRefused]]): the manager's own words, never the node's. An invalidated node quotes
+    * the error that invalidated it, which another session's statement raised, and a Transient's
+    * text reaches the client and history unread. The health cause reads it by equality
+    * ([[ProbeVerdict.cause]], [[ProbeVerdict.sendCause]]).
+    */
+  val DatabaseClosed: String = "the node's database is closed or invalidated"
 
   /** A node's ERROR_RESPONSE to CONNECTION_REQUEST. Transient when it sets `must_invalidate`: the
     * node's database is closed (the node is stopping) or invalidated, nothing of a statement was
-    * sent, and another node can take it. Permanent otherwise (a refused token).
+    * sent, and another node can take it. Its text is [[DatabaseClosed]], the node's logged at
+    * DEBUG. Permanent otherwise (a refused token), with the node's text.
     */
   private[adapter] def connectRefused(bytes: Array[Byte]): QuackWireError =
     val message = QuackNativeBridge.extractErrorMessage(bytes)
-    if ai.starlake.quack.edge.quack.QuackWire.invalidatesNode(bytes) then
-      QuackWireError.Transient(message)
+    if QuackWire.invalidatesNode(bytes) then
+      logger.debug(
+        s"node refused the connection, its database closed or invalidated: " +
+          ai.starlake.quack.edge.authz.NodeHandles.refusalText(message)
+      )
+      QuackWireError.Transient(DatabaseClosed)
     else QuackWireError.Permanent(message)
 
   /** Default node lease (Quack v3 `heartbeat_timeout_seconds`), config `nodeLeaseSec`. */
@@ -540,7 +554,7 @@ final class Connection private[adapter] (
     */
   def interrupt(within: FiniteDuration): IO[Unit] =
     transport
-      .send(url, ai.starlake.quack.edge.quack.QuackWire.encodeCancel(connectionId))
+      .send(url, QuackWire.encodeCancel(connectionId))
       .void
       .timeoutTo(within, IO.unit)
       .handleError { e =>

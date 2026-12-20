@@ -721,7 +721,7 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
         client.query(endpoint, token, "SELECT 1", None, authorize).unsafeRunSync() match
           case QuackResponse.Failed(QuackError.Transient(msg, notSent), _) =>
-            msg should include("Database was closed")
+            msg shouldBe QuackProtocol.DatabaseClosed
             notSent shouldBe true
           case other => fail(s"expected Failed(Transient), got $other")
         transport.count(MessageType.PrepareRequest) shouldBe 0
