@@ -69,6 +69,7 @@ object HandshakeAudit:
 
   val InvalidCredentials     = "invalid_credentials"
   val AccountLocked          = "account_locked"
+  val TooManyAttempts        = "too_many_attempts"
   val PasswordChangeRequired = "password_change_required"
   val NoCredentials          = "no_credentials"
   val NoAuthenticator        = "no_authenticator"
@@ -78,10 +79,12 @@ object HandshakeAudit:
   val UnverifiedEmail        = "unverified_email"
   val TenantForbidden        = "tenant_forbidden"
   val NoPoolAccess           = "no_pool_access"
+  val BearerSuperuserOff     = "bearer_superuser_off"
 
   val Reasons: Set[String] = Set(
     InvalidCredentials,
     AccountLocked,
+    TooManyAttempts,
     PasswordChangeRequired,
     NoCredentials,
     NoAuthenticator,
@@ -90,5 +93,6 @@ object HandshakeAudit:
     NoUserName,
     UnverifiedEmail,
     TenantForbidden,
-    NoPoolAccess
+    NoPoolAccess,
+    BearerSuperuserOff
   )

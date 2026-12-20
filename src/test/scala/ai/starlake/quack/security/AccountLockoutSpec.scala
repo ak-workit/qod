@@ -1,6 +1,6 @@
 package ai.starlake.quack.security
 
-import ai.starlake.quack.LockoutConfig
+import ai.starlake.quack.{LockoutConfig, SignInThrottleConfig}
 import ai.starlake.quack.edge.auth.{AuthFailure, AuthScope, DatabaseAuthenticator}
 import ai.starlake.quack.edge.config.DatabaseAuthConfig
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, UserStore}
@@ -80,12 +80,18 @@ class AccountLockoutSpec extends AnyFlatSpec with Matchers:
     try
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
-      val users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass, lockout = cfg)
-      val auth  =
+      val users = new UserStore(
+        url,
+        TestPostgres.pgUser,
+        TestPostgres.pgPass,
+        lockout = cfg,
+        // The opt-in lockout alone: SignInThrottleSpec covers the throttle and the two together.
+        throttle = SignInThrottleConfig(maxFailures = 0)
+      )
+      val auth =
         new DatabaseAuthenticator(
           authConfig(url),
           roleClaim = "role",
-          lockout = cfg,
           lockoutStore = Some(users)
         )
       try test(users, auth, url)

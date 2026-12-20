@@ -130,7 +130,12 @@ object AdminResetCli:
             val tls =
               if mgrCfg.embeddedPostgres.enabled then PgTls.empty
               else PgTls.fromConfig(mgrCfg.defaultMetastore)
-            val store = UserStore.fromDefaultMetastore(meta, mgrCfg.auth.lockout, tls)
+            val store = UserStore.fromDefaultMetastore(
+              meta,
+              mgrCfg.auth.lockout,
+              mgrCfg.auth.signInThrottle,
+              tls
+            )
             try
               val updated = usernames.distinct.filter(u =>
                 reset(store, u, password, mustChange, reenable, out) == 0

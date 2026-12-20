@@ -79,7 +79,7 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
   "DatabaseAuthenticator" should "authenticate an enabled user with the correct password" in
     withFreshDb { (store, url) =>
       store.upsertUserWithHash(None, "root", hash("rootpw"), "admin", enabled = true)
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         val r = auth.authenticate(AuthScope.System, "root", "rootpw")
         r.isRight shouldBe true
@@ -93,7 +93,7 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
       store.upsertTenant(Tenant(id = "acme", displayName = "acme"))
       store.upsertUserWithHash(None, "root", hash("rootpw"), "admin", enabled = true)
       store.upsertUserWithHash(Some("acme"), "alice", hash("alicepw"), "user", enabled = true)
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         val system = auth.authenticate(AuthScope.System, "root", "rootpw").toOption.get
         val tenant = auth.authenticate(AuthScope.Tenant("acme"), "alice", "alicepw").toOption.get
@@ -112,7 +112,7 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
   it should "reject a DISABLED user presenting the CORRECT password, with the same error as a wrong password" in
     withFreshDb { (store, url) =>
       store.upsertUserWithHash(None, "root", hash("rootpw"), "admin", enabled = false)
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         val disabledResult = auth.authenticate(AuthScope.System, "root", "rootpw")
         val badPwResult    = auth.authenticate(AuthScope.System, "root", "wrong-password")
@@ -127,7 +127,7 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
       import ai.starlake.quack.model.Tenant
       store.upsertTenant(Tenant(id = "acme", displayName = "acme"))
       store.upsertUserWithHash(Some("acme"), "alice", hash("alicepw"), "admin", enabled = false)
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         val r = auth.authenticate(AuthScope.Tenant("acme"), "alice", "alicepw")
         r.isLeft shouldBe true
@@ -142,7 +142,7 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
       // oracle that also feeds targeted lockout DoS. The two failures must be
       // indistinguishable on the wire.
       store.upsertUserWithHash(None, "root", hash("rootpw"), "admin", enabled = true)
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         val missing = auth.authenticate(AuthScope.System, "ghost", "whatever")
         val wrongPw = auth.authenticate(AuthScope.System, "root", "wrong-password")
@@ -157,7 +157,8 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
       // raw JDBC exception text to the unauthenticated caller.
       val auth = new DatabaseAuthenticator(
         authConfig(url, systemQuery = "SELECT nope FROM qodstate_missing WHERE username = ?"),
-        roleClaim = "role"
+        roleClaim = "role",
+        lockoutStore = None
       )
       try
         val r = auth.authenticate(AuthScope.System, "root", "pw")
@@ -175,7 +176,8 @@ class UserEnabledAuthSpec extends AnyFlatSpec with Matchers:
       store.upsertUserWithHash(None, "root", hash("rootpw"), "admin", enabled = true)
       val auth = new DatabaseAuthenticator(
         authConfig(url, systemQuery = LegacySystemQuery),
-        roleClaim = "role"
+        roleClaim = "role",
+        lockoutStore = None
       )
       try
         val r = auth.authenticate(AuthScope.System, "root", "rootpw")

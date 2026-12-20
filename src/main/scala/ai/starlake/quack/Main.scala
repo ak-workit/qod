@@ -95,6 +95,7 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[ManagementOidcConfig]      = ProductHint[ManagementOidcConfig](camelMapping)
   given ProductHint[ManagementAuthConfig]      = ProductHint[ManagementAuthConfig](camelMapping)
   given ProductHint[LockoutConfig]             = ProductHint[LockoutConfig](camelMapping)
+  given ProductHint[SignInThrottleConfig]      = ProductHint[SignInThrottleConfig](camelMapping)
   given ProductHint[ManagerAuthConfig]         = ProductHint[ManagerAuthConfig](camelMapping)
   given ProductHint[DefaultMetastoreConfig]    = ProductHint[DefaultMetastoreConfig](camelMapping)
   given ProductHint[HaConfig]                  = ProductHint[HaConfig](camelMapping)
@@ -139,6 +140,7 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[ManagementOidcConfig]     = deriveReader[ManagementOidcConfig]
   given ConfigReader[ManagementAuthConfig]     = deriveReader[ManagementAuthConfig]
   given ConfigReader[LockoutConfig]            = deriveReader[LockoutConfig]
+  given ConfigReader[SignInThrottleConfig]     = deriveReader[SignInThrottleConfig]
   given ConfigReader[ManagerAuthConfig]        = deriveReader[ManagerAuthConfig]
   given ConfigReader[DefaultMetastoreConfig]   = deriveReader[DefaultMetastoreConfig]
   given ConfigReader[HaConfig]                 = deriveReader[HaConfig]
@@ -407,6 +409,12 @@ object Main extends IOApp with LazyLogging:
     // Then an empty FlightSQL auth chain: the edge and the Quack front door would refuse every
     // client.
     BootPreflight.checkEdgeAuthAvailable(authCfg).left.foreach(msg => sys.error(msg))
+    // A bearer that may sign in as a superuser, or an external JWT provider checking no issuer or
+    // audience (GHSA-6jgf-mwgm-8wxv): said on stderr, which the default ERROR level cannot swallow.
+    BootPreflight.checkJwtMaxLifetime(authCfg.jwt.maxLifetimeSec).left.foreach(sys.error)
+    BootPreflight
+      .bearerAuthWarnings(authCfg, mgrCfg0.auth.management.sessionJwtSecret)
+      .foreach(w => System.err.println(w))
     // Then a manager nothing could create a session on (a personal access token is minted with
     // one): `/api` would be unreachable.
     BootPreflight
@@ -479,6 +487,10 @@ object Main extends IOApp with LazyLogging:
     // preflight below.
     BootPreflight
       .checkLockoutSmtp(mgrCfg0.auth.lockout.enabled, mgrCfg0.smtp.host)
+      .left
+      .foreach(msg => sys.error(msg))
+    BootPreflight
+      .checkSignInThrottle(mgrCfg0.auth.signInThrottle)
       .left
       .foreach(msg => sys.error(msg))
     logger.info(
@@ -615,12 +627,22 @@ object Main extends IOApp with LazyLogging:
           .left
           .foreach(msg => sys.error(msg))
       BootPreflight.probeLockoutColumns(controlPlaneUrl, dm.pgUser, dm.pgPassword)
+    if authCfg.database.enabled then
+      val dm = mgrCfg.defaultMetastore
+      BootPreflight
+        .throttleDbWarning(
+          throttleOn = mgrCfg.auth.signInThrottle.on,
+          controlPlaneUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls),
+          authUrl = authCfg.database.jdbcUrl
+        )
+        .foreach(System.err.println)
 
     // One shared Hikari pool against qodstate_user; closed in the shutdown hook.
     val userStore =
       UserStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
         mgrCfg.auth.lockout,
+        mgrCfg.auth.signInThrottle,
         tls = pgTls
       )
     BootPreflight.seedAdminUsers(userStore, mgrCfg.admin)
@@ -1029,7 +1051,6 @@ object Main extends IOApp with LazyLogging:
       authCfg,
       authCfg.jwt.secretKey,
       Some(tenantOidcRegistry),
-      lockout = mgrCfg.auth.lockout,
       lockoutStore = Some(userStore)
     )
 
@@ -1080,7 +1101,9 @@ object Main extends IOApp with LazyLogging:
     // into) with zero call-site changes.
     val auditRecorder = new AuditRecorder(
       telemetryStore,
-      sessionLookup = t => sessionTokens.get(t).orElse(patAuthenticator.sessionOf(t)),
+      // MCP's view: the admin tools audit through the REST handlers they share, as the token's
+      // owner; a token restricted on tools reaches no admin route of /api.
+      sessionLookup = t => sessionTokens.get(t).orElse(patAuthenticator.mcpSessionOf(t)),
       patIdOf = t => patAuthenticator.resolve(t).map(_.patId)
     )
 
@@ -2078,7 +2101,9 @@ object Main extends IOApp with LazyLogging:
           userStore,
           patCeilingSec = mgrCfg.pat.maxTtlSec,
           audit = auditRecorder,
-          sessionOf = bearerSessionOf
+          // MCP's view: only its admin routes read it (the self guard), which /api refuses a
+          // token restricted on tools, so both views agree there, and MCP's user tools need it.
+          sessionOf = credentialScopes.mcpSessionOf
         )
       val roleHandlers       = new RoleHandlers(sup, userHandlers, audit = auditRecorder)
       val groupHandlers      = new GroupHandlers(sup, userHandlers, audit = auditRecorder)
@@ -2196,7 +2221,9 @@ object Main extends IOApp with LazyLogging:
             resolver,
             tenantIdResolver,
             audit = auditRecorder,
-            scopeOf = credentialScopes.scopeOf,
+            // MCP's view: only admin routes reach these on /api, which refuses a token
+            // restricted on tools, so both views agree there, and MCP's source tools need it.
+            scopeOf = credentialScopes.mcpScopeOf,
             catalogAliasOf = catalogAliasOf,
             invalidateSources = federatedSourceCaches.sourcesChanged,
             publish = publisher,
@@ -2513,8 +2540,10 @@ object Main extends IOApp with LazyLogging:
       val mcpRoutes: Option[org.http4s.HttpRoutes[IO]] =
         if !mgrCfg.mcp.enabled then None
         else
+          // MCP's view of a token: one restricted on `tools` keeps its owner's admin tools that it
+          // lists, as McpRoutes checks the axis on every call (GHSA-vg6c-5r7v-wqr8).
           val mcpScopeOf: ai.starlake.quack.ondemand.auth.SessionScope.Resolver =
-            credentialScopes.scopeOf
+            credentialScopes.mcpScopeOf
           for
             cat      <- catalogHandlers
             hist     <- catalogHistoryHandlers

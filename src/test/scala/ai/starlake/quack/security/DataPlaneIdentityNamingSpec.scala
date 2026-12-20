@@ -161,7 +161,8 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
     */
   private def authService(
       fix: SecurityFixtures.Fixture,
-      idp: MockOidcServer.Server
+      idp: MockOidcServer.Server,
+      bearerSuperuser: Boolean
   ): AuthenticationService =
     InMemoryAuthService.realServiceWithChains(
       basic = List(
@@ -183,7 +184,8 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
       ),
       tenantOidcRegistry = Some(
         new TenantOidcRegistry(id => fix.store.listTenants().find(_.id == id), "role")
-      )
+      ),
+      config = InMemoryAuthService.emptyAuthConfig.copy(bearerSuperuser = bearerSuperuser)
     )
 
   /** The handshake as Main wires it (FlightEdgeServer and the front door alike), its supervisor
@@ -231,7 +233,9 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
 
     /** A token from the operator's own external JWT signer. */
     def externalJwt(claims: Map[String, Any]): String =
-      val b = new JWTClaimsSet.Builder().claim("role", "admin")
+      val b = new JWTClaimsSet.Builder()
+        .claim("role", "admin")
+        .expirationTime(new java.util.Date(System.currentTimeMillis() + 300_000L))
       claims.foreach((k, v) => b.claim(k, v))
       val jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), b.build())
       jwt.sign(new MACSigner(JwtSecret))
@@ -247,12 +251,17 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
 
     def askedNames: List[String] = asked.asScala.toList.map(_.username)
 
-  private def withWorld(body: World => Unit): Unit =
+  /** `bearerSuperuser` is `QOD_AUTH_BEARER_SUPERUSER`: on, so that the naming rule is what a
+    * bearer's superuser case pins, unless a case says otherwise.
+    */
+  private def withWorld(body: World => Unit): Unit = withWorld(bearerSuperuser = true)(body)
+
+  private def withWorld(bearerSuperuser: Boolean)(body: World => Unit): Unit =
     val idp = MockOidcServer.boot()
     try
       stubIdp(idp)
       val fix  = seed(idp)
-      val auth = authService(fix, idp)
+      val auth = authService(fix, idp, bearerSuperuser)
       val h    = FlightEdgeHarness.boot(
         fix.store,
         authService = Some(auth),
@@ -391,6 +400,35 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
     boundTo(out, SeededSu, None)
     out.toOption.flatMap(_.profile).map(_.authMethod) shouldBe Some("jwt")
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // QOD_AUTH_BEARER_SUPERUSER off (the default): a bearer from an external provider never binds a
+  // superuser row, however well it names it (GHSA-6jgf-mwgm-8wxv)
+  // ---------------------------------------------------------------------------------------------
+
+  private def refusedForBearerSuperuser(out: Either[HandshakeFailure, HandshakeBound]): Unit =
+    out match
+      case Left(HandshakeFailure.Unauthenticated(msg)) =>
+        msg should include("QOD_AUTH_BEARER_SUPERUSER")
+      case other => fail(s"expected an unauthenticated refusal, got $other")
+
+  "With QOD_AUTH_BEARER_SUPERUSER off, a manager-wide bearer" should
+    "be refused the superuser row its verified preferred_username names" in
+    withWorld(bearerSuperuser = false) { w =>
+      refusedForBearerSuperuser(
+        w.bearer(w.systemToken(Map("preferred_username" -> SeededSu)), superuser = true)
+      )
+      w.askedNames shouldBe empty
+    }
+
+  "With QOD_AUTH_BEARER_SUPERUSER off, an external JWT bearer" should
+    "be refused the superuser row its verified preferred_username names" in
+    withWorld(bearerSuperuser = false) { w =>
+      refusedForBearerSuperuser(
+        w.bearer(w.externalJwt(Map("preferred_username" -> SeededSu)), superuser = true)
+      )
+      w.askedNames shouldBe empty
+    }
 
   // ---------------------------------------------------------------------------------------------
   // Tenant-scoped bearer, validated by the tenant's own IdP (TenantOidcRegistry)

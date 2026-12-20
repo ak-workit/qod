@@ -253,6 +253,50 @@ object BootPreflight extends LazyLogging:
   def checkEdgeAuthAvailable(auth: AuthenticationConfig): Either[String, Unit] =
     if AuthenticationService.configuresProvider(auth) then Right(()) else Left(NoEdgeAuthMessage)
 
+  /** What boot says on stderr of the data plane's bearer providers (GHSA-6jgf-mwgm-8wxv), never
+    * through the logger, whose default ERROR level would swallow it:
+    *
+    *   - with `QOD_AUTH_BEARER_SUPERUSER` on and a bearer provider configured, that such a token
+    *     can sign in as a superuser;
+    *   - with the external JWT provider on, the claims it does not check (`JWT_ISSUER`,
+    *     `JWT_AUDIENCE`): it then accepts any token its key signed, whatever service it was minted
+    *     for. Not when `JWT_SECRET_KEY` equals the configured `sessionSecret` (the Starflow
+    *     pairing): the provider then verifies QoD's own sessions, which carry neither claim, so
+    *     setting either would refuse them.
+    */
+  def bearerAuthWarnings(auth: AuthenticationConfig, sessionSecret: String): List[String] =
+    val jwtOn    = auth.jwt.secretKey.nonEmpty || auth.jwt.publicKeyPath.nonEmpty
+    val bearerOn = jwtOn || auth.keycloak.enabled || auth.google.enabled ||
+      auth.azure.enabled || auth.aws.enabled
+    val starflowPair = auth.jwt.secretKey.nonEmpty && auth.jwt.secretKey == sessionSecret
+    val unchecked    = List("JWT_ISSUER" -> auth.jwt.issuer, "JWT_AUDIENCE" -> auth.jwt.audience)
+      .collect { case (name, v) if v.trim.isEmpty => name }
+    val superuserLine = Option.when(auth.bearerSuperuser && bearerOn)(BearerSuperuserWarning)
+    val claimsLine    = Option.when(jwtOn && !starflowPair && unchecked.nonEmpty)(
+      s"WARNING: the external JWT provider (JWT_SECRET_KEY / JWT_PUBLIC_KEY_PATH) checks no " +
+        s"${unchecked.map(_.stripPrefix("JWT_").toLowerCase(Locale.ROOT)).mkString(" and no ")}: " +
+        "it accepts any token its key signed, whatever service the token was minted for. Set " +
+        s"${unchecked.mkString(" and ")} to what your signer puts in the tokens meant for QoD."
+    )
+    superuserLine.toList ++ claimsLine.toList
+
+  /** Printed (stderr) while a bearer from an external provider may sign in as a superuser. */
+  val BearerSuperuserWarning: String =
+    "WARNING: QOD_AUTH_BEARER_SUPERUSER is on: a bearer token from an external provider (the JWT " +
+      "provider, Keycloak, Google, Azure, AWS) with superuser=true signs in on FlightSQL and the " +
+      "Quack front door as the superuser its user name claim names, past every grant and policy. " +
+      "Whoever holds the signing key or runs the identity provider can then read and write every " +
+      "tenant's data. Turn it off unless they are as trusted as a superuser."
+
+  /** `JWT_MAX_LIFETIME_SEC`: 0 (no bound) or a number of seconds. */
+  def checkJwtMaxLifetime(v: Long): Either[String, Unit] =
+    if v >= 0 then Right(())
+    else
+      Left(
+        s"JWT_MAX_LIFETIME_SEC (quack-flightsql.auth.jwt.maxLifetimeSec) is $v: set 0 for no " +
+          "bound, or the most seconds away an external JWT may expire."
+      )
+
   /** Pure gate: something must be able to create a session. Refuses when the authentication service
     * has no password provider (its basic chain is empty, as with `QOD_AUTH_DB_ENABLED=false` and no
     * Keycloak or Azure password backend) AND system-scope OIDC sign-in is not served: nothing could
@@ -390,6 +434,40 @@ object BootPreflight extends LazyLogging:
           "QOD_AUTH_LOCKOUT_ENABLED=false."
       )
     else Right(())
+
+  /** The sign-in throttle's settings within their ranges: a count of failures from 0 (off) to 1000,
+    * and, while it is on, a longest lock from 1 s to a day.
+    */
+  def checkSignInThrottle(cfg: ai.starlake.quack.SignInThrottleConfig): Either[String, Unit] =
+    if cfg.maxFailures < 0 || cfg.maxFailures > 1000 then
+      Left(
+        s"QOD_AUTH_THROTTLE_MAX_FAILURES (quack-on-demand.auth.signInThrottle.maxFailures) is " +
+          s"${cfg.maxFailures}: it must be 0 (the throttle off) to 1000."
+      )
+    else if cfg.on && (cfg.maxLockSec < 1 || cfg.maxLockSec > 86400) then
+      Left(
+        s"QOD_AUTH_THROTTLE_MAX_LOCK_SEC (quack-on-demand.auth.signInThrottle.maxLockSec) is " +
+          s"${cfg.maxLockSec}: it must be 1 to 86400."
+      )
+    else Right(())
+
+  /** The sign-in throttle counts failures on `qodstate_user` in the control-plane database, so with
+    * the auth database elsewhere it counts nothing for the rows that live only there. The opt-in
+    * lockout refuses to boot in that case ([[checkLockoutDbCoherence]]); the throttle is on by
+    * default, so it warns instead of stopping an upgrade. Names no URL, as one may carry a
+    * password.
+    */
+  def throttleDbWarning(
+      throttleOn: Boolean,
+      controlPlaneUrl: String,
+      authUrl: String
+  ): Option[String] =
+    Option.when(throttleOn && controlPlaneUrl.trim != authUrl.trim)(
+      "WARN: the sign-in throttle counts failed passwords in the control-plane database, but " +
+        "QOD_AUTH_DB_JDBC_URL names another one: accounts that exist only there are not " +
+        "throttled. Point QOD_AUTH_DB_JDBC_URL at the control-plane database (ignore this if both " +
+        "URLs name the same database)."
+    )
 
   /** When lockout is enabled, `qodstate_user` must carry `failed_attempts`, `locked_at`, and
     * `email` -- the three columns Task 9's enforcement reads and writes. A control-plane database

@@ -456,6 +456,8 @@ final class EdgeHandshake(
                         AuthFailure.AccountLocked.message,
                         HandshakeAudit.AccountLocked
                       )
+                    case throttled @ AuthFailure.TooManyAttempts(_) =>
+                      unauthenticated(throttled.message, HandshakeAudit.TooManyAttempts)
                     case AuthFailure.PasswordChangeRequired =>
                       unauthenticated(
                         AuthFailure.PasswordChangeRequired.message,
@@ -504,8 +506,33 @@ final class EdgeHandshake(
               asNamed.copy(user = Some(p.username))
             )
           )
+        // An external bearer names whatever user its signer or identity provider chose, so it
+        // reaches a superuser row only when the operator allows it (GHSA-6jgf-mwgm-8wxv). Refused
+        // here, after the token was checked, before any row is looked up. A management session
+        // keeps its own standing below.
+        case (Some(p), _)
+            if superuser && bearer.isDefined && ownSession.isEmpty &&
+              !authService.bearerSuperuser =>
+          logger.warn(
+            s"handshake refused: a ${p.authMethod} bearer naming '${p.username}' asked for a " +
+              "superuser sign-in, which QOD_AUTH_BEARER_SUPERUSER does not allow"
+          )
+          Left(
+            unauthenticated(
+              EdgeHandshake.BearerSuperuserOff,
+              HandshakeAudit.BearerSuperuserOff,
+              asNamed.copy(user = Some(p.username))
+            )
+          )
         case v => Right(v)
       }
+
+    // Whether the credential may bind a superuser row: a password checked in the system realm; a
+    // management session only when it is a superuser's; an external bearer only with the opt-in.
+    def standing(systemRealm: Boolean): Boolean =
+      systemRealm && (ownSession match
+        case Some(s) => s.scope.superuser
+        case None    => bearer.isEmpty || authService.bearerSuperuser)
 
     named match
       case Left(failure)                            => Left(failure)
@@ -551,8 +578,8 @@ final class EdgeHandshake(
                 jwtRoles,
                 jwtGroups,
                 jwtClaims,
-                // A session's own standing, never the client's superuser flag.
-                superuserAdmissible = superuserAdmissible && ownSession.forall(_.scope.superuser),
+                // The credential's own standing, never the client's superuser flag alone.
+                superuserAdmissible = standing(superuserAdmissible),
                 edge = edge
               ),
               authorize,
@@ -594,6 +621,14 @@ final class EdgeHandshake(
             )
 
 object EdgeHandshake:
+
+  /** The refusal of a bearer from an external provider that asked for a superuser sign-in while
+    * `QOD_AUTH_BEARER_SUPERUSER` is off.
+    */
+  val BearerSuperuserOff: String =
+    "a bearer token from an external identity provider cannot sign in as a superuser: " +
+      "QOD_AUTH_BEARER_SUPERUSER is off. Sign in as the superuser with its password, or drop the " +
+      "superuser flag to sign in as the tenant user the token names"
 
   /** The credential when it is a personal access token: the bearer, else the Basic password. */
   def patTokenOf(

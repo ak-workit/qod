@@ -10,6 +10,7 @@ import {
   patCreateRequest, patStatus, replaceFormValues, revokeOldLabel,
 } from '../auth/patLifetime';
 import { usePatMaximum } from '../auth/usePatMaximum';
+import { adminStanding } from '../auth/patAdmin';
 import ConnectTabs from './ConnectTabs';
 import MultiSelectDropdown from './MultiSelectDropdown';
 
@@ -31,7 +32,9 @@ function fmtAxis(values: string[] | null | undefined, noun: string): string | nu
 function scopeSummary(scope: PatScope | null | undefined): string {
   const parts: string[] = [];
   if (scope?.verbCeiling) parts.push(scope.verbCeiling);
-  if (scope?.dropAdmin) parts.push('no admin');
+  const standing = adminStanding(scope);
+  if (standing === 'dropped') parts.push('no admin');
+  if (standing === 'dropped-on-api') parts.push('no admin on the API');
   const database = fmtAxis(scope?.databases, 'database');
   if (database) parts.push(database);
   const pool = fmtAxis(scope?.pools, 'pool');
@@ -53,6 +56,12 @@ function scopeSummary(scope: PatScope | null | undefined): string {
 // summary, so this is where that difference becomes legible.
 const DETAIL_MAX = 12;
 
+const ADMIN_DETAIL = {
+  inherited: 'inherited from owner',
+  dropped: 'dropped',
+  'dropped-on-api': 'dropped on the REST API, kept on MCP for the listed tools',
+} as const;
+
 function axisDetail(values: string[] | null | undefined, label: string): string {
   if (values == null) return `${label}: unrestricted`;
   if (values.length === 0) return `${label}: none`;
@@ -68,7 +77,7 @@ function scopeDetail(scope: PatScope | null | undefined): string {
   if (scope == null) return 'Unrestricted on every axis.';
   return [
     `Verb ceiling: ${scope.verbCeiling ?? 'unrestricted'}`,
-    `Admin: ${scope.dropAdmin ? 'dropped' : 'inherited from owner'}`,
+    `Admin: ${ADMIN_DETAIL[adminStanding(scope)]}`,
     axisDetail(scope.databases, 'Databases'),
     axisDetail(scope.pools, 'Pools'),
     axisDetail(scope.roles, 'Roles'),
@@ -418,7 +427,7 @@ export function PatSection() {
             </label>
             <label className="checkbox-label cred-check">
               <input type="checkbox" checked={form.dropAdmin} onChange={e => set('dropAdmin', e.target.checked)} />
-              {' '}Drop admin standing on this token
+              {' '}Drop admin standing on this token (implied by databases, pools, roles, branch only or a read-write or DDL ceiling)
             </label>
             <label className="checkbox-label cred-check">
               <input type="checkbox" checked={form.branchOnly} onChange={e => set('branchOnly', e.target.checked)} />

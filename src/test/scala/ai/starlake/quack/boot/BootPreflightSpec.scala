@@ -3,6 +3,7 @@ package ai.starlake.quack.boot
 import ai.starlake.quack.AdminConfig
 import ai.starlake.quack.Main
 import ai.starlake.quack.ManagerConfig
+import ai.starlake.quack.SignInThrottleConfig
 import ai.starlake.quack.ondemand.state.LiquibaseRunner
 import ai.starlake.quack.ondemand.state.PostgresControlPlaneStore
 import ai.starlake.quack.ondemand.state.UserStore
@@ -125,6 +126,45 @@ class BootPreflightSpec extends AnyFlatSpec with Matchers:
       controlPlaneUrl = cpUrl,
       authUrl = authUrl
     ) shouldBe Right(())
+  }
+
+  "checkSignInThrottle" should "take the defaults, the throttle off, and the bounds" in {
+    for cfg <- List(
+        SignInThrottleConfig(),
+        SignInThrottleConfig(maxFailures = 0),
+        SignInThrottleConfig(maxFailures = 0, maxLockSec = 0),
+        SignInThrottleConfig(maxFailures = 1, maxLockSec = 1),
+        SignInThrottleConfig(maxFailures = 1000, maxLockSec = 86400)
+      )
+    do BootPreflight.checkSignInThrottle(cfg) shouldBe Right(())
+  }
+
+  it should "refuse a value out of range, naming its variable" in {
+    for (cfg, variable) <- List(
+        SignInThrottleConfig(maxFailures = -1)   -> "QOD_AUTH_THROTTLE_MAX_FAILURES",
+        SignInThrottleConfig(maxFailures = 1001) -> "QOD_AUTH_THROTTLE_MAX_FAILURES",
+        SignInThrottleConfig(maxLockSec = 0)     -> "QOD_AUTH_THROTTLE_MAX_LOCK_SEC",
+        SignInThrottleConfig(maxLockSec = 86401) -> "QOD_AUTH_THROTTLE_MAX_LOCK_SEC"
+      )
+    do
+      BootPreflight.checkSignInThrottle(cfg) match
+        case Left(msg) => msg should include(variable)
+        case Right(()) => fail(s"expected $cfg to be refused")
+  }
+
+  "throttleDbWarning" should "warn when the throttle counts in another database than the passwords" in {
+    val warning = BootPreflight.throttleDbWarning(
+      throttleOn = true,
+      controlPlaneUrl = cpUrl,
+      authUrl = authUrl
+    )
+    warning.getOrElse(fail("expected a warning")) should include("QOD_AUTH_DB_JDBC_URL")
+    warning.get should not include "otherhost"
+  }
+
+  it should "stay quiet when the URLs coincide or the throttle is off" in {
+    BootPreflight.throttleDbWarning(true, cpUrl, s" $cpUrl ") shouldBe None
+    BootPreflight.throttleDbWarning(false, cpUrl, authUrl) shouldBe None
   }
 
   TestPostgres.dropStrayTestDatabases("qodlck")

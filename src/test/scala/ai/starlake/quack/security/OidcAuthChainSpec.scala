@@ -140,7 +140,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (A1)" should "accept a valid JWT signed by MockOidcServer's key" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val keycloakIssuer = s"${mock.baseUrl}/realms/$Realm"
       val jwt            = JwtTestSigner.mint(
@@ -162,7 +162,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (A2)" should "reject a JWT signed by a different (unknown) RSA key" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val wrongKey    = new RSAKeyGenerator(2048).keyID(UUID.randomUUID().toString).generate()
       val wrongSigner = new RSASSASigner(wrongKey.toRSAPrivateKey)
@@ -191,7 +191,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (A3)" should "reject an expired JWT" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val keycloakIssuer = s"${mock.baseUrl}/realms/$Realm"
       // Negative duration -> exp is in the past
@@ -213,7 +213,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (A4)" should "reject a JWT with the wrong issuer" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val jwt = JwtTestSigner.mint(
         payload = Map("sub" -> "u", "role" -> "admin"),
@@ -230,7 +230,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (A5)" should "reject a JWT with the wrong audience (audience enforcement is enabled when clientId is set)" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val keycloakIssuer = s"${mock.baseUrl}/realms/$Realm"
       // OidcBearerAuthenticator enforces audience when expectedAudience is non-empty.
@@ -255,7 +255,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (B6)" should "authenticate via ROPC with correct credentials" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val result = svc.authenticateBasic(AuthScope.Tenant("acme"), "oidcuser", "oidcpw")
       result shouldBe a[Right[?, ?]]
@@ -269,7 +269,7 @@ class OidcAuthChainSpec extends AnyFlatSpec with Matchers:
   "OidcAuthChainSpec (B7)" should "reject ROPC authentication with wrong password" in:
     val mock = MockOidcServer.boot()
     addKeycloakStubs(mock)
-    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "")
+    val svc = new AuthenticationService(keycloakConfig(mock.baseUrl), "", lockoutStore = None)
     try
       val result = svc.authenticateBasic(AuthScope.Tenant("acme"), "oidcuser", "wrongpw")
       result shouldBe a[Left[?, ?]]

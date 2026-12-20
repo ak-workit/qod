@@ -133,7 +133,10 @@ qod start --version 0.13.1 --download-only
 # QOD_AUTH_AWS_ENABLED), plus a way to sign in to the UI (Keycloak, Azure, or
 # system-scope OIDC: QOD_MGMT_IDENTITY_SOURCE=oidc with QOD_MGMT_OIDC_ISSUER_URL
 # and QOD_MGMT_OIDC_CLIENT_ID). System OIDC gates only the UI and REST, so on
-# its own it is refused at boot
+# its own it is refused at boot. A bearer token from those providers signs in
+# as a tenant's user; with superuser=true it is refused unless
+# QOD_AUTH_BEARER_SUPERUSER=true, and every such token must carry an exp claim
+# (JWT_MAX_LIFETIME_SEC also bounds how far away it may be)
 
 # Is anything running, and what is it serving? (pools need a qod login
 # session or QOD_TOKEN)
@@ -356,6 +359,17 @@ the listing row show the chain), but any axis narrowed at mint time can only be 
 further down the chain, never widened back out - the server refuses a widening attempt
 with `400 pat_scope_widens`.
 
+**A scoped token holds no admin standing.** A token restricted on `roles`, `databases`,
+`pools` or `branchOnly`, or to a `verbCeiling` of `RW` or `DDL`, gets none of its owner's
+admin or superuser standing, on the REST API and on MCP, exactly as with `dropAdmin`: every admin route answers `403
+admin_required`, SCIM included, and MCP lists no admin tool. A token restricted on `tools`
+holds none on the REST API, whose routes are not tools, and keeps on MCP the admin tools
+its list names (`--tool list_pools --tool scale_pool` is an operations agent's token).
+Automation that manages tenants, users, pools or SCIM needs a token that leaves those axes
+out; `--verb-ceiling RO` (which holds the admin API to reads) or `ALL`, `--max-rows` and
+`--stmt-timeout-ms` keep the standing, so add `--drop-admin` to a token restricted only by
+them when it must not reach the admin API.
+
 **`roles` and `verbCeiling` are inert for a token whose owner is a tenant-less
 superuser.** A node allows a superuser's statement without asking the manager, so it
 never looks at a permission list, and attenuating an empty permission set changes nothing, and the
@@ -522,7 +536,16 @@ Tenant inference: a tenant-scoped PAT acts in its own tenant automatically (omit
 explicitly on every tool call that needs one. Exception: `create_user` always requires an explicit `tenant` -- omitting it
 attempts SUPERUSER creation, which only superuser credentials may do.
 
-### Account lockout and self-service password reset
+### Sign-in throttle, account lockout and self-service password reset
+
+The sign-in throttle is on by default and needs no SMTP. It counts wrong passwords per account, every database account with or without an email, on the console and API login, the FlightSQL and DuckDB (`quack`) sign-ins and `qod auth change-password`. From the 5th wrong password in a row the account is refused for 1 s, then 2 s, 4 s and so on up to 15 minutes, even with the right password; attempts during a refusal are not counted. The login answers `429 too_many_attempts` (FlightSQL: `UNAUTHENTICATED`) with `too many failed sign-ins; try again in N s`. The right password after the wait, or any password reset, clears the count, and so do 15 minutes without a failure once a refusal has ended.
+
+```bash
+export QOD_AUTH_THROTTLE_MAX_FAILURES=5    # default; 0 turns the throttle off
+export QOD_AUTH_THROTTLE_MAX_LOCK_SEC=900  # default; the longest refusal, and the quiet time before the count restarts
+```
+
+A user told `too_many_attempts` waits the time it names, or resets the password (self-service below, or an admin reset), which ends the refusal at once. Anyone who knows an account's name can keep it refused by guessing at it, and the answer shows that the account exists; the throttle has no limit per client address, so rate-limit `POST /api/auth/login`, `POST /api/auth/change-password` and the FlightSQL port per client at the reverse proxy or load balancer. When `QOD_AUTH_DB_JDBC_URL` names another database than the control plane, boot warns that accounts held only there are not throttled.
 
 Lockout is opt-in and off by default. Turning it on requires SMTP to be configured first - boot refuses to start otherwise (the error names `QOD_SMTP_HOST`), because a locked-out user with no mail path would have no way back in.
 
@@ -2277,7 +2300,9 @@ Per-node fields surfaced via `/api/pool/list`:
 - `p50Ms`/`p95Ms`/`p99Ms` - rolling 256-sample window
 - `healthy` / `draining` - tracker flags
 - `unhealthyReason` / `unhealthyDetail` / `unhealthySince` - while a node is unhealthy, why
-  (`unreachable`: nothing answers at its address; `probe_lost` / `probe_refused`: the health probe's
+  (`unreachable`: nothing answers at its address; `database_closed`: it answers with its database
+  closed, as it does while it stops, or invalidated by an internal error, when only a restart brings
+  it back; `probe_lost` / `probe_refused`: the health probe's
   statement was lost, or answered with an error, often a catalog that cannot be reached;
   `handle_refused`: it refuses the manager's session handles, the detail says whether a node-key
   secret or the clocks disagree; `unenforced`; `local_files_on`; `probe_error`; `statement_failed`:
@@ -2595,7 +2620,7 @@ What refuses a merge, and what to do:
 | `409 history_gap` | A snapshot from the fork on is gone, on main or on the branch: expired by hand, by a maintenance run that started just before the branch was created, or, on a branch an earlier release created, by maintenance before the expiry floor existed | Discard the branch and create it again |
 | `422 merge_unsupported` | A schema change on a merged table, views, macros, a column named `rowid` or `snapshot_id`, or a snapshot that mixes maintenance and data | Use a fresh branch for data changes; apply DDL on main; rename a reserved column |
 | `422 nothing_to_merge` | No changes, or every change is already on main or loses to main under the proposal's policy | Discard the branch |
-| `403 branch_only_token` | The token was minted with `--branch-only`, and a merge writes main | Merge with a session, or a token without that restriction |
+| `403 admin_required` | The caller is not a tenant admin, or its token holds no admin standing: minted with `--drop-admin` or `--branch-only`, or restricted on roles, databases, pools or a `RW` / `DDL` ceiling | Merge with an admin's session, or an admin's token without those restrictions |
 
 A merge needs a quiet moment on each table it changes: DuckLake refuses a commit if another commit
 touched that table since the merge's transaction began, whichever rows it touched. Commits on other
@@ -2699,7 +2724,8 @@ Any DuckDB 2.0 that carries the `quack` extension (the CLI, the Python package, 
 DuckDB) attaches the gateway as a database, with no driver in between, and joins it with
 its local tables. The token string is the same set of parameters the FlightSQL JDBC URL
 takes after `?`; a superuser adds `&superuser=true`, an OIDC bearer replaces
-`user`/`password` with `token=<jwt>`.
+`user`/`password` with `token=<jwt>` (a bearer and `superuser=true` together are refused unless
+`QOD_AUTH_BEARER_SUPERUSER=true`).
 
 ```sql
 -- attach once (DuckDB 2.0 client; a 1.x client fails with
@@ -3392,6 +3418,8 @@ The audit reads the answering replica's configuration and the shared control pla
 | A database on another server stopped connecting after an upgrade, with no error before | Its row names another server and has no login of its own: QoD's login is no longer filled in there | A superuser's `qod database update ... --metastore pgUser=... --metastore pgPassword=...` with the rest of the map |
 | `400 init_sql_refused` on `database create` / `update`, `pool create` / `set-init-sql` | A tenant admin's initSql holds a statement outside the allowlist ("Who may write what in initSql") | Keep only allowlisted SETs, read-only PRAGMAs and extension INSTALL/LOADs, or have a superuser write it |
 | An `INSERT` into an Iceberg table on S3 fails with an HTTP 403 at commit | DuckDB's Iceberg extension commits without connection secrets, and the nodes hold every registered S3 credential as one | Iceberg tables on S3 are read-only through QoD for every principal, superusers included, until upstream duckdb-iceberg signs its commits with connection secrets; write with the warehouse's own tooling |
+| A FlightSQL or Quack handshake fails `UNAUTHENTICATED` with `a bearer token from an external identity provider cannot sign in as a superuser` | The client sent `superuser=true` with a token from the JWT provider, Keycloak, Google, Azure or AWS, and `QOD_AUTH_BEARER_SUPERUSER` is off (the default): whoever holds the signing key or runs the identity provider could name any superuser | Sign in as the superuser with its password, or drop `superuser=true` to sign in as the tenant user the token names. Set `QOD_AUTH_BEARER_SUPERUSER=true` on every replica only when the key holders and the identity provider are as trusted as a superuser |
+| A bearer is refused with `the token has no expiry (exp)` or `expires further away than JWT_MAX_LIFETIME_SEC` | The token carries no `exp` claim, or one beyond the configured bound | Have the signer set `exp`, and a lifetime within `JWT_MAX_LIFETIME_SEC` (`0` sets no bound) |
 | A FlightSQL call fails `UNAUTHENTICATED` with `No bearer auth providers configured` or `Bearer authentication failed: ...` | The client replayed a session bearer the manager no longer holds (it restarted between calls), or sent a token no configured provider accepts | Reconnect with username and password (Basic) |
 | `Could not connect to server` for `http://127.0.0.1:21NNN/quack` | Quack child died after manager restart | Reconcile respawns on next boot; until then `qod pool delete` + `qod pool create` |
 | A pool's nodes all go unhealthy and its statements fail (`the node refused the statement's session handle`, then `no node with role ...`) after `QOD_NODE_KEY_SECRET` was set or changed, with manager replicas that disagree on it, or once host clocks drift | The nodes refuse the manager's session handles. The manager log says why, once per node: `node <id> refuses the manager's session handles ... it holds a key derived from another node-key secret` (the nodes' keys come from another secret), or `... the manager's and the node's clocks disagree by about the handle lifetime (60 s) or more` | Give every replica the same `QOD_NODE_KEY_SECRET` (or unset it on all of them), then restart the nodes so they get keys from it: `qod node restart --tenant <t> --db <db> --pool <pool> --node-id <id>` per node, or scale the pool down and back up. For the clock message, sync the clocks (NTP) of the manager and node hosts |

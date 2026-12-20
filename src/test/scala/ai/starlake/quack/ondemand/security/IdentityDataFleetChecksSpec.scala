@@ -28,6 +28,7 @@ class IdentityDataFleetChecksSpec extends AnyFlatSpec with Matchers:
       "secret.pg-superuser",
       "secret.session-jwt-stored",
       "secret.node-key-stored",
+      "id.sign-in-throttle-off",
       "id.lockout-off",
       "id.reset-link-relative",
       "id.sso-redirect-default",
@@ -45,6 +46,28 @@ class IdentityDataFleetChecksSpec extends AnyFlatSpec with Matchers:
       "fleet.unbound-approvals"
     )
     SecurityChecks.all.map(_.docsPath).foreach(_ should startWith("/operating/"))
+  }
+
+  "id.sign-in-throttle-off" should "warn while the throttle is off, whatever the lockout says" in {
+    for lockout <- List(false, true) do
+      val o = run(
+        "id.sign-in-throttle-off",
+        cfg(
+          s"quack-on-demand.auth { signInThrottle.maxFailures = 0, lockout.enabled = $lockout }"
+        )
+      )
+      o.status shouldBe Status.Warn
+      o.fix should include("QOD_AUTH_THROTTLE_MAX_FAILURES")
+    run("id.sign-in-throttle-off").status shouldBe Status.Ok
+  }
+
+  "id.lockout-off" should "say how far the throttle bounds guessing while it is on" in {
+    run("id.lockout-off", cfg("quack-on-demand.auth.lockout.enabled = false")).detail should
+      include("sign-in throttle")
+    run(
+      "id.lockout-off",
+      cfg("quack-on-demand.auth { lockout.enabled = false, signInThrottle.maxFailures = 0 }")
+    ).detail should include("without limit")
   }
 
   "id.lockout-off" should "warn while lockout is off" in {

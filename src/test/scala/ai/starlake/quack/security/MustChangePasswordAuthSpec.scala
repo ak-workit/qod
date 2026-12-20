@@ -67,7 +67,7 @@ class MustChangePasswordAuthSpec extends AnyFlatSpec with Matchers:
         enabled = true,
         mustChangePassword = true
       )
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         auth.authenticate(AuthScope.System, "root", "temp") shouldBe
           Left(AuthFailure.PasswordChangeRequired)
@@ -84,7 +84,7 @@ class MustChangePasswordAuthSpec extends AnyFlatSpec with Matchers:
         enabled = true,
         mustChangePassword = true
       )
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         auth.authenticate(AuthScope.System, "root", "WRONG") shouldBe
           Left(AuthFailure.InvalidCredentials("Invalid password"))
@@ -101,7 +101,7 @@ class MustChangePasswordAuthSpec extends AnyFlatSpec with Matchers:
         enabled = false,
         mustChangePassword = true
       )
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         auth.authenticate(AuthScope.System, "root", "temp") shouldBe
           Left(AuthFailure.InvalidCredentials("Invalid password"))
@@ -117,14 +117,18 @@ class MustChangePasswordAuthSpec extends AnyFlatSpec with Matchers:
       enabled = true,
       mustChangePassword = false
     )
-    val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+    val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
     try auth.authenticate(AuthScope.System, "root", "pw").isRight shouldBe true
     finally auth.close()
   }
 
   it should "hard-fail a legacy 3-column operator query" in withFreshDb { (store, url) =>
     store.upsertUserWithHash(None, "root", hash("pw"), "admin")
-    val auth = new DatabaseAuthenticator(authConfig(url, LegacySystemQuery), roleClaim = "role")
+    val auth = new DatabaseAuthenticator(
+      authConfig(url, LegacySystemQuery),
+      roleClaim = "role",
+      lockoutStore = None
+    )
     try
       auth.authenticate(AuthScope.System, "root", "pw") shouldBe
         Left(AuthFailure.InvalidCredentials("Invalid password"))

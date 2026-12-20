@@ -6,8 +6,9 @@
 # a single OIDC client (`qod-flightsql`, ROPC enabled, secret
 # `qod-flightsql-secret`) and two users:
 #
-#   admin  / admin   -- mirrors the bootstrap qodstate_user admin so RBAC
-#                       resolves to the existing superuser.
+#   admin  / admin   -- mirrors the bootstrap qodstate_user admin; its bearer
+#                       reaches that superuser only with superuser=true and
+#                       QOD_AUTH_BEARER_SUPERUSER=true on the manager.
 #   reader / reader  -- demo non-superuser; gets default-roles-qod only,
 #                       can be granted qodstate_role_permission rows via
 #                       the admin UI to exercise the nodes' grant check.

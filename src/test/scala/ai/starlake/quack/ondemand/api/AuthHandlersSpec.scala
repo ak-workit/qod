@@ -119,7 +119,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       patNoticesFor: (Option[String], String) => ai.starlake.quack.ondemand.auth.PatNotices =
         (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty
   ): AuthHandlers =
-    val fakeSvc = new AuthenticationService(emptyConfig, "x"):
+    val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
       override def authenticateBasic(
           scope: AuthScope,
@@ -242,6 +242,21 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
         err.error shouldBe "auth_unavailable"
         err.message shouldBe AuthFailure.Unavailable.message
       case Right(_) => fail("expected 503")
+  }
+
+  // 429, not 401: the password may be right, and the message says when to try again.
+  it should "return 429 too_many_attempts for a throttled account" in {
+    val calls = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val h     = makeHandlers(Left(AuthFailure.TooManyAttempts(8)), calls)
+
+    val out = h.login(LoginRequest("alice", "right", tenant = Some("t-abc123"))).unsafeRunSync()
+
+    out match
+      case Left((status, err)) =>
+        status shouldBe StatusCode.TooManyRequests
+        err.error shouldBe "too_many_attempts"
+        err.message shouldBe "too many failed sign-ins; try again in 8 s"
+      case Right(_) => fail("expected 429")
   }
 
   it should "keep invalid_credentials for a plain bad password" in {
@@ -1640,7 +1655,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       // every other caller only looks at the LoginResponse.
       tokens: SessionTokenStore = new SessionTokenStore
   ): AuthHandlers =
-    val fakeSvc = new AuthenticationService(emptyConfig, "x"):
+    val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
       override def authenticateBasic(
           scope: AuthScope,

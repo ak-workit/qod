@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.state
 
-import ai.starlake.quack.LockoutConfig
+import ai.starlake.quack.{LockoutConfig, SignInThrottleConfig}
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.auth.LoginRealm
 import at.favre.lib.crypto.bcrypt.BCrypt
@@ -9,25 +9,36 @@ import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
 import java.sql.Connection
 
-/** Narrow read/write seam over the account-lockout columns of `qodstate_user`, so
-  * [[ai.starlake.quack.edge.auth.DatabaseAuthenticator]] can enforce lockout without taking a
-  * dependency on the whole [[UserStore]] surface. All three operations touch the lockout columns
-  * DIRECTLY by `(tenant, username)` -- NOT through the operator-customizable
-  * systemQuery/tenantQuery projection -- and are no-ops for a row with `email IS NULL` (an
-  * emailless account has no self-service reset path, so it is never lockable).
+/** Where a database account stands with the sign-in throttle and the opt-in lockout. */
+enum LockState:
+  /** Its password may be checked. */
+  case Open
+
+  /** Refused by the sign-in throttle for `retryAfterSec` more seconds. */
+  case Throttled(retryAfterSec: Long)
+
+  /** Locked by the opt-in lockout until a password reset. */
+  case Locked
+
+/** Narrow read/write seam over the failure columns of `qodstate_user` (`failed_attempts`,
+  * `locked_at`), so [[ai.starlake.quack.edge.auth.DatabaseAuthenticator]] can enforce the sign-in
+  * throttle and the opt-in lockout without a dependency on the whole [[UserStore]] surface. Every
+  * operation touches the row DIRECTLY by `(tenant, username)`, NOT through the
+  * operator-customizable systemQuery/tenantQuery projection.
   */
 trait LockoutStore:
-  /** True only when the row is locked (`locked_at` non-null) AND lockable (`email` non-null). */
-  def isLocked(tenant: Option[String], username: String): Boolean
+  /** Whether failures are counted at all: the throttle or the opt-in lockout is on. */
+  def counts: Boolean
 
-  /** Atomically bump `failed_attempts` and, when it reaches `maxFailures`, stamp `locked_at`. One
-    * statement, so it is HA-safe (no read-then-write race). No-op for an emailless row.
-    */
-  def recordFailureAndMaybeLock(tenant: Option[String], username: String, maxFailures: Int): Unit
+  /** Where the row stands now, by the database's clock. */
+  def lockState(tenant: Option[String], username: String): LockState
 
-  /** Zero the failure counter (called on a successful auth below the threshold). No-op for an
-    * emailless row.
+  /** Count one failed password check, atomically (one statement, so HA-safe), locking the row when
+    * the count reaches a threshold.
     */
+  def recordFailure(tenant: Option[String], username: String): Unit
+
+  /** Clear the count after a correct password. Writes nothing when nothing was counted. */
   def resetFailures(tenant: Option[String], username: String): Unit
 
 /** Manages the `qodstate_user` table -- the principal directory used by
@@ -71,7 +82,8 @@ final class UserStore(
     dbUser: String,
     dbPassword: String,
     poolSize: Int = 10,
-    lockout: LockoutConfig = LockoutConfig()
+    lockout: LockoutConfig = LockoutConfig(),
+    throttle: SignInThrottleConfig = SignInThrottleConfig()
 ) extends LazyLogging,
       LockoutStore:
 
@@ -165,11 +177,10 @@ final class UserStore(
       currentPassword: String,
       newPassword: String
   ): Either[UserStore.ChangePasswordError, Unit] =
-    // Lockout gate (enabled path only, so the disabled path is byte-unchanged): refuse a locked
-    // row up front with a distinct signal so the caller is told to reset rather than getting the
-    // generic invalid-credentials answer. isLocked is a no-op for an emailless row.
-    if lockout.enabled && isLocked(tenant, username) then Left(UserStore.ChangePasswordError.Locked)
-    else
+    // Refuse a locked or throttled row up front, with a distinct signal: a locked one is told to
+    // reset, a throttled one when to try again, rather than getting the generic
+    // invalid-credentials answer. Nothing is read when nothing counts.
+    UserStore.refusalOf(lockState(tenant, username)).toLeft(()).flatMap { _ =>
       withConn { c =>
         val selectSql = tenant match
           case Some(_) =>
@@ -193,35 +204,38 @@ final class UserStore(
           finally ps.close()
         row match
           case Some((id, storedHash, enabled)) =>
-            val verified =
-              BCrypt.verifyer().verify(currentPassword.toCharArray, storedHash).verified
-            if verified && enabled then
-              val newHash = BCrypt.withDefaults().hashToString(12, newPassword.toCharArray)
-              // A successful change is a password write, so it also clears the lockout state (the
-              // enabled suffix is empty when lockout is off, keeping the disabled path byte-for-byte
-              // identical to the original single-column update).
-              val lockClear =
-                if lockout.enabled then ", failed_attempts = 0, locked_at = NULL" else ""
-              val upd = c.prepareStatement(
-                s"""UPDATE qodstate_user
-                 |SET password_hash = ?, must_change_password = false$lockClear, updated_at = NOW()
-                 |WHERE id = ?""".stripMargin
-              )
-              try
-                upd.setString(1, newHash)
-                upd.setString(2, id)
-                upd.executeUpdate()
-                Right(())
-              finally upd.close()
-            else
-              // A verified-but-wrong current password on the change-password surface counts toward
-              // lockout too (enabled path only). A disabled-but-correct password is NOT a failure, so
-              // only the !verified case increments. Reuse the ALREADY-HELD connection `c` -- opening a
-              // second pooled connection here would let a concurrent brute-force pin two connections
-              // per caller and starve the very endpoint lockout defends.
-              if lockout.enabled && !verified then
-                recordFailureOnConn(c, tenant, username, lockout.maxFailures)
-              Left(UserStore.ChangePasswordError.InvalidCredentials)
+            // Checked again right before bcrypt, on the connection already held: attempts that
+            // all passed the first check while one another's failures were being recorded would
+            // otherwise each get a guess.
+            UserStore.refusalOf(lockStateOnConn(c, tenant, username)).toLeft(()).flatMap { _ =>
+              val verified =
+                BCrypt.verifyer().verify(currentPassword.toCharArray, storedHash).verified
+              if verified && enabled then
+                val newHash = BCrypt.withDefaults().hashToString(12, newPassword.toCharArray)
+                // A successful change is a password write, so it also clears the failure count
+                // and any lock (the suffix is empty when nothing counts).
+                val lockClear =
+                  if counts then ", failed_attempts = 0, locked_at = NULL" else ""
+                val upd = c.prepareStatement(
+                  s"""UPDATE qodstate_user
+                   |SET password_hash = ?, must_change_password = false$lockClear, updated_at = NOW()
+                   |WHERE id = ?""".stripMargin
+                )
+                try
+                  upd.setString(1, newHash)
+                  upd.setString(2, id)
+                  upd.executeUpdate()
+                  Right(())
+                finally upd.close()
+              else
+                // A wrong current password on the change-password surface counts too. A
+                // disabled-but-correct password is NOT a failure, so only the !verified case
+                // counts. Reuse the ALREADY-HELD connection `c` -- opening a second pooled
+                // connection here would let a concurrent brute-force pin two connections per
+                // caller and starve the very endpoint the count defends.
+                if !verified then recordFailureOnConn(c, tenant, username)
+                Left(UserStore.ChangePasswordError.InvalidCredentials)
+            }
           case None =>
             // Row missing (or tenant-scope miss): burn the same bcrypt verify against a fixed dummy
             // hash so this path costs the same as a wrong password on a live row -- see
@@ -229,6 +243,7 @@ final class UserStore(
             BCrypt.verifyer().verify(currentPassword.toCharArray, UserStore.DummyHash)
             Left(UserStore.ChangePasswordError.InvalidCredentials)
       }
+    }
 
   /** Resolve a `(tenant, username)` row for the password-reset flow: its id, its email (may be
     * absent), and its current bcrypt hash. `None` when no such row exists. Callers must NOT surface
@@ -398,87 +413,75 @@ final class UserStore(
     }
 
   // ------------------------------------------------------------------
-  // LockoutStore -- lockout columns, read/written directly by (tenant, username).
+  // LockoutStore -- the failure columns, read/written directly by (tenant, username).
   // ------------------------------------------------------------------
 
-  override def isLocked(tenant: Option[String], username: String): Boolean =
-    withConn { c =>
-      val sql = tenant match
-        case Some(_) =>
-          "SELECT (locked_at IS NOT NULL AND email IS NOT NULL) FROM qodstate_user " +
-            "WHERE tenant = ? AND username = ?"
-        case None =>
-          "SELECT (locked_at IS NOT NULL AND email IS NOT NULL) FROM qodstate_user " +
-            "WHERE tenant IS NULL AND username = ?"
-      val ps = c.prepareStatement(sql)
+  private val failureSql = UserStore.FailureSql(lockout, throttle)
+
+  override def counts: Boolean = lockout.enabled || throttle.on
+
+  override def lockState(tenant: Option[String], username: String): LockState =
+    withConn(c => lockStateOnConn(c, tenant, username))
+
+  /** The opt-in lockout's lock alone: what [[lockState]] reads as [[LockState.Locked]]. */
+  def isLocked(tenant: Option[String], username: String): Boolean =
+    lockState(tenant, username) == LockState.Locked
+
+  /** [[lockState]] on a connection the caller already holds, as `changePassword` does, so that path
+    * never nests a second pooled acquisition.
+    */
+  private def lockStateOnConn(
+      c: Connection,
+      tenant: Option[String],
+      username: String
+  ): LockState =
+    if !counts then LockState.Open
+    else
+      val ps = c.prepareStatement(failureSql.lockState(tenant))
       try
         bindTenantUser(ps, tenant, username)
         val rs = ps.executeQuery()
-        try if rs.next() then rs.getBoolean(1) else false
+        try
+          if !rs.next() then LockState.Open
+          else if rs.getBoolean(1) then LockState.Locked
+          else
+            val left = rs.getLong(2)
+            if !rs.wasNull() && left > 0 then LockState.Throttled(left) else LockState.Open
         finally rs.close()
       finally ps.close()
-    }
 
-  override def recordFailureAndMaybeLock(
-      tenant: Option[String],
-      username: String,
-      maxFailures: Int
-  ): Unit =
-    withConn(c => recordFailureOnConn(c, tenant, username, maxFailures))
+  override def recordFailure(tenant: Option[String], username: String): Unit =
+    withConn(c => recordFailureOnConn(c, tenant, username))
 
-  /** The failure-increment against a caller-supplied connection. `recordFailureAndMaybeLock` opens
-    * its own `withConn` and delegates here; `changePassword`'s wrong-password branch calls this
-    * with the connection it ALREADY holds, so that path never nests a second pooled acquisition (a
+  /** The failure count against a caller-supplied connection. `recordFailure` opens its own
+    * `withConn` and delegates here; `changePassword`'s wrong-password branch calls this with the
+    * connection it ALREADY holds, so that path never nests a second pooled acquisition (a
     * concurrent brute-force could otherwise pin two connections per caller and exhaust the pool).
+    * One atomic statement, so HA-safe: no read then write.
     */
   private def recordFailureOnConn(
       c: Connection,
       tenant: Option[String],
-      username: String,
-      maxFailures: Int
+      username: String
   ): Unit =
-    // One atomic statement: increment, and stamp locked_at only when the
-    // post-increment count crosses the threshold. HA-safe -- no read then
-    // write. The `email IS NOT NULL` predicate makes this a no-op for an
-    // emailless row, so a superuser / pre-email account never locks.
-    val sql = tenant match
-      case Some(_) =>
-        "UPDATE qodstate_user SET failed_attempts = failed_attempts + 1, " +
-          "locked_at = CASE WHEN failed_attempts + 1 >= ? THEN NOW() ELSE locked_at END " +
-          "WHERE tenant = ? AND username = ? AND email IS NOT NULL"
-      case None =>
-        "UPDATE qodstate_user SET failed_attempts = failed_attempts + 1, " +
-          "locked_at = CASE WHEN failed_attempts + 1 >= ? THEN NOW() ELSE locked_at END " +
-          "WHERE tenant IS NULL AND username = ? AND email IS NOT NULL"
-    val ps = c.prepareStatement(sql)
-    try
-      ps.setInt(1, maxFailures)
-      tenant match
-        case Some(t) =>
-          ps.setString(2, t)
-          ps.setString(3, username)
-        case None =>
-          ps.setString(2, username)
-      ps.executeUpdate()
-      ()
-    finally ps.close()
-
-  override def resetFailures(tenant: Option[String], username: String): Unit =
-    withConn { c =>
-      val sql = tenant match
-        case Some(_) =>
-          "UPDATE qodstate_user SET failed_attempts = 0 " +
-            "WHERE tenant = ? AND username = ? AND email IS NOT NULL"
-        case None =>
-          "UPDATE qodstate_user SET failed_attempts = 0 " +
-            "WHERE tenant IS NULL AND username = ? AND email IS NOT NULL"
-      val ps = c.prepareStatement(sql)
+    if counts then
+      val ps = c.prepareStatement(failureSql.recordFailure(tenant))
       try
         bindTenantUser(ps, tenant, username)
         ps.executeUpdate()
         ()
       finally ps.close()
-    }
+
+  override def resetFailures(tenant: Option[String], username: String): Unit =
+    if counts then
+      withConn { c =>
+        val ps = c.prepareStatement(failureSql.resetFailures(tenant))
+        try
+          bindTenantUser(ps, tenant, username)
+          ps.executeUpdate()
+          ()
+        finally ps.close()
+      }
 
   private def bindTenantUser(
       ps: java.sql.PreparedStatement,
@@ -588,6 +591,70 @@ final class UserStore(
 
 object UserStore:
 
+  /** The statements behind [[LockoutStore]], built once from the two configs. They hold numbers and
+    * flags of the configuration only, never input, so those are written into the text.
+    *
+    * With n = `failed_attempts`, T = `throttle.maxFailures`, C = `throttle.maxLockSec` and M =
+    * `lockout.maxFailures`:
+    *   - The opt-in lockout holds the rows with an email while it is on (`underLockout`): such a
+    *     row is locked from n >= M until a password write, and its count never restarts.
+    *   - The sign-in throttle holds every row: from n >= T, `locked_at` is the time of the last
+    *     failure, and the row is refused until `locked_at + min(2^(n - T), C)` seconds
+    *     (`throttleEnd`). Once C more seconds have passed with no failure, the next failure counts
+    *     as the first again (`restarts`), unless the row is under the lockout.
+    *   - Without the throttle, only rows under the lockout are written, as before it existed.
+    *
+    * Every comparison uses the database's clock, so HA replicas agree.
+    */
+  private[state] final case class FailureSql(
+      lockout: LockoutConfig,
+      throttle: SignInThrottleConfig
+  ):
+    private val threshold    = throttle.maxFailures
+    private val cap          = throttle.maxLockSec
+    private val underLockout = if lockout.enabled then "(email IS NOT NULL)" else "FALSE"
+    // power() of a large exponent overflows double precision; 2^30 s is past any cap.
+    private val throttleEnd =
+      s"(locked_at + LEAST(power(2, LEAST(failed_attempts - $threshold, 30)), $cap) " +
+        "* interval '1 second')"
+    private val throttled =
+      if throttle.on then s"(failed_attempts >= $threshold AND locked_at IS NOT NULL)" else "FALSE"
+    private val restarts =
+      if throttle.on then
+        s"(NOT $underLockout AND $throttled AND NOW() > $throttleEnd + $cap * interval '1 second')"
+      else "FALSE"
+    private val newCount = s"(CASE WHEN $restarts THEN 1 ELSE failed_attempts + 1 END)"
+    private val locks    = List(
+      Option.when(throttle.on)(s"$newCount >= $threshold"),
+      Option.when(lockout.enabled)(s"($underLockout AND $newCount >= ${lockout.maxFailures})")
+    ).flatten match
+      case Nil   => "FALSE"
+      case conds => conds.mkString("(", " OR ", ")")
+    private val counted = if throttle.on then "" else s" AND $underLockout"
+
+    private def row(tenant: Option[String]): String = tenant match
+      case Some(_) => "tenant = ? AND username = ?"
+      case None    => "tenant IS NULL AND username = ?"
+
+    /** Two columns: whether the lockout holds the row, and the seconds its throttle lock has left
+      * (NULL or at most 0 when none).
+      */
+    def lockState(tenant: Option[String]): String =
+      s"SELECT ($underLockout AND locked_at IS NOT NULL " +
+        s"AND failed_attempts >= ${lockout.maxFailures}), " +
+        s"CASE WHEN $throttled THEN CEIL(EXTRACT(EPOCH FROM ($throttleEnd - NOW())))::bigint END " +
+        s"FROM qodstate_user WHERE ${row(tenant)}"
+
+    def recordFailure(tenant: Option[String]): String =
+      s"UPDATE qodstate_user SET failed_attempts = $newCount, " +
+        s"locked_at = CASE WHEN $locks THEN NOW() WHEN $restarts THEN NULL ELSE locked_at END " +
+        s"WHERE ${row(tenant)}$counted"
+
+    /** Writes only a row that holds a count or a lock, so a correct password writes nothing. */
+    def resetFailures(tenant: Option[String]): String =
+      "UPDATE qodstate_user SET failed_attempts = 0, locked_at = NULL " +
+        s"WHERE ${row(tenant)} AND (failed_attempts <> 0 OR locked_at IS NOT NULL)$counted"
+
   /** The outcome of [[UserStore.resetSuperuserPassword]]: the row id and its enabled flag before
     * and after the reset.
     */
@@ -612,6 +679,13 @@ object UserStore:
   enum ChangePasswordError:
     case InvalidCredentials
     case Locked
+    case Throttled(retryAfterSec: Long)
+
+  /** The refusal a row's lock state makes of a password change, if any. */
+  private[state] def refusalOf(state: LockState): Option[ChangePasswordError] = state match
+    case LockState.Open            => None
+    case LockState.Locked          => Some(ChangePasswordError.Locked)
+    case LockState.Throttled(left) => Some(ChangePasswordError.Throttled(left))
 
   // Burned on the row-miss path so a missing/disabled account costs the same bcrypt verify
   // as a wrong password on a live one -- response latency must not become an existence oracle.
@@ -626,6 +700,7 @@ object UserStore:
   def fromDefaultMetastore(
       meta: Map[String, String],
       lockout: LockoutConfig = LockoutConfig(),
+      throttle: SignInThrottleConfig = SignInThrottleConfig(),
       tls: PgTls = PgTls.fromEnv()
   ): UserStore =
     def required(k: String) =
@@ -641,7 +716,7 @@ object UserStore:
     val pass = required("pgPassword")
     val db   = required("dbName")
     val url  = PgJdbcUrl.build(host, port, db, tls)
-    new UserStore(url, user, pass, lockout = lockout)
+    new UserStore(url, user, pass, lockout = lockout, throttle = throttle)
 
   private[state] def databaseName(jdbcUrl: String): String =
     if jdbcUrl.startsWith("jdbc:postgresql:") then

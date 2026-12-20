@@ -418,7 +418,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       hello(Token).copy(authString = "nodetok")
 
   it should "refuse every client when no authenticator is configured" in:
-    val fx = setup(auth = new AuthenticationService(AuthenticationConfig.disabled, "x"))
+    val fx = setup(auth =
+      new AuthenticationService(AuthenticationConfig.disabled, "x", lockoutStore = None)
+    )
     errorText(fx.door.handle(encodeConnectionRequest(hello(Token), 1L)).unsafeRunSync()) should
       include("no authenticator is configured")
     fx.sessions.size shouldBe 0

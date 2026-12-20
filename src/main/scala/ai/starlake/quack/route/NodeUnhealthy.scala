@@ -53,6 +53,18 @@ object NodeUnhealthy:
   def unreachable(host: String, port: Int): Cause =
     Cause("unreachable", s"no connection to $host:$port: nothing answers there")
 
+  /** The node answered the connection with its database closed or invalidated (quack's
+    * `must_invalidate`): it is stopping, which takes seconds, or an internal error invalidated its
+    * database, which only a restart cures. Reconcile goes by whether the process lives, so it never
+    * restarts such a node by itself.
+    */
+  def databaseClosed(host: String, port: Int): Cause =
+    Cause(
+      "database_closed",
+      s"the node at $host:$port answers with its database closed or invalidated: it is stopping, " +
+        "or an internal error invalidated it; restart the node if it does not stop by itself"
+    )
+
   /** The code of a node this replica's health probe has not answered for yet, as the process it
     * runs as ([[NodeLoad.awaitsCheck]]): out of routing until it does.
     */

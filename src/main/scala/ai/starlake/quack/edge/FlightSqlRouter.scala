@@ -2687,6 +2687,10 @@ final class FlightSqlRouter(
                         // Pin the session on the retry node: a BEGIN that retried onto node B
                         // must have its COMMIT land there too, not be re-routed by load.
                         sessions.onStatement(connectionId, kind, nodeId)
+                        // Booked against the node that ran it, as the first try's success is: a
+                        // write or DDL retried here gets its `sql.write` / `sql.ddl` event, and
+                        // history reads `ok` after the first node's `transient`.
+                        recordOutcome(nodeId, latency, "ok", None)
                         handOut { () => QueryResults.disarm(reader); closeAndDeregister() }
                         Right(
                           Routed(
@@ -2697,8 +2701,11 @@ final class FlightSqlRouter(
                             () => registry.deregister(stmtId)
                           )
                         )
-                    case Right(NodeOutcome.Transient(m, _, notSent)) =>
+                    case Right(NodeOutcome.Transient(m, latency, notSent)) =>
                       registry.deregister(stmtId)
+                      // Booked against the retry node: when the answer reads "outcome is
+                      // unknown", this row names the node the write may have committed on.
+                      recordOutcome(nodeId, latency, "transient", Some(m))
                       if notSent || FlightSqlRouter.repeatable(kind, sql) then
                         Left(RouterFailure.Unavailable(s"retry failed (transient): $m"))
                       else Left(FlightSqlRouter.outcomeUnknown(s"retry failed (transient): $m"))

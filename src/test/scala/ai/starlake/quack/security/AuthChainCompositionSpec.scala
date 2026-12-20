@@ -140,7 +140,7 @@ class AuthChainCompositionSpec extends AnyFlatSpec with Matchers:
     * does NOT mirror the latch).
     */
   private def realServiceWithBasicChain(providers: List[BasicAuthProvider]): AuthenticationService =
-    val svc   = new AuthenticationService(emptyAuthConfig, "test-jwt-secret")
+    val svc   = new AuthenticationService(emptyAuthConfig, "test-jwt-secret", lockoutStore = None)
     val field = classOf[AuthenticationService].getDeclaredField("basicProviders")
     field.setAccessible(true)
     field.set(svc, providers)
@@ -213,7 +213,7 @@ class AuthChainCompositionSpec extends AnyFlatSpec with Matchers:
   // ---------------------------------------------------------------------------
 
   "AuthChainCompositionSpec (A1)" should "report hasProviders=false when all providers are disabled" in:
-    val svc = new AuthenticationService(emptyAuthConfig, "")
+    val svc = new AuthenticationService(emptyAuthConfig, "", lockoutStore = None)
     try
       svc.hasProviders shouldBe false
     finally svc.close()
@@ -239,7 +239,7 @@ class AuthChainCompositionSpec extends AnyFlatSpec with Matchers:
         audience = ""
       )
     )
-    val svc = new AuthenticationService(cfg, "")
+    val svc = new AuthenticationService(cfg, "", lockoutStore = None)
     try
       svc.hasProviders shouldBe true
     finally svc.close()
@@ -260,7 +260,7 @@ class AuthChainCompositionSpec extends AnyFlatSpec with Matchers:
         clientSecret = "test-secret"
       )
     )
-    val svc = new AuthenticationService(cfg, "")
+    val svc = new AuthenticationService(cfg, "", lockoutStore = None)
     try svc.hasProviders shouldBe true
     finally
       svc.close()
@@ -528,14 +528,30 @@ class AuthChainCompositionSpec extends AnyFlatSpec with Matchers:
           Left(AuthFailure.Unavailable)
       finally svc.close()
 
-  "AuthChainCompositionSpec (D16)" should "keep a locked account and a forced password change over a provider that could not check" in:
+  "AuthChainCompositionSpec (D16)" should "keep a locked or throttled account and a forced password change over a provider that could not check" in:
     val down = new FixedBasicAuthProvider("down", Left(AuthFailure.Unavailable))
-    for failure <- List(AuthFailure.AccountLocked, AuthFailure.PasswordChangeRequired) do
+    for failure <- List(
+        AuthFailure.AccountLocked,
+        AuthFailure.TooManyAttempts(8),
+        AuthFailure.PasswordChangeRequired
+      )
+    do
       val svc =
         realServiceWithBasicChain(List(down, new FixedBasicAuthProvider("row", Left(failure))))
       try
         svc.authenticateBasic(AuthScope.Tenant(SecurityFixtures.TenantId), "alice", "pw") shouldBe
           Left(failure)
+      finally svc.close()
+
+  "AuthChainCompositionSpec (D16b)" should "answer a throttled account over another provider's refusal, in either order" in:
+    val refuses =
+      new FixedBasicAuthProvider("idp", Left(AuthFailure.InvalidCredentials("nope")))
+    val row = new FixedBasicAuthProvider("row", Left(AuthFailure.TooManyAttempts(8)))
+    for chain <- List(List(row, refuses), List(refuses, row)) do
+      val svc = realServiceWithBasicChain(chain)
+      try
+        svc.authenticateBasic(AuthScope.Tenant(SecurityFixtures.TenantId), "alice", "pw") shouldBe
+          Left(AuthFailure.TooManyAttempts(8))
       finally svc.close()
 
   "AuthChainCompositionSpec (D17)" should "let a later provider's success stand over one that could not check" in:

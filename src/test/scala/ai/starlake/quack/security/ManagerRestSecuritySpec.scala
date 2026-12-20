@@ -1479,6 +1479,43 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     }
   }
 
+  // GHSA-vg6c-5r7v-wqr8: no admin route holds a token to its tools, roles, databases, pools,
+  // branch-only axis or a read-write or DDL ceiling, so a token carrying one is refused every
+  // admin route, as dropAdmin is.
+  List(
+    "tools"         -> """"tools":["run_sql"]""",
+    "roles"         -> """"roles":["qod_all_tables"]""",
+    "databases"     -> """"databases":["acme_db"]""",
+    "pools"         -> """"pools":["bi"]""",
+    "branchOnly"    -> """"branchOnly":true""",
+    "a RW ceiling"  -> """"verbCeiling":"RW"""",
+    "a DDL ceiling" -> """"verbCeiling":"DDL""""
+  ).foreach { (axis, scope) =>
+    it should s"deny a superuser PAT restricted on $axis with 403" in withAuditPatHarness { h =>
+      val resp = get(
+        h.httpClient,
+        s"${h.baseUrl}/api/security/audit",
+        apiKey = Some(h.superuserPat(scope = scope))
+      )
+      withClue(s"body: ${resp.body()}") {
+        resp.statusCode() shouldBe 403
+        errorCode(resp.body()) should contain("admin_required")
+      }
+    }
+  }
+
+  it should "answer a superuser PAT whose only restriction bounds its statements" in
+    withAuditPatHarness { h =>
+      val resp = get(
+        h.httpClient,
+        s"${h.baseUrl}/api/security/audit",
+        apiKey = Some(h.superuserPat(scope = """"maxRows":10,"stmtTimeoutMs":1000"""))
+      )
+      withClue(s"body: ${resp.body()}") {
+        resp.statusCode() shouldBe 200
+      }
+    }
+
   it should "deny alice's tenant-scoped session with 403 superuser_required" in {
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(fix.store)

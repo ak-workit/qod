@@ -104,6 +104,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       rows.toList
     reasons(AuthFailure.Unavailable) shouldBe empty
     reasons(AuthFailure.AccountLocked).map(_._2("reason")) shouldBe List("account_locked")
+    reasons(AuthFailure.TooManyAttempts(8)).map(_._2("reason")) shouldBe
+      List("too_many_attempts")
     reasons(AuthFailure.PasswordChangeRequired).map(_._2("reason")) shouldBe
       List("password_change_required")
     val List((actor, detail)) = reasons(AuthFailure.InvalidCredentials("Invalid password"))
@@ -130,6 +132,10 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     )
     attempt(AuthFailure.InvalidCredentials("Invalid password")) shouldBe Left(
       HandshakeFailure.Unauthenticated("Authentication failed: stub: Invalid password")
+    )
+    // Not UNAVAILABLE: clients retry that by themselves, and each retry would restart the wait.
+    attempt(AuthFailure.TooManyAttempts(8)) shouldBe Left(
+      HandshakeFailure.Unauthenticated("too many failed sign-ins; try again in 8 s")
     )
 
   it should "route by the tenant id, never the display name" in:
@@ -214,7 +220,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
 
   "authenticate with no provider configured" should "refuse every connection, superusers included" in:
     val open = new EdgeHandshake(
-      new AuthenticationService(AuthenticationConfig.disabled, "x"),
+      new AuthenticationService(AuthenticationConfig.disabled, "x", lockoutStore = None),
       lookupPool = (_, _) => Right("acme_db"),
       resolveTenant = _ => Some(Tenant("acme")),
       authorize = _ =>
@@ -536,10 +542,14 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       ai.starlake.quack.ondemand.auth.SessionScope(superuser, manages)
     )
 
-  private final class SessionDoor:
+  private final class SessionDoor(
+      svc: AuthenticationService = bearerService,
+      audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit =
+        ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
+  ):
     var seen: List[AzRequest] = Nil
     val door                  = new EdgeHandshake(
-      bearerService,
+      svc,
       lookupPool = (_, _) => Right("acme_db"),
       resolveTenant = raw => Option.when(Set("acme", "other")(raw))(Tenant(raw, raw)),
       authorize = req =>
@@ -548,7 +558,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       ,
       versions = ai.starlake.quack.edge.authz.PolicyClock.zero,
       sessionLookup = sessionStore.lookupResult,
-      audit = ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
+      audit = audit
     )
     def connect(token: String, tenant: String = "acme", asSuperuser: Boolean = false) =
       door.authenticate(Some(token), None, Some("bi"), Some(tenant), asSuperuser, None)
@@ -594,7 +604,47 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       case other                                     => fail(s"expected refused, got $other")
     d.seen shouldBe Nil
 
-  "an external JWT signed with the same key" should "keep its standing on the superuser flag" in:
-    val d = new SessionDoor
-    d.connect(bearerFor("alice", None, Nil), asSuperuser = true).isRight shouldBe true
+  // GHSA-6jgf-mwgm-8wxv: whoever holds an external provider's signing key (or runs the identity
+  // provider) names any user, so its token reaches a superuser row only when the operator says so.
+
+  /** The bearer chain of [[bearerService]], with `QOD_AUTH_BEARER_SUPERUSER` at `on`. */
+  private def bearerServiceWithSuperuser(on: Boolean) =
+    InMemoryAuthService.realServiceWithChains(
+      Nil,
+      List(
+        new JwtBearerAuthenticator(
+          JwtAuthConfig(secretKey = JwtSecret, publicKeyPath = "", issuer = "", audience = ""),
+          "role"
+        )
+      ),
+      None,
+      config = InMemoryAuthService.emptyAuthConfig.copy(bearerSuperuser = on)
+    )
+
+  "an external JWT signed with the same key" should "be refused the superuser flag by default" in:
+    val rows  = scala.collection.mutable.ListBuffer.empty[Map[String, String]]
+    val audit =
+      new ai.starlake.quack.ondemand.telemetry.HandshakeAudit(e => rows += e.detail)
+    val d = new SessionDoor(audit = audit)
+    d.connect(bearerFor("admin", None, Nil), asSuperuser = true) match
+      case Left(HandshakeFailure.Unauthenticated(msg)) =>
+        msg should include("QOD_AUTH_BEARER_SUPERUSER")
+      case other => fail(s"expected the superuser flag refused, got $other")
+    d.seen shouldBe Nil
+    rows.toList.map(_("reason")) shouldBe List("bearer_superuser_off")
+
+  it should "reach a superuser row once QOD_AUTH_BEARER_SUPERUSER is on" in:
+    val d = new SessionDoor(bearerServiceWithSuperuser(on = true))
+    d.connect(bearerFor("admin", None, Nil), asSuperuser = true).isRight shouldBe true
     d.seen.map(_.superuserAdmissible) shouldBe List(true)
+
+  it should "sign in as a tenant user without the superuser flag" in:
+    val d = new SessionDoor
+    d.connect(bearerFor("alice", None, Nil)).isRight shouldBe true
+    d.seen.map(_.superuserAdmissible) shouldBe List(false)
+
+  "a superuser's management session as a bearer" should "reach a superuser row whatever QOD_AUTH_BEARER_SUPERUSER says" in:
+    for on <- List(false, true) do
+      val d = new SessionDoor(bearerServiceWithSuperuser(on))
+      d.connect(sessionToken(None, true, Set.empty), asSuperuser = true).isRight shouldBe true
+      d.seen.map(_.superuserAdmissible) shouldBe List(true)

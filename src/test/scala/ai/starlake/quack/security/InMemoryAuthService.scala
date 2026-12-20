@@ -142,15 +142,18 @@ object InMemoryAuthService:
 
   /** A REAL [[AuthenticationService]] whose basic chain is `basic` and whose manager-wide bearer
     * chain is `bearer`, with `tenantOidcRegistry` substituting a tenant's own OIDC authenticator
-    * into a tenant-scope bearer chain as in production. Built like [[realServiceWithBasicChain]].
+    * into a tenant-scope bearer chain as in production. Built like [[realServiceWithBasicChain]],
+    * from `config` with its providers off (so its settings, such as `bearerSuperuser`, apply).
     */
   def realServiceWithChains(
       basic: List[BasicAuthProvider],
       bearer: List[BearerAuthProvider],
-      tenantOidcRegistry: Option[TenantOidcRegistry]
+      tenantOidcRegistry: Option[TenantOidcRegistry],
+      config: AuthenticationConfig = emptyAuthConfig
   ): AuthenticationService =
-    val svc = new AuthenticationService(emptyAuthConfig, "test-jwt-secret", tenantOidcRegistry):
-      override val hasProviders: Boolean = true
+    val svc =
+      new AuthenticationService(config, "test-jwt-secret", tenantOidcRegistry, lockoutStore = None):
+        override val hasProviders: Boolean = true
     List("basicProviders" -> basic, "bearerProviders" -> bearer).foreach { (name, chain) =>
       val field = classOf[AuthenticationService].getDeclaredField(name)
       field.setAccessible(true)
@@ -168,7 +171,7 @@ object InMemoryAuthService:
   final class Service(
       store: InMemoryControlPlaneStore,
       providersEnabled: Boolean
-  ) extends AuthenticationService(emptyAuthConfig, "test-jwt-secret"):
+  ) extends AuthenticationService(emptyAuthConfig, "test-jwt-secret", lockoutStore = None):
 
     private val provider = new InMemoryBasicAuthProvider(store)
 

@@ -12,6 +12,102 @@
   run, which ends as a kill. Writes and multi-statement batches are not stopped this way. A client
   that leaves while its suspended pool wakes no longer stops the wake. Such a statement now reads
   `cancelled` in statement history, and usage counts it as an error.
+- **A node that is stopping no longer fails the statements another manager sends it.** In an HA
+  deployment, a replica that did not drain a node kept routing to it while the node shut down, and
+  every statement it sent there in that time failed with `INVALID_ARGUMENT`
+  (`Invalid Input Error: Database was closed`). A node that answers the connection with its
+  database closed or invalidated (the quack `must_invalidate` flag) is now a transient failure: the
+  statement goes to another node and the node leaves routing on that replica. With no other node,
+  a FlightSQL client gets `UNAVAILABLE`, the REST data edge answers `503 pool_unavailable` and an
+  MCP tool answers an error, each saying the node's database is closed or invalidated, in the
+  manager's words: an invalidated node's own answer quotes the error that invalidated it, which
+  another user's statement may have raised. The native Quack front door is unchanged. In the pool
+  listing such a node shows as `database_closed`; it showed `probe_refused` from the health probe
+  before. A node whose database an internal error invalidated keeps running and stays out of
+  routing until someone restarts it.
+- **A statement retried on another node is booked on that node.** A statement that failed in
+  transport on one node and then ran on another recorded only its first try: a write or DDL that
+  the retry ran wrote no `sql.write` / `sql.ddl` audit event, and history showed only the first
+  node's `transient`. History now holds a row per try, the retry's `ok` included, and a retry that
+  fails in transport is recorded against its own node, so when a write's outcome is unknown the
+  history names the node it may have committed on.
+
+### Upgrading
+
+- **A bearer token from an external identity provider no longer signs in as a superuser** (see
+  Security). A FlightSQL or Quack front door client that sends `superuser=true` with a token from
+  the JWT provider (`JWT_SECRET_KEY` / `JWT_PUBLIC_KEY_PATH`), Keycloak, Google, Azure or AWS is
+  now refused with `UNAUTHENTICATED`, naming `QOD_AUTH_BEARER_SUPERUSER`. Sign such a client in as
+  a superuser with its password, or set `QOD_AUTH_BEARER_SUPERUSER=true` on every replica to keep
+  the earlier behavior. A superuser's own QoD session presented as a bearer (the Starflow pairing)
+  is not affected, and the same token without the flag still signs in as a tenant's user.
+- **Every token the JWT provider accepts must carry an `exp` claim**, and so must every token of
+  the Keycloak, Google, Azure and AWS bearer providers (their tokens always do). Have an
+  operator-run JWT signer set one.
+- **A personal access token restricted on roles, databases, pools, branch-only writes or a
+  read-write or DDL verb ceiling holds no admin standing any more**, on the REST API and on MCP,
+  and **one restricted on tools holds none on the REST API** (see Security). Such a token of an
+  admin or a superuser now gets `403 admin_required` on every admin route, SCIM included, and MCP
+  no longer lists its owner's admin tools; MCP still offers the admin tools a `--tool` list names.
+  A `--branch-only` token's merge now reads `403 admin_required` instead of `branch_only_token`.
+  Mint automation that manages tenants, users or pools with a token that leaves those axes out (a
+  `--verb-ceiling RO` token keeps reading the admin API), and a narrow data token as before.
+- **The sign-in throttle is on by default** (see Security). After 5 wrong passwords in a row, an
+  account is refused for 1 s, then twice as long after each further failure, up to 15 minutes,
+  even with the right password: the REST login and `POST /api/auth/change-password` answer
+  `429 too_many_attempts`, a FlightSQL or Quack front door sign-in `UNAUTHENTICATED`, each saying
+  when to try again. A script that retries a password in a loop now waits; one that signs in with
+  a password it knows is right is not affected. Set `QOD_AUTH_THROTTLE_MAX_FAILURES=0` to turn it
+  off. Boot warns on stderr when `QOD_AUTH_DB_JDBC_URL` names another database than the control
+  plane, whose accounts it then does not throttle.
+
+### Security
+
+- **A bearer token from an external identity provider signs in as a superuser only when the
+  operator allows it** (GHSA-6jgf-mwgm-8wxv). With `superuser=true`, the FlightSQL edge and the
+  Quack front door checked a bearer against the manager-wide providers and bound the tenant-less
+  account its user name claim named, so whoever held `JWT_SECRET_KEY`, a key that also lives in the
+  services that mint tokens for end users, could sign in as the seeded superuser and read and write
+  every tenant's data past every grant and policy. Such a token now signs in as a superuser only
+  with `QOD_AUTH_BEARER_SUPERUSER=true` (`quack-flightsql.auth.bearerSuperuser`, default `false`),
+  and boot warns while it is on. A superuser's own QoD session is still accepted as one.
+- **An external JWT without `exp` is refused**, as is a bearer token of any provider without one:
+  such a token never expired, so a single leaked token stayed a credential for good.
+  `JWT_MAX_LIFETIME_SEC` (`quack-flightsql.auth.jwt.maxLifetimeSec`, default `0`, no bound) also
+  refuses a JWT that expires further away than that many seconds; in the Starflow pairing keep it
+  at `0` or at least `QOD_SESSION_MAX_LIFETIME_SEC`.
+- **A personal access token's scope binds the management API** (GHSA-vg6c-5r7v-wqr8). A token can
+  be restricted to some roles, databases, pools or tools, to writes on branches or to a verb
+  ceiling, but the admin routes of `/api` held it to none of these but a read-only ceiling: an
+  admin's token minted for one database, for `run_sql` alone or for reads and writes without DDL
+  could create users, change grants or delete any database its owner manages, and over MCP every
+  admin tool ignored its databases, pools and roles. A token restricted on any of `roles`,
+  `databases`, `pools` or `branchOnly`, or to a verb ceiling of `RW` or `DDL`, now holds none of
+  its owner's admin or platform standing, as `--drop-admin` already did, and one restricted on
+  `tools` holds none on `/api`, whose routes are no tool; MCP checks the tools axis on every call
+  and keeps offering the admin tools the token lists. The expiry, a row cap, a statement timeout
+  and a ceiling of `RO` (which every admin route honours) or `ALL` keep the standing.
+- **Password guessing is throttled on every account** (GHSA-ppwr-mcpm-4vjv). Nothing limited
+  wrong passwords unless the opt-in account lockout was on, and even then it held only accounts
+  with an email: the seeded `admin` superuser and any account with no email could be guessed
+  without limit, on the console and API login, the FlightSQL and Quack front door sign-ins and the
+  password change. A sign-in throttle modelled on Amazon Cognito's now holds every database
+  account, with or without an email, and needs no SMTP: from the
+  `QOD_AUTH_THROTTLE_MAX_FAILURES`th (default 5) wrong password in a row, each failure refuses the
+  account for twice as long as the one before, starting at 1 s and up to
+  `QOD_AUTH_THROTTLE_MAX_LOCK_SEC` (default 900), and attempts refused meanwhile are not counted;
+  the lock is checked before the password and again right before bcrypt, so parallel attempts
+  cannot each slip a guess in. At the defaults that leaves about 925 guesses a day per account. A
+  correct password or any password reset clears the count, as do 15 minutes without a failure once
+  a lock has ended. The opt-in lockout is unchanged. As with Cognito, the answer shows that an
+  account exists once it is throttled, and anyone who knows an account's name can keep it refused
+  for up to 15 minutes at a time; the throttle has no limit per client address, so the reverse
+  proxy in front of the manager should rate-limit the sign-in routes and the FlightSQL port per
+  client.
+- **Boot warns when the JWT provider checks no issuer or audience.** With `JWT_SECRET_KEY` or
+  `JWT_PUBLIC_KEY_PATH` set and `JWT_ISSUER` or `JWT_AUDIENCE` empty, the provider accepts any token
+  its key signed, whatever service it was minted for; boot names the missing setting on stderr. The
+  Starflow pairing, whose sessions carry neither claim, is not warned.
 
 ## 0.17.3
 
