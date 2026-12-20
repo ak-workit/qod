@@ -2,6 +2,28 @@
 
 ## 0.17.4
 
+### Fixed
+
+- **A node that is stopping no longer fails the statements another manager sends it.** In an HA
+  deployment, a replica that did not drain a node kept routing to it while the node shut down, and
+  every statement it sent there in that time failed with `INVALID_ARGUMENT`
+  (`Invalid Input Error: Database was closed`). A node that answers the connection with its
+  database closed or invalidated (the quack `must_invalidate` flag) is now a transient failure: the
+  statement goes to another node and the node leaves routing on that replica. With no other node,
+  a FlightSQL client gets `UNAVAILABLE`, the REST data edge answers `503 pool_unavailable` and an
+  MCP tool answers an error, each saying the node's database is closed or invalidated, in the
+  manager's words: an invalidated node's own answer quotes the error that invalidated it, which
+  another user's statement may have raised. The native Quack front door is unchanged. In the pool
+  listing such a node shows as `database_closed`; it showed `probe_refused` from the health probe
+  before. A node whose database an internal error invalidated keeps running and stays out of
+  routing until someone restarts it.
+- **A statement retried on another node is booked on that node.** A statement that failed in
+  transport on one node and then ran on another recorded only its first try: a write or DDL that
+  the retry ran wrote no `sql.write` / `sql.ddl` audit event, and history showed only the first
+  node's `transient`. History now holds a row per try, the retry's `ok` included, and a retry that
+  fails in transport is recorded against its own node, so when a write's outcome is unknown the
+  history names the node it may have committed on.
+
 ### Upgrading
 
 - **A bearer token from an external identity provider no longer signs in as a superuser** (see

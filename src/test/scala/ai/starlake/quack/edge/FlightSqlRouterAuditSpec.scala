@@ -35,7 +35,10 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
 
   private def defaultStub: () => QuackResponse = () => TestArrow.okResponse()
 
-  private def buildSupervisor(): PoolSupervisor =
+  private def buildSupervisor(
+      replicas: Int = 1,
+      tracker: NodeLoadTracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+  ): PoolSupervisor =
     val backend = new QuackBackend:
       def allowsLocalFiles = true
 
@@ -59,8 +62,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       def isAlive(id: String)            = n.contains(id)
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
-    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
-    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+    val sup = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
@@ -72,7 +74,7 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
         writerTrusted = true
       )
       .unsafeRunSync()
-    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    sup.createPool(poolKey, RoleDistribution(0, 0, replicas)).unsafeRunSync()
     sup
 
   /** Builds a router wired to a [[RecordingTelemetryStore]]-backed journal. Returns (router,
@@ -253,4 +255,126 @@ class FlightSqlRouterAuditSpec extends AnyFlatSpec with Matchers:
       .execute("aud-5", "alice", poolKey, "INSERT INTO acme.public.t VALUES (1)")
       .unsafeRunSync()
     result shouldBe a[Right[?, ?]]
+  }
+
+  /** Two nodes behind one scripted transport, driven by the real client, adapter and protocol: the
+    * first node a connection reaches answers every request as a quack node whose database is closed
+    * (`must_invalidate` set), the other runs each session handle and answers each statement with
+    * `statement`. `executions` counts the statements sent to a node, session handles aside.
+    */
+  private final class ClosedAndOpen(statement: () => IO[Array[Byte]]):
+    val executions         = new java.util.concurrent.atomic.AtomicInteger(0)
+    private val closedPort = new java.util.concurrent.atomic.AtomicInteger(-1)
+    def closedOn: Int      = closedPort.get
+
+    val transport: QuackTransport = new QuackTransport:
+      def post(uri: java.net.URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+        val t       = QuackNativeBridge.parseMessageType(body)
+        val connect = t == MessageType.ConnectionRequest.wireOrdinal
+        if connect then closedPort.compareAndSet(-1, uri.getPort)
+        if uri.getPort == closedPort.get then IO(QuackTestFixtures.closedDatabaseErrorResponse())
+        else if t == MessageType.PrepareRequest.wireOrdinal then
+          val text = new String(body, java.nio.charset.StandardCharsets.ISO_8859_1)
+          if text.contains("CALL system.main.qod_session(") then
+            IO(
+              QuackTestFixtures
+                .serializeSamplePrepareResponse(java.math.BigInteger.ONE, false, false)
+            )
+          else IO(executions.incrementAndGet()) *> statement()
+        else IO(QuackTestFixtures.serializeSampleConnectionResponse("conn-open"))
+      }
+
+  /** A router over a two-node pool whose nodes `nodes` serves (see [[ClosedAndOpen]]), with the
+    * nodes it routes to.
+    */
+  private def setupClosedAndOpen(
+      nodes: ClosedAndOpen
+  ): (FlightSqlRouter, EventJournal, RecordingTelemetryStore, List[RunningNode]) =
+    val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
+    val sup     = buildSupervisor(replicas = 2, tracker = tracker)
+    val store   = new RecordingTelemetryStore
+    val journal = new EventJournal(store)
+    val client  = new QuackHttpClient(
+      TestArrow.sharedAllocator,
+      protocolFactory = Some(alloc => new QuackProtocol(nodes.transport, alloc))
+    )
+    val adapter =
+      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    val router = new FlightSqlRouter(
+      sup,
+      new SessionRegistry,
+      tracker,
+      adapter,
+      journal = journal,
+      metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
+      protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
+    )
+    (router, journal, store, sup.get(poolKey).get.nodes)
+
+  /** A tenant user's effective set: the real client mints a session handle for its principal. */
+  private val alice = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+    ai.starlake.quack.ondemand.state.RbacUser("u-alice", Some(poolKey.tenant), "alice", "user"),
+    Nil,
+    Nil,
+    Nil,
+    Nil,
+    Nil
+  )
+
+  it should "audit a write or DDL a closed node refused once, on the node that ran it" in
+    // The first node refuses the connection with its database closed, so nothing was sent: the
+    // router runs the statement on the other node, and books both tries.
+    Seq(
+      "INSERT INTO acme.public.t VALUES (1)"  -> "sql.write",
+      "CREATE TABLE acme.public.foo (id INT)" -> "sql.ddl"
+    ).foreach { (sql, action) =>
+      val nodes = new ClosedAndOpen(() =>
+        IO(QuackTestFixtures.serializeSamplePrepareResponse(java.math.BigInteger.TWO, false, true))
+      )
+      val (router, journal, store, running) = setupClosedAndOpen(nodes)
+      val answer                            = router
+        .execute("aud-closed", "alice", poolKey, sql, effectiveSet = Some(alice))
+        .unsafeRunSync()
+      answer shouldBe a[Right[?, ?]]
+      answer.foreach(_.close())
+      nodes.executions.get shouldBe 1
+      journal.drainNow()
+      store.events.map(e => (e.family, e.action, e.outcome)) shouldBe
+        List(("data-write", action, "ok"))
+      val closedId = running.find(_.port == nodes.closedOn).get.nodeId
+      val openId   = running.find(_.port != nodes.closedOn).get.nodeId
+      val rows     = router.history.snapshot(2).reverse
+      rows.map(r => (r.nodeId, r.status)) shouldBe List(closedId -> "transient", openId -> "ok")
+      rows.head.error shouldBe Some(QuackProtocol.DatabaseClosed)
+      rows(1).error shouldBe None
+    }
+
+  it should "name the retry node when a retried write is lost after it was sent" in {
+    // The retry node took the INSERT and its answer was lost: it may have committed there, so the
+    // client reads "outcome is unknown" and history names that node.
+    val nodes =
+      new ClosedAndOpen(() => IO.raiseError(QuackWireError.Transient("HTTP 503 from Quack node")))
+    val (router, journal, store, running) = setupClosedAndOpen(nodes)
+    router
+      .execute(
+        "aud-lost",
+        "alice",
+        poolKey,
+        "INSERT INTO acme.public.t VALUES (1)",
+        effectiveSet = Some(alice)
+      )
+      .unsafeRunSync() match
+      case Left(RouterFailure.Internal(reason)) =>
+        reason should include("outcome is unknown")
+        reason should include("HTTP 503 from Quack node")
+      case other => fail(s"expected an unknown outcome, got $other")
+    nodes.executions.get shouldBe 1
+    journal.drainNow()
+    store.events shouldBe empty
+    val closedId = running.find(_.port == nodes.closedOn).get.nodeId
+    val openId   = running.find(_.port != nodes.closedOn).get.nodeId
+    val rows     = router.history.snapshot(2).reverse
+    rows.map(r => (r.nodeId, r.status)) shouldBe
+      List(closedId -> "transient", openId -> "transient")
+    rows(1).error.get should include("HTTP 503 from Quack node")
   }
