@@ -2,6 +2,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.{McpConfig, RestLimitsConfig}
 import ai.starlake.quack.edge.BoundedBody
+import ai.starlake.quack.mcp.oauth.{McpOAuthDiscovery, McpOAuthSettings, McpResource}
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, TokenRestriction}
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
@@ -27,8 +28,9 @@ final case class McpToolDef(
     run: (McpPrincipal, JsonObject) => IO[Either[String, Json]]
 )
 
-/** The MCP Streamable HTTP endpoint: `POST /mcp`, one JSON-RPC message per request, plain JSON
-  * response, no SSE and no session id, so any HA replica answers any request.
+/** The MCP Streamable HTTP endpoint: `POST /mcp` and `POST /mcp/t/<tenant id>` (a PAT of that
+  * tenant only), one JSON-RPC message per request, plain JSON response, no SSE and no session id,
+  * so any HA replica answers any request.
   *
   * Auth first, before the body is even read: `Authorization: Bearer <t>` where `t` is a live
   * personal access token, and nothing else. A session JWT fails by construction (no `qod_pat_`
@@ -64,7 +66,12 @@ final class McpRoutes(
       * error echoes) stays as written, so a correct guess reads like a wrong one. `/mcp` is mounted
       * outside the REST guard, whose answers get the same rewrite, so it is applied here.
       */
-    managedBucketMask: ai.starlake.quack.ondemand.storage.ManagedBucketMask
+    managedBucketMask: ai.starlake.quack.ondemand.storage.ManagedBucketMask,
+    /** OAuth sign-in on MCP (issue #496): while set, a 401 carries the `WWW-Authenticate` challenge
+      * that points a chat client at the URL's protected resource document. No default, so every
+      * wiring states whether OAuth is on.
+      */
+    oauth: Option[McpOAuthSettings]
 ) extends LazyLogging:
 
   import McpJsonRpc._
@@ -80,13 +87,14 @@ final class McpRoutes(
 
   private val byName: Map[String, McpToolDef] = tools.map(t => t.name -> t).toMap
 
-  private def authenticate(header: Option[String]): Option[McpPrincipal] =
-    header.flatMap { h =>
-      if !h.startsWith("Bearer ") then None
-      else
-        val token = h.stripPrefix("Bearer ")
-        // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274).
-        resolvePat(token).filter(McpRoutes.admitsPat).map(p => new McpPrincipal.Pat(p, token))
+  private def authenticate(header: Option[String], resource: McpResource): Option[McpPrincipal] =
+    McpRoutes.bearerOf(header).flatMap { token =>
+      // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
+      // tenant URL only a PAT of that tenant (issue #496).
+      resolvePat(token)
+        .filter(McpRoutes.admitsPat)
+        .filter(McpRoutes.admitsOn(resource))
+        .map(p => new McpPrincipal.Pat(p, token))
     }
 
   private def mayUse(principal: McpPrincipal, tool: McpToolDef): Boolean =
@@ -100,48 +108,79 @@ final class McpRoutes(
       .withContentType(`Content-Type`(MediaType.application.json))
 
   def routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
-    case req @ POST -> Root / "mcp" =>
-      // A PAT costs a database lookup, so it resolves off the compute threads.
-      IO.blocking(authenticate(req.headers.get(CIString("Authorization")).map(_.head.value)))
-        .flatMap {
-          case None =>
-            IO.pure(
-              jsonResponse(
-                Status.Unauthorized,
-                Json.obj("error" -> Json.fromString("unauthorized"))
-              ).putHeaders(org.http4s.headers.Connection.close)
-            )
-          case Some(principal) =>
-            BoundedBody.read(req, limits.maxBodyBytes, limits.bodyTimeoutSec.seconds).flatMap {
-              case BoundedBody.Outcome.Read(bytes) =>
-                decode[Request](new String(bytes, UTF_8)) match
-                  case Left(_) =>
-                    IO.pure(
-                      jsonResponse(Status.Ok, err(None, ParseError, "malformed JSON-RPC request"))
-                    )
-                  case Right(rpc) => dispatch(principal, rpc)
-              case BoundedBody.Outcome.TooDeep =>
-                IO.pure(jsonResponse(Status.Ok, err(None, ParseError, "request nests too deeply")))
-              case BoundedBody.Outcome.TooLarge =>
-                IO.pure(
-                  jsonResponse(
-                    Status.PayloadTooLarge,
-                    Json.obj("error" -> Json.fromString("payload_too_large"))
-                  ).putHeaders(org.http4s.headers.Connection.close)
-                )
-              case BoundedBody.Outcome.TimedOut =>
-                IO.pure(
-                  jsonResponse(
-                    Status.RequestTimeout,
-                    Json.obj("error" -> Json.fromString("request_timeout"))
-                  ).putHeaders(org.http4s.headers.Connection.close)
-                )
-            }
-        }
+    case req @ POST -> Root / "mcp" => serve(req, McpResource.Bare)
+
+    case req @ POST -> Root / "mcp" / "t" / segment =>
+      McpResource.tenant(segment) match
+        case Some(resource) => serve(req, resource)
+        case None           => IO.pure(Response[IO](Status.NotFound))
 
     case GET -> Root / "mcp" =>
       IO.pure(Response[IO](Status.MethodNotAllowed))
+
+    case GET -> Root / "mcp" / "t" / segment =>
+      IO.pure(
+        Response[IO](
+          if McpResource.tenant(segment).isDefined then Status.MethodNotAllowed
+          else Status.NotFound
+        )
+      )
   }
+
+  /** Auth first, before the body is read; then the bounded read and the dispatch. */
+  private def serve(req: org.http4s.Request[IO], resource: McpResource): IO[Response[IO]] =
+    val header = req.headers.get(CIString("Authorization")).map(_.head.value)
+    // A PAT costs a database lookup, so it resolves off the compute threads.
+    IO.blocking(authenticate(header, resource)).flatMap {
+      case None =>
+        IO.pure(unauthorized(resource, McpRoutes.bearerOf(header).exists(_.nonEmpty)))
+      case Some(principal) => readAndDispatch(req, principal)
+    }
+
+  /** The refusal of a request no credential admits. `Connection: close`, as its body stays unread;
+    * with OAuth on, the challenge naming the URL's protected resource document.
+    */
+  private def unauthorized(resource: McpResource, tokenPresented: Boolean): Response[IO] =
+    val refused = jsonResponse(
+      Status.Unauthorized,
+      Json.obj("error" -> Json.fromString("unauthorized"))
+    ).putHeaders(org.http4s.headers.Connection.close)
+    oauth.fold(refused)(s =>
+      refused.putHeaders(
+        org.http4s.Header.Raw(
+          CIString("WWW-Authenticate"),
+          McpOAuthDiscovery.challenge(s, resource, tokenPresented)
+        )
+      )
+    )
+
+  private def readAndDispatch(
+      req: org.http4s.Request[IO],
+      principal: McpPrincipal
+  ): IO[Response[IO]] =
+    BoundedBody.read(req, limits.maxBodyBytes, limits.bodyTimeoutSec.seconds).flatMap {
+      case BoundedBody.Outcome.Read(bytes) =>
+        decode[Request](new String(bytes, UTF_8)) match
+          case Left(_) =>
+            IO.pure(jsonResponse(Status.Ok, err(None, ParseError, "malformed JSON-RPC request")))
+          case Right(rpc) => dispatch(principal, rpc)
+      case BoundedBody.Outcome.TooDeep =>
+        IO.pure(jsonResponse(Status.Ok, err(None, ParseError, "request nests too deeply")))
+      case BoundedBody.Outcome.TooLarge =>
+        IO.pure(
+          jsonResponse(
+            Status.PayloadTooLarge,
+            Json.obj("error" -> Json.fromString("payload_too_large"))
+          ).putHeaders(org.http4s.headers.Connection.close)
+        )
+      case BoundedBody.Outcome.TimedOut =>
+        IO.pure(
+          jsonResponse(
+            Status.RequestTimeout,
+            Json.obj("error" -> Json.fromString("request_timeout"))
+          ).putHeaders(org.http4s.headers.Connection.close)
+        )
+    }
 
   private def dispatch(principal: McpPrincipal, rpc: Request): IO[Response[IO]] =
     rpc.method match
@@ -258,6 +297,17 @@ object McpRoutes:
     */
   def admitsPat(p: PatPrincipal): Boolean =
     p.user.tenant.isDefined || p.user.isSuperuser
+
+  /** The token of an `Authorization: Bearer <token>` header; the empty string for `Bearer `. */
+  def bearerOf(header: Option[String]): Option[String] =
+    header.filter(_.startsWith("Bearer ")).map(_.stripPrefix("Bearer "))
+
+  /** Whether a resolved PAT may use `resource`: bare `/mcp` any admitted PAT, a tenant URL only a
+    * PAT whose owner belongs to that tenant (so never a superuser's, which has no tenant).
+    */
+  def admitsOn(resource: McpResource)(p: PatPrincipal): Boolean = resource match
+    case McpResource.Bare       => true
+    case McpResource.Tenant(id) => p.user.tenant.contains(id)
 
   /** The tools a token with a ceiling of `RO` may use. A tool not named here is closed to it, so a
     * new tool stays closed until someone decides it only reads. `run_sql` is here because the

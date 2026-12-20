@@ -849,7 +849,8 @@ object ManagerServerHarness:
             serverVersion = "test-harness",
             limits = mgrCfg.restLimits,
             textForTenant = pools.textForTenant,
-            managedBucketMask = pools.managedBucketMask
+            managedBucketMask = pools.managedBucketMask,
+            oauth = None
           ).routes
 
     val mgr = new ManagerServer(

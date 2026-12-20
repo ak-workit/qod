@@ -2627,7 +2627,8 @@ object Main extends IOApp with LazyLogging:
               serverVersion = "dev",
               limits = mgrCfg.restLimits,
               textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults),
-              managedBucketMask = sup.managedBucketMask
+              managedBucketMask = sup.managedBucketMask,
+              oauth = None
             ).routes
       if mgrCfg.mcp.enabled && mcpRoutes.isEmpty then
         logger.warn("mcp: enabled but a required handler is unwired; POST /mcp not mounted")
