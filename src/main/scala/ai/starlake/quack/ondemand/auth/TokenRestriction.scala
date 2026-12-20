@@ -36,6 +36,25 @@ final case class TokenRestriction(
   def allowsPool(pool: String): Boolean = pools.forall(_.contains(pool))
   def allowsTool(tool: String): Boolean = tools.forall(_.contains(tool))
 
+  /** Whether this token holds none of its owner's admin or platform standing, on any surface
+    * (GHSA-vg6c-5r7v-wqr8): `dropAdmin`, or an axis that no admin route and no admin MCP tool holds
+    * it to. `roles`, `databases`, `pools` and `branchOnly` bound what its statements reach;
+    * creating a user, deleting a database or granting a role is no statement, so with its owner's
+    * admin standing such a token would reach every database, pool and role that owner administers.
+    * The other axes leave the standing in place: `maxRows`, `stmtTimeoutMs` and a verb ceiling of
+    * `RW` or `DDL` bound statements only, a ceiling of `RO` holds every route to reads
+    * (`ReadOnlyCeilingRoutes`), and the expiry ends the token everywhere.
+    */
+  def dropsAdmin: Boolean =
+    dropAdmin || roles.isDefined || databases.isDefined || pools.isDefined || branchOnly
+
+  /** [[dropsAdmin]] on the management API (`/api`), where a `tools` restriction drops the standing
+    * too: the axis lists MCP tools and [[TokenRestriction.RestTool]], and no route of `/api` is
+    * either. MCP checks the axis on every call, so there a token restricted on it keeps its owner's
+    * admin tools that it lists.
+    */
+  def dropsAdminOnApi: Boolean = dropsAdmin || tools.isDefined
+
   /** Why the FlightSQL wire cannot honour this token, if it cannot: the axes only the routed
     * executor (MCP, REST) enforces. `databases` and `pools` are checked at the handshake; `roles`,
     * `verbCeiling` and `branchOnly` reach the node through the handshake's

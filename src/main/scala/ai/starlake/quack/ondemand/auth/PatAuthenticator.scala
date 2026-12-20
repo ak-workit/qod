@@ -44,13 +44,21 @@ final case class PatPrincipal(
   *   - `manageableTenants` = the tenants where this principal carries role `admin`, from the owning
   *     row or any sibling grant.
   *
-  * On top of that owner-derived scope, the token's own `restriction.dropAdmin` (Task 1's
-  * [[TokenRestriction]], carried on the `qodstate_pat` row) can demote further, never widen: a
-  * `dropAdmin` token collapses to `SessionScope(superuser = false, manageableTenants = Set.empty)`
-  * regardless of what the owning row would otherwise grant. That is exactly the demotion the
-  * profile-only login path already produces (`ManagerServer.apiKeyGuard`'s `isProfileApi`
-  * allowlist), so a `dropAdmin` agent token rides the SAME existing gate rather than a new
-  * "restricted admin" concept -- an admin's agent credential becomes a data-only one.
+  * On top of that owner-derived scope, the token's own [[TokenRestriction]] (carried on the
+  * `qodstate_pat` row) can demote further, never widen: a token whose restriction
+  * [[TokenRestriction.dropsAdmin drops admin]] (`dropAdmin`, or a `roles`, `databases`, `pools` or
+  * `branchOnly` axis, which no admin route or admin MCP tool holds it to) collapses to
+  * `SessionScope(superuser = false, manageableTenants = Set.empty)` regardless of what the owning
+  * row would otherwise grant. That is exactly the demotion the profile-only login path already
+  * produces (`ManagerServer.apiKeyGuard`'s `isProfileApi` allowlist), so such a token rides the
+  * SAME existing gate rather than a new "restricted admin" concept -- an admin's agent credential
+  * becomes a data-only one.
+  *
+  * Two views of one token (GHSA-vg6c-5r7v-wqr8). [[resolve]] is the principal of the surfaces that
+  * check the `tools` axis call by call (MCP) or refuse it (FlightSQL), and of the data paths.
+  * [[resolveOnApi]] is the management API's: there a `tools` restriction drops the admin standing
+  * too ([[TokenRestriction.dropsAdminOnApi]]), as no route of `/api` is a tool. [[sessionOf]],
+  * [[scopeOf]] and [[isAdmin]] are the API's view; [[mcpSessionOf]] is the other one.
   *
   * Every entry point resolves from scratch (one store hit each, restamping `last_used_at`); a
   * caller needing more than one facet should call [[resolve]] once and read the principal.
@@ -89,7 +97,18 @@ final class PatAuthenticator(
     * an API key) is rejected before any store call, so the shared bearer path can try PATs first
     * without paying a query per request.
     */
-  def resolve(token: String): Option[PatPrincipal] =
+  def resolve(token: String): Option[PatPrincipal] = principalOf(token, _.dropsAdmin)
+
+  /** The principal behind `token` on the management API (`/api`): [[resolve]]'s, except that a
+    * token restricted on `tools` holds no admin or platform standing either, since no route of the
+    * API is a tool (GHSA-vg6c-5r7v-wqr8).
+    */
+  def resolveOnApi(token: String): Option[PatPrincipal] = principalOf(token, _.dropsAdminOnApi)
+
+  private def principalOf(
+      token: String,
+      demoted: TokenRestriction => Boolean
+  ): Option[PatPrincipal] =
     if !token.startsWith(PatStore.TokenPrefix) then None
     else
       pats
@@ -106,11 +125,11 @@ final class PatAuthenticator(
               staffPrincipal(user.username).filter(_.user.id == user.id)
             else None
           val withStaff = staff.fold(base)(sp => base.copy(platformPermissions = sp.permissions))
-          // dropAdmin lands on the SAME demotion login already performs, so a
+          // A demoted token lands on the SAME demotion login already performs, so a
           // restricted admin token walks the existing profile-only path (and a
           // restricted staff token holds no platform permission).
           val scope =
-            if rec.restriction.dropAdmin then
+            if demoted(rec.restriction) then
               SessionScope(superuser = false, manageableTenants = Set.empty)
             else withStaff
           PatPrincipal(user, rec.id, scope, adminOf(scope), rec.restriction, rec.createdAt)
@@ -125,42 +144,55 @@ final class PatAuthenticator(
   ): PatAuthenticator =
     new PatAuthenticator(pats, userById, grantsFor, tenantDisabled, lookup)
 
-  /** Authorization envelope for `token`, for the `TenantScopeCheck` gates that only need the scope.
+  /** Authorization envelope for `token` on the management API, for the `TenantScopeCheck` gates
+    * that only need the scope.
     */
-  def scopeOf(token: String): Option[SessionScope] = resolve(token).map(_.scope)
+  def scopeOf(token: String): Option[SessionScope] = resolveOnApi(token).map(_.scope)
 
-  /** Whether `token` carries management privileges. `false` for every unresolvable token. */
-  def isAdmin(token: String): Boolean = resolve(token).exists(_.isAdmin)
+  /** Whether `token` carries management privileges on the management API. `false` for every
+    * unresolvable token.
+    */
+  def isAdmin(token: String): Boolean = resolveOnApi(token).exists(_.isAdmin)
 
   /** A synthetic session equivalent to what a password login would mint for this principal, so the
     * session-consuming code (the guard's admission, the profile endpoints, the self-lock guard,
     * audit attribution, `/api/auth/whoami`) works off a PAT unchanged. The role is the computed
     * privilege level, not the raw `qodstate_user.kind` label, matching the `admin` / `user`
     * distinction `LoginResponse.admin` carries, except that a `staff` owner's session is `staff`
-    * (issue #274), the role a staff session JWT carries too.
+    * (issue #274), the role a staff session JWT carries too. The management API's view
+    * ([[resolveOnApi]]).
     */
   def sessionOf(token: String): Option[SessionTokenStore.Session] =
-    resolve(token).map { p =>
-      SessionTokenStore.Session(
-        profile = AuthenticatedProfile(
-          username = p.user.username,
-          role =
-            if p.isAdmin then "admin"
-            // A staff row has no tenant: a tenant row whose free-text kind reads `staff` is not one.
-            else if p.user.tenant.isEmpty && p.user.kind.equalsIgnoreCase(UserKind.Staff) then
-              UserKind.Staff
-            else "user",
-          groups = Set.empty,
-          claims = Map.empty,
-          authMethod = "pat",
-          tenant = p.user.tenant
-        ),
-        scope = p.scope,
-        createdAt = Instant.now(),
-        readOnly = p.restriction.readOnly,
-        pat = Some(p.life)
-      )
-    }
+    resolveOnApi(token).map(sessionFor)
+
+  /** [[sessionOf]] in MCP's view ([[resolve]]): a token restricted on `tools` keeps its owner's
+    * standing, as MCP checks the axis on every call. For MCP, and for the handlers MCP shares that
+    * `/api` reaches only through admin routes, which `ManagerServer.apiKeyGuard` refuses such a
+    * token: there both views agree on every token that arrives.
+    */
+  def mcpSessionOf(token: String): Option[SessionTokenStore.Session] =
+    resolve(token).map(sessionFor)
+
+  private def sessionFor(p: PatPrincipal): SessionTokenStore.Session =
+    SessionTokenStore.Session(
+      profile = AuthenticatedProfile(
+        username = p.user.username,
+        role =
+          if p.isAdmin then "admin"
+          // A staff row has no tenant: a tenant row whose free-text kind reads `staff` is not one.
+          else if p.user.tenant.isEmpty && p.user.kind.equalsIgnoreCase(UserKind.Staff) then
+            UserKind.Staff
+          else "user",
+        groups = Set.empty,
+        claims = Map.empty,
+        authMethod = "pat",
+        tenant = p.user.tenant
+      ),
+      scope = p.scope,
+      createdAt = Instant.now(),
+      readOnly = p.restriction.readOnly,
+      pat = Some(p.life)
+    )
 
   private def scopeFor(user: RbacUser): SessionScope =
     val manageable = (UserGrant(user.tenant, user.kind) :: grantsFor(user)).collect {

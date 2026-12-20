@@ -58,15 +58,32 @@ final class CredentialScopes(
     if s.profile.authMethod == PatAuthMethod then Some(s) else live(s)
 
   /** The session behind `token`: a session JWT (checked live when it is a staff one), else a PAT. A
-    * JWT never reaches the PAT branch, so a staff JWT whose row stopped qualifying is None.
+    * JWT never reaches the PAT branch, so a staff JWT whose row stopped qualifying is None. A PAT's
+    * is the management API's view (`PatAuthenticator.sessionOf`): a token restricted on `tools`
+    * holds no admin or platform standing there (GHSA-vg6c-5r7v-wqr8).
     */
   def sessionOf(token: String): Option[SessionTokenStore.Session] =
     sessions.get(token) match
       case Some(s) => live(s)
       case None    => pats.flatMap(_.sessionOf(token))
 
+  /** The management API's scope of `token`, from [[sessionOf]]. */
   val scopeOf: SessionScope.Resolver =
     SessionScope.resolver(t => sessionOf(t).map(_.scope))
+
+  /** [[sessionOf]] in MCP's view (`PatAuthenticator.mcpSessionOf`): a token restricted on `tools`
+    * keeps its owner's standing, as MCP checks the axis on every call. For MCP, and for the
+    * handlers MCP shares that `/api` reaches only through admin routes, which the guard refuses
+    * such a token. A session JWT resolves as in [[sessionOf]].
+    */
+  def mcpSessionOf(token: String): Option[SessionTokenStore.Session] =
+    sessions.get(token) match
+      case Some(s) => live(s)
+      case None    => pats.flatMap(_.mcpSessionOf(token))
+
+  /** MCP's scope of `token`, from [[mcpSessionOf]]. */
+  val mcpScopeOf: SessionScope.Resolver =
+    SessionScope.resolver(t => mcpSessionOf(t).map(_.scope))
 
   /** The caller behind `credential` as a platform caller (issue #274): a superuser session or PAT
     * holds every permission, a staff one its row's live permissions (a `dropAdmin` staff PAT none).
@@ -88,7 +105,8 @@ final class CredentialScopes(
             PlatformCaller(None, s.profile.username, superuser = true, Set.empty)
           )
         case None =>
-          pats.flatMap(_.resolve(token)).flatMap { p =>
+          // The management API's view: modules and the console's page list are `/api`.
+          pats.flatMap(_.resolveOnApi(token)).flatMap { p =>
             if p.scope.superuser then
               Some(PlatformCaller(None, p.user.username, superuser = true, Set.empty))
             else if p.user.tenant.isEmpty && p.user.kind.equalsIgnoreCase(UserKind.Staff) then

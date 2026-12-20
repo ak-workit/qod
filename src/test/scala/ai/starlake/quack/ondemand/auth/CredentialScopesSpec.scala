@@ -183,6 +183,33 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
         creds.platformCallerOf(Some(plain)) shouldBe Some(
           PlatformCaller(None, "root", superuser = true, Set.empty)
         )
+        // GHSA-vg6c-5r7v-wqr8: a token restricted on tools is no superuser on the API, modules
+        // and console pages included, and stays one in MCP's view, which checks the axis per tool.
+        val (_, tools) = pats.mint(
+          uid,
+          "tools",
+          TokenRestriction.Unrestricted.copy(tools = Some(Set("run_sql"))),
+          None,
+          0
+        )
+        creds.sessionOf(tools).map(s => (s.profile.role, s.scope.superuser)) shouldBe
+          Some(("user", false))
+        creds.scopeOf(Some(tools)).superuser shouldBe false
+        creds.platformCallerOf(Some(tools)) shouldBe None
+        creds.mcpSessionOf(tools).map(s => (s.profile.role, s.scope.superuser)) shouldBe
+          Some(("admin", true))
+        creds.mcpScopeOf(Some(tools)).superuser shouldBe true
+        // A data axis drops the standing in both views.
+        val (_, dbs) = pats.mint(
+          uid,
+          "dbs",
+          TokenRestriction.Unrestricted.copy(databases = Some(Set("acme_db"))),
+          None,
+          0
+        )
+        creds.sessionOf(dbs).map(_.scope.superuser) shouldBe Some(false)
+        creds.mcpSessionOf(dbs).map(_.scope.superuser) shouldBe Some(false)
+        creds.platformCallerOf(Some(dbs)) shouldBe None
       finally
         pats.close()
         users.close()

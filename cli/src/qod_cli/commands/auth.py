@@ -193,8 +193,8 @@ def create(
     tool: list[str] = typer.Option(
         None,
         "--tool",
-        help="Repeatable. Restrict the token to these tools (see `qod auth pat tools`); "
-        "omit for unrestricted.",
+        help="Repeatable. Restrict the token to these MCP tools or `rest` (see `qod auth pat "
+        "tools`); omit for unrestricted. Such a token holds no admin standing on the REST API.",
     ),
     verb_ceiling: str = typer.Option(
         None,
@@ -202,7 +202,10 @@ def create(
         help="Cap the token's write power: RO, RW, DDL or ALL (case-insensitive).",
     ),
     drop_admin: bool = typer.Option(
-        False, "--drop-admin", help="Strip the owner's superuser/admin standing from this token."
+        False,
+        "--drop-admin",
+        help="Strip the owner's superuser/admin standing from this token (implied by --role, "
+        "--database, --pool and --branch-only).",
     ),
     stmt_timeout_ms: int = typer.Option(
         None, "--stmt-timeout-ms", help="Per-statement timeout for this token, in milliseconds."
@@ -217,7 +220,9 @@ def create(
     """Create a PAT. The token is printed ONCE; store it now.
 
     Scope flags narrow the token below the owner's own grants; a flag left out means
-    unrestricted on that axis, not empty.
+    unrestricted on that axis, not empty. A token restricted with --role, --database, --pool
+    or --branch-only holds no admin standing on the REST API or MCP, and one restricted with
+    --tool holds none on the REST API; mint admin automation without them.
     """
     body = {"name": name, "expiresAt": expires_at, "dropAdmin": drop_admin}
     if branch_only:

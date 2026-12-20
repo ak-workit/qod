@@ -1086,7 +1086,9 @@ object Main extends IOApp with LazyLogging:
     // into) with zero call-site changes.
     val auditRecorder = new AuditRecorder(
       telemetryStore,
-      sessionLookup = t => sessionTokens.get(t).orElse(patAuthenticator.sessionOf(t)),
+      // MCP's view: the admin tools audit through the REST handlers they share, as the token's
+      // owner; a token restricted on tools reaches no admin route of /api.
+      sessionLookup = t => sessionTokens.get(t).orElse(patAuthenticator.mcpSessionOf(t)),
       patIdOf = t => patAuthenticator.resolve(t).map(_.patId)
     )
 
@@ -2084,7 +2086,9 @@ object Main extends IOApp with LazyLogging:
           userStore,
           patCeilingSec = mgrCfg.pat.maxTtlSec,
           audit = auditRecorder,
-          sessionOf = bearerSessionOf
+          // MCP's view: only its admin routes read it (the self guard), which /api refuses a
+          // token restricted on tools, so both views agree there, and MCP's user tools need it.
+          sessionOf = credentialScopes.mcpSessionOf
         )
       val roleHandlers       = new RoleHandlers(sup, userHandlers, audit = auditRecorder)
       val groupHandlers      = new GroupHandlers(sup, userHandlers, audit = auditRecorder)
@@ -2202,7 +2206,9 @@ object Main extends IOApp with LazyLogging:
             resolver,
             tenantIdResolver,
             audit = auditRecorder,
-            scopeOf = credentialScopes.scopeOf,
+            // MCP's view: only admin routes reach these on /api, which refuses a token
+            // restricted on tools, so both views agree there, and MCP's source tools need it.
+            scopeOf = credentialScopes.mcpScopeOf,
             catalogAliasOf = catalogAliasOf,
             invalidateSources = federatedSourceCaches.sourcesChanged,
             publish = publisher,
@@ -2519,8 +2525,10 @@ object Main extends IOApp with LazyLogging:
       val mcpRoutes: Option[org.http4s.HttpRoutes[IO]] =
         if !mgrCfg.mcp.enabled then None
         else
+          // MCP's view of a token: one restricted on `tools` keeps its owner's admin tools that it
+          // lists, as McpRoutes checks the axis on every call (GHSA-vg6c-5r7v-wqr8).
           val mcpScopeOf: ai.starlake.quack.ondemand.auth.SessionScope.Resolver =
-            credentialScopes.scopeOf
+            credentialScopes.mcpScopeOf
           for
             cat      <- catalogHandlers
             hist     <- catalogHistoryHandlers
