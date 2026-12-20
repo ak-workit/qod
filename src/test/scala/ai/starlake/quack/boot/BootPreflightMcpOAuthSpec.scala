@@ -1,10 +1,11 @@
 package ai.starlake.quack.boot
 
 import ai.starlake.quack.{McpConfig, McpOAuthConfig}
+import org.scalatest.EitherValues
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers:
+class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers with EitherValues:
 
   private val On = McpConfig(oauth = McpOAuthConfig(enabled = true))
 
@@ -17,7 +18,7 @@ class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "refuse OAuth on with no public base URL, naming the setting" in {
-    BootPreflight.checkMcpOAuth(On, "").left.toOption.get should include(
+    BootPreflight.checkMcpOAuth(On, "").left.value should include(
       "QOD_MGMT_PUBLIC_BASE_URL"
     )
   }
