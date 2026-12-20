@@ -171,12 +171,18 @@ class OidcSsoService(
         idTokenHint.fold(base)(t => s"$base&id_token_hint=${enc(t)}")
       }
 
-  /** Only allow local, same-origin return paths (open-redirect guard). */
+  /** Only allow local, same-origin return paths (open-redirect guard). The value is sent as the
+    * callback's `Location` as it is, and a browser drops every tab and line break from a URL before
+    * it reads it, so `/<TAB>/evil.com` would land on `//evil.com`: a path holding a control
+    * character, as written or decoded, is refused.
+    */
   private def safeReturn(returnTo: String): String =
     val decoded =
       try java.net.URLDecoder.decode(returnTo, StandardCharsets.UTF_8)
       catch case _: Exception => returnTo
     val ok = decoded.startsWith("/") &&
       !decoded.startsWith("//") &&
-      !decoded.contains("\\")
+      !decoded.contains("\\") &&
+      !returnTo.exists(Character.isISOControl) &&
+      !decoded.exists(Character.isISOControl)
     if ok then returnTo else "/ui/"

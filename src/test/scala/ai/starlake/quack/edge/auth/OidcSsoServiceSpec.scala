@@ -220,7 +220,16 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       "/\\evil.com"      -> "/ui/",
       "/%2F%2Fevil.com"  -> "/ui/",
       ""                 -> "/ui/",
-      "/admin"           -> "/admin"
+      // A browser drops every tab and line break from a Location before it reads it, so each of
+      // these would land on //evil.com; a control character anywhere is refused, encoded too.
+      "/\t/evil.com"                             -> "/ui/",
+      "/\n/evil.com"                             -> "/ui/",
+      "/\r/evil.com"                             -> "/ui/",
+      "/%09/evil.com"                            -> "/ui/",
+      "/\u0000/evil.com"                         -> "/ui/",
+      "/ui/\u007f"                               -> "/ui/",
+      "/admin"                                   -> "/admin",
+      "/ui/t/acme/catalog/sales%20db/main?tab=1" -> "/ui/t/acme/catalog/sales%20db/main?tab=1"
     )
 
     cases.foreach { case (returnTo, expected) =>
