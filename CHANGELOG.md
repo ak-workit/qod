@@ -14,6 +14,39 @@
   front door is unchanged. In the pool listing, a closing node now shows as `unreachable`; it showed
   `probe_refused` from the health probe before.
 
+### Upgrading
+
+- **A bearer token from an external identity provider no longer signs in as a superuser** (see
+  Security). A FlightSQL or Quack front door client that sends `superuser=true` with a token from
+  the JWT provider (`JWT_SECRET_KEY` / `JWT_PUBLIC_KEY_PATH`), Keycloak, Google, Azure or AWS is
+  now refused with `UNAUTHENTICATED`, naming `QOD_AUTH_BEARER_SUPERUSER`. Sign such a client in as
+  a superuser with its password, or set `QOD_AUTH_BEARER_SUPERUSER=true` on every replica to keep
+  the earlier behavior. A superuser's own QoD session presented as a bearer (the Starflow pairing)
+  is not affected, and the same token without the flag still signs in as a tenant's user.
+- **Every token the JWT provider accepts must carry an `exp` claim**, and so must every token of
+  the Keycloak, Google, Azure and AWS bearer providers (their tokens always do). Have an
+  operator-run JWT signer set one.
+
+### Security
+
+- **A bearer token from an external identity provider signs in as a superuser only when the
+  operator allows it** (GHSA-6jgf-mwgm-8wxv). With `superuser=true`, the FlightSQL edge and the
+  Quack front door checked a bearer against the manager-wide providers and bound the tenant-less
+  account its user name claim named, so whoever held `JWT_SECRET_KEY`, a key that also lives in the
+  services that mint tokens for end users, could sign in as the seeded superuser and read and write
+  every tenant's data past every grant and policy. Such a token now signs in as a superuser only
+  with `QOD_AUTH_BEARER_SUPERUSER=true` (`quack-flightsql.auth.bearerSuperuser`, default `false`),
+  and boot warns while it is on. A superuser's own QoD session is still accepted as one.
+- **An external JWT without `exp` is refused**, as is a bearer token of any provider without one:
+  such a token never expired, so a single leaked token stayed a credential for good.
+  `JWT_MAX_LIFETIME_SEC` (`quack-flightsql.auth.jwt.maxLifetimeSec`, default `0`, no bound) also
+  refuses a JWT that expires further away than that many seconds; in the Starflow pairing keep it
+  at `0` or at least `QOD_SESSION_MAX_LIFETIME_SEC`.
+- **Boot warns when the JWT provider checks no issuer or audience.** With `JWT_SECRET_KEY` or
+  `JWT_PUBLIC_KEY_PATH` set and `JWT_ISSUER` or `JWT_AUDIENCE` empty, the provider accepts any token
+  its key signed, whatever service it was minted for; boot names the missing setting on stderr. The
+  Starflow pairing, whose sessions carry neither claim, is not warned.
+
 ## 0.17.3
 
 ### Upgrading

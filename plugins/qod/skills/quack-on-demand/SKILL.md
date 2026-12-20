@@ -133,7 +133,10 @@ qod start --version 0.13.1 --download-only
 # QOD_AUTH_AWS_ENABLED), plus a way to sign in to the UI (Keycloak, Azure, or
 # system-scope OIDC: QOD_MGMT_IDENTITY_SOURCE=oidc with QOD_MGMT_OIDC_ISSUER_URL
 # and QOD_MGMT_OIDC_CLIENT_ID). System OIDC gates only the UI and REST, so on
-# its own it is refused at boot
+# its own it is refused at boot. A bearer token from those providers signs in
+# as a tenant's user; with superuser=true it is refused unless
+# QOD_AUTH_BEARER_SUPERUSER=true, and every such token must carry an exp claim
+# (JWT_MAX_LIFETIME_SEC also bounds how far away it may be)
 
 # Is anything running, and what is it serving? (pools need a qod login
 # session or QOD_TOKEN)
@@ -2699,7 +2702,8 @@ Any DuckDB 2.0 that carries the `quack` extension (the CLI, the Python package, 
 DuckDB) attaches the gateway as a database, with no driver in between, and joins it with
 its local tables. The token string is the same set of parameters the FlightSQL JDBC URL
 takes after `?`; a superuser adds `&superuser=true`, an OIDC bearer replaces
-`user`/`password` with `token=<jwt>`.
+`user`/`password` with `token=<jwt>` (a bearer and `superuser=true` together are refused unless
+`QOD_AUTH_BEARER_SUPERUSER=true`).
 
 ```sql
 -- attach once (DuckDB 2.0 client; a 1.x client fails with
@@ -3392,6 +3396,8 @@ The audit reads the answering replica's configuration and the shared control pla
 | A database on another server stopped connecting after an upgrade, with no error before | Its row names another server and has no login of its own: QoD's login is no longer filled in there | A superuser's `qod database update ... --metastore pgUser=... --metastore pgPassword=...` with the rest of the map |
 | `400 init_sql_refused` on `database create` / `update`, `pool create` / `set-init-sql` | A tenant admin's initSql holds a statement outside the allowlist ("Who may write what in initSql") | Keep only allowlisted SETs, read-only PRAGMAs and extension INSTALL/LOADs, or have a superuser write it |
 | An `INSERT` into an Iceberg table on S3 fails with an HTTP 403 at commit | DuckDB's Iceberg extension commits without connection secrets, and the nodes hold every registered S3 credential as one | Iceberg tables on S3 are read-only through QoD for every principal, superusers included, until upstream duckdb-iceberg signs its commits with connection secrets; write with the warehouse's own tooling |
+| A FlightSQL or Quack handshake fails `UNAUTHENTICATED` with `a bearer token from an external identity provider cannot sign in as a superuser` | The client sent `superuser=true` with a token from the JWT provider, Keycloak, Google, Azure or AWS, and `QOD_AUTH_BEARER_SUPERUSER` is off (the default): whoever holds the signing key or runs the identity provider could name any superuser | Sign in as the superuser with its password, or drop `superuser=true` to sign in as the tenant user the token names. Set `QOD_AUTH_BEARER_SUPERUSER=true` on every replica only when the key holders and the identity provider are as trusted as a superuser |
+| A bearer is refused with `the token has no expiry (exp)` or `expires further away than JWT_MAX_LIFETIME_SEC` | The token carries no `exp` claim, or one beyond the configured bound | Have the signer set `exp`, and a lifetime within `JWT_MAX_LIFETIME_SEC` (`0` sets no bound) |
 | A FlightSQL call fails `UNAUTHENTICATED` with `No bearer auth providers configured` or `Bearer authentication failed: ...` | The client replayed a session bearer the manager no longer holds (it restarted between calls), or sent a token no configured provider accepts | Reconnect with username and password (Basic) |
 | `Could not connect to server` for `http://127.0.0.1:21NNN/quack` | Quack child died after manager restart | Reconcile respawns on next boot; until then `qod pool delete` + `qod pool create` |
 | A pool's nodes all go unhealthy and its statements fail (`the node refused the statement's session handle`, then `no node with role ...`) after `QOD_NODE_KEY_SECRET` was set or changed, with manager replicas that disagree on it, or once host clocks drift | The nodes refuse the manager's session handles. The manager log says why, once per node: `node <id> refuses the manager's session handles ... it holds a key derived from another node-key secret` (the nodes' keys come from another secret), or `... the manager's and the node's clocks disagree by about the handle lifetime (60 s) or more` | Give every replica the same `QOD_NODE_KEY_SECRET` (or unset it on all of them), then restart the nodes so they get keys from it: `qod node restart --tenant <t> --db <db> --pool <pool> --node-id <id>` per node, or scale the pool down and back up. For the clock message, sync the clocks (NTP) of the manager and node hosts |

@@ -277,6 +277,8 @@ TOKEN=$(curl -s -X POST \
 
 The token is a FlightSQL credential: the manager's `AuthenticationService` chain accepts it as a bearer on the FlightSQL edge (ADBC option `adbc.flight.sql.authorization_header` = `Bearer $TOKEN`), and the Keycloak provider runs alongside Basic auth, so `admin/admin` over Basic still works for clients that don't speak OIDC. The REST API does not take IdP tokens: use a `qod login` session or a personal access token there.
 
+A bearer from Keycloak signs in as a tenant's user. With the `superuser=true` header it is refused unless the manager runs with `QOD_AUTH_BEARER_SUPERUSER=true`, since whoever runs the identity provider could otherwise name the superuser; sign in as `admin` over Basic for superuser work.
+
 Swap `username=admin password=admin` for `reader/reader` to exercise the non-superuser path - `reader` lands in `qodstate_user` on first auth and starts with zero RBAC grants, so SELECTs return `permission denied` until you grant a role via the admin UI or `/api/rbac/*`.
 
 ## Run a load test
