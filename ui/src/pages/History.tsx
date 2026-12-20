@@ -189,6 +189,7 @@ const STATUS_OPTIONS = [
   { label: 'pin-lost',     value: 'pin-lost' },
   { label: 'killed',       value: 'killed' },
   { label: 'timeout',      value: 'timeout' },
+  { label: 'cancelled',    value: 'cancelled' },
 ];
 
 export default function History() {

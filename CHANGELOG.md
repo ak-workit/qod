@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- **A FlightSQL read stops on its node when its client goes away.** A client that cancels a read,
+  whose connection closes or whose deadline passes now has the node interrupt the statement, also
+  before its first batch, so its slot, CPU and temporary storage are freed at once. This holds for
+  every lone `SELECT`, one with side effects included (`SELECT * FROM
+  ducklake_merge_adjacent_files(...)` stops part way), on DoGet and DoPut, and for a distributed
+  run, which ends as a kill. Writes and multi-statement batches are not stopped this way. A client
+  that leaves while its suspended pool wakes no longer stops the wake. Such a statement now reads
+  `cancelled` in statement history, and usage counts it as an error.
 - **A node that is stopping no longer fails the statements another manager sends it.** In an HA
   deployment, a replica that did not drain a node kept routing to it while the node shut down, and
   every statement it sent there in that time failed with `INVALID_ARGUMENT`

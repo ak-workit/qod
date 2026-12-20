@@ -186,7 +186,8 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       sent: ConcurrentLinkedQueue[String],
       tracker: NodeLoadTracker,
       /** The interrupt of each statement sent with one: a run's final stage. */
-      interrupts: ConcurrentLinkedQueue[DeferredSource[IO, Unit]]
+      interrupts: ConcurrentLinkedQueue[DeferredSource[IO, Unit]],
+      events: ConcurrentLinkedQueue[ai.starlake.quack.spi.ManagerEvent]
   )
 
   private def setup(
@@ -196,7 +197,9 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       answer: () => QuackResponse = () => TestArrow.okResponse(),
       guard: ai.starlake.quack.edge.policy.ProtectedWriteGuard =
         ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
-      history: StatementHistoryStore = new StatementHistoryStore()
+      history: StatementHistoryStore = new StatementHistoryStore(),
+      /** Whether the node call of a statement never answers, until it is cancelled. */
+      hangs: String => Boolean = _ => false
   ): Setup = {
     val tracker    = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup        = buildSupervisor(tracker, nodes)
@@ -212,8 +215,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
           session: Option[String],
           authorize: () => String,
           interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
-      ) = IO(interrupt.foreach(interrupts.add)) *> IO(sent.add(sql)) *> IO.pure(answer())
+      ) = IO(interrupt.foreach(interrupts.add)) *> IO(sent.add(sql)) *>
+        (if hangs(sql) then IO.never else IO(answer()))
     }
+    val events  = new ConcurrentLinkedQueue[ai.starlake.quack.spi.ManagerEvent]()
     val adapter =
       new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
     val router = new FlightSqlRouter(
@@ -226,9 +231,10 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = guard,
       splitDecisions = decisions,
-      splitRunner = runner
+      splitRunner = runner,
+      events = (e: ai.starlake.quack.spi.ManagerEvent) => { events.add(e); () }
     )
-    Setup(router, journal, store, sup, sent, tracker, interrupts)
+    Setup(router, journal, store, sup, sent, tracker, interrupts, events)
   }
 
   private def onlyRow(s: Setup): StatementEvent = {
@@ -359,6 +365,47 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     e.runMode shouldBe EngineRun.RunMode
     val id = s.sup.snapshot(poolKey).get.nodes.head.nodeId
     s.tracker.snapshot(id).inFlight shouldBe 0
+  }
+
+  it should "stop the run as a kill when the statement is cancelled, its client gone, and record it cancelled with the run's tasks" in {
+    val runner   = new StubRunner(r => r.killed.as(SplitRunResult.Killed(Record)))
+    val s        = setup(new StubDecisions(Some(Decision)), runner)
+    val fiber    = s.router.execute("run-gone", "alice", poolKey, Sql).start.unsafeRunSync()
+    val deadline = System.nanoTime() + 5_000_000_000L
+    while runner.requests.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
+    runner.requests.isEmpty shouldBe false
+    // The edge's watch cancels the statement's fiber when its client goes away.
+    fiber.cancel.timeout(5.seconds).unsafeRunSync()
+    s.router.registry.list() shouldBe empty
+    s.sent.isEmpty shouldBe true
+    val e = onlyRow(s)
+    e.status shouldBe FlightSqlRouter.CancelledStatus
+    e.runMode shouldBe EngineRun.RunMode
+    e.tasks shouldBe Record.tasks
+    e.computeMs shouldBe Some(100L)
+    val id = s.sup.snapshot(poolKey).get.nodes.head.nodeId
+    s.tracker.snapshot(id).inFlight shouldBe 0
+  }
+
+  it should "record a statement cancelled while its node runs it once, cancelled on that node, and send its event" in {
+    val s        = setup(new StubDecisions(None), EngineRunning.Off, hangs = _.contains("FROM t"))
+    val fiber    = s.router.execute("gone-1", "alice", poolKey, Sql).start.unsafeRunSync()
+    val deadline = System.nanoTime() + 5_000_000_000L
+    while !s.sent.asScala.exists(_.contains("FROM t")) && System.nanoTime() < deadline do
+      Thread.sleep(10)
+    Thread.sleep(100)
+    fiber.cancel.timeout(5.seconds).unsafeRunSync()
+    s.router.registry.list() shouldBe empty
+    val e  = onlyRow(s)
+    val id = s.sup.snapshot(poolKey).get.nodes.head.nodeId
+    e.status shouldBe FlightSqlRouter.CancelledStatus
+    e.nodeId shouldBe id
+    e.durationMs should be >= 100L
+    s.tracker.snapshot(id).inFlight shouldBe 0
+    val executed = s.events.asScala.collect {
+      case x: ai.starlake.quack.spi.ManagerEvent.StatementExecuted => x
+    }
+    executed.map(_.ok).toList shouldBe List(false)
   }
 
   it should "hold the statement's slot on its node from the pick, so a statement picked while it is decided goes to another" in {
@@ -901,6 +948,11 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
     closes.get shouldBe 1
     s.router.registry.list() shouldBe empty
     inFlight(s) shouldBe 0
+    // Its outcome was recorded before the cancel took effect: no second row, and one event.
+    onlyRow(s).status shouldBe "ok"
+    s.events.asScala.count(
+      _.isInstanceOf[ai.starlake.quack.spi.ManagerEvent.StatementExecuted]
+    ) shouldBe 1
   }
 
   it should "close a stamped write's answer on the retry node, sending no COMMIT, when it is cancelled on its way out of the router" in {

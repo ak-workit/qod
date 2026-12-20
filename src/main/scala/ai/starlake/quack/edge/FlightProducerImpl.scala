@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge
 
 import java.util.Locale
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import com.google.protobuf.{Any => ProtoAny, ByteString}
 import com.typesafe.scalalogging.LazyLogging
@@ -483,6 +484,54 @@ final class FlightProducerImpl(
                 .toRuntimeException()
             )
 
+  private val clientWentAway: Either[RouterFailure, QueryResult] =
+    Left(RouterFailure.Unavailable(ClientGoneWatch.WentAway))
+
+  /** `execution` for `sql`, waited for on this thread: a lone read is cancelled, its node call
+    * interrupted, when the client of this call goes away.
+    */
+  private def executeWatched(sql: String)(
+      execution: IO[Either[RouterFailure, QueryResult]]
+  ): scala.util.Try[Either[RouterFailure, QueryResult]] =
+    scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql)))(watch =>
+      scala.util.Try(watch.cancelling(execution, clientWentAway).unsafeRunSync())
+    )
+
+  /** What a streaming call does with the outcome of `execution` for `sql`, run under a watch of
+    * this call: a lone read is cancelled while the router works on it, and stopped in place while
+    * it is read, when its client goes away. `stream` gets an answer, `refused` the router's
+    * failure, `failed` what the execution threw; the answer is closed once `stream` returns, and
+    * the watch before it on every end. `later`: the execution runs on its own and the outcome is
+    * handed over when it ends, the calling thread returning at once; else it is waited for on this
+    * thread.
+    */
+  private def serveWatched(sql: String, later: Boolean)(
+      execution: IO[Either[RouterFailure, QueryResult]]
+  )(
+      stream: QueryResult => Unit,
+      refused: RouterFailure => Unit,
+      failed: Throwable => Unit
+  ): Unit =
+    val watch = ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql))
+    def answer(outcome: scala.util.Try[Either[RouterFailure, QueryResult]]): Unit =
+      outcome match
+        case scala.util.Success(Right(result)) =>
+          watch.stopping(result.rows)
+          try stream(result)
+          finally
+            watch.close()
+            result.close()
+        case scala.util.Success(Left(f)) =>
+          watch.close()
+          refused(f)
+        case scala.util.Failure(t) =>
+          watch.close()
+          failed(t)
+    val watched = watch.cancelling(execution, clientWentAway)
+    if later then
+      watched.unsafeToFuture().onComplete(answer)(using scala.concurrent.ExecutionContext.global)
+    else answer(scala.util.Try(watched.unsafeRunSync()))
+
   /** How a schema request may obtain `sql`'s result schema ([[PrepareStrategy]]). Pure. */
   private def strategyOf(sql: String): PrepareStrategy =
     PrepareStrategy.choose(sql, router.classifier.classify(sql))
@@ -538,7 +587,7 @@ final class FlightProducerImpl(
         // recordExecution = false: the operator-visible history row is the matching Execute,
         // which carries the probe's duration via prepareDurationMs.
         def probeThenPrepare(probeSql: String): Unit =
-          scala.util.Try(
+          executeWatched(probeSql)(
             router
               .execute(
                 connId,
@@ -550,7 +599,6 @@ final class FlightProducerImpl(
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect
               )
-              .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
@@ -624,7 +672,7 @@ final class FlightProducerImpl(
         case _                                   => None
       probe match
         case Some(probeSql) if call.effectiveSet != call.exec.probedUnder =>
-          scala.util.Try(
+          executeWatched(probeSql)(
             router
               .execute(
                 call.connId,
@@ -636,7 +684,6 @@ final class FlightProducerImpl(
                 patId = call.patId,
                 adminDispatch = call.adminDialect
               )
-              .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
               val schema =
@@ -706,8 +753,8 @@ final class FlightProducerImpl(
     resolvePreparedCall(handle, context) match
       case Left(err) => listener.error(err)
       case Right(p)  =>
-        router
-          .execute(
+        serveWatched(p.sql, later = true)(
+          router.execute(
             p.connId,
             p.user,
             p.poolKey,
@@ -718,23 +765,20 @@ final class FlightProducerImpl(
             patId = p.patId,
             adminDispatch = p.adminDialect
           )
-          .unsafeToFuture()
-          .onComplete {
-            case scala.util.Success(Right(result)) =>
-              // p.datasetSchema is exactly what Prepare advertised (cached, not recomputed): the
-              // SkipExecute branch of createPreparedStatement sets it to countSchema (or
-              // adminStatusSchema for a claimed admin mutation), same rule as the literal path.
-              val advertisedWasCount = p.datasetSchema.contains(countSchema)
-              try streamArrow(result.rows, listener, advertisedWasCount)
-              catch
-                case t: Throwable =>
-                  listener.error(commitConflictOrInternal("streaming Arrow batches", t))
-              finally result.close()
-            case scala.util.Success(Left(f)) =>
-              listener.error(toFlightException(f))
-            case scala.util.Failure(t) =>
-              listener.error(internalError("getStreamPreparedStatement re-execute", t))
-          }(using scala.concurrent.ExecutionContext.global)
+        )(
+          stream = { result =>
+            // p.datasetSchema is exactly what Prepare advertised (cached, not recomputed): the
+            // SkipExecute branch of createPreparedStatement sets it to countSchema (or
+            // adminStatusSchema for a claimed admin mutation), same rule as the literal path.
+            val advertisedWasCount = p.datasetSchema.contains(countSchema)
+            try streamArrow(result.rows, listener, advertisedWasCount)
+            catch
+              case t: Throwable =>
+                listener.error(commitConflictOrInternal("streaming Arrow batches", t))
+          },
+          refused = f => listener.error(toFlightException(f)),
+          failed = t => listener.error(internalError("getStreamPreparedStatement re-execute", t))
+        )
 
   // -----------------------------------------------------------------
   //  Metadata endpoints: each translates the Flight SQL request into a
@@ -851,18 +895,16 @@ final class FlightProducerImpl(
       case Right(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
-        val tablesAttempt = scala.util.Try(
-          router
-            .execute(
-              connId,
-              user,
-              poolKey,
-              listSql,
-              eff,
-              patId = entry.patId,
-              adminDispatch = entry.adminDialect
-            )
-            .unsafeRunSync()
+        val tablesAttempt = executeWatched(listSql)(
+          router.execute(
+            connId,
+            user,
+            poolKey,
+            listSql,
+            eff,
+            patId = entry.patId,
+            adminDispatch = entry.adminDialect
+          )
         )
         tablesAttempt match
           case scala.util.Failure(t) =>
@@ -870,22 +912,29 @@ final class FlightProducerImpl(
           case scala.util.Success(Left(f)) =>
             listener.error(toFlightException(f))
           case scala.util.Success(Right(listResult)) =>
-            val rows        = collectRowsAndClose(listResult)
-            val withSchemas = rows.map { case (cat, sch, name, typ) =>
-              val schemaBytes = probeTableSchema(
-                connId,
-                user,
-                poolKey,
-                cat,
-                sch,
-                name,
-                eff,
-                entry.patId,
-                entry.adminDialect
-              )
-              (cat, sch, name, typ, schemaBytes)
+            val rows = collectRowsAndClose(listResult)
+            // One probe per table: once the client has gone, no further table is probed (the
+            // probe in flight is interrupted on its node) and nothing is sent.
+            scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(watching = true)) { watch =>
+              val withSchemas = rows.iterator
+                .takeWhile(_ => !watch.gone)
+                .map { case (cat, sch, name, typ) =>
+                  val schemaBytes = probeTableSchema(
+                    connId,
+                    user,
+                    poolKey,
+                    cat,
+                    sch,
+                    name,
+                    eff,
+                    entry.patId,
+                    entry.adminDialect
+                  )
+                  (cat, sch, name, typ, schemaBytes)
+                }
+                .toList
+              if !watch.gone then emitTablesWithSchema(withSchemas, listener)
             }
-            emitTablesWithSchema(withSchemas, listener)
       case Left(err) =>
         listener.error(err)
 
@@ -935,18 +984,16 @@ final class FlightProducerImpl(
     val ident = s""""${cat.replace("\"", "\"\"")}"."${sch
         .replace("\"", "\"\"")}"."${name.replace("\"", "\"\"")}""""
     val probe = s"SELECT * FROM $ident LIMIT 0"
-    scala.util.Try(
-      router
-        .execute(
-          connId,
-          user,
-          poolKey,
-          probe,
-          effectiveSet,
-          patId = patId,
-          adminDispatch = adminDialect
-        )
-        .unsafeRunSync()
+    executeWatched(probe)(
+      router.execute(
+        connId,
+        user,
+        poolKey,
+        probe,
+        effectiveSet,
+        patId = patId,
+        adminDispatch = adminDialect
+      )
     ) match
       case scala.util.Success(Right(qr)) =>
         try
@@ -1200,22 +1247,16 @@ final class FlightProducerImpl(
                 (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
               ) =>
             logger.debug(s"acceptPutStatement pool=$poolKey sql='${loggableSql(sql)}'")
-            ackUpdateResult(
-              scala.util.Try(
-                router
-                  .execute(
-                    connId,
-                    user,
-                    poolKey,
-                    sql,
-                    eff,
-                    patId = entry.patId,
-                    adminDispatch = entry.adminDialect
-                  )
-                  .unsafeRunSync()
-              ),
-              ackStream,
-              "acceptPutStatement"
+            ackWatched(sql, ackStream, "acceptPutStatement")(
+              router.execute(
+                connId,
+                user,
+                poolKey,
+                sql,
+                eff,
+                patId = entry.patId,
+                adminDispatch = entry.adminDialect
+              )
             )
           case Left(err) =>
             ackStream.onError(err)
@@ -1240,25 +1281,35 @@ final class FlightProducerImpl(
             logger.debug(
               s"acceptPutPreparedStatementUpdate pool=${p.poolKey} sql='${loggableSql(p.sql)}'"
             )
-            ackUpdateResult(
-              scala.util.Try(
-                router
-                  .execute(
-                    p.connId,
-                    p.user,
-                    p.poolKey,
-                    p.sql,
-                    p.effectiveSet,
-                    p.preferredNode,
-                    prepareDurationMs = p.prepareDurationMs,
-                    patId = p.patId,
-                    adminDispatch = p.adminDialect
-                  )
-                  .unsafeRunSync()
-              ),
-              ackStream,
-              "acceptPutPreparedStatementUpdate"
+            ackWatched(p.sql, ackStream, "acceptPutPreparedStatementUpdate")(
+              router.execute(
+                p.connId,
+                p.user,
+                p.poolKey,
+                p.sql,
+                p.effectiveSet,
+                p.preferredNode,
+                prepareDurationMs = p.prepareDurationMs,
+                patId = p.patId,
+                adminDispatch = p.adminDialect
+              )
             )
+
+  /** `execution` for `sql`, waited for on this thread and acknowledged ([[ackUpdateResult]]). A
+    * lone read, which a client sends here when Prepare advertised no schema for it (an `EXPLAIN
+    * ANALYZE SELECT`), is cancelled, or stopped while its answer is drained, when its client goes
+    * away, as on DoGet; a write never is.
+    */
+  private def ackWatched(
+      sql: String,
+      ackStream: FlightProducer.StreamListener[PutResult],
+      label: String
+  )(execution: IO[Either[RouterFailure, QueryResult]]): Unit =
+    scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql))) { watch =>
+      val outcome = scala.util.Try(watch.cancelling(execution, clientWentAway).unsafeRunSync())
+      outcome.foreach(_.foreach(result => watch.stopping(result.rows)))
+      ackUpdateResult(outcome, ackStream, label)
+    }
 
   /** Shared tail of the two update entrypoints: outcome -> DoPutUpdateResult ack or typed error on
     * the ack stream. Closes the result either way.
@@ -1736,7 +1787,7 @@ final class FlightProducerImpl(
           case PrepareStrategy.ProbeWrap(probe)                       => Some(probe)
           case PrepareStrategy.FullExecute                            => Some(sql)
         probeSqlOpt.map { probeSql =>
-          scala.util.Try(
+          executeWatched(probeSql)(
             router
               .execute(
                 connId,
@@ -1748,7 +1799,6 @@ final class FlightProducerImpl(
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect
               )
-              .unsafeRunSync()
           ) match
             case scala.util.Success(Right(result)) =>
               try FlightProducerImpl.shownSchema(result.rows)
@@ -1800,24 +1850,18 @@ final class FlightProducerImpl(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
         logger.debug(s"runStatement pool=$poolKey sql='${loggableSql(sql)}'")
-        val outcome =
-          scala.util.Try(
-            router
-              .execute(
-                connId,
-                user,
-                poolKey,
-                sql,
-                eff,
-                patId = entry.patId,
-                adminDispatch = entry.adminDialect
-              )
-              .unsafeRunSync()
+        serveWatched(sql, later = false)(
+          router.execute(
+            connId,
+            user,
+            poolKey,
+            sql,
+            eff,
+            patId = entry.patId,
+            adminDispatch = entry.adminDialect
           )
-        outcome match
-          case scala.util.Failure(t) =>
-            listener.error(internalError("router.execute", t))
-          case scala.util.Success(Right(result)) =>
+        )(
+          stream = { result =>
             // Mirrors getFlightInfoStatement's own decision (probeStatementSchema falls back to
             // countSchema exactly when PrepareStrategy chose SkipExecute and no admin dialect
             // claimed the statement) WITHOUT re-running a probe: SkipExecute means nothing was
@@ -1829,10 +1873,13 @@ final class FlightProducerImpl(
             catch
               case t: Throwable =>
                 listener.error(commitConflictOrInternal("streaming Arrow batches", t))
-            finally result.close()
-          case scala.util.Success(Left(f)) =>
+          },
+          refused = { f =>
             logger.warn(s"router.execute Left: $f")
             listener.error(toFlightException(f))
+          },
+          failed = t => listener.error(internalError("router.execute", t))
+        )
 
       case Left(err) =>
         listener.error(err)

@@ -1244,7 +1244,9 @@ final case class StatementHistoryEntry(
     nodeId: String,
     sql: String,
     durationMs: Long,
-    status: String, // ok | denied | transient | permanent | no-node | no-pool | pin-lost
+    // ok | denied | transient | permanent | no-node | no-pool | resume-timeout | pin-lost |
+    // killed | timeout | cancelled
+    status: String,
     error: Option[String],
     /** Time the FlightSQL Prepare-time LIMIT-0 probe spent on the node, when this Execute belongs
       * to a prepared-statement round. The UI renders it as subtext under the Execute duration ("57

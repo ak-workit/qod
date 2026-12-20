@@ -283,6 +283,31 @@ class EngineTpchE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     finally signal(frozen, "CONT")
   }
 
+  "a run whose client goes away" should "end as a kill, recorded cancelled, and leave nothing on any node" in {
+    val sql        = marked("q01", "gone")
+    val victimNode = notPicked()
+    val victim     = pidOf(victimNode)
+    val before     = world.history("split", sql).size
+    // A worker frozen, so the run is still under way, holding its nodes, when its client goes.
+    signal(victim, "STOP") shouldBe 0
+    try
+      val reading = world.reading(Reader, ReaderPw)("split", sql)
+      val picked  = awaitActive("split", sql)
+      picked should not be victimNode
+      Thread.sleep(1000)
+      reading.cancel()
+      signal(victim, "CONT") shouldBe 0
+      reading.ended(30.seconds) shouldBe true
+      val row = world.awaitNewRow("split", sql, before)
+      row.hcursor.get[String]("status") shouldBe Right("cancelled")
+      coordinatorOf(row) shouldBe picked
+      nothingHeld()
+    finally signal(victim, "CONT")
+    // The pool is whole again: the next run is distributed.
+    val (_, next) = world.recorded("split", sql)(alice("split", sql))
+    (runMode(next), reason(next)) shouldBe ("engine", None)
+  }
+
   "a node killed while it runs a stage task" should "cost a rerun on one node and leave nothing on any node" in {
     val sql        = marked("q01", "killed")
     val reference  = alice("one", sql)
