@@ -371,6 +371,9 @@ object ManagerServerHarness:
       // Mount POST /mcp wired over the harness handlers, mirroring Main's
       // mcp.enabled gate. Off by default so pre-existing specs see no new route.
       mcpEnabled: Boolean = false,
+      // OAuth sign-in on MCP (issue #496), handed to the MCP routes and mounting the discovery
+      // documents beside them, as Main does. Off by default.
+      mcpOAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthSettings] = None,
       // The supervisor's metastore defaults and database admin.
       supervisorDefaults: Map[String, String] = Map.empty,
       dbAdmin: ai.starlake.quack.ondemand.state.DbAdmin =
@@ -838,20 +841,23 @@ object ManagerServerHarness:
             usageHandlers,
             mcpScopeOf
           )
-          new ai.starlake.quack.mcp.McpRoutes(
-            ai.starlake.quack.McpConfig(),
-            livePatAuth.fold[String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal]](_ =>
-              None
-            )(pa => pa.resolve),
-            dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
-              accessTools.tools ++ platformTools.tools ++
-              new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
-            serverVersion = "test-harness",
-            limits = mgrCfg.restLimits,
-            textForTenant = pools.textForTenant,
-            managedBucketMask = pools.managedBucketMask,
-            oauth = None
-          ).routes
+          ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
+            new ai.starlake.quack.mcp.McpRoutes(
+              ai.starlake.quack.McpConfig(),
+              livePatAuth.fold[String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal]](_ =>
+                None
+              )(pa => pa.resolve),
+              dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
+                accessTools.tools ++ platformTools.tools ++
+                new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
+              serverVersion = "test-harness",
+              limits = mgrCfg.restLimits,
+              textForTenant = pools.textForTenant,
+              managedBucketMask = pools.managedBucketMask,
+              oauth = mcpOAuth
+            ).routes,
+            mcpOAuth
+          )
 
     val mgr = new ManagerServer(
       mgrCfg,

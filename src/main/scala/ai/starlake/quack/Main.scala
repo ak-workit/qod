@@ -2540,6 +2540,14 @@ object Main extends IOApp with LazyLogging:
           )
         }
 
+      // OAuth sign-in on MCP (issue #496). The boot check refused a configuration that cannot
+      // serve it, so a Left cannot reach here; None while it is off.
+      val mcpOAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthSettings] =
+        ai.starlake.quack.mcp.oauth.McpOAuthSettings
+          .from(mgrCfg.mcp, mgrCfg.auth.management.publicBaseUrl)
+          .toOption
+          .flatten
+
       // MCP endpoint (POST /mcp): the agent-facing tool surface over the SAME handler
       // instances REST uses. Auth is a PAT only; the run_sql path goes through
       // routedExecutor(recordExecution = true) so DuckLake snapshots carry the acting
@@ -2618,21 +2626,28 @@ object Main extends IOApp with LazyLogging:
               usageHandlers,
               mcpScopeOf
             )
-            new ai.starlake.quack.mcp.McpRoutes(
-              mgrCfg.mcp,
-              patAuthenticator.resolve,
-              dataTools.tools ++ branchTools.toList.flatMap(_.tools) ++ adminTools.tools ++
-                identityTools.tools ++ accessTools.tools ++ platformTools.tools ++
-                new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
-              serverVersion = "dev",
-              limits = mgrCfg.restLimits,
-              textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults),
-              managedBucketMask = sup.managedBucketMask,
-              oauth = None
-            ).routes
+            ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
+              new ai.starlake.quack.mcp.McpRoutes(
+                mgrCfg.mcp,
+                patAuthenticator.resolve,
+                dataTools.tools ++ branchTools.toList.flatMap(_.tools) ++ adminTools.tools ++
+                  identityTools.tools ++ accessTools.tools ++ platformTools.tools ++
+                  new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
+                serverVersion = "dev",
+                limits = mgrCfg.restLimits,
+                textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults),
+                managedBucketMask = sup.managedBucketMask,
+                oauth = mcpOAuth
+              ).routes,
+              mcpOAuth
+            )
       if mgrCfg.mcp.enabled && mcpRoutes.isEmpty then
         logger.warn("mcp: enabled but a required handler is unwired; POST /mcp not mounted")
-      else if mgrCfg.mcp.enabled then logger.info("mcp: serving POST /mcp (bearer auth: PAT)")
+      else if mgrCfg.mcp.enabled then
+        logger.info(
+          "mcp: serving POST /mcp and POST /mcp/t/<tenant> (bearer auth: PAT" +
+            mcpOAuth.fold(")")(s => s"; OAuth sign-in on, issuer ${s.issuer})")
+        )
       else logger.info("mcp: disabled (QOD_MCP_ENABLED=false); POST /mcp not mounted")
 
       // The first path segments after `api` that core serves or reserves: no module with a
