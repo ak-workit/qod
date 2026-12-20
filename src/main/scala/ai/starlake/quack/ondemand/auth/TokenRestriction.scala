@@ -36,6 +36,36 @@ final case class TokenRestriction(
   def allowsPool(pool: String): Boolean = pools.forall(_.contains(pool))
   def allowsTool(tool: String): Boolean = tools.forall(_.contains(tool))
 
+  /** Whether this token holds none of its owner's admin or platform standing, on any surface
+    * (GHSA-vg6c-5r7v-wqr8). No admin route and no admin MCP tool holds a token to its `roles`,
+    * `databases`, `pools`, `branchOnly` or a verb ceiling of `RW` or `DDL`: creating a user,
+    * deleting a database or granting a role is no statement, so with its owner's admin standing
+    * such a token would reach every database, pool and role that owner administers, and do what its
+    * ceiling forbids. So the standing is kept only by the restrictions the admin API honours or
+    * that bound statements alone: the expiry, `maxRows`, `stmtTimeoutMs`, a ceiling of
+    * [[TokenRestriction.KeepsAdminCeilings]] (`RO`, as `ReadOnlyCeilingRoutes` holds every route to
+    * reads, or `ALL`, no ceiling), and `tools`, which MCP checks per call ([[dropsAdminOnApi]]
+    * judges it on `/api`). Written as what keeps the standing, so an axis added later drops it
+    * until it is listed there.
+    */
+  def dropsAdmin: Boolean =
+    copy(
+      tools = None,
+      verbCeiling = verbCeiling.filterNot(v =>
+        TokenRestriction.KeepsAdminCeilings.contains(v.toUpperCase(Locale.ROOT))
+      ),
+      stmtTimeoutMs = None,
+      maxRows = None,
+      expiresAt = None
+    ) != TokenRestriction.Unrestricted
+
+  /** [[dropsAdmin]] on the management API (`/api`), where a `tools` restriction drops the standing
+    * too: the axis lists MCP tools and [[TokenRestriction.RestTool]], and no route of `/api` is
+    * either. MCP checks the axis on every call, so there a token restricted on it keeps its owner's
+    * admin tools that it lists.
+    */
+  def dropsAdminOnApi: Boolean = dropsAdmin || tools.isDefined
+
   /** Why the FlightSQL wire cannot honour this token, if it cannot: the axes only the routed
     * executor (MCP, REST) enforces. `databases` and `pools` are checked at the handshake; `roles`,
     * `verbCeiling` and `branchOnly` reach the node through the handshake's
@@ -70,6 +100,11 @@ object TokenRestriction:
 
   val Unrestricted: TokenRestriction =
     TokenRestriction(None, None, None, None, None, dropAdmin = false, None, None, None)
+
+  /** The verb ceilings under which a token keeps its owner's admin standing ([[dropsAdmin]]): `RO`,
+    * which every route honours, and `ALL`, which restricts nothing.
+    */
+  val KeepsAdminCeilings: Set[String] = Set("RO", "ALL")
 
   /** Collapsed verbs a canonical grant verb covers, mirroring `GrantMatch.verbCovers`. This is a
     * lattice ordered by subset, NOT a chain: `DDL` does not cover `Read`, so there is no valid

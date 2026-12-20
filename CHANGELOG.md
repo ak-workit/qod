@@ -36,6 +36,14 @@
 - **Every token the JWT provider accepts must carry an `exp` claim**, and so must every token of
   the Keycloak, Google, Azure and AWS bearer providers (their tokens always do). Have an
   operator-run JWT signer set one.
+- **A personal access token restricted on roles, databases, pools, branch-only writes or a
+  read-write or DDL verb ceiling holds no admin standing any more**, on the REST API and on MCP,
+  and **one restricted on tools holds none on the REST API** (see Security). Such a token of an
+  admin or a superuser now gets `403 admin_required` on every admin route, SCIM included, and MCP
+  no longer lists its owner's admin tools; MCP still offers the admin tools a `--tool` list names.
+  A `--branch-only` token's merge now reads `403 admin_required` instead of `branch_only_token`.
+  Mint automation that manages tenants, users or pools with a token that leaves those axes out (a
+  `--verb-ceiling RO` token keeps reading the admin API), and a narrow data token as before.
 
 ### Security
 
@@ -52,6 +60,17 @@
   `JWT_MAX_LIFETIME_SEC` (`quack-flightsql.auth.jwt.maxLifetimeSec`, default `0`, no bound) also
   refuses a JWT that expires further away than that many seconds; in the Starflow pairing keep it
   at `0` or at least `QOD_SESSION_MAX_LIFETIME_SEC`.
+- **A personal access token's scope binds the management API** (GHSA-vg6c-5r7v-wqr8). A token can
+  be restricted to some roles, databases, pools or tools, to writes on branches or to a verb
+  ceiling, but the admin routes of `/api` held it to none of these but a read-only ceiling: an
+  admin's token minted for one database, for `run_sql` alone or for reads and writes without DDL
+  could create users, change grants or delete any database its owner manages, and over MCP every
+  admin tool ignored its databases, pools and roles. A token restricted on any of `roles`,
+  `databases`, `pools` or `branchOnly`, or to a verb ceiling of `RW` or `DDL`, now holds none of
+  its owner's admin or platform standing, as `--drop-admin` already did, and one restricted on
+  `tools` holds none on `/api`, whose routes are no tool; MCP checks the tools axis on every call
+  and keeps offering the admin tools the token lists. The expiry, a row cap, a statement timeout
+  and a ceiling of `RO` (which every admin route honours) or `ALL` keep the standing.
 - **Boot warns when the JWT provider checks no issuer or audience.** With `JWT_SECRET_KEY` or
   `JWT_PUBLIC_KEY_PATH` set and `JWT_ISSUER` or `JWT_AUDIENCE` empty, the provider accepts any token
   its key signed, whatever service it was minted for; boot names the missing setting on stderr. The

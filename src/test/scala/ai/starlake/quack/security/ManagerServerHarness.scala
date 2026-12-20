@@ -267,9 +267,10 @@ object ManagerServerHarness:
       * `POST /api/auth/pat/create` with a [[superuserSession]]. Needs a harness booted with the PAT
       * routes: `patStore`, a `patUserOf` that resolves the superuser to its row in that store (the
       * `qodstate_pat` FK), and `patAuth` so the guard admits the token. Throws otherwise.
-      * `dropAdmin` mints it restricted to the profile-only scope.
+      * `dropAdmin` mints it restricted to the profile-only scope; `scope` adds further members to
+      * the create body (`"tools":["run_sql"]`).
       */
-    def superuserPat(dropAdmin: Boolean = false): String =
+    def superuserPat(dropAdmin: Boolean = false, scope: String = ""): String =
       val req = HttpRequest
         .newBuilder(URI.create(s"$baseUrl/api/auth/pat/create"))
         .header("Content-Type", "application/json")
@@ -277,7 +278,8 @@ object ManagerServerHarness:
         .POST(
           HttpRequest.BodyPublishers
             .ofString(
-              s"""{"name":"harness-superuser","dropAdmin":$dropAdmin}""",
+              s"""{"name":"harness-superuser","dropAdmin":$dropAdmin""" +
+                (if scope.isEmpty then "" else "," + scope) + "}",
               StandardCharsets.UTF_8
             )
         )

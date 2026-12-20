@@ -359,6 +359,17 @@ the listing row show the chain), but any axis narrowed at mint time can only be 
 further down the chain, never widened back out - the server refuses a widening attempt
 with `400 pat_scope_widens`.
 
+**A scoped token holds no admin standing.** A token restricted on `roles`, `databases`,
+`pools` or `branchOnly`, or to a `verbCeiling` of `RW` or `DDL`, gets none of its owner's
+admin or superuser standing, on the REST API and on MCP, exactly as with `dropAdmin`: every admin route answers `403
+admin_required`, SCIM included, and MCP lists no admin tool. A token restricted on `tools`
+holds none on the REST API, whose routes are not tools, and keeps on MCP the admin tools
+its list names (`--tool list_pools --tool scale_pool` is an operations agent's token).
+Automation that manages tenants, users, pools or SCIM needs a token that leaves those axes
+out; `--verb-ceiling RO` (which holds the admin API to reads) or `ALL`, `--max-rows` and
+`--stmt-timeout-ms` keep the standing, so add `--drop-admin` to a token restricted only by
+them when it must not reach the admin API.
+
 **`roles` and `verbCeiling` are inert for a token whose owner is a tenant-less
 superuser.** A node allows a superuser's statement without asking the manager, so it
 never looks at a permission list, and attenuating an empty permission set changes nothing, and the
@@ -2600,7 +2611,7 @@ What refuses a merge, and what to do:
 | `409 history_gap` | A snapshot from the fork on is gone, on main or on the branch: expired by hand, by a maintenance run that started just before the branch was created, or, on a branch an earlier release created, by maintenance before the expiry floor existed | Discard the branch and create it again |
 | `422 merge_unsupported` | A schema change on a merged table, views, macros, a column named `rowid` or `snapshot_id`, or a snapshot that mixes maintenance and data | Use a fresh branch for data changes; apply DDL on main; rename a reserved column |
 | `422 nothing_to_merge` | No changes, or every change is already on main or loses to main under the proposal's policy | Discard the branch |
-| `403 branch_only_token` | The token was minted with `--branch-only`, and a merge writes main | Merge with a session, or a token without that restriction |
+| `403 admin_required` | The caller is not a tenant admin, or its token holds no admin standing: minted with `--drop-admin` or `--branch-only`, or restricted on roles, databases, pools or a `RW` / `DDL` ceiling | Merge with an admin's session, or an admin's token without those restrictions |
 
 A merge needs a quiet moment on each table it changes: DuckLake refuses a commit if another commit
 touched that table since the merge's transaction began, whichever rows it touched. Commits on other
