@@ -3,6 +3,7 @@ import { ApiError, api } from '../api/client';
 import type { ClientConfigResponse, ConsoleLinkView, PatNoticeEntry, WhoamiResponse } from '../api/types';
 import { parseScope } from '../nav/scope';
 import { ACTIVITY_EVENTS, onReportedActivity, startIdleSession } from './idleSession';
+import { ssoStartUrl } from './ssoStart';
 import { readTokenNoticeDismissed, writeTokenNoticeDismissed } from './patLifetime';
 
 interface AuthState {
@@ -249,9 +250,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   function ssoLogin(tenant?: string) {
     // An explicit tenant argument wins; otherwise fall back to the same URL-derived tenant used
     // for login-mode resolution, so reloading a scoped tenant page starts that tenant's own IdP
-    // instead of the system one.
+    // instead of the system one. The page the browser is on rides along as `returnTo`, so the
+    // sign-in comes back to it rather than to the landing page.
     const t = tenant ?? loginTenantFromUrl();
-    window.location.href = '/api/auth/oidc/start' + (t ? `?tenant=${encodeURIComponent(t)}` : '');
+    window.location.href = ssoStartUrl(t, window.location.pathname, window.location.search);
   }
 
   function ssoLogout() {
