@@ -86,7 +86,10 @@ class PatScopeAuthSpec extends AnyFlatSpec with Matchers:
     "databases"  -> TokenRestriction.Unrestricted.copy(databases = Some(Set("acme_db"))),
     "pools"      -> TokenRestriction.Unrestricted.copy(pools = Some(Set("bi"))),
     "branchOnly" -> TokenRestriction.Unrestricted.copy(branchOnly = true),
-    "an empty databases axis" -> TokenRestriction.Unrestricted.copy(databases = Some(Set.empty))
+    "an empty databases axis" -> TokenRestriction.Unrestricted.copy(databases = Some(Set.empty)),
+    "a read-write ceiling"    -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("RW")),
+    "a DDL ceiling"           -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("DDL")),
+    "a lowercase ceiling"     -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("rw"))
   )
 
   dataAxes.foreach { (axis, r) =>
@@ -123,11 +126,12 @@ class PatScopeAuthSpec extends AnyFlatSpec with Matchers:
   // These bound statements only (or, for RO, every route already: ReadOnlyCeilingRoutes), so they
   // leave the owner's admin standing in place.
   private val keptAxes: List[(String, TokenRestriction)] = List(
-    "no restriction"    -> TokenRestriction.Unrestricted,
-    "a verb ceiling"    -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("RO")),
-    "a row cap"         -> TokenRestriction.Unrestricted.copy(maxRows = Some(10)),
-    "a statement limit" -> TokenRestriction.Unrestricted.copy(stmtTimeoutMs = Some(1000)),
-    "an expiry"         -> TokenRestriction.Unrestricted.copy(
+    "no restriction"      -> TokenRestriction.Unrestricted,
+    "a read-only ceiling" -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("RO")),
+    "an ALL ceiling"      -> TokenRestriction.Unrestricted.copy(verbCeiling = Some("ALL")),
+    "a row cap"           -> TokenRestriction.Unrestricted.copy(maxRows = Some(10)),
+    "a statement limit"   -> TokenRestriction.Unrestricted.copy(stmtTimeoutMs = Some(1000)),
+    "an expiry"           -> TokenRestriction.Unrestricted.copy(
       expiresAt = Some(java.time.Instant.now().plusSeconds(3600))
     )
   )

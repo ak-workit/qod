@@ -360,14 +360,15 @@ further down the chain, never widened back out - the server refuses a widening a
 with `400 pat_scope_widens`.
 
 **A scoped token holds no admin standing.** A token restricted on `roles`, `databases`,
-`pools` or `branchOnly` gets none of its owner's admin or superuser standing, on the REST
-API and on MCP, exactly as with `dropAdmin`: every admin route answers `403
+`pools` or `branchOnly`, or to a `verbCeiling` of `RW` or `DDL`, gets none of its owner's
+admin or superuser standing, on the REST API and on MCP, exactly as with `dropAdmin`: every admin route answers `403
 admin_required`, SCIM included, and MCP lists no admin tool. A token restricted on `tools`
 holds none on the REST API, whose routes are not tools, and keeps on MCP the admin tools
 its list names (`--tool list_pools --tool scale_pool` is an operations agent's token).
 Automation that manages tenants, users, pools or SCIM needs a token that leaves those axes
-out; `--verb-ceiling RO`, `--max-rows` and `--stmt-timeout-ms` keep the standing, so add
-`--drop-admin` to a token restricted only by them when it must not read the admin API.
+out; `--verb-ceiling RO` (which holds the admin API to reads) or `ALL`, `--max-rows` and
+`--stmt-timeout-ms` keep the standing, so add `--drop-admin` to a token restricted only by
+them when it must not reach the admin API.
 
 **`roles` and `verbCeiling` are inert for a token whose owner is a tenant-less
 superuser.** A node allows a superuser's statement without asking the manager, so it

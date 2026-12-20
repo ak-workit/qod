@@ -17,6 +17,15 @@ describe('adminStanding', () => {
     expect(adminStanding({ tools: ['run_sql'], databases: ['db'] })).toBe('dropped');
   });
 
+  it('reads a read-write or DDL ceiling as dropped, a read-only or ALL one as kept', () => {
+    expect(adminStanding({ verbCeiling: 'RW' })).toBe('dropped');
+    expect(adminStanding({ verbCeiling: 'DDL' })).toBe('dropped');
+    expect(adminStanding({ verbCeiling: 'rw' })).toBe('dropped');
+    expect(adminStanding({ verbCeiling: 'RO' })).toBe('inherited');
+    expect(adminStanding({ verbCeiling: 'ALL' })).toBe('inherited');
+    expect(adminStanding({ verbCeiling: 'RW', tools: ['run_sql'] })).toBe('dropped');
+  });
+
   it('reads a tools list alone as dropped on the REST API only', () => {
     expect(adminStanding({ tools: ['run_sql'] })).toBe('dropped-on-api');
     expect(adminStanding({ tools: [] })).toBe('dropped-on-api');

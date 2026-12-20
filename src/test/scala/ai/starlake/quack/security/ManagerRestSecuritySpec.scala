@@ -1479,14 +1479,17 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     }
   }
 
-  // GHSA-vg6c-5r7v-wqr8: no admin route holds a token to its tools, roles, databases, pools or
-  // branch-only axis, so a token carrying one is refused every admin route, as dropAdmin is.
+  // GHSA-vg6c-5r7v-wqr8: no admin route holds a token to its tools, roles, databases, pools,
+  // branch-only axis or a read-write or DDL ceiling, so a token carrying one is refused every
+  // admin route, as dropAdmin is.
   List(
-    "tools"      -> """"tools":["run_sql"]""",
-    "roles"      -> """"roles":["qod_all_tables"]""",
-    "databases"  -> """"databases":["acme_db"]""",
-    "pools"      -> """"pools":["bi"]""",
-    "branchOnly" -> """"branchOnly":true"""
+    "tools"         -> """"tools":["run_sql"]""",
+    "roles"         -> """"roles":["qod_all_tables"]""",
+    "databases"     -> """"databases":["acme_db"]""",
+    "pools"         -> """"pools":["bi"]""",
+    "branchOnly"    -> """"branchOnly":true""",
+    "a RW ceiling"  -> """"verbCeiling":"RW"""",
+    "a DDL ceiling" -> """"verbCeiling":"DDL""""
   ).foreach { (axis, scope) =>
     it should s"deny a superuser PAT restricted on $axis with 403" in withAuditPatHarness { h =>
       val resp = get(

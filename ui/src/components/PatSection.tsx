@@ -427,7 +427,7 @@ export function PatSection() {
             </label>
             <label className="checkbox-label cred-check">
               <input type="checkbox" checked={form.dropAdmin} onChange={e => set('dropAdmin', e.target.checked)} />
-              {' '}Drop admin standing on this token (implied by databases, pools, roles or branch only)
+              {' '}Drop admin standing on this token (implied by databases, pools, roles, branch only or a read-write or DDL ceiling)
             </label>
             <label className="checkbox-label cred-check">
               <input type="checkbox" checked={form.branchOnly} onChange={e => set('branchOnly', e.target.checked)} />

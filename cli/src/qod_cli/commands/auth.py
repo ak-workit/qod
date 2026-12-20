@@ -205,7 +205,7 @@ def create(
         False,
         "--drop-admin",
         help="Strip the owner's superuser/admin standing from this token (implied by --role, "
-        "--database, --pool and --branch-only).",
+        "--database, --pool, --branch-only and a --verb-ceiling of RW or DDL).",
     ),
     stmt_timeout_ms: int = typer.Option(
         None, "--stmt-timeout-ms", help="Per-statement timeout for this token, in milliseconds."
@@ -220,9 +220,10 @@ def create(
     """Create a PAT. The token is printed ONCE; store it now.
 
     Scope flags narrow the token below the owner's own grants; a flag left out means
-    unrestricted on that axis, not empty. A token restricted with --role, --database, --pool
-    or --branch-only holds no admin standing on the REST API or MCP, and one restricted with
-    --tool holds none on the REST API; mint admin automation without them.
+    unrestricted on that axis, not empty. A token restricted with --role, --database, --pool,
+    --branch-only or a --verb-ceiling of RW or DDL holds no admin standing on the REST API or
+    MCP, and one restricted with --tool holds none on the REST API; mint admin automation
+    without them.
     """
     body = {"name": name, "expiresAt": expires_at, "dropAdmin": drop_admin}
     if branch_only:
