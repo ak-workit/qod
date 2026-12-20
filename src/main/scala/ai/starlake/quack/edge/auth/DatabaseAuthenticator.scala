@@ -1,11 +1,12 @@
 package ai.starlake.quack.edge.auth
 
-import ai.starlake.quack.LockoutConfig
 import ai.starlake.quack.edge.config.DatabaseAuthConfig
-import ai.starlake.quack.ondemand.state.{LockoutStore, ReadCommitted}
+import ai.starlake.quack.ondemand.state.{LockState, LockoutStore, ReadCommitted}
 import at.favre.lib.crypto.bcrypt.BCrypt
 import com.typesafe.scalalogging.LazyLogging
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
+
+import scala.util.control.NonFatal
 
 /** Authenticates `(scope, username, password)` against the `qodstate_user` table on the
   * control-plane Postgres.
@@ -31,23 +32,23 @@ import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
   * enabled account, so the distinct [[AuthFailure.PasswordChangeRequired]] cannot be used as an
   * account-probing oracle by a caller who does not already hold the credential.
   *
-  * Account lockout is opt-in: when `lockout.enabled` is false (the default) OR no `lockoutStore` is
-  * injected, the whole lockout path is skipped and this authenticator behaves exactly as it did
-  * before Task 9 -- a byte-unchanged disabled path. When enabled, a wrong password increments the
-  * per-row failure counter (atomically, HA-safe), a success resets it, and an emailless row is
-  * never locked (the store's `email IS NOT NULL` predicate makes the writes no-ops and `isLocked`
-  * returns false).
+  * The lock is the sign-in throttle's and the opt-in lockout's ([[LockoutStore]]): a wrong password
+  * counts a failure (atomically, HA-safe) and a correct one clears the count. It is checked twice:
+  * before this authenticator takes one of its connections, so attempts on a locked account cost no
+  * connection and no bcrypt, and again right before bcrypt, as attempts that all passed the first
+  * check while waiting for a connection would otherwise each get a guess. A lock state that cannot
+  * be read is [[AuthFailure.Unavailable]]: nothing is known about the account. With no store, or
+  * one that counts nothing (the throttle and the lockout both off), nothing is read or written.
   */
 class DatabaseAuthenticator(
     config: DatabaseAuthConfig,
     roleClaim: String,
-    lockout: LockoutConfig = LockoutConfig(),
-    lockoutStore: Option[LockoutStore] = None
+    lockoutStore: Option[LockoutStore]
 ) extends BasicAuthProvider,
       LazyLogging:
 
-  // Lockout enforcement runs only when the operator turned it on AND a store seam is wired.
-  private val lockoutActive: Boolean = lockout.enabled && lockoutStore.isDefined
+  // The throttle and the lockout run only when a store is wired and either of them is on.
+  private val counting: Option[LockoutStore] = lockoutStore.filter(_.counts)
 
   val name = DatabaseAuthenticator.AuthMethod
 
@@ -67,12 +68,26 @@ class DatabaseAuthenticator(
       password: String
   ): Either[AuthFailure, AuthenticatedProfile] =
     // Locked -> bcrypt -> ... : refuse a locked row before paying the bcrypt verify, so even the
-    // correct password is denied while the account is locked. Skipped entirely on the disabled
-    // path (lockoutActive false), which then delegates to the unchanged verify below.
-    if lockoutActive && lockoutStore.exists(_.isLocked(scope.tenantId, username)) then
-      logger.info(s"login rejected for '$username': account locked")
-      Left(AuthFailure.AccountLocked)
-    else verifyPassword(scope, username, password)
+    // correct password is denied while the account is locked.
+    lockRefusal(scope, username).toLeft(()).flatMap(_ => verifyPassword(scope, username, password))
+
+  /** The refusal the row's lock state makes of a sign-in, if any. */
+  private def lockRefusal(scope: AuthScope, username: String): Option[AuthFailure] =
+    counting.flatMap { store =>
+      try
+        store.lockState(scope.tenantId, username) match
+          case LockState.Open   => None
+          case LockState.Locked =>
+            logger.info(s"login rejected for '$username': account locked")
+            Some(AuthFailure.AccountLocked)
+          case LockState.Throttled(left) =>
+            logger.info(s"login rejected for '$username': too many failed sign-ins ($left s left)")
+            Some(AuthFailure.TooManyAttempts(left))
+      catch
+        case NonFatal(e) =>
+          logger.error(s"lock state of '$username' could not be read: ${e.getMessage}", e)
+          Some(AuthFailure.Unavailable)
+    }
 
   private def verifyPassword(
       scope: AuthScope,
@@ -116,13 +131,12 @@ class DatabaseAuthenticator(
               val role       = Option(rs.getString(2)).getOrElse("user")
               val enabled    = rs.getBoolean(3)
               val mustChange = rs.getBoolean(4)
-              if !BCrypt.verifyer().verify(password.toCharArray, storedHash).verified then
-                // Wrong password: count it toward lockout (enabled path only; a no-op for an
-                // emailless row). The disabled path skips this and returns exactly as before.
-                if lockoutActive then
-                  lockoutStore.foreach(
-                    _.recordFailureAndMaybeLock(scope.tenantId, username, lockout.maxFailures)
-                  )
+              // Checked again right before bcrypt: see the class comment.
+              val refused = lockRefusal(scope, username)
+              if refused.nonEmpty then Left(refused.get)
+              else if !BCrypt.verifyer().verify(password.toCharArray, storedHash).verified then
+                // Wrong password: count it.
+                counting.foreach(_.recordFailure(scope.tenantId, username))
                 Left(AuthFailure.InvalidCredentials("Invalid password"))
               else if !enabled then
                 // Same failure shape as a wrong password so the response does
@@ -138,17 +152,13 @@ class DatabaseAuthenticator(
                 // credential. Telling them to rotate it is the whole point of
                 // the flag. A verified password ALWAYS clears the counter --
                 // proving the credential must not leave the user one mistype
-                // from a lockout on the must_change path (enabled path only; a
-                // no-op for an emailless row).
-                if lockoutActive then
-                  lockoutStore.foreach(_.resetFailures(scope.tenantId, username))
+                // from a lock on the must_change path.
+                counting.foreach(_.resetFailures(scope.tenantId, username))
                 logger.info(s"login rejected for '$username': password change required")
                 Left(AuthFailure.PasswordChangeRequired)
               else
-                // Success: clear any accumulated failure count (enabled path only; a no-op for an
-                // emailless row).
-                if lockoutActive then
-                  lockoutStore.foreach(_.resetFailures(scope.tenantId, username))
+                // Success: clear any accumulated failure count.
+                counting.foreach(_.resetFailures(scope.tenantId, username))
                 Right(DatabaseAuthenticator.profileFor(username, role, scope.tenantId))
           else
             // Unknown username: burn the same bcrypt verify as a live row and answer with the

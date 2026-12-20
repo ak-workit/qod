@@ -221,9 +221,40 @@ final case class LockoutConfig(
     maxFailures: Int = 10
 )
 
+/** The sign-in throttle (GHSA-ppwr-mcpm-4vjv): every password check counts consecutive failures per
+  * account, email or not, and from `maxFailures` on refuses the account for `2^(n - maxFailures)`
+  * seconds after its n-th failure, at most `maxLockSec`. Attempts refused meanwhile are not
+  * counted. The count restarts after a correct password, a password write, or `maxLockSec` with no
+  * failure once a lock has ended. It needs no email or SMTP, as every lock ends by itself, and it
+  * is on by default. Accounts under the opt-in lockout ([[LockoutConfig]]: rows with an email while
+  * it is on) never restart their count, so the lockout still locks them at its own threshold.
+  */
+final case class SignInThrottleConfig(
+    @field @ConfigField(
+      envVar = "QOD_AUTH_THROTTLE_MAX_FAILURES",
+      description =
+        "Consecutive failed password checks after which an account is refused for a while, " +
+          "doubling with each further failure (1 s, 2 s, 4 s, ...) up to " +
+          "QOD_AUTH_THROTTLE_MAX_LOCK_SEC. Counts on the REST sign-in, the FlightSQL and Quack " +
+          "front door handshakes and the pre-session password change, for every account. " +
+          "0 turns the throttle off."
+    )
+    maxFailures: Int = 5,
+    @field @ConfigField(
+      envVar = "QOD_AUTH_THROTTLE_MAX_LOCK_SEC",
+      description =
+        "The longest an account stays refused after a failed password check, in seconds; also " +
+          "how long an account must go with no failure, once a lock has ended, before its count " +
+          "restarts."
+    )
+    maxLockSec: Int = 900
+):
+  def on: Boolean = maxFailures > 0
+
 final case class ManagerAuthConfig(
     management: ManagementAuthConfig,
-    lockout: LockoutConfig = LockoutConfig()
+    lockout: LockoutConfig = LockoutConfig(),
+    signInThrottle: SignInThrottleConfig = SignInThrottleConfig()
 )
 
 /** Typed view of the `quack-on-demand.defaultMetastore` block. Every scalar maps to an env-var

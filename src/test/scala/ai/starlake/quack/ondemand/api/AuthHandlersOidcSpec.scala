@@ -189,7 +189,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
   )
 
   // Dummy auth service: never invoked by the OIDC path (identity comes from the IdP).
-  private val dummyAuthService = new AuthenticationService(emptyConfig, "x"):
+  private val dummyAuthService = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
     override val hasProviders: Boolean = false
     override def authenticateBasic(
         scope: AuthScope,

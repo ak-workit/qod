@@ -44,6 +44,14 @@
   A `--branch-only` token's merge now reads `403 admin_required` instead of `branch_only_token`.
   Mint automation that manages tenants, users or pools with a token that leaves those axes out (a
   `--verb-ceiling RO` token keeps reading the admin API), and a narrow data token as before.
+- **The sign-in throttle is on by default** (see Security). After 5 wrong passwords in a row, an
+  account is refused for 1 s, then twice as long after each further failure, up to 15 minutes,
+  even with the right password: the REST login and `POST /api/auth/change-password` answer
+  `429 too_many_attempts`, a FlightSQL or Quack front door sign-in `UNAUTHENTICATED`, each saying
+  when to try again. A script that retries a password in a loop now waits; one that signs in with
+  a password it knows is right is not affected. Set `QOD_AUTH_THROTTLE_MAX_FAILURES=0` to turn it
+  off. Boot warns on stderr when `QOD_AUTH_DB_JDBC_URL` names another database than the control
+  plane, whose accounts it then does not throttle.
 
 ### Security
 
@@ -71,6 +79,23 @@
   `tools` holds none on `/api`, whose routes are no tool; MCP checks the tools axis on every call
   and keeps offering the admin tools the token lists. The expiry, a row cap, a statement timeout
   and a ceiling of `RO` (which every admin route honours) or `ALL` keep the standing.
+- **Password guessing is throttled on every account** (GHSA-ppwr-mcpm-4vjv). Nothing limited
+  wrong passwords unless the opt-in account lockout was on, and even then it held only accounts
+  with an email: the seeded `admin` superuser and any account with no email could be guessed
+  without limit, on the console and API login, the FlightSQL and Quack front door sign-ins and the
+  password change. A sign-in throttle modelled on Amazon Cognito's now holds every database
+  account, with or without an email, and needs no SMTP: from the
+  `QOD_AUTH_THROTTLE_MAX_FAILURES`th (default 5) wrong password in a row, each failure refuses the
+  account for twice as long as the one before, starting at 1 s and up to
+  `QOD_AUTH_THROTTLE_MAX_LOCK_SEC` (default 900), and attempts refused meanwhile are not counted;
+  the lock is checked before the password and again right before bcrypt, so parallel attempts
+  cannot each slip a guess in. At the defaults that leaves about 925 guesses a day per account. A
+  correct password or any password reset clears the count, as do 15 minutes without a failure once
+  a lock has ended. The opt-in lockout is unchanged. As with Cognito, the answer shows that an
+  account exists once it is throttled, and anyone who knows an account's name can keep it refused
+  for up to 15 minutes at a time; the throttle has no limit per client address, so the reverse
+  proxy in front of the manager should rate-limit the sign-in routes and the FlightSQL port per
+  client.
 - **Boot warns when the JWT provider checks no issuer or audience.** With `JWT_SECRET_KEY` or
   `JWT_PUBLIC_KEY_PATH` set and `JWT_ISSUER` or `JWT_AUDIENCE` empty, the provider accepts any token
   its key signed, whatever service it was minted for; boot names the missing setting on stderr. The

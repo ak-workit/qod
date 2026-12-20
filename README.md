@@ -307,7 +307,7 @@ Each table lists what Quack on Demand adds on top of a bare DuckDB process plus 
 | OIDC SSO for the admin console | Browser SSO, JWT session in an HttpOnly cookie | Admin access follows corporate identity |
 | Personal access tokens | Self-scoped, tenant-inferred tokens with restrictions such as read-only, one database, or branch-only, and a maximum lifetime set per manager, tenant and user | Least-privilege credentials for agents and CI |
 | SCIM 2.0 provisioning | Users and groups pushed by Okta / Entra, authenticated with a tenant-admin personal access token | Joiner-mover-leaver lifecycle drives RBAC membership automatically |
-| Account lockout and self-service reset | Opt-in lockout after N failed attempts (`QOD_AUTH_LOCKOUT_ENABLED`), single-use emailed reset link over SMTP. Database users can carry an email; an email-format username is its own email | Standard account hygiene the engine cannot provide |
+| Account lockout and self-service reset | A sign-in throttle on every account, on by default (from the 5th failed password in a row, a lock doubling from 1 s to 15 min), opt-in lockout after N failed attempts (`QOD_AUTH_LOCKOUT_ENABLED`), single-use emailed reset link over SMTP. Database users can carry an email; an email-format username is its own email | Standard account hygiene the engine cannot provide |
 | Forced password change | `mustChangePassword` blocks both the REST login and the FlightSQL handshake until the password is rotated | Onboarding and rotation policies enforced on the wire |
 | Revocation kills statements | Revoking a grant or token cancels that principal's in-flight statements | Access removal is immediate, not "at next connect" |
 

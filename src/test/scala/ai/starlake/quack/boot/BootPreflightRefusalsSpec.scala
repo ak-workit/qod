@@ -285,7 +285,7 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
 
   "AuthenticationService.hasPasswordProvider" should "follow the basic chain, not the bearer one" in {
     def has(cfg: AuthenticationConfig): Boolean =
-      val svc = new AuthenticationService(cfg, "")
+      val svc = new AuthenticationService(cfg, "", lockoutStore = None)
       try svc.hasPasswordProvider
       finally svc.close()
     // Every provider off: no basic chain at all.
@@ -362,7 +362,7 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
     // reads the built chains. They must agree for every provider kind the service can build
     // without a database or a key file.
     for cfg <- List(emptyAuthConfig, keycloakAuth, azureAuth, googleAuth, awsAuth, jwtSecret) do
-      val svc = new AuthenticationService(cfg, "")
+      val svc = new AuthenticationService(cfg, "", lockoutStore = None)
       try AuthenticationService.configuresProvider(cfg) shouldBe svc.hasProviders
       finally svc.close()
   }
@@ -370,7 +370,7 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
   "AuthenticationService.configuresPasswordProvider" should "agree with the basic chain built" in {
     // The login check reads the config at the top of the boot; the service builds the chain later.
     for cfg <- List(emptyAuthConfig, keycloakAuth, azureAuth, googleAuth, awsAuth, jwtSecret) do
-      val svc = new AuthenticationService(cfg, "")
+      val svc = new AuthenticationService(cfg, "", lockoutStore = None)
       try AuthenticationService.configuresPasswordProvider(cfg) shouldBe svc.hasPasswordProvider
       finally svc.close()
     AuthenticationService.configuresPasswordProvider(databaseAuth) shouldBe true

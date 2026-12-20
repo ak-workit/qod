@@ -456,6 +456,8 @@ final class EdgeHandshake(
                         AuthFailure.AccountLocked.message,
                         HandshakeAudit.AccountLocked
                       )
+                    case throttled @ AuthFailure.TooManyAttempts(_) =>
+                      unauthenticated(throttled.message, HandshakeAudit.TooManyAttempts)
                     case AuthFailure.PasswordChangeRequired =>
                       unauthenticated(
                         AuthFailure.PasswordChangeRequired.message,

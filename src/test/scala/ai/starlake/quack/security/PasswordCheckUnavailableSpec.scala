@@ -48,7 +48,8 @@ class PasswordCheckUnavailableSpec extends AnyFlatSpec with Matchers:
         systemQuery = systemQuery,
         tenantQuery = SystemQuery
       ),
-      roleClaim = "role"
+      roleClaim = "role",
+      lockoutStore = None
     )
 
   private def seedRoot(store: PostgresControlPlaneStore): Unit =

@@ -6,6 +6,27 @@ import cats.effect.IO
 
 object IdentityChecks:
 
+  private def throttleOn(ctx: AuditContext): Boolean =
+    ctx.int("quack-on-demand.auth.signInThrottle.maxFailures") > 0
+
+  private val signInThrottleOff = SecurityCheck(
+    "id.sign-in-throttle-off",
+    Area.Identity,
+    "The sign-in throttle is off",
+    List("QOD_AUTH_THROTTLE_MAX_FAILURES"),
+    "/operating/auth-providers#secure-in-production",
+    ctx =>
+      IO.pure(
+        if throttleOn(ctx) then Outcome(Status.Ok, "The sign-in throttle is on.")
+        else
+          Outcome(
+            Status.Warn,
+            "The sign-in throttle is off: a password of an account outside the opt-in lockout can be guessed without limit on the console and the data plane.",
+            "Unset QOD_AUTH_THROTTLE_MAX_FAILURES (the default is 5), or set it above 0."
+          )
+      )
+  )
+
   private val lockoutOff = SecurityCheck(
     "id.lockout-off",
     Area.Identity,
@@ -19,7 +40,11 @@ object IdentityChecks:
         else
           Outcome(
             Status.Warn,
-            "Account lockout is off: a password can be guessed without limit on the console and the data plane.",
+            if throttleOn(ctx) then
+              "Account lockout is off: the sign-in throttle slows password guessing on the console and the data plane, never stops it."
+            else
+              "Account lockout is off: a password can be guessed without limit on the console and the data plane."
+            ,
             if ctx.optString("quack-on-demand.smtp.host").isEmpty then
               "Set QOD_SMTP_HOST, then QOD_AUTH_LOCKOUT_ENABLED=true (boot refuses lockout without SMTP)."
             else "Set QOD_AUTH_LOCKOUT_ENABLED=true."
@@ -118,4 +143,11 @@ object IdentityChecks:
   )
 
   val all: List[SecurityCheck] =
-    List(lockoutOff, resetLinkRelative, ssoRedirectDefault, permissiveBuiltins, disabledPats)
+    List(
+      signInThrottleOff,
+      lockoutOff,
+      resetLinkRelative,
+      ssoRedirectDefault,
+      permissiveBuiltins,
+      disabledPats
+    )

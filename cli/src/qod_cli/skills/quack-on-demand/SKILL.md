@@ -536,7 +536,16 @@ Tenant inference: a tenant-scoped PAT acts in its own tenant automatically (omit
 explicitly on every tool call that needs one. Exception: `create_user` always requires an explicit `tenant` -- omitting it
 attempts SUPERUSER creation, which only superuser credentials may do.
 
-### Account lockout and self-service password reset
+### Sign-in throttle, account lockout and self-service password reset
+
+The sign-in throttle is on by default and needs no SMTP. It counts wrong passwords per account, every database account with or without an email, on the console and API login, the FlightSQL and DuckDB (`quack`) sign-ins and `qod auth change-password`. From the 5th wrong password in a row the account is refused for 1 s, then 2 s, 4 s and so on up to 15 minutes, even with the right password; attempts during a refusal are not counted. The login answers `429 too_many_attempts` (FlightSQL: `UNAUTHENTICATED`) with `too many failed sign-ins; try again in N s`. The right password after the wait, or any password reset, clears the count, and so do 15 minutes without a failure once a refusal has ended.
+
+```bash
+export QOD_AUTH_THROTTLE_MAX_FAILURES=5    # default; 0 turns the throttle off
+export QOD_AUTH_THROTTLE_MAX_LOCK_SEC=900  # default; the longest refusal, and the quiet time before the count restarts
+```
+
+A user told `too_many_attempts` waits the time it names, or resets the password (self-service below, or an admin reset), which ends the refusal at once. Anyone who knows an account's name can keep it refused by guessing at it, and the answer shows that the account exists; the throttle has no limit per client address, so rate-limit `POST /api/auth/login`, `POST /api/auth/change-password` and the FlightSQL port per client at the reverse proxy or load balancer. When `QOD_AUTH_DB_JDBC_URL` names another database than the control plane, boot warns that accounts held only there are not throttled.
 
 Lockout is opt-in and off by default. Turning it on requires SMTP to be configured first - boot refuses to start otherwise (the error names `QOD_SMTP_HOST`), because a locked-out user with no mail path would have no way back in.
 

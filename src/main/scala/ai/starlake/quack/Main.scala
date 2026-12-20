@@ -95,6 +95,7 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[ManagementOidcConfig]      = ProductHint[ManagementOidcConfig](camelMapping)
   given ProductHint[ManagementAuthConfig]      = ProductHint[ManagementAuthConfig](camelMapping)
   given ProductHint[LockoutConfig]             = ProductHint[LockoutConfig](camelMapping)
+  given ProductHint[SignInThrottleConfig]      = ProductHint[SignInThrottleConfig](camelMapping)
   given ProductHint[ManagerAuthConfig]         = ProductHint[ManagerAuthConfig](camelMapping)
   given ProductHint[DefaultMetastoreConfig]    = ProductHint[DefaultMetastoreConfig](camelMapping)
   given ProductHint[HaConfig]                  = ProductHint[HaConfig](camelMapping)
@@ -139,6 +140,7 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[ManagementOidcConfig]     = deriveReader[ManagementOidcConfig]
   given ConfigReader[ManagementAuthConfig]     = deriveReader[ManagementAuthConfig]
   given ConfigReader[LockoutConfig]            = deriveReader[LockoutConfig]
+  given ConfigReader[SignInThrottleConfig]     = deriveReader[SignInThrottleConfig]
   given ConfigReader[ManagerAuthConfig]        = deriveReader[ManagerAuthConfig]
   given ConfigReader[DefaultMetastoreConfig]   = deriveReader[DefaultMetastoreConfig]
   given ConfigReader[HaConfig]                 = deriveReader[HaConfig]
@@ -487,6 +489,10 @@ object Main extends IOApp with LazyLogging:
       .checkLockoutSmtp(mgrCfg0.auth.lockout.enabled, mgrCfg0.smtp.host)
       .left
       .foreach(msg => sys.error(msg))
+    BootPreflight
+      .checkSignInThrottle(mgrCfg0.auth.signInThrottle)
+      .left
+      .foreach(msg => sys.error(msg))
     logger.info(
       if mgrCfg0.auth.lockout.enabled then
         s"account lockout: enabled (locks after ${mgrCfg0.auth.lockout.maxFailures} consecutive failed logins)"
@@ -621,12 +627,22 @@ object Main extends IOApp with LazyLogging:
           .left
           .foreach(msg => sys.error(msg))
       BootPreflight.probeLockoutColumns(controlPlaneUrl, dm.pgUser, dm.pgPassword)
+    if authCfg.database.enabled then
+      val dm = mgrCfg.defaultMetastore
+      BootPreflight
+        .throttleDbWarning(
+          throttleOn = mgrCfg.auth.signInThrottle.on,
+          controlPlaneUrl = PgJdbcUrl.build(dm.pgHost, dm.pgPort, dm.dbName, tls = pgTls),
+          authUrl = authCfg.database.jdbcUrl
+        )
+        .foreach(System.err.println)
 
     // One shared Hikari pool against qodstate_user; closed in the shutdown hook.
     val userStore =
       UserStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
         mgrCfg.auth.lockout,
+        mgrCfg.auth.signInThrottle,
         tls = pgTls
       )
     BootPreflight.seedAdminUsers(userStore, mgrCfg.admin)
@@ -1035,7 +1051,6 @@ object Main extends IOApp with LazyLogging:
       authCfg,
       authCfg.jwt.secretKey,
       Some(tenantOidcRegistry),
-      lockout = mgrCfg.auth.lockout,
       lockoutStore = Some(userStore)
     )
 

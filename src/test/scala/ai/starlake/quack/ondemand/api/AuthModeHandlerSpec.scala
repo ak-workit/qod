@@ -79,7 +79,7 @@ class AuthModeHandlerSpec extends AnyFlatSpec with Matchers:
   )
 
   // authMode never invokes the auth service; identity is irrelevant to mode resolution.
-  private val dummyAuthService = new AuthenticationService(emptyConfig, "x"):
+  private val dummyAuthService = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
     override val hasProviders: Boolean = false
     override def authenticateBasic(
         scope: AuthScope,

@@ -1,6 +1,5 @@
 package ai.starlake.quack.edge.auth
 
-import ai.starlake.quack.LockoutConfig
 import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.ondemand.state.LockoutStore
 import com.typesafe.scalalogging.LazyLogging
@@ -18,8 +17,7 @@ class AuthenticationService(
     config: AuthenticationConfig,
     jwtSecretKey: String,
     tenantOidcRegistry: Option[TenantOidcRegistry] = None,
-    lockout: LockoutConfig = LockoutConfig(),
-    lockoutStore: Option[LockoutStore] = None
+    lockoutStore: Option[LockoutStore]
 ) extends AutoCloseable,
       LazyLogging:
 
@@ -74,6 +72,7 @@ class AuthenticationService(
         case AuthScope.Tenant(t) => t
       var passwordChangeRequired = false
       var accountLocked          = false
+      var tooManyAttempts        = Option.empty[AuthFailure]
       var unavailable            = false
       val errors                 = List.newBuilder[String]
       basicProviders.iterator
@@ -88,18 +87,23 @@ class AuthenticationService(
               )
               if err == AuthFailure.PasswordChangeRequired then passwordChangeRequired = true
               if err == AuthFailure.AccountLocked then accountLocked = true
+              err match
+                case AuthFailure.TooManyAttempts(_) => tooManyAttempts = Some(err)
+                case _                              => ()
               if err == AuthFailure.Unavailable then unavailable = true
               errors += s"${provider.name}: ${err.message}"
               Left(err)
         }
         .collectFirst { case r @ Right(_) => r }
         .getOrElse(
-          // An AccountLocked or PasswordChangeRequired from any provider is authoritative and must
-          // not be buried under the other providers' generic noise. AccountLocked wins first: a
-          // locked row is refused before bcrypt, so it can never co-occur with a verified
-          // PasswordChangeRequired on the same account. Then a provider that could not check at all
-          // beats the others' refusals: the password may be right, so a retry can succeed.
+          // An AccountLocked, TooManyAttempts or PasswordChangeRequired from any provider is
+          // authoritative and must not be buried under the other providers' generic noise.
+          // AccountLocked wins first, then TooManyAttempts: a locked or throttled row is refused
+          // before bcrypt, so neither can co-occur with a verified PasswordChangeRequired on the
+          // same account. Then a provider that could not check at all beats the others' refusals:
+          // the password may be right, so a retry can succeed.
           if accountLocked then Left(AuthFailure.AccountLocked)
+          else if tooManyAttempts.nonEmpty then Left(tooManyAttempts.get)
           else if passwordChangeRequired then Left(AuthFailure.PasswordChangeRequired)
           else if unavailable then Left(AuthFailure.Unavailable)
           else
@@ -182,7 +186,6 @@ class AuthenticationService(
       providers += new DatabaseAuthenticator(
         config.database,
         config.roleClaim,
-        lockout,
         lockoutStore
       )
     // ROPC providers for OIDC backends that support password grant
