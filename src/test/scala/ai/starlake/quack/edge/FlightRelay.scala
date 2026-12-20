@@ -52,10 +52,11 @@ final class FlightRelay(target: Int):
 
 object FlightRelay:
 
-  /** The server builder setting of the edge's executor, which carries the client address of a call
-    * ([[FlightEdgeServer]]), for a test outside this package.
+  /** The server builder setting of the edge's executors ([[FlightEdgeServer.edgeExecutors]]): each
+    * call's work on `pool`, gRPC's own tasks on `grpc`, for a test outside this package.
     */
-  def edgeCallExecutor(
-      pool: java.util.concurrent.Executor
+  def edgeExecutors(
+      pool: java.util.concurrent.Executor,
+      grpc: java.util.concurrent.Executor
   ): java.util.function.Consumer[io.grpc.netty.NettyServerBuilder] =
-    nb => nb.callExecutor(FlightEdgeServer.clientAddressExecutor(pool))
+    nb => FlightEdgeServer.edgeExecutors(nb, pool, grpc)

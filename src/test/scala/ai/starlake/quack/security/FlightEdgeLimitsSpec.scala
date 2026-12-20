@@ -6,6 +6,7 @@ import ai.starlake.quack.edge.{
   ConnectionContext,
   ConnectionProbation,
   EdgeConfig,
+  FlightEdgeServer,
   FlightProducerImpl
 }
 import ai.starlake.quack.edge.auth.{AuthFailure, AuthScope, AuthenticatedProfile, BasicAuthProvider}
@@ -215,7 +216,8 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       client.getInfo(sqlInfo, basic) should not be null
       val calls = Future.sequence((1 to 64).map(_ => Future(client.getInfo(sqlInfo))))
       Await.result(calls, 60.seconds).size shouldBe 64
-      edgeThreads(h.port) should (be > 0 and be <= 16)
+      // The handler pool's threads, and gRPC's own (FlightEdgeServer.grpcExecutor).
+      edgeThreads(h.port) should (be > 0 and be <= 16 + FlightEdgeServer.GrpcThreads)
     finally
       client.close()
       h.shutdown()
@@ -1029,7 +1031,7 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   it should "be closed the same way over TLS, before any handshake" in
     closedPastTheBacklog(tls = true)
 
-  "what waits for a thread" should "be tasks: a waiting call whose client left stays, and adds one" in {
+  "what waits for a thread" should "be tasks: a waiting call whose client left stays, and its close does not wait" in {
     val (h, passwords) = bootParked()
     val clients        = ArrayBuffer.empty[RawClient]
     def connect()      =
@@ -1048,13 +1050,15 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       val resetting = connect()
       val waiting   = resetting.open("GetFlightInfo", rightPassword)
       stalled(h, passwords, 1)
+      // gRPC closes a call's context on its own executor, not behind the parked threads, so a call
+      // whose client left is one task, its headers held until a thread takes it.
       resetting.reset(waiting)
-      stalled(h, passwords, 2)
+      stalled(h, passwords, 1)
       val leaving = connect()
       (1 to 3).foreach(_ => leaving.open("GetFlightInfo", rightPassword))
-      stalled(h, passwords, 5)
+      stalled(h, passwords, 4)
       leaving.close()
-      stalled(h, passwords, 8)
+      stalled(h, passwords, 4)
       passwords.release()
       soon(h.queuedTasks() shouldBe 0)
     finally

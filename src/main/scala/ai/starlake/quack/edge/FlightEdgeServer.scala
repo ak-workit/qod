@@ -109,10 +109,14 @@ final class FlightEdgeServer(
     */
   private var executor: ThreadPoolExecutor = null.asInstanceOf[ThreadPoolExecutor]
 
+  /** gRPC's own server executor ([[FlightEdgeServer.grpcExecutor]]), ours to shut down too. */
+  private var grpcExecutor: ThreadPoolExecutor = null.asInstanceOf[ThreadPoolExecutor]
+
   /** The tasks waiting for a thread, which is what [[ConnectionProbation]] is told: a spec reads
-    * the same number to know how far past the limit it is.
+    * the same number to know how far past the limit it is. A call's first task waits on gRPC's own
+    * executor, its others on the handler pool; both hold the call's headers.
     */
-  private[quack] def queuedTasks: Int = executor.getQueue.size
+  private[quack] def queuedTasks: Int = executor.getQueue.size + grpcExecutor.getQueue.size
 
   private var anonymousGuard: AnonymousCallGuard = null
 
@@ -161,6 +165,8 @@ final class FlightEdgeServer(
     val pool =
       FlightEdgeServer.boundedExecutor(cfg.flightThreads, () => s"flight-edge-$namingPort")
     executor = pool
+    val grpcPool = FlightEdgeServer.grpcExecutor(() => s"flight-edge-$namingPort")
+    grpcExecutor = grpcPool
     val probation = new ConnectionProbation(
       if cfg.tlsEnabled then
         CertGen.ensureCertFiles(cfg.tlsCertChain, cfg.tlsPrivateKey)
@@ -179,7 +185,7 @@ final class FlightEdgeServer(
       ),
       cfg.probationTimeoutMs,
       ConnectionProbation.readBudget(cfg.maxHeaderBytes),
-      () => pool.getQueue.size,
+      () => pool.getQueue.size + grpcPool.getQueue.size,
       ConnectionProbation.maxBacklog(
         cfg.flightThreads,
         cfg.maxHeaderBytes,
@@ -197,8 +203,10 @@ final class FlightEdgeServer(
         nettyBuilder.intercept(anonymousGuard)
         // headerAuth sees only headers, and every interceptor this hint adds runs after it: the
         // call's own executor is what runs it, so the call's client address rides that executor's
-        // tasks, for the audit row of a refused handshake (FlightEdgeServer.clientHost).
-        nettyBuilder.callExecutor(FlightEdgeServer.clientAddressExecutor(pool))
+        // tasks, for the audit row of a refused handshake (FlightEdgeServer.clientHost). gRPC's
+        // own executor is apart from it, so a client that leaves is seen while every handler
+        // thread is busy (FlightEdgeServer.edgeExecutors).
+        FlightEdgeServer.edgeExecutors(nettyBuilder, pool, grpcPool)
     // Arrow leaves both limits at Integer.MAX_VALUE. gRPC refuses a message over its limit with
     // RESOURCE_EXHAUSTED as soon as the length prefix arrives, before it holds any of it, and a
     // header list over its limit before any authentication runs.
@@ -450,6 +458,9 @@ final class FlightEdgeServer(
     if executor != null then
       executor.shutdownNow()
       executor = null.asInstanceOf[ThreadPoolExecutor]
+    if grpcExecutor != null then
+      grpcExecutor.shutdownNow()
+      grpcExecutor = null.asInstanceOf[ThreadPoolExecutor]
 
 object FlightEdgeServer:
 
@@ -470,6 +481,31 @@ object FlightEdgeServer:
       Option(a.getAddress).map(_.getHostAddress).orElse(Option(a.getHostString))
     case null  => None
     case other => Some(other.toString)
+
+  /** The threads of gRPC's own server executor ([[grpcExecutor]]). */
+  val GrpcThreads: Int = 4
+
+  /** gRPC's own server executor: it looks up each new call's method, then hands the call to its own
+    * executor, the handler pool ([[clientAddressExecutor]]), and it closes a call's context when
+    * the client cancels the call or its connection closes (gRPC's `ContextCloser`), which is what
+    * tells a [[ClientGoneWatch]] that its client went away. Its tasks are short and never block. On
+    * the handler pool, whose threads the edge's handlers hold for a whole statement, a client's
+    * cancel waited behind every queued call while all of them were busy.
+    */
+  def grpcExecutor(name: () => String): ThreadPoolExecutor =
+    boundedExecutor(GrpcThreads, () => s"${name()}-grpc")
+
+  /** The executors of the edge's gRPC server: `grpc` is gRPC's own ([[grpcExecutor]]), `pool` runs
+    * each call's work, with its client address ([[clientAddressExecutor]]). Arrow runs its DoPut
+    * and handshake tasks on the executor its builder is given, `pool`, which this does not change.
+    */
+  def edgeExecutors(
+      nettyBuilder: io.grpc.netty.NettyServerBuilder,
+      pool: java.util.concurrent.Executor,
+      grpc: java.util.concurrent.Executor
+  ): Unit =
+    nettyBuilder.executor(grpc)
+    nettyBuilder.callExecutor(clientAddressExecutor(pool))
 
   /** gRPC's per-call executor: the call's tasks run on `pool` as before (the tasks gRPC queued
     * before it picked this one did too), each with the call's client host set for its duration.

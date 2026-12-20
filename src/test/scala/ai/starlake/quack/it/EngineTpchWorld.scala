@@ -24,7 +24,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -241,6 +241,40 @@ final class EngineTpchWorld(
         Timed((System.nanoTime() - start) / 1000000L, rows, Option.when(keep)(kept.result()))
       finally stream.close()
     }.toEither.left.map(_.getMessage)
+
+  /** A Flight SQL read under way, its stream read on a thread of its own: [[cancel]] is its client
+    * going away.
+    */
+  final class Reading(
+      stream: org.apache.arrow.flight.FlightStream,
+      done: CountDownLatch,
+      failure: java.util.concurrent.atomic.AtomicReference[Option[Throwable]]
+  ):
+    def cancel(): Unit                         = stream.cancel("the client goes away", null)
+    def failed: Option[Throwable]              = failure.get
+    def ended(within: FiniteDuration): Boolean =
+      done.await(within.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+  /** `sql` on `pool` as `user` over Flight SQL, in that user's session on that pool, read on a
+    * thread of its own until its end or its cancel.
+    */
+  def reading(user: String, password: String)(pool: String, sql: String): Reading =
+    val session = sessions.computeIfAbsent((user, pool), _ => new Session(user, password, pool))
+    val opt     = session.option
+    val info    = session.sql.execute(sql, opt)
+    val stream  = session.sql.getStream(info.getEndpoints.get(0).getTicket, opt)
+    val done    = new CountDownLatch(1)
+    val failure = new java.util.concurrent.atomic.AtomicReference[Option[Throwable]](None)
+    val reader  = new Thread(() =>
+      try while stream.next() do ()
+      catch case t: Throwable => failure.set(Some(t))
+      finally
+        Try(stream.close())
+        done.countDown()
+    )
+    reader.setDaemon(true)
+    reader.start()
+    new Reading(stream, done, failure)
 
   // ---------- history ----------
 

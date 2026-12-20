@@ -11,6 +11,7 @@ export function shortTs(iso: string): string {
 export function StmtStatusBadge({ status }: { status: string }) {
   const cls = status === 'ok' ? 'good'
     : status === 'denied' || status === 'transient' || status === 'killed' || status === 'timeout'
+        || status === 'cancelled'
       ? 'warn'
     : 'bad';
   return <span className={`badge ${cls}`}>{status}</span>;

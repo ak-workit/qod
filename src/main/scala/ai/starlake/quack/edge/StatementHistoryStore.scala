@@ -14,7 +14,9 @@ final case class StatementRecord(
     nodeId: String,
     sql: String,
     durationMs: Long,
-    status: String, // "ok" | "denied" | "transient" | "permanent" | "no-node"
+    // "ok" | "denied" | "transient" | "permanent" | "no-node" | ... | "cancelled" (its client went
+    // away, or a handler's timeout cancelled it: FlightSqlRouter.CancelledStatus)
+    status: String,
     error: Option[String],
     /** Time the FlightSQL Prepare step (DESCRIBE-style LIMIT-0 probe) spent on the node, when this
       * Execute belongs to a prepared-statement round. `None` for one-shot statements or for the

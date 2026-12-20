@@ -6,9 +6,13 @@ import cats.effect.unsafe.implicits.global
 /** Watches the gRPC call that the creating thread runs for the going away of its client: the client
   * cancelled the stream, its connection closed or its deadline passed. Flight's
   * `setOnCancelHandler` is not used: it runs only after the handler returns. A watch that is not
-  * `watching` does nothing. [[stop]] ends it when the handler is done with the call.
+  * `watching` does nothing. [[close]] ends it when the handler is done with the call.
+  *
+  * gRPC learns of a cancel or a closed connection on its server executor, which the edge keeps
+  * apart from the threads its handlers hold ([[FlightEdgeServer.edgeExecutors]]), so a watch sees
+  * its client go even while every handler thread is busy.
   */
-final class ClientGoneWatch private (context: Option[io.grpc.Context]):
+final class ClientGoneWatch private (context: Option[io.grpc.Context]) extends AutoCloseable:
 
   private val listeners =
     new java.util.concurrent.ConcurrentLinkedQueue[io.grpc.Context.CancellationListener]()
@@ -21,6 +25,10 @@ final class ClientGoneWatch private (context: Option[io.grpc.Context]):
       listeners.add(listener)
       call.addListener(listener, (task: Runnable) => task.run())
     }
+
+  /** Whether the client of a watched call has gone. Always false for a watch that is not watching.
+    */
+  def gone: Boolean = context.exists(_.isCancelled)
 
   /** `execution`, cancelled when the client goes away, so its node call is interrupted: `gone` is
     * then the answer. An answer completed before the cancel is returned; [[stopping]] stops it.
@@ -42,7 +50,8 @@ final class ClientGoneWatch private (context: Option[io.grpc.Context]):
         whenGone(() => stoppable.stop(RouterFailure.Unavailable(ClientGoneWatch.WentAway)): Unit)
       case _ => ()
 
-  def stop(): Unit =
+  /** Ends the watch: nothing it armed runs afterwards. Closing it again does nothing. */
+  override def close(): Unit =
     context.foreach(call => listeners.forEach(listener => call.removeListener(listener)))
     listeners.clear()
 

@@ -50,6 +50,7 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
   private var allocator: RootAllocator                   = null
   private var server: FlightServer                       = null
   private var pool: java.util.concurrent.ExecutorService = null
+  private var grpc: java.util.concurrent.ExecutorService = null
 
   override def beforeAll(): Unit =
     if nodeReady then
@@ -121,7 +122,8 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       )
       allocator = new RootAllocator()
       pool = FlightEdgeServer.boundedExecutor(16, () => "client-gone-live")
-      val tune          = FlightRelay.edgeCallExecutor(pool)
+      grpc = FlightEdgeServer.grpcExecutor(() => "client-gone-live")
+      val tune          = FlightRelay.edgeExecutors(pool, grpc)
       val authenticator = new CallHeaderAuthenticator:
         override def authenticate(headers: CallHeaders): CallHeaderAuthenticator.AuthResult =
           new CallHeaderAuthenticator.AuthResult:
@@ -142,6 +144,8 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
   override def afterAll(): Unit =
     try if server != null then server.shutdown()
     finally
+      try if grpc != null then grpc.shutdownNow()
+      catch case _: Throwable => ()
       try if pool != null then pool.shutdownNow()
       finally
         try if live != null then live.stop()
@@ -174,7 +178,26 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       .of(live.pid)
       .flatMap(_.info().totalCpuDuration())
       .map(_.toNanos)
-      .orElse(-1L)
+      .orElse(psCpuNanos(live.pid))
+
+  /** The CPU time `ps` reports for `pid`, `[[dd-]hh:]mm:ss.cc`, or -1: macOS gives `ProcessHandle`
+    * no CPU time for another process.
+    */
+  private def psCpuNanos(pid: Long): Long =
+    scala.util
+      .Try {
+        val out = scala.sys.process.Process(Seq("ps", "-o", "time=", "-p", pid.toString)).!!.trim
+        val (days, clock) = out.split("-", 2) match
+          case Array(d, c) => (d.toLong, c)
+          case _           => (0L, out)
+        val fields  = clock.split(":").toList.reverse
+        val seconds = fields.head.toDouble
+        val minutes = fields.lift(1).fold(0L)(_.toLong)
+        val hours   = fields.lift(2).fold(0L)(_.toLong)
+        ((((days * 24 + hours) * 60 + minutes) * 60).toDouble + seconds) * 1e9
+      }
+      .map(_.toLong)
+      .getOrElse(-1L)
 
   /** The cores the node kept busy over `window`. */
   private def cores(window: FiniteDuration = 1.second): Double =

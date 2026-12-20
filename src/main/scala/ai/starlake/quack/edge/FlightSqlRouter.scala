@@ -1407,6 +1407,14 @@ final class FlightSqlRouter(
     // to history (`knownShape`) and `learn` teaches it. Lazy: a probe, which records nothing,
     // never computes it.
     lazy val stmtShape: Option[String] = ShapeFingerprint.of(clientSql)
+    // Whether the statement's outcome is in history: every row `maybeRecord` writes sets it, and a
+    // try that failed in transport and is tried again clears it, the retry's outcome being its own
+    // row. A statement cancelled before any (its client went away, a handler's timeout) is recorded
+    // `cancelled` by the cancel (`answered` below), once.
+    val booked = new java.util.concurrent.atomic.AtomicBoolean(false)
+    // The node the statement was sent to, with the instant of its pick: where that row places it,
+    // and since when it counts its time.
+    val picked = new java.util.concurrent.atomic.AtomicReference[Option[(String, Long)]](None)
     // No-op for probes.
     def maybeRecord(
         nodeId: String,
@@ -1422,6 +1430,7 @@ final class FlightSqlRouter(
         ran: Option[FlightSqlRouter.SplitRan] = None
     ): Unit =
       if recordExecution then
+        booked.set(true)
         val realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant"
         record(
           user,
@@ -1710,6 +1719,32 @@ final class FlightSqlRouter(
               case _                                          => IO.unit
             }
           case _ => IO.unit
+        // A cancelled statement whose run launched tasks is recorded `cancelled` with that run, so
+        // its tasks and compute time are kept (metering counts them), as a killed one's are.
+        def recordCancelledRun(
+            outcome: cats.effect.Outcome[IO, Throwable, SplitRunResult[A]]
+        ): IO[Unit] = outcome match
+          case cats.effect.Outcome.Succeeded(result) =>
+            result.flatMap { r =>
+              val run = r match
+                case SplitRunResult.Answered(_, _, _, _, run) => Some(run)
+                case SplitRunResult.Rerun(_, run)             => Some(run)
+                case SplitRunResult.Killed(run)               => Some(run)
+                case SplitRunResult.NotStarted(_)             => None
+              IO(run.filter(_.tasks.nonEmpty).foreach { run =>
+                maybeRecord(
+                  node.nodeId,
+                  elapsedMs(),
+                  FlightSqlRouter.CancelledStatus,
+                  None,
+                  split = Some(decision),
+                  ran = Some(
+                    FlightSqlRouter.SplitRan(EngineRun.RunMode, run, None, request.shapeShown)
+                  )
+                )
+              })
+            }
+          case _ => IO.unit
         // A kill before the run's own cancel was attached removed the entry: no run starts.
         if !registry.isRegistered(stmtId) then IO.pure(killedRun(SplitRecord(0, Nil)))
         else
@@ -1717,8 +1752,9 @@ final class FlightSqlRouter(
             splitRunner.run(request, finalStage).start.flatMap { run =>
               poll(run.joinWithNever)
                 .onCancel(
-                  (killed.complete(()).void *> run.join.flatMap(closeAnswered))
-                    .guarantee(IO(registry.deregister(stmtId)))
+                  (killed.complete(()).void *> run.join.flatMap(o =>
+                    closeAnswered(o) *> recordCancelledRun(o)
+                  )).guarantee(IO(registry.deregister(stmtId)))
                 )
                 .flatMap(result => IO(ended(result)))
             }
@@ -1972,7 +2008,9 @@ final class FlightSqlRouter(
                             deadline = deadline
                           )
                         )
-                        (slot, entry, System.nanoTime())
+                        val pickedAt = System.nanoTime()
+                        picked.set(Some((nodeId, pickedAt)))
+                        (slot, entry, pickedAt)
                       }.bracketCase { case (slot, entry, startedAt) =>
                         def sinceStart(): Long = (System.nanoTime() - startedAt) / 1_000_000L
                         val decision: IO[Option[SplitDecision]] =
@@ -2232,8 +2270,9 @@ final class FlightSqlRouter(
                                         // Retry MUST send finalSql (CLS + RLS + metadata filter
                                         // applied): retrying the caller's text would return rows
                                         // the row policy should filter and catalog rows the
-                                        // metadata filter should hide.
-                                        retryOnce(
+                                        // metadata filter should hide. Its outcome is the
+                                        // statement's: the transient row above is not.
+                                        IO(booked.set(false)) *> retryOnce(
                                           connectionId,
                                           user,
                                           poolKey,
@@ -2308,28 +2347,39 @@ final class FlightSqlRouter(
           }
 
     val startedAtNanos = System.nanoTime()
-    // Probes must not emit the module StatementExecuted event either.
-    val answered =
-      if recordExecution then
-        resultIO.flatTap { r =>
-          IO(
-            events.emit(
-              ManagerEvent.StatementExecuted(
-                tenant = poolKey.tenant,
-                tenantDb = poolKey.tenantDb,
-                pool = poolKey.pool,
-                kind = kind.toString,
-                user = user,
-                durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
-                ok = r.isRight
-              )
-            )
+    // The statement's one StatementExecuted event, sent at its end (`ended`), whether it answered
+    // or was cancelled, so idle hibernation and demand scale-out see a statement whose client gave
+    // up. Probes must not emit it.
+    val ended                        = new java.util.concurrent.atomic.AtomicBoolean(false)
+    def emitEnded(ok: Boolean): Unit =
+      if recordExecution && ended.compareAndSet(false, true) then
+        events.emit(
+          ManagerEvent.StatementExecuted(
+            tenant = poolKey.tenant,
+            tenantDb = poolKey.tenantDb,
+            pool = poolKey.pool,
+            kind = kind.toString,
+            user = user,
+            durationMs = (System.nanoTime() - startedAtNanos) / 1000000L,
+            ok = ok
           )
-        }
-      else resultIO
+        )
+    val answered = resultIO.flatTap(r => IO(emitEnded(r.isRight)))
+    // A cancel before the statement's end (its client went away, a handler's timeout) records it
+    // `cancelled`, unless a row of its own already gives its outcome, with the time from its pick
+    // (from its arrival when no node was picked: its pool's wake, say), and sends its event.
+    def recordCancelled(): Unit =
+      if recordExecution && !booked.get then
+        val now           = System.nanoTime()
+        val (node, since) = picked.get.getOrElse(("-", startedAtNanos))
+        maybeRecord(node, (now - since) / 1000000L, FlightSqlRouter.CancelledStatus, None)
+      emitEnded(ok = false)
     // An answer a cancel dropped on its way out is closed (`handedOut`). Past this frame the answer
     // is the caller's: every step to it is a plain continuation.
-    answered.onCancel(IO(handedOut.getAndSet(None).foreach(close => close())))
+    answered.onCancel(IO {
+      handedOut.getAndSet(None).foreach(close => close())
+      recordCancelled()
+    })
 
   /** Prepend `USE <dbName>.<schema>;` so unqualified and 2-part names resolve in the remote
     * session, where `schema` is the tenant-db's `defaultSchema` when set and its metastore
@@ -2496,7 +2546,12 @@ final class FlightSqlRouter(
               )
             else IO.sleep(resumePollInterval.min(deadline - now)) *> poll(deadline)
           }
-        supervisor.resumePool(poolKey, "query").attempt.flatMap {
+        // The wake runs on a fiber of its own and the statement only waits for it: a statement
+        // cancelled while it waits (its client went away, a handler's timeout) stops waiting, and
+        // the wake goes on. Cancelling the wake itself would stop the nodes it started and leave
+        // the pool saved as running with none, which no later statement wakes again, and every
+        // other statement waiting on the same wake would time out.
+        supervisor.resumePool(poolKey, "query").start.flatMap(_.joinWithNever).attempt.flatMap {
           case Right(Left(SupervisorError.LocalFilesOff(_))) =>
             IO.pure(Left(RouterFailure.BadRequest(FlightSqlRouter.CannotWakeLocalFilesOff)))
           case Right(Left(SupervisorError.AzureAccountRequired(_))) =>
@@ -2586,7 +2641,16 @@ final class FlightSqlRouter(
                 stoppable(stmtId, limit, handOut)(stop =>
                   send(n, wrapped, prelude, recordLoad, principal, stop)
                 )
-                  .onCancel(IO(registry.deregister(stmtId)))
+                  // A cancel while the retry node runs it is booked against that node.
+                  .onCancel(IO {
+                    registry.deregister(stmtId)
+                    recordOutcome(
+                      nodeId,
+                      (System.nanoTime() - t0) / 1_000_000L,
+                      FlightSqlRouter.CancelledStatus,
+                      None
+                    )
+                  })
                   .map {
                     case Left(stoppedAs) =>
                       // Killed or past its limit while the retry node ran it, as on the first try.
@@ -3094,6 +3158,12 @@ object FlightSqlRouter:
     * them.
     */
   val ReservedAuditKeys: Set[String] = Set("sql", "denied", "reason", "durationMs")
+
+  /** The history status of a statement cancelled before its end: its client went away (the
+    * FlightSQL edge's [[ClientGoneWatch]]) or a handler's timeout cancelled the call. Its node was
+    * asked to interrupt it.
+    */
+  val CancelledStatus: String = "cancelled"
 
   /** Why `sql` may not run for a principal whose catalog reads the edge metadata filter narrows
     * (`narrowed`, [[ai.starlake.quack.edge.meta.MetadataFilterRewriter.narrows]]), or None. The
