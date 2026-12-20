@@ -119,6 +119,7 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[ManagedObjectStoreConfig]  = ProductHint[ManagedObjectStoreConfig](camelMapping)
   given ProductHint[EmbeddedPostgresConfig]    = ProductHint[EmbeddedPostgresConfig](camelMapping)
   given ProductHint[SmtpConfig]                = ProductHint[SmtpConfig](camelMapping)
+  given ProductHint[McpOAuthConfig]            = ProductHint[McpOAuthConfig](camelMapping)
   given ProductHint[McpConfig]                 = ProductHint[McpConfig](camelMapping)
   given ProductHint[PatConfig]                 = ProductHint[PatConfig](camelMapping)
   given ProductHint[ManagerConfig]             = ProductHint[ManagerConfig](camelMapping)
@@ -162,6 +163,7 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[ManagedObjectStoreConfig] = deriveReader[ManagedObjectStoreConfig]
   given ConfigReader[EmbeddedPostgresConfig]   = deriveReader[EmbeddedPostgresConfig]
   given ConfigReader[SmtpConfig]               = deriveReader[SmtpConfig]
+  given ConfigReader[McpOAuthConfig]           = deriveReader[McpOAuthConfig]
   given ConfigReader[McpConfig]                = deriveReader[McpConfig]
   given ConfigReader[PatConfig]                = deriveReader[PatConfig]
   given ConfigReader[ManagerConfig]            = deriveReader[ManagerConfig]
@@ -392,6 +394,11 @@ object Main extends IOApp with LazyLogging:
     // The global token-lifetime ceiling: 0 or at least one hour, named on stdout.
     BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
     BootPreflight.checkStatementTimeout(mgrCfg0.statementTimeoutSec).left.foreach(sys.error)
+    // OAuth sign-in on MCP: an https:// origin to be its issuer and well-formed client IDs.
+    BootPreflight
+      .checkMcpOAuth(mgrCfg0.mcp, mgrCfg0.auth.management.publicBaseUrl)
+      .left
+      .foreach(sys.error)
     println(BootPreflight.patCeilingLine(mgrCfg0.pat.maxTtlSec, env))
     // The token expiry email: refused at boot only when its schedule does not parse; an empty or
     // never-firing schedule turns it off, said on this line.
