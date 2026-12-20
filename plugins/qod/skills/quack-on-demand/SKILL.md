@@ -2609,7 +2609,7 @@ What refuses a merge, and what to do:
 | `409 history_gap` | A snapshot from the fork on is gone, on main or on the branch: expired by hand, by a maintenance run that started just before the branch was created, or, on a branch an earlier release created, by maintenance before the expiry floor existed | Discard the branch and create it again |
 | `422 merge_unsupported` | A schema change on a merged table, views, macros, a column named `rowid` or `snapshot_id`, or a snapshot that mixes maintenance and data | Use a fresh branch for data changes; apply DDL on main; rename a reserved column |
 | `422 nothing_to_merge` | No changes, or every change is already on main or loses to main under the proposal's policy | Discard the branch |
-| `403 branch_only_token` | The token was minted with `--branch-only`, and a merge writes main | Merge with a session, or a token without that restriction |
+| `403 admin_required` | The caller is not a tenant admin, or its token holds no admin standing: minted with `--drop-admin` or `--branch-only`, or restricted on roles, databases, pools or a `RW` / `DDL` ceiling | Merge with an admin's session, or an admin's token without those restrictions |
 
 A merge needs a quiet moment on each table it changes: DuckLake refuses a commit if another commit
 touched that table since the merge's transaction began, whichever rows it touched. Commits on other

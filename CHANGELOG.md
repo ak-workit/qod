@@ -15,12 +15,13 @@
   the Keycloak, Google, Azure and AWS bearer providers (their tokens always do). Have an
   operator-run JWT signer set one.
 - **A personal access token restricted on roles, databases, pools, branch-only writes or a
-  read-write or DDL verb ceiling holds no admin standing any more**, on the REST API and on MCP, and
-  **one restricted on tools holds none on the REST API** (see Security). Such a token of an admin or a superuser now gets `403
-  admin_required` on every admin route, SCIM included, and MCP no longer lists its owner's admin
-  tools; MCP still offers the admin tools a `--tool` list names. Mint automation that manages
-  tenants, users or pools with a token that leaves those axes out (a `--verb-ceiling RO` token
-  keeps reading the admin API), and a narrow data token as before.
+  read-write or DDL verb ceiling holds no admin standing any more**, on the REST API and on MCP,
+  and **one restricted on tools holds none on the REST API** (see Security). Such a token of an
+  admin or a superuser now gets `403 admin_required` on every admin route, SCIM included, and MCP
+  no longer lists its owner's admin tools; MCP still offers the admin tools a `--tool` list names.
+  A `--branch-only` token's merge now reads `403 admin_required` instead of `branch_only_token`.
+  Mint automation that manages tenants, users or pools with a token that leaves those axes out (a
+  `--verb-ceiling RO` token keeps reading the admin API), and a narrow data token as before.
 
 ### Security
 
