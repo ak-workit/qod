@@ -88,6 +88,17 @@ class OidcBearerAuthenticatorClaimsSpec extends AnyFlatSpec with Matchers with B
       case Right(p)    => fail(s"a nameless token was accepted as '${p.username}'")
   }
 
+  // GHSA-6jgf-mwgm-8wxv: every bearer token must say when it expires.
+  it should "refuse a token with no exp" in {
+    val token = NestedClaims.rs256(
+      JwtTestSigner.keyPair,
+      s"""{"iss":"$NestedIssuer","aud":"qod-console","sub":"carol","preferred_username":"carol"}"""
+    )
+    nestedAuthenticator.authenticate(token) match
+      case Left(error) => error should include("no expiry")
+      case Right(p)    => fail(s"a token with no exp was accepted as '${p.username}'")
+  }
+
   // ----- a signed token whose claims nest too deep -----
   //
   // A tenant admin picks the issuer, so the tokens that issuer signs are as hostile as the admin
@@ -129,7 +140,10 @@ class OidcBearerAuthenticatorClaimsSpec extends AnyFlatSpec with Matchers with B
     )
     val signed = new SignedJWT(
       new JWSHeader(JWSAlgorithm.HS256),
-      new JWTClaimsSet.Builder().claim("role", "admin").build()
+      new JWTClaimsSet.Builder()
+        .claim("role", "admin")
+        .expirationTime(new java.util.Date(System.currentTimeMillis() + 300_000L))
+        .build()
     )
     signed.sign(new MACSigner(secret))
     jwt.authenticate(signed.serialize()) match

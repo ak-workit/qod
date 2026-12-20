@@ -170,7 +170,13 @@ case class JwtAuthConfig(
       envVar = "JWT_AUDIENCE",
       description = "Expected 'aud' claim value (empty = not checked)."
     )
-    audience: String
+    audience: String,
+    @field @ConfigField(
+      envVar = "JWT_MAX_LIFETIME_SEC",
+      description = "Refuse an external JWT that expires further away than this many seconds " +
+        "(0 = no bound). Every external JWT must carry an 'exp' claim."
+    )
+    maxLifetimeSec: Long = 0L
 ) derives ConfigReader
 
 case class AuthenticationConfig(
@@ -185,6 +191,14 @@ case class AuthenticationConfig(
     azure: AzureAuthConfig,
     aws: AwsAuthConfig,
     jwt: JwtAuthConfig,
+    @field @ConfigField(
+      envVar = "QOD_AUTH_BEARER_SUPERUSER",
+      description = "Let a bearer token from an external provider (the JWT provider, Keycloak, " +
+        "Google, Azure, AWS) sign in as the superuser its user name claim names on FlightSQL " +
+        "and the Quack front door. Off by default: such a token signs in only as a tenant's " +
+        "user, and a superuser's QoD session (the Starflow pairing) is not affected."
+    )
+    bearerSuperuser: Boolean = false,
     @field @ConfigField(
       envVar = "QOD_AUTH_OAUTH_SCOPES",
       description = "OAuth scopes requested at authorization time for the browser SQL-token flow."

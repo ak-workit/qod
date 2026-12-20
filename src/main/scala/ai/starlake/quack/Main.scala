@@ -407,6 +407,12 @@ object Main extends IOApp with LazyLogging:
     // Then an empty FlightSQL auth chain: the edge and the Quack front door would refuse every
     // client.
     BootPreflight.checkEdgeAuthAvailable(authCfg).left.foreach(msg => sys.error(msg))
+    // A bearer that may sign in as a superuser, or an external JWT provider checking no issuer or
+    // audience (GHSA-6jgf-mwgm-8wxv): said on stderr, which the default ERROR level cannot swallow.
+    BootPreflight.checkJwtMaxLifetime(authCfg.jwt.maxLifetimeSec).left.foreach(sys.error)
+    BootPreflight
+      .bearerAuthWarnings(authCfg, mgrCfg0.auth.management.sessionJwtSecret)
+      .foreach(w => System.err.println(w))
     // Then a manager nothing could create a session on (a personal access token is minted with
     // one): `/api` would be unreachable.
     BootPreflight

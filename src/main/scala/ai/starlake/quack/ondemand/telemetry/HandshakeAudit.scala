@@ -78,6 +78,7 @@ object HandshakeAudit:
   val UnverifiedEmail        = "unverified_email"
   val TenantForbidden        = "tenant_forbidden"
   val NoPoolAccess           = "no_pool_access"
+  val BearerSuperuserOff     = "bearer_superuser_off"
 
   val Reasons: Set[String] = Set(
     InvalidCredentials,
@@ -90,5 +91,6 @@ object HandshakeAudit:
     NoUserName,
     UnverifiedEmail,
     TenantForbidden,
-    NoPoolAccess
+    NoPoolAccess,
+    BearerSuperuserOff
   )
