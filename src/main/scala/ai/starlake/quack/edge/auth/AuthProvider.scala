@@ -33,6 +33,11 @@ object AuthScope:
   *     the password VERIFIED but is flagged `must_change_password` -- the caller must be told to
   *     rotate it, not that the credentials were wrong. Only reachable with a correct password on an
   *     enabled account, so surfacing it leaks nothing.
+  *   - [[ai.starlake.quack.edge.auth.AuthFailure.AccountLocked AccountLocked]]: the opt-in lockout
+  *     holds the account until its password is reset; refused before the password is checked.
+  *   - [[ai.starlake.quack.edge.auth.AuthFailure.TooManyAttempts TooManyAttempts]]: the sign-in
+  *     throttle refuses the account for `retryAfterSec` more seconds, after too many failures in a
+  *     row; refused before the password is checked, so it says nothing of the password tried.
   *   - [[ai.starlake.quack.edge.auth.AuthFailure.Unavailable Unavailable]]: the check itself could
   *     not run, as its database is busy or down, so nothing is known about the credentials. The
   *     caller should retry, not doubt its password.
@@ -41,6 +46,7 @@ enum AuthFailure:
   case InvalidCredentials(detail: String)
   case PasswordChangeRequired
   case AccountLocked
+  case TooManyAttempts(retryAfterSec: Long)
   case Unavailable
 
   def message: String = this match
@@ -49,6 +55,8 @@ enum AuthFailure:
       "password change required; use POST /api/auth/change-password"
     case AccountLocked =>
       "account locked - use forgot password to reset your credentials"
+    case TooManyAttempts(s) =>
+      s"too many failed sign-ins; try again in $s s"
     case Unavailable =>
       "the password could not be checked right now; retry"
 

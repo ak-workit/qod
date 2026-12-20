@@ -435,6 +435,40 @@ object BootPreflight extends LazyLogging:
       )
     else Right(())
 
+  /** The sign-in throttle's settings within their ranges: a count of failures from 0 (off) to 1000,
+    * and, while it is on, a longest lock from 1 s to a day.
+    */
+  def checkSignInThrottle(cfg: ai.starlake.quack.SignInThrottleConfig): Either[String, Unit] =
+    if cfg.maxFailures < 0 || cfg.maxFailures > 1000 then
+      Left(
+        s"QOD_AUTH_THROTTLE_MAX_FAILURES (quack-on-demand.auth.signInThrottle.maxFailures) is " +
+          s"${cfg.maxFailures}: it must be 0 (the throttle off) to 1000."
+      )
+    else if cfg.on && (cfg.maxLockSec < 1 || cfg.maxLockSec > 86400) then
+      Left(
+        s"QOD_AUTH_THROTTLE_MAX_LOCK_SEC (quack-on-demand.auth.signInThrottle.maxLockSec) is " +
+          s"${cfg.maxLockSec}: it must be 1 to 86400."
+      )
+    else Right(())
+
+  /** The sign-in throttle counts failures on `qodstate_user` in the control-plane database, so with
+    * the auth database elsewhere it counts nothing for the rows that live only there. The opt-in
+    * lockout refuses to boot in that case ([[checkLockoutDbCoherence]]); the throttle is on by
+    * default, so it warns instead of stopping an upgrade. Names no URL, as one may carry a
+    * password.
+    */
+  def throttleDbWarning(
+      throttleOn: Boolean,
+      controlPlaneUrl: String,
+      authUrl: String
+  ): Option[String] =
+    Option.when(throttleOn && controlPlaneUrl.trim != authUrl.trim)(
+      "WARN: the sign-in throttle counts failed passwords in the control-plane database, but " +
+        "QOD_AUTH_DB_JDBC_URL names another one: accounts that exist only there are not " +
+        "throttled. Point QOD_AUTH_DB_JDBC_URL at the control-plane database (ignore this if both " +
+        "URLs name the same database)."
+    )
+
   /** When lockout is enabled, `qodstate_user` must carry `failed_attempts`, `locked_at`, and
     * `email` -- the three columns Task 9's enforcement reads and writes. A control-plane database
     * that never ran the quack-on-demand Liquibase changelog (or an operator-managed lookalike

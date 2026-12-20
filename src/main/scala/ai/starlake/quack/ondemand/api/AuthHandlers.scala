@@ -596,8 +596,10 @@ final class AuthHandlers(
               val (status, code) = err match
                 case AuthFailure.PasswordChangeRequired =>
                   (StatusCode.Unauthorized, "password_change_required")
-                case AuthFailure.AccountLocked => (StatusCode.Unauthorized, "account_locked")
-                case AuthFailure.Unavailable   =>
+                case AuthFailure.AccountLocked      => (StatusCode.Unauthorized, "account_locked")
+                case AuthFailure.TooManyAttempts(_) =>
+                  (StatusCode.TooManyRequests, "too_many_attempts")
+                case AuthFailure.Unavailable =>
                   (StatusCode.ServiceUnavailable, "auth_unavailable")
                 case _ => (StatusCode.Unauthorized, "invalid_credentials")
               Left((status, ErrorResponse(code, err.message)))
@@ -720,8 +722,9 @@ final class AuthHandlers(
                 detail = Map("username" -> req.username)
               )
               // A locked row is surfaced distinctly (account_locked) so the caller is pointed at
-              // the reset flow, mirroring the login path; every other failure collapses to the
-              // anti-enumeration invalid_credentials.
+              // the reset flow, and a throttled one (too_many_attempts) told when to try again,
+              // mirroring the login path; every other failure collapses to the anti-enumeration
+              // invalid_credentials.
               err match
                 case UserStore.ChangePasswordError.Locked =>
                   Left(
@@ -730,6 +733,16 @@ final class AuthHandlers(
                       ErrorResponse(
                         "account_locked",
                         "account locked - use forgot password to reset your credentials"
+                      )
+                    )
+                  )
+                case UserStore.ChangePasswordError.Throttled(left) =>
+                  Left(
+                    (
+                      StatusCode.TooManyRequests,
+                      ErrorResponse(
+                        "too_many_attempts",
+                        AuthFailure.TooManyAttempts(left).message
                       )
                     )
                   )

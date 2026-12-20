@@ -110,7 +110,7 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
     * `changePasswordStore = None` reproduces a manager booted without the database backend.
     */
   private def handlers(users: Option[UserStore]): AuthHandlers =
-    val fakeSvc = new AuthenticationService(emptyConfig, "x"):
+    val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
       override def authenticateBasic(
           scope: AuthScope,
@@ -155,7 +155,7 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
   "changePassword" should "swap the password, clear the flag, and unblock DatabaseAuthenticator" in
     withFreshDb { (store, userStore, url) =>
       userStore.upsertUser(None, "alice", "temp", "admin", mustChangePassword = Some(true))
-      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role")
+      val auth = new DatabaseAuthenticator(authConfig(url), roleClaim = "role", lockoutStore = None)
       try
         // Before: the flag blocks the login even with the correct temp password.
         auth.authenticate(AuthScope.System, "alice", "temp") shouldBe
@@ -187,6 +187,31 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
           err.error shouldBe "invalid_credentials"
         case Right(_) => fail("expected 401")
       // Untouched: neither the password nor the flag moved.
+      store.findUser(None, "alice").get.mustChangePassword shouldBe true
+    }
+
+  it should "429 too_many_attempts for a throttled account, even with the right current password" in
+    withFreshDb { (store, userStore, url) =>
+      userStore.upsertUser(None, "alice", "temp", "admin", mustChangePassword = Some(true))
+      // The default throttle (5 failures): the 12th failure, just now, locks for 128 s.
+      val c = java.sql.DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        c.createStatement()
+          .executeUpdate(
+            "UPDATE qodstate_user SET failed_attempts = 12, locked_at = NOW() " +
+              "WHERE tenant IS NULL AND username = 'alice'"
+          )
+      finally c.close()
+      val out = handlers(userStore)
+        .changePassword(ChangePasswordRequest(None, "alice", "temp", "real"))
+        .unsafeRunSync()
+
+      out match
+        case Left((status, err)) =>
+          status shouldBe StatusCode.TooManyRequests
+          err.error shouldBe "too_many_attempts"
+          err.message should startWith("too many failed sign-ins; try again in 12")
+        case Right(_) => fail("expected 429")
       store.findUser(None, "alice").get.mustChangePassword shouldBe true
     }
 

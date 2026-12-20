@@ -69,6 +69,7 @@ object HandshakeAudit:
 
   val InvalidCredentials     = "invalid_credentials"
   val AccountLocked          = "account_locked"
+  val TooManyAttempts        = "too_many_attempts"
   val PasswordChangeRequired = "password_change_required"
   val NoCredentials          = "no_credentials"
   val NoAuthenticator        = "no_authenticator"
@@ -83,6 +84,7 @@ object HandshakeAudit:
   val Reasons: Set[String] = Set(
     InvalidCredentials,
     AccountLocked,
+    TooManyAttempts,
     PasswordChangeRequired,
     NoCredentials,
     NoAuthenticator,

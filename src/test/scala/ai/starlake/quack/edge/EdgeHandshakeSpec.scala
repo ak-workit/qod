@@ -104,6 +104,8 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       rows.toList
     reasons(AuthFailure.Unavailable) shouldBe empty
     reasons(AuthFailure.AccountLocked).map(_._2("reason")) shouldBe List("account_locked")
+    reasons(AuthFailure.TooManyAttempts(8)).map(_._2("reason")) shouldBe
+      List("too_many_attempts")
     reasons(AuthFailure.PasswordChangeRequired).map(_._2("reason")) shouldBe
       List("password_change_required")
     val List((actor, detail)) = reasons(AuthFailure.InvalidCredentials("Invalid password"))
@@ -130,6 +132,10 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     )
     attempt(AuthFailure.InvalidCredentials("Invalid password")) shouldBe Left(
       HandshakeFailure.Unauthenticated("Authentication failed: stub: Invalid password")
+    )
+    // Not UNAVAILABLE: clients retry that by themselves, and each retry would restart the wait.
+    attempt(AuthFailure.TooManyAttempts(8)) shouldBe Left(
+      HandshakeFailure.Unauthenticated("too many failed sign-ins; try again in 8 s")
     )
 
   it should "route by the tenant id, never the display name" in:
@@ -214,7 +220,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
 
   "authenticate with no provider configured" should "refuse every connection, superusers included" in:
     val open = new EdgeHandshake(
-      new AuthenticationService(AuthenticationConfig.disabled, "x"),
+      new AuthenticationService(AuthenticationConfig.disabled, "x", lockoutStore = None),
       lookupPool = (_, _) => Right("acme_db"),
       resolveTenant = _ => Some(Tenant("acme")),
       authorize = _ =>

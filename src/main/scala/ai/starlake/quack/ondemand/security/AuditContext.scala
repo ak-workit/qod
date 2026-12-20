@@ -5,13 +5,14 @@ import com.typesafe.config.Config
 /** What every check reads: the configuration the manager booted with (the live one, with the values
   * the boot resolved laid over it: [[AuditConfig.resolved]]) and the control plane.
   *
-  * `string`, `bool` and `csv` throw on a path the configuration does not hold, so a typo in a check
-  * becomes an `error` finding (missing input is never `ok`). `optString` reads a path the shipped
-  * configuration leaves without a value as empty; each use names such a path deliberately.
+  * `string`, `bool`, `int` and `csv` throw on a path the configuration does not hold, so a typo in
+  * a check becomes an `error` finding (missing input is never `ok`). `optString` reads a path the
+  * shipped configuration leaves without a value as empty; each use names such a path deliberately.
   */
 final case class AuditContext(config: Config, facts: AuditFacts):
   def string(path: String): String    = config.getString(path).trim
   def bool(path: String): Boolean     = config.getBoolean(path)
+  def int(path: String): Int          = config.getInt(path)
   def csv(path: String): List[String] =
     string(path).split(',').iterator.map(_.trim).filter(_.nonEmpty).toList
 
