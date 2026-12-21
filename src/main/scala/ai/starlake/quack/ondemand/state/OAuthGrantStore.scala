@@ -308,6 +308,132 @@ final class OAuthGrantStore(
   private def accessOf(rs: ResultSet): Access =
     Access(grantOf(rs), rs.getTimestamp("access_expires_at").toInstant)
 
+  /** RFC 7009 for `clientId`: a refresh token of that client revokes its grant (`client`), and so
+    * every access token of it; an access token of that client is deleted alone; anything else
+    * changes nothing.
+    */
+  def revoke(token: String, clientId: String): Revoked =
+    if token.startsWith(OAuthTokens.RefreshPrefix) then
+      inTx { c =>
+        refreshGrantOf(c, OAuthTokens.hash(token), clientId).flatMap(
+          revokeIn(c, _, Reason.Client)
+        ) match
+          case Some((g, true)) => Revoked.GrantRevoked(g)
+          case _               => Revoked.Unchanged
+      }
+    else if token.startsWith(OAuthTokens.AccessPrefix) then
+      withConn { c =>
+        val ps = c.prepareStatement(
+          """DELETE FROM qodstate_oauth_token tk USING qodstate_oauth_grant g
+            |WHERE tk.token_hash = ? AND tk.kind = 'access' AND g.id = tk.grant_id
+            |  AND g.client_id = ?
+            |RETURNING tk.grant_id""".stripMargin
+        )
+        try
+          ps.setString(1, OAuthTokens.hash(token))
+          ps.setString(2, clientId)
+          val rs = ps.executeQuery()
+          try if rs.next() then Revoked.AccessRevoked(rs.getString(1)) else Revoked.Unchanged
+          finally rs.close()
+        finally ps.close()
+      }
+    else Revoked.Unchanged
+
+  private def refreshGrantOf(c: Connection, hash: String, clientId: String): Option[String] =
+    val ps = c.prepareStatement(
+      """SELECT tk.grant_id FROM qodstate_oauth_token tk
+        |JOIN qodstate_oauth_grant g ON g.id = tk.grant_id
+        |WHERE tk.token_hash = ? AND tk.kind = 'refresh' AND g.client_id = ?""".stripMargin
+    )
+    try
+      ps.setString(1, hash)
+      ps.setString(2, clientId)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(rs.getString(1)) else None
+      finally rs.close()
+    finally ps.close()
+
+  /** The tenant's opt-out set to `disabled`, and, when it is on, every grant of the tenant not
+    * revoked yet revoked (`opt_out`), in one transaction: the grants it revoked, or None when no
+    * tenant has the id `tenantId`.
+    */
+  def setTenantOptOut(tenantId: String, disabled: Boolean): Option[List[Grant]] =
+    inTx { c =>
+      val ps = c.prepareStatement("UPDATE qodstate_tenant SET mcp_oauth_disabled = ? WHERE id = ?")
+      val found =
+        try
+          ps.setBoolean(1, disabled)
+          ps.setString(2, tenantId)
+          ps.executeUpdate() > 0
+        finally ps.close()
+      Option.when(found) {
+        if !disabled then Nil
+        else
+          val rv = c.prepareStatement(
+            "UPDATE qodstate_oauth_grant SET revoked_at = NOW(), revoked_reason = ? " +
+              "WHERE tenant = ? AND revoked_at IS NULL RETURNING id"
+          )
+          val ids =
+            try
+              rv.setString(1, Reason.OptOut)
+              rv.setString(2, tenantId)
+              idsOf(rv)
+            finally rv.close()
+          ids.flatMap(readGrant(c, _))
+      }
+    }
+
+  /** One pass of the sweep: expired codes and access tokens deleted, used refresh tokens past
+    * [[IdleDays]] days and expired unused ones deleted, and live-looking grants past their cap
+    * (`cap`) or unused for [[IdleDays]] days (`idle`) marked revoked, a grant past both reading
+    * `cap`. A used code stays until it expires, so its second presentation still revokes its grant.
+    * The grants it revoked, and how many rows it deleted.
+    */
+  def sweep(): Swept =
+    inTx { c =>
+      val deleted =
+        update(c, "DELETE FROM qodstate_oauth_code WHERE expires_at <= NOW()") +
+          update(
+            c,
+            "DELETE FROM qodstate_oauth_token WHERE kind = 'access' AND expires_at <= NOW()"
+          ) +
+          update(
+            c,
+            s"""DELETE FROM qodstate_oauth_token WHERE kind = 'refresh'
+               |  AND ((used_at IS NOT NULL AND used_at <= NOW() - INTERVAL '$IdleDays days')
+               |    OR (used_at IS NULL AND expires_at <= NOW()))""".stripMargin
+          )
+      val capped = revokeWhere(c, Reason.Cap, "gl.cap_at <= NOW()")
+      val idle   = revokeWhere(
+        c,
+        Reason.Idle,
+        s"COALESCE(gl.last_used_at, gl.created_at) <= NOW() - INTERVAL '$IdleDays days'"
+      )
+      Swept((capped ++ idle).flatMap(readGrant(c, _)), deleted)
+    }
+
+  private def revokeWhere(c: Connection, reason: String, condition: String): List[String] =
+    val ps = c.prepareStatement(
+      s"""UPDATE qodstate_oauth_grant g SET revoked_at = NOW(), revoked_reason = ?
+         |FROM (SELECT gl.id FROM ($Grants) gl WHERE gl.revoked_at IS NULL AND $condition) due
+         |WHERE g.id = due.id AND g.revoked_at IS NULL
+         |RETURNING g.id""".stripMargin
+    )
+    try
+      ps.setString(1, reason)
+      idsOf(ps)
+    finally ps.close()
+
+  private def idsOf(ps: java.sql.PreparedStatement): List[String] =
+    val rs = ps.executeQuery()
+    try Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList
+    finally rs.close()
+
+  private def update(c: Connection, sql: String): Int =
+    val st = c.createStatement()
+    try st.executeUpdate(sql)
+    finally st.close()
+
   /** Grant `grantId` locked for this transaction, when it is live. */
   private def lockLive(c: Connection, grantId: String): Option[Grant] =
     val lock = c.prepareStatement("SELECT id FROM qodstate_oauth_grant WHERE id = ? FOR UPDATE")
@@ -482,6 +608,15 @@ object OAuthGrantStore:
 
   /** An admitted access token: its grant and its own expiry. */
   final case class Access(grant: Grant, accessExpiresAt: Instant)
+
+  /** What a revocation request changed (RFC 7009 answers 200 whatever it is). */
+  enum Revoked:
+    case GrantRevoked(grant: Grant)
+    case AccessRevoked(grantId: String)
+    case Unchanged
+
+  /** One sweep pass: the grants it revoked and how many code and token rows it deleted. */
+  final case class Swept(revoked: List[Grant], deletedRows: Int)
 
   private final case class CodeRow(
       grantId: String,

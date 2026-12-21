@@ -385,3 +385,115 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("admin")
       fx.oauth.grant(g.id).flatMap(_.lastUsedAt) shouldBe None
   }
+
+  "revoke" should "revoke a refresh token's grant for its own client only" in withStore { fx =>
+    val g = grantFor(fx)
+    val t = issued(redeem(fx, codeFor(fx, g)))
+    fx.oauth.revoke(t.refresh, "https://other.example/meta") shouldBe
+      OAuthGrantStore.Revoked.Unchanged
+    fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
+    fx.oauth.revoke(t.refresh, Client) match
+      case OAuthGrantStore.Revoked.GrantRevoked(r) =>
+        r.id shouldBe g.id
+        r.revokedReason shouldBe Some("client")
+      case other => fail(s"expected the grant revoked, got $other")
+    fx.oauth.admitAccess(t.access, Resource) shouldBe None
+    fx.oauth.revoke(t.refresh, Client) shouldBe OAuthGrantStore.Revoked.Unchanged
+  }
+
+  it should "revoke an access token alone" in withStore { fx =>
+    val g = grantFor(fx)
+    val t = issued(redeem(fx, codeFor(fx, g)))
+    fx.oauth.revoke(t.access, Client) shouldBe OAuthGrantStore.Revoked.AccessRevoked(g.id)
+    fx.oauth.admitAccess(t.access, Resource) shouldBe None
+    issued(fx.oauth.refresh(t.refresh, Client, None))
+  }
+
+  it should "change nothing for a value that is no token of the client" in withStore { fx =>
+    fx.oauth.revoke("qod_pat_x", Client) shouldBe OAuthGrantStore.Revoked.Unchanged
+    fx.oauth.revoke(OAuthTokens.mint(OAuthTokens.RefreshPrefix), Client) shouldBe
+      OAuthGrantStore.Revoked.Unchanged
+  }
+
+  "the opt-out" should "revoke every grant of its tenant and none of another" in withStore { fx =>
+    val a1 = grantFor(fx)
+    val a2 = grantFor(fx, ceiling = "RW")
+    val b  = grantFor(
+      fx,
+      userId = Some(fx.bob),
+      tenant = "globex",
+      resource = "https://qod.example.com/mcp/t/globex"
+    )
+    val got = fx.oauth.setTenantOptOut("acme", disabled = true).get
+    got.map(_.id) should contain theSameElementsAs List(a1.id, a2.id)
+    got.flatMap(_.revokedReason).distinct shouldBe List("opt_out")
+    fx.oauth.grant(b.id).map(_.live) shouldBe Some(true)
+    one(fx.url, "SELECT mcp_oauth_disabled FROM qodstate_tenant WHERE id = 'acme'") shouldBe "t"
+    val cp = new PostgresControlPlaneStore(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
+    try cp.upsertTenant(Tenant(id = "acme", displayName = "Acme"))
+    finally cp.close()
+    one(fx.url, "SELECT mcp_oauth_disabled FROM qodstate_tenant WHERE id = 'acme'") shouldBe "t"
+    fx.oauth.setTenantOptOut("acme", disabled = true) shouldBe Some(Nil)
+    fx.oauth.setTenantOptOut("acme", disabled = false) shouldBe Some(Nil)
+    one(fx.url, "SELECT mcp_oauth_disabled FROM qodstate_tenant WHERE id = 'acme'") shouldBe "f"
+    fx.oauth.setTenantOptOut("nosuch", disabled = true) shouldBe None
+  }
+
+  "the sweep" should "delete spent rows and revoke grants past their cap or unused 30 days" in
+    withStore { fx =>
+      val live   = grantFor(fx)
+      val capped = grantFor(fx)
+      val idle   = grantFor(
+        fx,
+        userId = Some(fx.bob),
+        tenant = "globex",
+        resource = "https://qod.example.com/mcp/t/globex"
+      )
+
+      val spentCode   = codeFor(fx, live)
+      val first       = issued(redeem(fx, spentCode))
+      val second      = issued(fx.oauth.refresh(first.refresh, Client, None))
+      val expiredCode = codeFor(fx, live)
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_code SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE code_hash = '${OAuthTokens.hash(expiredCode)}'"
+      )
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_token SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE token_hash = '${OAuthTokens.hash(first.access)}'"
+      )
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_token SET used_at = NOW() - INTERVAL '31 days' " +
+          s"WHERE token_hash = '${OAuthTokens.hash(first.refresh)}'"
+      )
+      exec(fx.url, s"UPDATE qodstate_user SET pat_max_ttl_sec = 7200 WHERE id = '${fx.alice}'")
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '3 hours' " +
+          s"WHERE id = '${capped.id}'"
+      )
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
+          s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${idle.id}'"
+      )
+
+      val swept = fx.oauth.sweep()
+      swept.revoked.map(g => g.id -> g.revokedReason) should contain theSameElementsAs List(
+        capped.id -> Some("cap"),
+        idle.id   -> Some("idle")
+      )
+      swept.deletedRows shouldBe 3
+      fx.oauth.grant(live.id).map(_.live) shouldBe Some(true)
+      one(
+        fx.url,
+        "SELECT count(*) FROM qodstate_oauth_code WHERE code_hash IN " +
+          s"('${OAuthTokens.hash(spentCode)}', '${OAuthTokens.hash(expiredCode)}')"
+      ) shouldBe "1"
+      tokenRows(fx, first.access, first.refresh) shouldBe 0
+      tokenRows(fx, second.access, second.refresh) shouldBe 2
+      fx.oauth.sweep().revoked shouldBe Nil
+    }
