@@ -90,6 +90,14 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       rs.getString(1)
     finally c.close()
 
+  private def setAliceEnabled(on: Boolean): Unit =
+    val c = DriverManager.getConnection(url, TestPostgres.pgUser, TestPostgres.pgPass)
+    try
+      c.createStatement()
+        .executeUpdate(s"UPDATE qodstate_user SET enabled = $on WHERE username = 'alice'")
+      ()
+    finally c.close()
+
   private def grant(): Grant =
     oauth.createGrant(
       NewGrant(aliceId, "acme", Client, "claude.ai", Some("Claude"), Redirect, Resource, "RO")
@@ -283,6 +291,20 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     errorOf(post(fx, "/oauth/token", refreshForm(nextRefresh))) shouldBe
       (Status.BadRequest, "invalid_grant")
   }
+
+  it should "refuse a refresh while its owner is disabled as often as it is sent, ending nothing" in
+    withFx { fx =>
+      val (_, refresh) = tokensOf(post(fx, "/oauth/token", redeemForm(code(grant()))))
+      setAliceEnabled(false)
+      try
+        for _ <- 1 to 2 do
+          errorOf(post(fx, "/oauth/token", refreshForm(refresh))) shouldBe
+            (Status.BadRequest, "invalid_grant")
+      finally setAliceEnabled(true)
+      fx.kills shouldBe empty
+      fx.recorded.events.filter(_.action == "auth.oauth.reuse") shouldBe empty
+      tokensOf(post(fx, "/oauth/token", refreshForm(refresh)))
+    }
 
   it should "answer a store failure 503 with nothing of the failure in it" in withFx { _ =>
     val fx = new Fx(store = failingStore())

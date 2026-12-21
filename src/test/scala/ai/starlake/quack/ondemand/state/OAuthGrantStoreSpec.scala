@@ -114,6 +114,14 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     case Redeemed.Issued(t, _) => t
     case other                 => fail(s"expected tokens, got $other")
 
+  /** Whether refresh token `token` has been spent. */
+  private def spent(fx: Fx, token: String): Boolean =
+    one(
+      fx.url,
+      "SELECT used_at IS NOT NULL FROM qodstate_oauth_token " +
+        s"WHERE token_hash = '${OAuthTokens.hash(token)}'"
+    ) == "t"
+
   private def tokenRows(fx: Fx, values: String*): Int =
     one(
       fx.url,
@@ -245,8 +253,8 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
   }
 
-  it should "be refused once expired, and revoke its grant when presented again" in withStore {
-    fx =>
+  it should "be refused once expired as often as it is presented, its grant never revoked" in
+    withStore { fx =>
       val g = grantFor(fx)
       val t = issued(redeem(fx, codeFor(fx, g)))
       exec(
@@ -255,12 +263,12 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
           s"WHERE token_hash = '${OAuthTokens.hash(t.refresh)}'"
       )
       fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
-      fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
-      fx.oauth.refresh(t.refresh, Client, None) match
-        case Redeemed.Reused(r) => r.id shouldBe g.id
-        case other              => fail(s"expected a reuse, got $other")
-      fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
-  }
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      spent(fx, t.refresh) shouldBe false
+      val after = fx.oauth.grant(g.id).get
+      after.live shouldBe true
+      after.revokedReason shouldBe None
+    }
 
   it should "be refused, and not spent, for another client or another resource" in withStore { fx =>
     val t = issued(redeem(fx, codeFor(fx, grantFor(fx))))
@@ -269,20 +277,29 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     issued(fx.oauth.refresh(t.refresh, Client, Some(Resource)))
   }
 
-  it should "lapse with a grant unused for 30 days" in withStore { fx =>
-    val g = grantFor(fx)
-    val t = issued(redeem(fx, codeFor(fx, g)))
-    exec(
-      fx.url,
-      "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
-        s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${g.id}'"
-    )
-    fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
-    fx.oauth.admitAccess(t.access, Resource) shouldBe None
-    fx.oauth.grant(g.id).map(_.live) shouldBe Some(false)
-  }
+  it should "lapse with a grant unused for 30 days, refused again until the sweep says idle" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
+          s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${g.id}'"
+      )
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.admitAccess(t.access, Resource) shouldBe None
+      spent(fx, t.refresh) shouldBe false
+      val lapsed = fx.oauth.grant(g.id).get
+      lapsed.live shouldBe false
+      lapsed.revokedReason shouldBe None
+      fx.oauth.sweep().revoked.map(r => r.id -> r.revokedReason) shouldBe
+        List(g.id -> Some("idle"))
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("idle")
+    }
 
-  it should "stop at its grant's cap, its owner's PAT maximum" in withStore { fx =>
+  it should "stop at its grant's cap, refused again until the sweep says cap" in withStore { fx =>
     val g = grantFor(fx)
     val t = issued(redeem(fx, codeFor(fx, g)))
     exec(fx.url, s"UPDATE qodstate_user SET pat_max_ttl_sec = 7200 WHERE id = '${fx.alice}'")
@@ -291,9 +308,66 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       s"UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '3 hours' WHERE id = '${g.id}'"
     )
     fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    spent(fx, t.refresh) shouldBe false
     val after = fx.oauth.grant(g.id).get
     after.capAt.exists(_.isBefore(java.time.Instant.now())) shouldBe true
     after.live shouldBe false
+    after.revokedReason shouldBe None
+    fx.oauth.sweep().revoked.map(r => r.id -> r.revokedReason) shouldBe List(g.id -> Some("cap"))
+    fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("cap")
+  }
+
+  it should "be refused while its owner or tenant is disabled, and issue once enabled again" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(fx.url, s"UPDATE qodstate_user SET enabled = false WHERE id = '${fx.alice}'")
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      exec(fx.url, s"UPDATE qodstate_user SET enabled = true WHERE id = '${fx.alice}'")
+      val next = issued(fx.oauth.refresh(t.refresh, Client, None))
+      exec(fx.url, "UPDATE qodstate_tenant SET disabled = true WHERE id = 'acme'")
+      fx.oauth.refresh(next.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.refresh(next.refresh, Client, None) shouldBe Redeemed.Refused
+      exec(fx.url, "UPDATE qodstate_tenant SET disabled = false WHERE id = 'acme'")
+      issued(fx.oauth.refresh(next.refresh, Client, None))
+      val after = fx.oauth.grant(g.id).get
+      after.live shouldBe true
+      after.revokedReason shouldBe None
+    }
+
+  it should "issue to one of two concurrent refreshes and read the other as a reuse" in withStore {
+    fx =>
+      val g      = grantFor(fx)
+      val t      = issued(redeem(fx, codeFor(fx, g)))
+      val holder = DriverManager.getConnection(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        holder.setAutoCommit(false)
+        val ps = holder.prepareStatement(
+          "SELECT 1 FROM qodstate_oauth_token WHERE token_hash = ? FOR UPDATE"
+        )
+        try
+          ps.setString(1, OAuthTokens.hash(t.refresh))
+          ps.executeQuery().close()
+        finally ps.close()
+        val both = List.fill(2)(
+          Future(fx.oauth.refresh(t.refresh, Client, None))(using ExecutionContext.global)
+        )
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        while lockWaits(fx.url) < 2 && System.nanoTime() < deadline do Thread.sleep(20)
+        withClue("the two refreshes never both waited on the token row: ") {
+          lockWaits(fx.url) shouldBe 2
+        }
+        holder.commit()
+        val got = both.map(Await.result(_, 10.seconds))
+        got.count(_.isInstanceOf[Redeemed.Issued]) shouldBe 1
+        got.collect { case Redeemed.Reused(r) => r.id } shouldBe List(g.id)
+      finally
+        Try(holder.rollback())
+        holder.close()
+      fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
   }
 
   it should "issue an access token that ends at the cap when the cap falls inside the hour" in

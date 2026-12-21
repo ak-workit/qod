@@ -21,9 +21,9 @@ import java.time.Instant
   * computed at every read through [[PatStore.maximumJoins]] as a PAT's effective expiry is, so a
   * lowered maximum stops grants at once and nothing has to be rewritten.
   *
-  * A code is spent by any presentation; a second one revokes its grant. A refresh token is spent by
-  * a use from its own client on its own resource; a used one presented again revokes its grant
-  * (Q12). Issuing tokens locks the grant row, so it never overlaps a revocation of the grant.
+  * A code is spent by any presentation; a second one revokes its grant. A refresh token is spent
+  * only by a refresh that issues tokens; one so spent presented again revokes its grant (Q12).
+  * Issuing tokens locks the grant row, so it never overlaps a revocation of the grant.
   */
 final class OAuthGrantStore(
     jdbcUrl: String,
@@ -197,19 +197,29 @@ final class OAuthGrantStore(
       hash
     )
 
-  /** The token request of `grant_type=refresh_token`: the token is spent only for its own client
-    * and, when the request names one, its own resource, so another client cannot burn it; it must
-    * be fresh and its grant live. A used refresh token presented again, by any client, revokes its
-    * grant (`reuse`, Q12).
+  /** The token request of `grant_type=refresh_token`. A refresh token is spent only by a refresh
+    * that issues tokens: one from its own client, on its own resource when the request names one,
+    * fresh, with its grant live. A refusal of any kind spends nothing, so the same token presented
+    * again is refused the same way, never read as a reuse, and works again once its grant does (an
+    * owner or a tenant enabled again, within its cap and idle window). A token a successful refresh
+    * spent, presented again by any client, revokes its grant (`reuse`, Q12).
+    *
+    * The token row is locked first ([[lockRefresh]]), then the grant ([[lockLive]]), and the token
+    * is spent once both hold ([[spendRefresh]]), in one transaction: a concurrent refresh of the
+    * same token waits on the token row, and once the first one's spend commits it reads the row
+    * used and comes out a reuse; once the first one refused, it finds the token as it was.
     */
   def refresh(token: String, clientId: String, resource: Option[String]): Redeemed =
     if !token.startsWith(OAuthTokens.RefreshPrefix) then Redeemed.Refused
     else
       inTx { c =>
         val hash = OAuthTokens.hash(token)
-        consumeRefresh(c, hash, clientId, resource) match
+        lockRefresh(c, hash, clientId, resource) match
           case Some((grantId, true)) =>
-            lockLive(c, grantId).fold(Redeemed.Refused)(g => Redeemed.Issued(issueTokens(c, g), g))
+            lockLive(c, grantId).fold(Redeemed.Refused) { g =>
+              spendRefresh(c, hash)
+              Redeemed.Issued(issueTokens(c, g), g)
+            }
           case Some((_, false)) => Redeemed.Refused
           case None             =>
             spentRefreshGrant(c, hash)
@@ -217,23 +227,24 @@ final class OAuthGrantStore(
               .fold(Redeemed.Refused)((g, _) => Redeemed.Reused(g))
       }
 
-  /** Spend refresh token `hash` when it is unused and its grant's client and, when given, resource
-    * are the request's: its grant and whether it was still fresh. The UPDATE locks the token row
-    * only, so the grant is locked after it, in [[lockLive]].
+  /** Refresh token `hash` locked for this transaction when it is unused and its grant's client and,
+    * when given, resource are the request's: its grant and whether it is still fresh. It locks the
+    * token row only, so the grant is locked after it, in [[lockLive]], and it spends nothing:
+    * [[spendRefresh]] does, on the path that issues. A refresh that waited on the row lock reads
+    * the row again as the holder left it, so a token the holder spent is no longer found.
     */
-  private def consumeRefresh(
+  private def lockRefresh(
       c: Connection,
       hash: String,
       clientId: String,
       resource: Option[String]
   ): Option[(String, Boolean)] =
     val ps = c.prepareStatement(
-      """UPDATE qodstate_oauth_token tk SET used_at = NOW()
-        |FROM qodstate_oauth_grant g
+      """SELECT tk.grant_id, tk.expires_at > NOW() AS fresh
+        |FROM qodstate_oauth_token tk JOIN qodstate_oauth_grant g ON g.id = tk.grant_id
         |WHERE tk.token_hash = ? AND tk.kind = 'refresh' AND tk.used_at IS NULL
-        |  AND g.id = tk.grant_id AND g.client_id = ?
-        |  AND (CAST(? AS TEXT) IS NULL OR g.resource = ?)
-        |RETURNING tk.grant_id, tk.expires_at > NOW() AS fresh""".stripMargin
+        |  AND g.client_id = ? AND (CAST(? AS TEXT) IS NULL OR g.resource = ?)
+        |FOR UPDATE OF tk""".stripMargin
     )
     try
       ps.setString(1, hash)
@@ -248,6 +259,20 @@ final class OAuthGrantStore(
       val rs = ps.executeQuery()
       try Option.when(rs.next())((rs.getString("grant_id"), rs.getBoolean("fresh")))
       finally rs.close()
+    finally ps.close()
+
+  /** Spend refresh token `hash`, which [[lockRefresh]] locked unused in this transaction: the one
+    * write of a token's use, made only on the path that issues tokens.
+    */
+  private def spendRefresh(c: Connection, hash: String): Unit =
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_oauth_token SET used_at = NOW() " +
+        "WHERE token_hash = ? AND kind = 'refresh' AND used_at IS NULL"
+    )
+    try
+      ps.setString(1, hash)
+      if ps.executeUpdate() != 1 then
+        throw new IllegalStateException("a refresh token locked unused was not spent")
     finally ps.close()
 
   private def spentRefreshGrant(c: Connection, hash: String): Option[String] =
