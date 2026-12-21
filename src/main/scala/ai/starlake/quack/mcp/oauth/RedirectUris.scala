@@ -51,14 +51,46 @@ object RedirectUris:
   def registered(requested: String, uris: List[String]): Boolean =
     uris.exists(matches(requested, _))
 
-  /** The CSP source naming `uri`'s origin, for `form-action`: `<scheme>://<authority>` for http and
-    * https, `<scheme>:` for an app's own scheme. Only for a [[usable]] URI, whose host and scheme
-    * hold nothing a CSP reads as a separator.
+  /** The CSP source naming `uri`'s origin: `<scheme>://<authority>` for http and https, `<scheme>:`
+    * for an app's own scheme. Only for a [[usable]] URI, whose host and scheme hold nothing a CSP
+    * reads as a separator. A page's `form-action` takes [[formActionSource]], as a CSP cannot name
+    * every origin.
     */
   def cspSource(uri: String): String =
     val u = new URI(uri)
     if u.getScheme == "https" || u.getScheme == "http" then s"${u.getScheme}://${u.getRawAuthority}"
     else s"${u.getScheme}:"
+
+  /** Whether a CSP source can name `uri`'s origin so that a browser matches it, for a [[usable]]
+    * URI: an app's own scheme, and an http or https host that is a DNS name or exactly `127.0.0.1`.
+    * CSP3's host-source grammar has no form for an IPv6 literal (`host-char` is a letter, a digit
+    * or `-`), and its matching reads no IP address but `127.0.0.1`, so a source naming `[::1]`, or
+    * any host the URL Standard reads as IPv4 (its last label all digits, or `0x` and hex digits),
+    * matches nothing. A host ending in `.` is refused too: its redirect then goes through the page
+    * [[formActionSource]] describes, which works for every origin.
+    */
+  def cspNameable(uri: String): Boolean =
+    Try(new URI(uri)).toOption.exists { u =>
+      u.getScheme match
+        case "https" | "http" =>
+          Option(u.getHost).exists(h => h == "127.0.0.1" || isCspDomain(h))
+        case scheme => scheme != null
+    }
+
+  /** The source a page's `form-action` names for redirect URI `uri`: its [[cspSource]] when
+    * [[cspNameable]], else None. A browser applies `form-action` to the redirect that follows a
+    * form POST, so a source it cannot match would block that redirect; one to such a URI goes
+    * through a page that refreshes to it, which `form-action` does not govern.
+    */
+  def formActionSource(uri: String): Option[String] =
+    Option.when(cspNameable(uri))(cspSource(uri))
+
+  /** A host CSP3 names and matches as a domain: labels of letters, digits and `-`, none empty, the
+    * last not a number the URL Standard reads as part of an IPv4 address.
+    */
+  private def isCspDomain(host: String): Boolean =
+    val labels = host.split("\\.", -1).toList
+    labels.forall(_.matches("[A-Za-z0-9-]+")) && !labels.last.matches("[0-9]+|0[xX][0-9a-fA-F]*")
 
   /** `uri` with `params` added to its query, each name and value percent-encoded. */
   def withParams(uri: String, params: List[(String, String)]): String =

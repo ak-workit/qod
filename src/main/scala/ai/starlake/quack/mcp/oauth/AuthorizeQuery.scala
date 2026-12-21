@@ -116,19 +116,21 @@ object AuthorizeQuery:
       case (_, Right(Some(r))) if !RedirectUris.usable(r) => Left(PageError.RedirectUnusable)
       case (Some(c), Right(r))                            => Right(ClientPart(c, r))
 
-  /** The redirect URI the rest of the flow uses, given the `redirect_uris` of the client's metadata
-    * document: a sent one when the document lists it ([[RedirectUris.registered]]); with none sent,
-    * the document's only entry when it is [[RedirectUris.usable]] (a document's own entries need
-    * only be absolute URLs), as OAuth 2.1 4.1.1 lets a client with one registered redirect URI
-    * leave it out. A document listing several requires the request to name one; an empty list,
-    * which [[ClientMetadata.parse]] never answers, fails the document's `redirect_uris` rule.
+  /** The redirect URI the rest of the flow uses, always a [[RedirectUris.usable]] one, given the
+    * `redirect_uris` of the client's metadata document: a sent one when it is usable and the
+    * document lists it ([[RedirectUris.registered]]); with none sent, the document's only entry
+    * when it is usable (a document's own entries need only be absolute URLs), as OAuth 2.1 4.1.1
+    * lets a client with one registered redirect URI leave it out, an entry listed twice counting
+    * once. A document listing several requires the request to name one; an empty list, which
+    * [[ClientMetadata.parse]] never answers, fails the document's `redirect_uris` rule.
     */
   def redirectOf(c: ClientPart, uris: List[String]): Either[PageError, String] =
     c.redirectUri match
-      case Some(r) =>
+      case Some(r) if !RedirectUris.usable(r) => Left(PageError.RedirectUnusable)
+      case Some(r)                            =>
         Either.cond(RedirectUris.registered(r, uris), r, PageError.RedirectUnregistered)
       case None =>
-        uris match
+        uris.distinct match
           case List(only) =>
             Either.cond(RedirectUris.usable(only), only, PageError.RedirectUnusable)
           case Nil => Left(PageError.Metadata(ClientMetadata.BadRedirectUris))

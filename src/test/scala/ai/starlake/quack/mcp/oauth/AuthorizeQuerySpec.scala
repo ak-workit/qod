@@ -77,6 +77,12 @@ class AuthorizeQuerySpec extends AnyFlatSpec with Matchers with EitherValues:
       "http://127.0.0.1:51234/cb"
   }
 
+  it should "refuse a sent redirect URI that is not usable, even one the document lists" in {
+    val script = AuthorizeQuery.ClientPart(ClientId, Some("javascript:alert(1)"))
+    AuthorizeQuery.redirectOf(script, List("javascript:alert(1)")).left.value shouldBe
+      AuthorizeQuery.PageError.RedirectUnusable
+  }
+
   it should "take the document's only usable entry when none is sent, never one of many" in {
     val none = AuthorizeQuery.ClientPart(ClientId, None)
     AuthorizeQuery.redirectOf(none, List(Callback)).value shouldBe Callback
@@ -88,8 +94,18 @@ class AuthorizeQuerySpec extends AnyFlatSpec with Matchers with EitherValues:
       AuthorizeQuery.PageError.Metadata(ClientMetadata.BadRedirectUris)
   }
 
+  it should "count a document listing its one redirect URI twice as listing one" in {
+    val none = AuthorizeQuery.ClientPart(ClientId, None)
+    AuthorizeQuery.redirectOf(none, List(Callback, Callback)).value shouldBe Callback
+  }
+
   "AuthorizeQuery.request" should "read a bare request as the bare MCP URL" in {
     AuthorizeQuery.request(good, Settings).value shouldBe
+      AuthorizeQuery.Request(CodeChallenge, McpResource.Bare, Some("st-1"))
+  }
+
+  it should "read a request that names no redirect URI (OAuth 2.1 4.1.1)" in {
+    AuthorizeQuery.request(without("redirect_uri"), Settings).value shouldBe
       AuthorizeQuery.Request(CodeChallenge, McpResource.Bare, Some("st-1"))
   }
 
