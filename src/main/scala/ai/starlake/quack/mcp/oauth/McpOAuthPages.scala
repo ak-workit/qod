@@ -31,7 +31,8 @@ object McpOAuthPages:
     "This consent page belongs to the browser that signed in. Start again from your client " +
       "in this browser."
   val OtherBrowserSignInText =
-    "This sign-in was started in another browser. Start again from your client in this browser."
+    "This sign-in cannot be matched to this browser: it was started in another browser, or a " +
+      "sign-in started since replaced it. Start again from the application."
   val ForeignPostText =
     "This request did not come from this sign-in's own pages. Start again from the application."
   val UnavailableText = "Sign-in is unavailable right now. Try again."
@@ -119,7 +120,10 @@ object McpOAuthPages:
     case BlobError.Expired => s"$ErrorPath?reason=expired"
     case BlobError.Invalid => s"$ErrorPath?reason=invalid"
 
-  /** Where the OIDC callback sends a fresh sign-in whose state cookie is missing or another one. */
+  /** Where the OIDC callback sends a fresh sign-in whose state cookie is missing or another one:
+    * started in another browser, or replaced by a later sign-in in this one (`qod_oidc_state` is
+    * one cookie on `/api`, so a second sign-in in another tab overwrites it).
+    */
   val OtherBrowserLocation = s"$ErrorPath?reason=other-browser"
 
   def errorText(reason: String): String = reason match

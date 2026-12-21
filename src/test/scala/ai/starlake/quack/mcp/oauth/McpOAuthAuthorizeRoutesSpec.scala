@@ -44,6 +44,13 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
   private val AppClient   = "https://app.example.com/oauth/client"
   private val AppRedirect = "cursor://anysphere.cursor-retrieval/cb"
 
+  /** A client whose redirect URI, with a 512-character state, makes the pending blob pass its cap
+    * ([[McpOAuthRequestCodec.MaxPendingChars]]).
+    */
+  private val BigClient   = "https://big.example.com/oauth/client"
+  private val BigRedirect = "https://big.example.com/cb/" + "a" * 470
+  private val BigState    = "s" * AuthorizeQuery.MaxStateChars
+
   private val metadata: String => Either[String, ClientMetadata] = {
     case Client  => Right(ClientMetadata(Client, List(Redirect), Some("Claude")))
     case TwoUris =>
@@ -57,6 +64,7 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     case V6Client  => Right(ClientMetadata(V6Client, List(V6Redirect), None))
     case V4Client  => Right(ClientMetadata(V4Client, List(V4Redirect), None))
     case AppClient => Right(ClientMetadata(AppClient, List(AppRedirect), None))
+    case BigClient => Right(ClientMetadata(BigClient, List(BigRedirect), None))
     case _         => Left(ClientMetadataFetcher.Unresolved)
   }
 
@@ -89,9 +97,13 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     /** The closed tenants now: a test closes one between two steps. */
     var shut: Set[String] = closed
 
+    /** The tenants whose sign-in is misconfigured now: a test breaks one between two steps. */
+    var misconfigured: Set[String] = Set.empty
+
     private val tenants = new McpOAuthTenants(
       t =>
         if shut(t) then Right(ManagementAuthMode.Db)
+        else if misconfigured(t) then Left(ModeError.MisconfiguredOidc)
         else modes.get(t).toRight(ModeError.TenantNotFound),
       _ => false,
       t => !shut(t)
@@ -287,6 +299,43 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     )
   }
 
+  it should "answer a request whose pending blob passes its cap with a page, unless the allow-list lists the client" in {
+    val big = List(
+      "response_type"         -> "code",
+      "client_id"             -> BigClient,
+      "code_challenge"        -> "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      "code_challenge_method" -> "S256",
+      "state"                 -> BigState
+    )
+    refusedHere(
+      new Fx().run(authorize(big*)),
+      Status.BadRequest,
+      AuthorizeError.TooLarge.description
+    )
+    val listed = new Fx(settings = McpOAuthSettings(Issuer, List(BigClient))).run(authorize(big*))
+    listed.status shouldBe Status.Found
+    location(listed).get should startWith(BigRedirect + "?error=invalid_request")
+  }
+
+  it should "answer a tenant whose sign-in is misconfigured with a page, unless the allow-list lists the client" in {
+    def at(fx: Fx) =
+      fx.misconfigured = Set("acme")
+      fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/acme"))*))
+    refusedHere(at(new Fx()), Status.Forbidden, AuthorizeError.SignInNotConfigured.description)
+    val listed = at(new Fx(settings = Listed))
+    listed.status shouldBe Status.Found
+    location(listed).get should startWith(Redirect + "?error=access_denied")
+    // From the tenant page too.
+    val fx   = new Fx()
+    val blob = pendingBlob(fx)
+    fx.misconfigured = Set("acme")
+    refusedHere(
+      fx.run(form("/oauth/tenant", "request" -> blob, "tenant" -> "acme")),
+      Status.Forbidden,
+      AuthorizeError.SignInNotConfigured.description
+    )
+  }
+
   it should "answer an identity provider start that fails with a page, unless the allow-list lists the client" in {
     def at(fx: Fx) = fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/sso"))*))
     refusedHere(at(new Fx(ssoFails = true)), Status.Forbidden, AuthorizeError.IdpFailed.description)
@@ -445,6 +494,30 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     r4.status shouldBe Status.Ok
     location(r4) shouldBe None
     refreshTarget(r4) should startWith(V4Redirect + "?error=access_denied")
+  }
+
+  it should "answer a sign-in misconfigured since the request with a page, checking no password" in {
+    val fx   = new Fx()
+    val blob = passwordBlob(fx)
+    fx.misconfigured = Set("acme")
+    refusedHere(
+      fx.run(form("/oauth/login", "request" -> blob, "username" -> "alice", "password" -> "pw")),
+      Status.Forbidden,
+      AuthorizeError.SignInNotConfigured.description
+    )
+    fx.passwords shouldBe Nil
+    val listed     = new Fx(settings = Listed)
+    val listedBlob = passwordBlob(listed)
+    listed.misconfigured = Set("acme")
+    val r = listed.run(
+      form("/oauth/login", "request" -> listedBlob, "username" -> "alice", "password" -> "pw")
+    )
+    r.status shouldBe Status.Ok
+    refreshTarget(r) should startWith(Redirect + "?error=access_denied")
+    refreshTarget(r) should include(
+      RedirectUris.encoded(AuthorizeError.SignInNotConfigured.description)
+    )
+    listed.passwords shouldBe Nil
   }
 
   it should "answer a sign-in mode changed since the request with a page, checking no password" in {
@@ -657,14 +730,19 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     r1.status shouldBe Status.Ok
     refreshTarget(r1) shouldBe
       s"$Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
-    // A throw that escapes the audit write after the code was issued tells the client nothing to
-    // retry: the generic page, one grant.
+    cookie(r1, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
+    // A throw that escapes the audit write after the code was issued changes nothing for the
+    // client: the code's return page, the cookie cleared (so Back then Approve cannot write a
+    // second grant), one grant.
     val escaping = new Fx(
       recorded = new FailingSink,
       onAuditDrop = _ => throw new IllegalStateException("drop counter down")
     )
     val r2 = approveWith(escaping)
-    refusedHere(r2, Status.ServiceUnavailable, McpOAuthPages.UnavailableText)
+    r2.status shouldBe Status.Ok
+    refreshTarget(r2) shouldBe
+      s"$Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
+    cookie(r2, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
     body(r2) should not include "temporarily_unavailable"
     escaping.approved.size shouldBe 1
   }

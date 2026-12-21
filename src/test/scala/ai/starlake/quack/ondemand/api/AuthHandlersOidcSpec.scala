@@ -1374,17 +1374,19 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
 
   /** The callback of an MCP sign-in started with `seed`. `cookie` maps the start's own state cookie
     * to the one the callback carries; `idpFails` has the identity provider's answer fail to verify
-    * (its token names another nonce) while the state and its cookie match.
+    * (its token names another nonce) while the state and its cookie match; `blob` is the pending
+    * request the state carries.
     */
   private def mcpCallback(
       signIn: Option[McpOAuthSignIn],
       seed: String,
       cookie: String => Option[String] = Some(_),
-      idpFails: Boolean = false
+      idpFails: Boolean = false,
+      blob: String = mcpPending
   ) =
     val svc     = buildSvc(if idpFails then s"$seed-other" else seed)
     val started = svc
-      .startAuth(OidcScope.Tenant("acme"), "/ui/", seed, mcpRequest = Some(mcpPending))
+      .startAuth(OidcScope.Tenant("acme"), "/ui/", seed, mcpRequest = Some(blob))
       .toOption
       .get
     val handlers = makeHandlersWith((_, _, _) => Nil, Some(svc), mcpSignIn = signIn)
@@ -1442,6 +1444,35 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "say expired or unreadable, as the pending request reads, when the state's cookie does not match" in {
+    // A pending request signed past its lifetime, carried by a state that is itself fresh.
+    val old = new McpOAuthRequestCodec(
+      "test-secret",
+      () => System.currentTimeMillis() - McpOAuthRequestCodec.LifetimeMs - 60_000L
+    )
+    val expired = old.signPending(
+      PendingRequest(
+        "https://claude.ai/oauth/mcp-oauth-client-metadata",
+        Some("Claude"),
+        McpRedirect,
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        Some("st-1"),
+        "/mcp/t/acme",
+        Some("acme"),
+        McpOAuthRequestCodec.freshNonce(),
+        old.now()
+      )
+    )
+    List(expired -> "/oauth/error?reason=expired", "not-a-blob" -> "/oauth/error?reason=invalid")
+      .foreach { (blob, landing) =>
+        val (status, location, session, _, oauth) =
+          mcpCallback(Some(mcpSignIn()), "mcp-10", cookie = _ => Some("x::y"), blob = blob)
+        status shouldBe StatusCode.Found
+        location shouldBe landing
+        location should not include McpRedirect
+        (session, oauth) shouldBe (None, None)
+      }
+  }
   it should "send the client access_denied when the tenant no longer signs in through its IdP" in {
     val (_, location, _, _, oauth) =
       mcpCallback(Some(mcpSignIn(ManagementAuthMode.Db)), "mcp-3")

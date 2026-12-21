@@ -163,6 +163,10 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
     McpOAuthPages.errorText("expired") shouldBe McpOAuthPages.ExpiredText
     McpOAuthPages.errorText("unavailable") shouldBe McpOAuthPages.NotServedText
     McpOAuthPages.errorText("other-browser") shouldBe McpOAuthPages.OtherBrowserSignInText
+    // `qod_oidc_state` is one cookie: the text covers another browser and a later sign-in here.
+    McpOAuthPages.OtherBrowserSignInText shouldBe
+      "This sign-in cannot be matched to this browser: it was started in another browser, or a " +
+      "sign-in started since replaced it. Start again from the application."
     McpOAuthPages.OtherBrowserLocation shouldBe "/oauth/error?reason=other-browser"
     McpOAuthPages.errorText("<x>") shouldBe McpOAuthPages.InvalidText
     McpOAuthPages.errorLocation(McpOAuthRequestCodec.BlobError.Expired) shouldBe

@@ -280,22 +280,26 @@ final class McpOAuthAuthorizeRoutes(
                 settings.resourceOf(resource),
                 a
               )
-              // Only the approve call's failure is the client's temporarily_unavailable: once a
-              // code is issued, a later throw (the audit write, the answer) must not tell the
-              // client to try again, which would write a second grant; it reaches `guarded`.
+              // Only the approve call's failure is the client's temporarily_unavailable. Once a
+              // code is issued it goes back to the client with `qod_oauth` cleared, whatever the
+              // audit write does: an answer without it would leave the cookie, and Back then
+              // Approve would write a second grant.
               IO.blocking(approve(grant, p.codeChallenge)).attempt.flatMap {
                 case Left(e) =>
                   logFailure("approve", e)
                     .as(back(p, AuthorizeError.Unavailable, true).addCookie(cleared))
                 case Right(Approved.Issued(g, code)) =>
-                  IO.blocking(consentAudit.approved(g))
-                    .as(
-                      afterForm(
-                        p,
-                        McpOAuthRedirects
-                          .code(p.redirectUri, code, p.clientState, settings.issuer)
-                      ).addCookie(cleared)
-                    )
+                  IO.blocking(consentAudit.approved(g)).attempt.flatMap { audited =>
+                    audited.left.toOption
+                      .fold(IO.unit)(logFailure("approve audit", _))
+                      .as(
+                        afterForm(
+                          p,
+                          McpOAuthRedirects
+                            .code(p.redirectUri, code, p.clientState, settings.issuer)
+                        ).addCookie(cleared)
+                      )
+                  }
                 case Right(Approved.TenantClosed) =>
                   IO.pure(back(p, AuthorizeError.TenantClosed, true).addCookie(cleared))
                 case Right(Approved.UserGone) =>
