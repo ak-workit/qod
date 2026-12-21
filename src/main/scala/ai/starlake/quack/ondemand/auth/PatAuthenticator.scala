@@ -61,8 +61,9 @@ final case class PatPrincipal(
   * [[scopeOf]] and [[isAdmin]] are the API's view; [[mcpSessionOf]] is the other one.
   *
   * Every entry point resolves from scratch (one store hit each, restamping `last_used_at`, but for
-  * [[resolveUnstamped]], whose caller stamps with [[markUsed]]); a caller needing more than one
-  * facet should call [[resolve]] once and read the principal.
+  * [[resolveUnstamped]], whose caller stamps with [[markUsed]] and admits the token only on its
+  * true answer); a caller needing more than one facet should call [[resolve]] once and read the
+  * principal.
   *
   * @param grantsFor
   *   MUST be wired row-only: `u => List(UserGrant(u.tenant, u.kind))`, the grant list
@@ -109,13 +110,17 @@ final class PatAuthenticator(
 
   /** [[resolve]] without recording a use of the token: for a caller that may still refuse what it
     * resolves (`McpRoutes`: a tenant URL admits only that tenant's tokens), which records the use
-    * with [[markUsed]] once it admits it.
+    * with [[markUsed]] once it would admit it, and admits the token only when [[markUsed]] answers
+    * true: false means the token is no longer live and must not be admitted.
     */
   def resolveUnstamped(token: String): Option[PatPrincipal] =
     principalOf(token, _.dropsAdmin, pats.lookup)
 
-  /** Record a use of the token `patId` (its `last_used_at`), after [[resolveUnstamped]]. */
-  def markUsed(patId: String): Unit = pats.touch(patId)
+  /** Record a use of the token `patId` (its `last_used_at`), after [[resolveUnstamped]], and answer
+    * whether it did. False means the token is no longer live (revoked or expired since it was read,
+    * or revoked while the stamp waited on its row), and the caller must not admit it.
+    */
+  def markUsed(patId: String): Boolean = pats.touch(patId)
 
   private def principalOf(
       token: String,
