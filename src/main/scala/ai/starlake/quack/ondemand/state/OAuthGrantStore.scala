@@ -86,59 +86,125 @@ final class OAuthGrantStore(
        |LEFT JOIN qodstate_tenant t ON t.id = u.tenant
        |${PatStore.maximumJoins(maxTtlSec, "t.pat_max_ttl_sec")}""".stripMargin
 
-  /** A new grant, live from now. PR 3's consent writes it, with the code [[issueCode]] mints. */
+  /** A new grant, live from now, in a transaction holding its tenant's row while the tenant is open
+    * ([[lockOpenTenant]]). Consent writes grants through [[approve]]; this one is for the specs and
+    * for PR 4. Throws `IllegalStateException` for a tenant that is disabled, opted out or gone.
+    */
   def createGrant(g: NewGrant): Grant =
-    val id = Names.newSurrogateId(GrantIdPrefix)
-    withConn { c =>
-      val ps = c.prepareStatement(
-        """INSERT INTO qodstate_oauth_grant
-          |  (id, user_id, tenant, client_id, client_host, client_name, redirect_uri, resource,
-          |   verb_ceiling)
-          |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
-      )
-      try
-        ps.setString(1, id)
-        ps.setString(2, g.userId)
-        ps.setString(3, g.tenant)
-        ps.setString(4, g.clientId)
-        ps.setString(5, g.clientHost)
-        ps.setString(6, g.clientName.orNull)
-        ps.setString(7, g.redirectUri)
-        ps.setString(8, g.resource)
-        ps.setString(9, g.verbCeiling)
-        ps.executeUpdate()
-      finally ps.close()
+    inTx { c =>
+      if !lockOpenTenant(c, g.tenant) then
+        throw new IllegalStateException(s"tenant ${g.tenant} does not accept OAuth grants")
+      val id = insertGrant(c, g)
       readGrant(c, id).getOrElse(sys.error(s"grant $id vanished after its insert"))
+    }
+
+  /** The consent's approve (spec, "Consent"): the grant and its code in one transaction that holds
+    * the tenant's row `FOR SHARE` while the tenant is enabled and not opted out. An opt-out
+    * (`setTenantOptOut`) updates that row first, so either it waits for this transaction and its
+    * revoke then reads the new grant, or this one waits for it and reads the tenant closed. The
+    * owner must be an enabled user of the tenant.
+    */
+  def approve(g: NewGrant, codeChallenge: String): Approved =
+    inTx { c =>
+      if !lockOpenTenant(c, g.tenant) then Approved.TenantClosed
+      else if !ownerOfTenant(c, g.userId, g.tenant) then Approved.UserGone
+      else
+        val id   = insertGrant(c, g)
+        val code = insertCode(c, id, codeChallenge)
+        Approved.Issued(
+          readGrant(c, id).getOrElse(sys.error(s"grant $id vanished after its insert")),
+          code
+        )
     }
 
   def grant(id: String): Option[Grant] = withConn(readGrant(_, id))
 
-  /** A code for grant `grantId`, good for [[CodeSeconds]] seconds: the raw value, shown once. */
-  def issueCode(
-      grantId: String,
-      codeChallenge: String,
-      redirectUri: String,
-      clientId: String,
-      resource: String
-  ): String =
-    val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
+  /** A code for grant `grantId`, good for [[CodeSeconds]] seconds: the raw value, shown once. Its
+    * client, redirect URI and resource are the grant's own, so a code can never name another.
+    */
+  def issueCode(grantId: String, codeChallenge: String): String =
+    withConn(c => insertCode(c, grantId, codeChallenge))
+
+  /** Whether tenant `tenant` exists and has not opted out of MCP OAuth. */
+  def tenantAcceptsOAuth(tenant: String): Boolean =
     withConn { c =>
       val ps = c.prepareStatement(
-        s"""INSERT INTO qodstate_oauth_code
-           |  (code_hash, grant_id, code_challenge, redirect_uri, client_id, resource, expires_at)
-           |VALUES (?, ?, ?, ?, ?, ?, NOW() + INTERVAL '$CodeSeconds seconds')""".stripMargin
+        "SELECT NOT COALESCE(mcp_oauth_disabled, false) FROM qodstate_tenant WHERE id = ?"
       )
       try
-        ps.setString(1, OAuthTokens.hash(code))
-        ps.setString(2, grantId)
-        ps.setString(3, codeChallenge)
-        ps.setString(4, redirectUri)
-        ps.setString(5, clientId)
-        ps.setString(6, resource)
-        ps.executeUpdate()
-        code
+        ps.setString(1, tenant)
+        val rs = ps.executeQuery()
+        try rs.next() && rs.getBoolean(1)
+        finally rs.close()
       finally ps.close()
     }
+
+  /** Locks tenant `tenant`'s row `FOR SHARE` when it is enabled and not opted out; false (nothing
+    * locked) otherwise. Under READ COMMITTED a row an opt-out is updating is waited for and read
+    * again once it commits.
+    */
+  private def lockOpenTenant(c: Connection, tenant: String): Boolean =
+    val ps = c.prepareStatement(
+      """SELECT 1 FROM qodstate_tenant
+        |WHERE id = ? AND NOT COALESCE(disabled, false) AND NOT COALESCE(mcp_oauth_disabled, false)
+        |FOR SHARE""".stripMargin
+    )
+    try
+      ps.setString(1, tenant)
+      val rs = ps.executeQuery()
+      try rs.next()
+      finally rs.close()
+    finally ps.close()
+
+  private def ownerOfTenant(c: Connection, userId: String, tenant: String): Boolean =
+    val ps =
+      c.prepareStatement("SELECT 1 FROM qodstate_user WHERE id = ? AND tenant = ? AND enabled")
+    try
+      ps.setString(1, userId)
+      ps.setString(2, tenant)
+      val rs = ps.executeQuery()
+      try rs.next()
+      finally rs.close()
+    finally ps.close()
+
+  private def insertGrant(c: Connection, g: NewGrant): String =
+    val id = Names.newSurrogateId(GrantIdPrefix)
+    val ps = c.prepareStatement(
+      """INSERT INTO qodstate_oauth_grant
+        |  (id, user_id, tenant, client_id, client_host, client_name, redirect_uri, resource,
+        |   verb_ceiling)
+        |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+    )
+    try
+      ps.setString(1, id)
+      ps.setString(2, g.userId)
+      ps.setString(3, g.tenant)
+      ps.setString(4, g.clientId)
+      ps.setString(5, g.clientHost)
+      ps.setString(6, g.clientName.orNull)
+      ps.setString(7, g.redirectUri)
+      ps.setString(8, g.resource)
+      ps.setString(9, g.verbCeiling)
+      ps.executeUpdate()
+      id
+    finally ps.close()
+
+  private def insertCode(c: Connection, grantId: String, codeChallenge: String): String =
+    val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
+    val ps   = c.prepareStatement(
+      s"""INSERT INTO qodstate_oauth_code
+         |  (code_hash, grant_id, code_challenge, redirect_uri, client_id, resource, expires_at)
+         |SELECT ?, g.id, ?, g.redirect_uri, g.client_id, g.resource,
+         |       NOW() + INTERVAL '$CodeSeconds seconds'
+         |FROM qodstate_oauth_grant g WHERE g.id = ?""".stripMargin
+    )
+    try
+      ps.setString(1, OAuthTokens.hash(code))
+      ps.setString(2, codeChallenge)
+      ps.setString(3, grantId)
+      if ps.executeUpdate() != 1 then sys.error(s"grant $grantId has no row for its code")
+      code
+    finally ps.close()
 
   /** The token request of `grant_type=authorization_code`: the code is spent in one statement
     * whatever follows; then it must be fresh, its client ID must equal the request's, its redirect
@@ -652,6 +718,20 @@ object OAuthGrantStore:
     case Issued(tokens: IssuedTokens, grant: Grant)
     case Refused
     case Reused(grant: Grant)
+
+  /** The answer to [[OAuthGrantStore.approve]]. */
+  sealed trait Approved
+
+  object Approved:
+    /** The grant and its raw code, shown once. */
+    final case class Issued(grant: Grant, code: String) extends Approved:
+      override def toString: String = s"Issued(${grant.id}, <redacted>)"
+
+    /** The tenant is disabled, opted out or gone: nothing was written. */
+    case object TenantClosed extends Approved
+
+    /** The owner is no enabled user of the tenant: nothing was written. */
+    case object UserGone extends Approved
 
   /** An admitted access token: its grant and its own expiry. */
   final case class Access(grant: Grant, accessExpiresAt: Instant)

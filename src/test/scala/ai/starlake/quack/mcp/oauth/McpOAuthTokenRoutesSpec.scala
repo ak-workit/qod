@@ -103,7 +103,7 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       NewGrant(aliceId, "acme", Client, "claude.ai", Some("Claude"), Redirect, Resource, "RO")
     )
 
-  private def code(g: Grant): String = oauth.issueCode(g.id, Challenge, Redirect, Client, Resource)
+  private def code(g: Grant): String = oauth.issueCode(g.id, Challenge)
 
   private def enc(s: String): String = URLEncoder.encode(s, UTF_8)
 
