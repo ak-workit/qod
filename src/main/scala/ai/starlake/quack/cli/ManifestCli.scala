@@ -48,7 +48,8 @@ object ManifestCli:
             errs.foreach(e => System.err.println(s"error: $e"))
             1
           // No manager runs in this process, so the grants a tenant's opt-out revoked are refused
-          // at once by any running manager, but their statements are not ended here.
+          // at once by any running manager, but their statements are not ended here and no audit
+          // row records their revocation.
           case Right(applied) =>
             System.err.println(
               s"applied: ${m.tenants.size} tenants, ${m.roles.size} roles, " +
@@ -58,6 +59,6 @@ object ManifestCli:
               System.err.println(
                 s"revoked ${applied.revokedGrants.size} OAuth grant(s) of MCP: their tenant turned " +
                   "OAuth off. A running manager stops their tokens at once, but ends no statement " +
-                  "they started: restart it to end those."
+                  "they started: restart it to end those. No audit row records these revocations."
               )
             0

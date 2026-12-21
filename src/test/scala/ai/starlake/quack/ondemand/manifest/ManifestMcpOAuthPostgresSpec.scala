@@ -78,7 +78,10 @@ class ManifestMcpOAuthPostgresSpec extends AnyFlatSpec with Matchers:
       store.updateTenantMcpOAuthDisabled("acme", disabled = false)
       val g2     = newGrant(grants, alice)
       val handed = scala.collection.mutable.ListBuffer.empty[List[String]]
-      val sup    = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, store)
+      // Read inside the callback through the grant store's own pool, which sees committed rows
+      // only: the callback runs once the import committed.
+      val seenInCallback = scala.collection.mutable.ListBuffer.empty[Option[String]]
+      val sup            = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, store)
       sup.restore()
       val handlers = new ManifestHandlers(
         store,
@@ -86,7 +89,10 @@ class ManifestMcpOAuthPostgresSpec extends AnyFlatSpec with Matchers:
         managerVersion = "test",
         hostname = "host",
         requireEncryption = false,
-        mcpOAuthRevoked = ids => handed += ids
+        mcpOAuthRevoked = ids => {
+          handed += ids
+          seenInCallback ++= ids.map(id => grants.grant(id).flatMap(_.revokedReason))
+        }
       )
       val yaml = handlers.exportYaml(None)(_ => SessionScope.Superuser).unsafeRunSync().toOption.get
       yaml should include("mcpOAuth: true")
@@ -97,6 +103,7 @@ class ManifestMcpOAuthPostgresSpec extends AnyFlatSpec with Matchers:
         .unsafeRunSync()
         .isRight shouldBe true
       handed.toList shouldBe List(List(g2.id))
+      seenInCallback.toList shouldBe List(Some("opt_out"))
       grants.grant(g2.id).flatMap(_.revokedReason) shouldBe Some("opt_out")
     }
 

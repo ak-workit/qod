@@ -166,9 +166,10 @@ final class ManifestHandlers(
             Left(
               StatusCode.BadRequest -> ErrorResponse("invalid-manifest", errs.mkString("; "))
             )
-          // The import committed: what follows it never fails the answer.
+          // The import committed. The grants it revoked are ended and audited first, so a cache
+          // reload or broadcast that fails in importDone cannot leave their statements running;
+          // a failure ending them is logged and never fails the answer.
           case Right(applied) =>
-            val summary = importDone(m, apiKey)
             if applied.revokedGrants.nonEmpty then
               scala.util
                 .Try(mcpOAuthRevoked(applied.revokedGrants))
@@ -179,7 +180,7 @@ final class ManifestHandlers(
                       s"failed: ${e.getMessage}"
                   )
                 )
-            Right(summary)
+            Right(importDone(m, apiKey))
 
   /** After a committed import: reload caches, tell the replicas, record it. */
   private def importDone(
