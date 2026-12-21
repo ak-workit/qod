@@ -779,3 +779,122 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       fx.oauth.tenantAcceptsOAuth("acme") shouldBe false
       fx.oauth.tenantAcceptsOAuth("nobody") shouldBe false
     }
+
+  "a reuse" should "be reported once: a later presentation is refused and revokes nothing again" in
+    withStore { fx =>
+      val g    = grantFor(fx)
+      val code = codeFor(fx, g)
+      issued(redeem(fx, code))
+      redeem(fx, code) shouldBe a[Redeemed.Reused]
+      redeem(fx, code) shouldBe Redeemed.Refused
+
+      val g2    = grantFor(fx)
+      val first = issued(redeem(fx, codeFor(fx, g2)))
+      issued(fx.oauth.refresh(first.refresh, Client, None))
+      fx.oauth.refresh(first.refresh, Client, None) shouldBe a[Redeemed.Reused]
+      fx.oauth.refresh(first.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.grant(g2.id).flatMap(_.revokedReason) shouldBe Some("reuse")
+    }
+
+  it should "not be reported for a grant revoked before the reuse" in withStore { fx =>
+    val g    = grantFor(fx)
+    val code = codeFor(fx, g)
+    issued(redeem(fx, code))
+    fx.oauth.revokeGrant(g.id, owner = None, OAuthGrantStore.Reason.Admin).map(_.id) shouldBe
+      Some(g.id)
+    redeem(fx, code) shouldBe Redeemed.Refused
+    fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("admin")
+  }
+
+  "grantsOf" should "list a user's grants, live or not, newest first, without another user's" in
+    withStore { fx =>
+      val older = grantFor(fx)
+      exec(
+        fx.url,
+        s"UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '1 hour' WHERE id = '${older.id}'"
+      )
+      val newer = grantFor(fx)
+      val bobs  = grantFor(fx, userId = Some(fx.bob), tenant = "globex")
+      fx.oauth.revokeGrant(newer.id, owner = None, OAuthGrantStore.Reason.Admin)
+      fx.oauth.grantsOf(fx.alice).map(g => (g.id, g.live)) shouldBe
+        List((newer.id, false), (older.id, true))
+      fx.oauth.grantsOf(fx.bob).map(_.id) shouldBe List(bobs.id)
+      fx.oauth.grantsOf("nobody") shouldBe Nil
+    }
+
+  it should "leave out a grant revoked more than 30 days ago" in withStore { fx =>
+    val g = grantFor(fx)
+    fx.oauth.revokeGrant(g.id, owner = None, OAuthGrantStore.Reason.Admin)
+    exec(
+      fx.url,
+      s"UPDATE qodstate_oauth_grant SET revoked_at = NOW() - INTERVAL '31 days' WHERE id = '${g.id}'"
+    )
+    fx.oauth.grantsOf(fx.alice) shouldBe Nil
+  }
+
+  "revokeGrant" should "revoke a grant of its owner once, and answer None after" in withStore {
+    fx =>
+      val g = grantFor(fx)
+      fx.oauth
+        .revokeGrant(g.id, owner = Some(fx.alice), OAuthGrantStore.Reason.User)
+        .map(r => (r.id, r.live, r.revokedReason)) shouldBe Some((g.id, false, Some("user")))
+      fx.oauth.revokeGrant(g.id, owner = Some(fx.alice), OAuthGrantStore.Reason.User) shouldBe None
+  }
+
+  it should "refuse another user's grant, an unknown id and a malformed one, writing nothing" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      fx.oauth.revokeGrant(g.id, owner = Some(fx.bob), OAuthGrantStore.Reason.User) shouldBe None
+      fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
+      fx.oauth.revokeGrant("oag-" + "0" * 32, owner = None, OAuthGrantStore.Reason.Admin) shouldBe
+        None
+      fx.oauth.revokeGrant("qod_ort_x", owner = None, OAuthGrantStore.Reason.Admin) shouldBe None
+    }
+
+  it should "take only the user's or an admin's reason" in withStore { fx =>
+    val g = grantFor(fx)
+    an[IllegalArgumentException] should be thrownBy
+      fx.oauth.revokeGrant(g.id, owner = None, OAuthGrantStore.Reason.Reuse)
+  }
+
+  "clientHosts" should "answer the host of every grant that exists, in one read" in withStore {
+    fx =>
+      val g = grantFor(fx)
+      fx.oauth.clientHosts(Set(g.id, "oag-" + "f" * 32)) shouldBe Map(g.id -> "claude.ai")
+      fx.oauth.clientHosts(Set.empty) shouldBe Map.empty
+  }
+
+  "grantsByIds" should "read many grants in one statement" in withStore { fx =>
+    val (a, b) = (grantFor(fx), grantFor(fx))
+    fx.oauth.grantsByIds(List(b.id, a.id)).map(_.id).toSet shouldBe Set(a.id, b.id)
+    fx.oauth.grantsByIds(Nil) shouldBe Nil
+  }
+
+  "the sweep" should "delete a grant revoked more than 30 days ago, its tokens with it" in
+    withStore { fx =>
+      val old    = grantFor(fx)
+      val recent = grantFor(fx)
+      issued(redeem(fx, codeFor(fx, old)))
+      List(old, recent).foreach(g =>
+        fx.oauth.revokeGrant(g.id, owner = None, OAuthGrantStore.Reason.Admin)
+      )
+      exec(
+        fx.url,
+        s"UPDATE qodstate_oauth_grant SET revoked_at = NOW() - INTERVAL '31 days' WHERE id = '${old.id}'"
+      )
+      fx.oauth.sweep().deletedRows should be >= 1
+      fx.oauth.grant(old.id) shouldBe None
+      fx.oauth.grant(recent.id).flatMap(_.revokedReason) shouldBe Some("admin")
+      one(
+        fx.url,
+        s"SELECT count(*) FROM qodstate_oauth_token WHERE grant_id = '${old.id}'"
+      ) shouldBe
+        "0"
+    }
+
+  "isGrantId" should "take only an oag- id" in {
+    OAuthGrantStore.isGrantId("oag-" + "a1" * 16) shouldBe true
+    List("oag-" + "A1" * 16, "oag-123", "qod_oat_x", "", " oag-" + "a1" * 16).foreach(id =>
+      withClue(id)(OAuthGrantStore.isGrantId(id) shouldBe false)
+    )
+  }
