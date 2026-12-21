@@ -66,6 +66,14 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       rs.getString(1)
     finally c.close()
 
+  /** How many sessions of the test database wait on a lock now. */
+  private def lockWaits(url: String): Int =
+    one(
+      url,
+      "SELECT count(*) FROM pg_stat_activity " +
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    ).toInt
+
   private def userId(url: String, name: String): String =
     one(url, s"SELECT id FROM qodstate_user WHERE username = '$name'")
 
@@ -356,11 +364,6 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       val g = grantFor(fx)
       val t = issued(redeem(fx, codeFor(fx, g)))
       exec(fx.url, "UPDATE qodstate_oauth_grant SET last_used_at = NULL")
-      def lockWaits: Int = one(
-        fx.url,
-        "SELECT count(*) FROM pg_stat_activity " +
-          "WHERE datname = current_database() AND wait_event_type = 'Lock'"
-      ).toInt
       val revoker = DriverManager.getConnection(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
       try
         revoker.setAutoCommit(false)
@@ -371,11 +374,12 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
           ps.setString(1, g.id)
           ps.executeUpdate() shouldBe 1
         finally ps.close()
-        val admitted = Future(fx.oauth.admitAccess(t.access, Resource))(ExecutionContext.global)
+        val admitted =
+          Future(fx.oauth.admitAccess(t.access, Resource))(using ExecutionContext.global)
         val deadline = System.nanoTime() + 10.seconds.toNanos
-        while lockWaits == 0 && System.nanoTime() < deadline do Thread.sleep(20)
+        while lockWaits(fx.url) == 0 && System.nanoTime() < deadline do Thread.sleep(20)
         withClue("admitAccess never waited on the revocation's row lock: ") {
-          lockWaits should be > 0
+          lockWaits(fx.url) should be > 0
         }
         revoker.commit()
         Await.result(admitted, 10.seconds) shouldBe None
@@ -401,9 +405,24 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     fx.oauth.revoke(t.refresh, Client) shouldBe OAuthGrantStore.Revoked.Unchanged
   }
 
+  it should "leave another grant of the same client and user live" in withStore { fx =>
+    val g     = grantFor(fx)
+    val other = grantFor(fx)
+    val t     = issued(redeem(fx, codeFor(fx, g)))
+    val o     = issued(redeem(fx, codeFor(fx, other)))
+    fx.oauth.revoke(t.refresh, Client) shouldBe a[OAuthGrantStore.Revoked.GrantRevoked]
+    fx.oauth.grant(g.id).map(_.live) shouldBe Some(false)
+    fx.oauth.grant(other.id).map(_.live) shouldBe Some(true)
+    fx.oauth.admitAccess(o.access, Resource).map(_.grant.id) shouldBe Some(other.id)
+    issued(fx.oauth.refresh(o.refresh, Client, None))
+  }
+
   it should "revoke an access token alone" in withStore { fx =>
     val g = grantFor(fx)
     val t = issued(redeem(fx, codeFor(fx, g)))
+    fx.oauth.revoke(t.access, "https://other.example/meta") shouldBe
+      OAuthGrantStore.Revoked.Unchanged
+    fx.oauth.admitAccess(t.access, Resource) should not be empty
     fx.oauth.revoke(t.access, Client) shouldBe OAuthGrantStore.Revoked.AccessRevoked(g.id)
     fx.oauth.admitAccess(t.access, Resource) shouldBe None
     issued(fx.oauth.refresh(t.refresh, Client, None))
@@ -436,6 +455,8 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     fx.oauth.setTenantOptOut("acme", disabled = true) shouldBe Some(Nil)
     fx.oauth.setTenantOptOut("acme", disabled = false) shouldBe Some(Nil)
     one(fx.url, "SELECT mcp_oauth_disabled FROM qodstate_tenant WHERE id = 'acme'") shouldBe "f"
+    fx.oauth.grant(a1.id).map(_.live) shouldBe Some(false)
+    fx.oauth.grant(a2.id).map(_.live) shouldBe Some(false)
     fx.oauth.setTenantOptOut("nosuch", disabled = true) shouldBe None
   }
 
@@ -496,4 +517,86 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       tokenRows(fx, first.access, first.refresh) shouldBe 0
       tokenRows(fx, second.access, second.refresh) shouldBe 2
       fx.oauth.sweep().revoked shouldBe Nil
+    }
+
+  it should "delete an unused refresh token past its expiry, read cap first and idle from creation" in
+    withStore { fx =>
+      val kept      = grantFor(fx)
+      val both      = grantFor(fx)
+      val neverUsed = grantFor(
+        fx,
+        userId = Some(fx.bob),
+        tenant = "globex",
+        resource = "https://qod.example.com/mcp/t/globex"
+      )
+      val recent = grantFor(
+        fx,
+        userId = Some(fx.bob),
+        tenant = "globex",
+        resource = "https://qod.example.com/mcp/t/globex"
+      )
+      val t = issued(redeem(fx, codeFor(fx, kept)))
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_token SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE token_hash = '${OAuthTokens.hash(t.refresh)}'"
+      )
+      exec(fx.url, s"UPDATE qodstate_user SET pat_max_ttl_sec = 7200 WHERE id = '${fx.alice}'")
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
+          s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${both.id}'"
+      )
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '31 days', " +
+          s"last_used_at = NULL WHERE id = '${neverUsed.id}'"
+      )
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '29 days', " +
+          s"last_used_at = NULL WHERE id = '${recent.id}'"
+      )
+
+      val swept = fx.oauth.sweep()
+      swept.revoked.map(g => g.id -> g.revokedReason) should contain theSameElementsAs List(
+        both.id      -> Some("cap"),
+        neverUsed.id -> Some("idle")
+      )
+      swept.deletedRows shouldBe 1
+      tokenRows(fx, t.refresh) shouldBe 0
+      tokenRows(fx, t.access) shouldBe 1
+      fx.oauth.grant(kept.id).map(_.live) shouldBe Some(true)
+      fx.oauth.grant(recent.id).map(_.live) shouldBe Some(true)
+    }
+
+  it should "not revoke as idle a grant a use stamped while it waited on the grant's lock" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
+          s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${g.id}'"
+      )
+      val user = DriverManager.getConnection(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        user.setAutoCommit(false)
+        val ps =
+          user.prepareStatement("UPDATE qodstate_oauth_grant SET last_used_at = NOW() WHERE id = ?")
+        try
+          ps.setString(1, g.id)
+          ps.executeUpdate() shouldBe 1
+        finally ps.close()
+        val swept    = Future(fx.oauth.sweep())(using ExecutionContext.global)
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        while lockWaits(fx.url) == 0 && System.nanoTime() < deadline do Thread.sleep(20)
+        withClue("the sweep never waited on the use's row lock: ") {
+          lockWaits(fx.url) should be > 0
+        }
+        user.commit()
+        Await.result(swept, 10.seconds).revoked shouldBe Nil
+      finally
+        Try(user.rollback())
+        user.close()
+      fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
     }

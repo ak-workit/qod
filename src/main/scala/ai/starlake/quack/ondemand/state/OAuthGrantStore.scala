@@ -403,20 +403,33 @@ final class OAuthGrantStore(
                |  AND ((used_at IS NOT NULL AND used_at <= NOW() - INTERVAL '$IdleDays days')
                |    OR (used_at IS NULL AND expires_at <= NOW()))""".stripMargin
           )
-      val capped = revokeWhere(c, Reason.Cap, "gl.cap_at <= NOW()")
-      val idle   = revokeWhere(
-        c,
-        Reason.Idle,
-        s"COALESCE(gl.last_used_at, gl.created_at) <= NOW() - INTERVAL '$IdleDays days'"
-      )
+      // A use stamps `last_used_at` and never moves a cap, so only the idle pass re-checks its
+      // condition on the row it locked.
+      val capped = revokeWhere(c, Reason.Cap, "gl.cap_at <= NOW()", recheck = None)
+      val idle   = revokeWhere(c, Reason.Idle, idleOf("gl"), recheck = Some(idleOf("g")))
       Swept((capped ++ idle).flatMap(readGrant(c, _)), deleted)
     }
 
-  private def revokeWhere(c: Connection, reason: String, condition: String): List[String] =
-    val ps = c.prepareStatement(
+  /** Grant `alias` unused for [[IdleDays]] days, measured from its creation when never used. */
+  private def idleOf(alias: String): String =
+    s"COALESCE($alias.last_used_at, $alias.created_at) <= NOW() - INTERVAL '$IdleDays days'"
+
+  /** Revoke as `reason` every grant not revoked yet that meets `condition` (over [[Grants]], alias
+    * `gl`). `due` reads the statement's snapshot, and an UPDATE that waited on a row lock re-checks
+    * only its own WHERE on the row it then locked, so `recheck`, over the grant row `g`, is what
+    * keeps a grant changed meanwhile (a use stamping it) from being revoked on the stale reading.
+    */
+  private def revokeWhere(
+      c: Connection,
+      reason: String,
+      condition: String,
+      recheck: Option[String]
+  ): List[String] =
+    val again = recheck.fold("")(r => s" AND $r")
+    val ps    = c.prepareStatement(
       s"""UPDATE qodstate_oauth_grant g SET revoked_at = NOW(), revoked_reason = ?
          |FROM (SELECT gl.id FROM ($Grants) gl WHERE gl.revoked_at IS NULL AND $condition) due
-         |WHERE g.id = due.id AND g.revoked_at IS NULL
+         |WHERE g.id = due.id AND g.revoked_at IS NULL$again
          |RETURNING g.id""".stripMargin
     )
     try
