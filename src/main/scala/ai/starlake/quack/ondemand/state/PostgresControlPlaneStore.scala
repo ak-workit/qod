@@ -150,7 +150,8 @@ final class PostgresControlPlaneStore(
   private val SelectTenants: String =
     "SELECT id, display_name, disabled, auth_provider, auth_config, " +
       "acl_mode, opa_url, opa_policy_path, opa_token, opa_send_statement_text, " +
-      "auth_client_secret, pat_max_ttl_sec FROM qodstate_tenant ORDER BY display_name"
+      "auth_client_secret, pat_max_ttl_sec, mcp_oauth_disabled " +
+      "FROM qodstate_tenant ORDER BY display_name"
 
   def upsertTenant(t: Tenant): Unit = withConn { c =>
     val ps = c.prepareStatement(
@@ -205,6 +206,12 @@ final class PostgresControlPlaneStore(
       ()
     finally ps.close()
   }
+
+  // The opt-out SQL is OAuthGrantStore.optOutIn, the one setTenantOptOut runs too. Under
+  // atomically, so the column and the revocations land together: in the caller's transaction when
+  // it holds one (a manifest import), else in one of their own.
+  def updateTenantMcpOAuthDisabled(tenantId: String, disabled: Boolean): List[String] =
+    atomically(withConn(c => OAuthGrantStore.optOutIn(c, tenantId, disabled).getOrElse(Nil)))
 
   /** A stored maximum token lifetime is a positive number of seconds or NULL: a 0 would read as a
     * maximum of 0 and stop every token at once, so anything under 1 is written as NULL (cleared).
@@ -552,7 +559,8 @@ final class PostgresControlPlaneStore(
         sendStatementText = rs.getBoolean("opa_send_statement_text")
       ),
       authClientSecret = Option(rs.getString("auth_client_secret")),
-      patMaxTtlSec = Option(rs.getObject("pat_max_ttl_sec")).map(_.asInstanceOf[Number].longValue)
+      patMaxTtlSec = Option(rs.getObject("pat_max_ttl_sec")).map(_.asInstanceOf[Number].longValue),
+      mcpOAuthDisabled = rs.getBoolean("mcp_oauth_disabled")
     )
 
   // ---------------- TenantDb ----------------

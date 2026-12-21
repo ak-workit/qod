@@ -41,7 +41,12 @@ final case class Tenant(
     /** The tenant's maximum personal access token lifetime, in seconds (Liquibase 0069); None:
       * none. Written only by `ControlPlaneStore.updateTenantPatMaxTtl`.
       */
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    /** The tenant's MCP OAuth opt-out (Liquibase 0071, issue #496): true refuses new chat-client
+      * authorizations and every grant's token. Written only by
+      * `ControlPlaneStore.updateTenantMcpOAuthDisabled` and `OAuthGrantStore.setTenantOptOut`.
+      */
+    mcpOAuthDisabled: Boolean = false
 ):
 
   /** Redact `authClientSecret` so no `s"$tenant"` log line (or exception message built from one)
@@ -52,7 +57,8 @@ final case class Tenant(
   override def toString: String =
     s"Tenant(id=$id,displayName=$displayName,disabled=$disabled,authProvider=$authProvider," +
       s"authConfig=$authConfig,acl=$acl,authClientSecret=${authClientSecret
-          .map(_ => FederatedSecret.RedactedMarker)},patMaxTtlSec=$patMaxTtlSec)"
+          .map(_ => FederatedSecret.RedactedMarker)},patMaxTtlSec=$patMaxTtlSec," +
+      s"mcpOAuthDisabled=$mcpOAuthDisabled)"
 
 object Tenant:
   val ValidAuthProviders: Set[String] =

@@ -3847,6 +3847,16 @@ final class PoolSupervisor(
       }
     }
 
+  /** The tenant's MCP OAuth opt-out was written (by `tenant/setMcpOAuth`): the cached row takes it
+    * and the other replicas reload theirs. Moves no policy version: the opt-out changes no node
+    * verdict, and every token check reads the column in SQL.
+    */
+  def mcpOAuthOptOutChanged(tenantId: String, disabled: Boolean): Unit =
+    withCacheRecovery("mcpOAuthOptOutChanged") {
+      tenants.get(tenantId).foreach(t => tenants.put(t.id, t.copy(mcpOAuthDisabled = disabled)))
+      publish.topologyChanged()
+    }
+
   /** Tenant-scoped user lookup, same query as handshake gate 2 (superuser rows included). */
   def findUserForLogin(
       tenantId: String,

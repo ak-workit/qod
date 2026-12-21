@@ -588,7 +588,9 @@ final case class TenantResponse(
     // client can grey out its delete instead of asking for a name it will refuse.
     deleteEnabled: Boolean = true,
     /** The maximum personal access token lifetime set on this row, in seconds; absent: none. */
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    /** Whether chat clients may sign in on MCP with OAuth for this tenant (the opt-out off). */
+    mcpOAuth: Boolean = true
 )
 final case class TenantListResponse(tenants: List[TenantResponse])
 final case class TenantOpRequest(name: String)

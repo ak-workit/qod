@@ -64,7 +64,8 @@ final class TenantHandlers(
       clientSecretSet = t.authClientSecret.isDefined,
       policyVersion = policyVersions.getOrElse(t.id, 0L),
       deleteEnabled = tenantDeleteEnabled,
-      patMaxTtlSec = t.patMaxTtlSec
+      patMaxTtlSec = t.patMaxTtlSec,
+      mcpOAuth = !t.mcpOAuthDisabled
     )
 
   /** Tenant creation is an inherently cross-tenant action (it mints a brand-new isolation scope),

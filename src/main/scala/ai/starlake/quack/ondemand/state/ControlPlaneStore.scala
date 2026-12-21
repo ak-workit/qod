@@ -56,6 +56,13 @@ trait ControlPlaneStore:
     * A value under 1 is stored as NULL (cleared), never 0, which would stop every token.
     */
   def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit
+
+  /** Column-scoped write of a tenant's MCP OAuth opt-out (`disabled` true: OAuth off). Turned off,
+    * every grant of the tenant not revoked yet is revoked as `opt_out`, in the same transaction
+    * (the caller's, under [[atomically]]): the ids revoked, for the caller to end their statements
+    * and audit them. Turned on, nothing is restored (Q17). A missing id writes nothing.
+    */
+  def updateTenantMcpOAuthDisabled(tenantId: String, disabled: Boolean): List[String]
   def listTenants(): List[Tenant]
 
   /** Every tenant's policy version (tenant id -> version), which Liquibase 0050's triggers bump on
