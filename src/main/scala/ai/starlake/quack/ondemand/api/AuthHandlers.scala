@@ -173,7 +173,8 @@ final class AuthHandlers(
     patNoticesFor: (Option[String], String) => PatNotices = (_, _) => PatNotices.Empty,
     /** The step after an MCP OAuth sign-in (issue #496): the OIDC callback hands a login started
       * from `/oauth/authorize` to it. None when MCP OAuth is off: such a callback then answers the
-      * OAuth error page, and no session is minted either way.
+      * OAuth error page, and no session is minted either way. That page (`/oauth/error`) is mounted
+      * only while MCP OAuth is on.
       */
     mcpSignIn: Option[McpOAuthSignIn] = None
 ) extends LazyLogging:
@@ -455,32 +456,23 @@ final class AuthHandlers(
           case Right(req) =>
             Right((req.redirectLocation, stateCookie(req.stateCookieValue, forwardedProto)))
 
-  /** The password of the OAuth password page (issue #496, step 5b), checked as the console's
-    * password login checks it in tenant `tenant`: the same chain, throttle and lockout, an OAuth
-    * value refused before any backend (decision 10). A failure writes the console login's failure
-    * row, with `via=mcp-oauth`; a success writes nothing (the consent writes the row). Blocking.
+  /** The password of the OAuth password page (issue #496, step 5b), checked by the console's own
+    * password check ([[passwordChecked]]) in tenant `tenant`: the same chain, throttle and lockout,
+    * an OAuth value refused before any backend. A failure writes the console login's failure row,
+    * with `via=mcp-oauth`; a success writes nothing (the consent writes the row). Blocking.
     */
   def mcpPassword(
       tenant: String,
       username: String,
       password: String
   ): Either[AuthFailure, AuthenticatedProfile] =
-    val checked =
-      if ai.starlake.quack.edge.EdgeHandshake.carriesOAuthValue(None, Some((username, password)))
-      then Left(authService.refusedPassword)
-      else authService.authenticateBasic(AuthScope.Tenant(tenant), username, password)
-    if checked.isLeft then
-      val (actor, typed) = typedName(username)
-      audit.restAs(
-        actor,
-        "tenant",
-        "auth",
-        AuditActions.AuthLoginFailure,
-        "denied",
-        tenant = Some(tenant),
-        detail = typed + ("via" -> "mcp-oauth")
-      )
-    checked
+    passwordChecked(
+      AuthScope.Tenant(tenant),
+      username,
+      password,
+      auditTenant = Some(tenant),
+      via = Some("mcp-oauth")
+    )
 
   /** Public logout of the browser's SSO session: always the same redirect, with the cookie cleared.
     * Only a session that is live earns a revoke, an audit row and a call to Starlake, so a cookie
@@ -697,26 +689,14 @@ final class AuthHandlers(
         case (Some(typed), Some(id), Right(ManagementAuthMode.Oidc)) =>
           ssoRequired(req, typed, id)
         case _ =>
-          // An OAuth value of MCP typed as the password or the user name reaches no backend
-          // (decision 10, the rule of FlightSQL and the front door): it is refused as a wrong
-          // password, without the authentication service, so no throttle count moves.
-          val checked =
-            if ai.starlake.quack.edge.EdgeHandshake
-                .carriesOAuthValue(None, Some((req.username, req.password)))
-            then Left(authService.refusedPassword)
-            else authService.authenticateBasic(scope, req.username, req.password)
-          checked match
+          passwordChecked(
+            scope,
+            req.username,
+            req.password,
+            auditTenant = req.tenant,
+            via = None
+          ) match
             case Left(err) =>
-              val (actor, typed) = typedName(req.username)
-              audit.restAs(
-                actor,
-                "tenant",
-                "auth",
-                AuditActions.AuthLoginFailure,
-                "denied",
-                tenant = req.tenant,
-                detail = typed
-              )
               val (status, code) = err match
                 case AuthFailure.PasswordChangeRequired =>
                   (StatusCode.Unauthorized, "password_change_required")
@@ -741,6 +721,39 @@ final class AuthHandlers(
                   // email is whatever its holder typed, so it must not name a qodstate_user row.
                   mintSessionFor(profile, required, forwardedProto, m, "rest", lookupEmail = None)
   }
+
+  /** The password check of every sign-in form that takes one: the console's login ([[login]]) and
+    * the MCP OAuth password page ([[mcpPassword]]), so a rule added here reaches both. An OAuth
+    * value of MCP typed as the password or the user name reaches no backend (decision 10, the rule
+    * of FlightSQL and the front door): it is refused as a wrong password, without the
+    * authentication service, so no throttle count moves. Any other pair goes to the authentication
+    * chain in `scope`. A failure writes one `auth.login.failure` row under `auditTenant`, its
+    * `username` as [[typedName]] keeps it, plus `via` when the form names one; a success writes
+    * nothing, the caller's next step does.
+    */
+  private def passwordChecked(
+      scope: AuthScope,
+      username: String,
+      password: String,
+      auditTenant: Option[String],
+      via: Option[String]
+  ): Either[AuthFailure, AuthenticatedProfile] =
+    val checked =
+      if ai.starlake.quack.edge.EdgeHandshake.carriesOAuthValue(None, Some((username, password)))
+      then Left(authService.refusedPassword)
+      else authService.authenticateBasic(scope, username, password)
+    if checked.isLeft then
+      val (actor, typed) = typedName(username)
+      audit.restAs(
+        actor,
+        "tenant",
+        "auth",
+        AuditActions.AuthLoginFailure,
+        "denied",
+        tenant = auditTenant,
+        detail = typed ++ via.map("via" -> _)
+      )
+    checked
 
   /** The answer to a password login naming a tenant that signs in through its identity provider:
     * `400 sso_required`, audited as a denied login with reason `sso_required` under the tenant id

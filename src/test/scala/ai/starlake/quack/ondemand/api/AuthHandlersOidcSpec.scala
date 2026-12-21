@@ -27,6 +27,7 @@ import ai.starlake.quack.edge.config.{
 }
 import ai.starlake.quack.mcp.oauth.{
   AuthorizeError,
+  McpOAuthCookie,
   McpOAuthRequestCodec,
   McpOAuthSettings,
   McpOAuthSignIn,
@@ -635,7 +636,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val tenantGrants                       = List(UserGrant(Some("acme"), "admin"))
     val (handlers, _, state, stateCookieV) =
       roundTrip(OidcScope.Tenant("acme"), "/ui/?tenant=acme", seed, tenantGrants)
-    val (status, location, session, cleared, _) =
+    val (status, location, session, cleared, oauth) =
       handlers
         .oidcCallback(Some("code-8"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -643,6 +644,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     location shouldBe "/ui/?tenant=acme"
     session.get.value should not be empty
     cleared.value shouldBe ""
+    oauth shouldBe None // a console sign-in sets no qod_oauth cookie
   }
 
   // ================================================================
@@ -1260,10 +1262,11 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     sqlCk shouldBe None
     val q  = DriverHandoffSpec.queryOf(location)
     val cb = driverHandlers(Some(svcEchoing(q("nonce"))), None, tokens = tokens)
-    val (status, back, session, _, _) =
+    val (status, back, session, _, oauth) =
       cb.oidcCallback(Some("code"), Some(q("state")), Some(oidcCk.get.value), None).unsafeRunSync()
     status shouldBe StatusCode.Found
     session shouldBe None // the browser's console session is left as it is
+    oauth shouldBe None   // a driver's sign-in sets no qod_oauth cookie
     val r = loopback(back)
     r.get("error") shouldBe None
     DriverHandoffSpec.decrypt(r("result"), driverPriv) shouldBe "tenant-id-token"
@@ -1397,6 +1400,12 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val c = oauth.get
     (c.path, c.maxAge, c.httpOnly, c.secure) shouldBe (Some("/oauth"), Some(600L), true, true)
     c.value should fullyMatch regex "[A-Za-z0-9_-]{43}"
+    // The cookie holds the nonce whose digest the consent blob carries, and the blob not the nonce.
+    val blob     = URLDecoder.decode(location.stripPrefix("/oauth/consent?request="), UTF_8)
+    val signedIn = mcpCodec.signedIn(blob).toOption.get
+    McpOAuthCookie.digestOf(c.value) shouldBe signedIn.cookieDigest
+    (signedIn.username, signedIn.tenant) shouldBe ("alice", "acme")
+    blob should not include c.value
   }
 
   it should "send the client access_denied when the IdP's answer fails, leaving the session" in {
@@ -1438,6 +1447,18 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     handlers.mcpSsoStart("acme", mcpPending, None) shouldBe Left(AuthorizeError.SignInNotConfigured)
   }
 
+  it should "refuse every tenant when no OIDC service is wired" in {
+    makeHandlersWith((_, _, _) => Nil, None, mcpSignIn = Some(mcpSignIn()))
+      .mcpSsoStart("acme", mcpPending, None) shouldBe Left(AuthorizeError.SignInNotConfigured)
+  }
+
+  it should "answer IdpFailed when the start at the identity provider fails" in {
+    // globex signs in through OIDC for the mode resolver, but the endpoint resolver knows only acme,
+    // so startAuth fails.
+    makeHandlersWith((_, _, _) => Nil, Some(buildSvc("mcp-7")), mcpSignIn = Some(mcpSignIn()))
+      .mcpSsoStart("globex", mcpPending, None) shouldBe Left(AuthorizeError.IdpFailed)
+  }
+
   private final class CountingAuth(answer: Either[AuthFailure, AuthenticatedProfile])
       extends AuthenticationService(emptyConfig, "x", lockoutStore = None):
     @volatile var asked: List[AuthScope] = Nil
@@ -1477,4 +1498,22 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     h.mcpPassword("acme", "alice", "qod_oat_" + "a" * 43).isLeft shouldBe true
     h.mcpPassword("acme", "qod_ort_" + "b" * 43, "pw").isLeft shouldBe true
     auth.asked shouldBe Nil
+  }
+
+  it should "audit a refused OAuth value with no token in the row" in {
+    val recorded = new RecordingTelemetryStore
+    val audit    = new AuditRecorder(recorded, _ => None)
+    val auth     = new CountingAuth(Right(alice))
+    val h        = makeHandlersWith((_, _, _) => Nil, None, audit = audit, authService = auth)
+    val asName   = "qod_ort_" + "b" * 43
+    val asPass   = "qod_oat_" + "a" * 43
+    h.mcpPassword("acme", asName, "pw").isLeft shouldBe true
+    h.mcpPassword("acme", "alice", asPass).isLeft shouldBe true
+    val rows = recorded.events.filter(_.action == AuditActions.AuthLoginFailure).toList
+    rows.map(r => (r.actor, r.outcome, r.tenant, r.detail)) shouldBe List(
+      ("anonymous", "denied", Some("acme"), Map("via" -> "mcp-oauth")),
+      ("alice", "denied", Some("acme"), Map("username" -> "alice", "via" -> "mcp-oauth"))
+    )
+    val written = rows.flatMap(r => r.actor :: r.target.toList ++ r.detail.keys ++ r.detail.values)
+    written.filter(v => v.contains("qod_ort_") || v.contains("qod_oat_")) shouldBe empty
   }
