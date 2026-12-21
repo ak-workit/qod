@@ -213,10 +213,31 @@ object McpOAuthPages:
     * refused by the page's `form-action`.
     */
   def continueTo(location: String): Response[IO] =
+    refreshTo(
+      location,
+      "Continue to sign in",
+      "Your tenant signs in through its identity provider."
+    )
+
+  /** The redirect back to the client after a form POST (the consent's approve or deny, an error
+    * answered to a form), when its redirect URI is not [[RedirectUris.cspNameable]]
+    * (`http://[::1]:<port>/cb`, an https URI on an IP address). A browser applies the page's
+    * `form-action` to the redirect that follows a POST, and no CSP source can name such an origin,
+    * so a 303 there would be blocked; this page goes on to `location` by itself, which
+    * `form-action` does not govern. It names `clientHost`, the client ID's host, and says nothing
+    * of signing in.
+    */
+  def returnTo(location: String, clientHost: String): Response[IO] =
+    refreshTo(location, "Return to the application", s"Returning you to $clientHost.")
+
+  /** A 200 page that goes on to `location` with a meta refresh, and a Continue link for a browser
+    * that does not follow it. `text` is escaped here.
+    */
+  private def refreshTo(location: String, title: String, text: String): Response[IO] =
     page(
       Status.Ok,
-      "Continue to sign in",
-      s"""<p>Your tenant signs in through its identity provider.</p>
+      title,
+      s"""<p>${escape(text)}</p>
          |<p><a href="${escape(location)}">Continue</a></p>""".stripMargin,
       None,
       head = s"""<meta http-equiv="refresh" content="0; url=${escape(location)}">

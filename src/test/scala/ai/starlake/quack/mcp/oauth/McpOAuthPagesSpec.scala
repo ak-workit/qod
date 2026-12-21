@@ -38,7 +38,8 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
     "password" -> McpOAuthPages
       .password("blob", "claude.ai", "acme", None, Status.Ok, formTo, None),
     "consent"  -> McpOAuthPages.consent("blob", signed, formTo),
-    "continue" -> McpOAuthPages.continueTo("https://idp.example.com/authorize?a=1&b=2")
+    "continue" -> McpOAuthPages.continueTo("https://idp.example.com/authorize?a=1&b=2"),
+    "return"   -> McpOAuthPages.returnTo("http://[::1]:49152/cb?code=c&state=s", "claude.ai")
   )
 
   "every page" should "carry the security headers and no script" in
@@ -110,6 +111,22 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
       """<meta http-equiv="refresh" content="0; url=https://idp.example.com/authorize?a=1&amp;b=2">"""
     )
     html should include("""href="https://idp.example.com/authorize?a=1&amp;b=2"""")
+  }
+
+  "the page back to the client" should "go on to its redirect URI and say nothing of signing in" in {
+    val r    = McpOAuthPages.returnTo("http://[::1]:49152/cb?code=c&state=s", "<i>claude.ai</i>")
+    val html = body(r)
+    r.status shouldBe Status.Ok
+    html should include(
+      """<meta http-equiv="refresh" content="0; url=http://[::1]:49152/cb?code=c&amp;state=s">"""
+    )
+    html should include("""href="http://[::1]:49152/cb?code=c&amp;state=s"""")
+    html should include("Return to the application")
+    html should include("Returning you to &lt;i&gt;claude.ai&lt;/i&gt;.")
+    html should not include "<i>"
+    html.toLowerCase should not include "sign"
+    html.toLowerCase should not include "identity provider"
+    header(r, "Content-Security-Policy") shouldBe Some(McpOAuthPages.csp(None))
   }
 
   "the password page" should "point to the console when the password must change" in {
