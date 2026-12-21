@@ -18,21 +18,21 @@ sealed trait McpPrincipal:
     */
   def rawToken: Option[String]
 
-  /** The token's scope ceiling: the PAT's own `TokenRestriction`, already narrowed relative to its
-    * owner's grants at mint time (`TokenRestriction.narrow`), so nothing further to attenuate here.
+  /** The token's scope ceiling: a PAT's own `TokenRestriction`, already narrowed relative to its
+    * owner's grants at mint time (`TokenRestriction.narrow`); for an OAuth access token, its
+    * grant's verb ceiling with admin dropped and the access token's expiry, applied at use
+    * (`McpOAuthAuthenticator.restrictionOf`). Nothing further to attenuate here.
     */
   def restriction: TokenRestriction
 
 object McpPrincipal:
 
-  /** A personal access token, resolved to its owning user's live principal. The raw bearer rides
-    * along for handler currying but is a plain constructor arg (not a case field), so it never
-    * appears in `toString` or log output.
-    *
-    * A personal access token, or, while OAuth is on, an OAuth access token (issue #496), whose
-    * grant id stands where a token id goes (`patId`), so `McpDataTools.callerFor`, history, audit
-    * and kill-on-revoke treat both alike. `rawToken` is the access token the handlers MCP calls
-    * resolve again in MCP's view.
+  /** A personal access token or, while OAuth is on, an OAuth access token (issue #496), resolved to
+    * its owning user's live principal. An access token's grant id stands where a token id goes
+    * (`patId`), so `McpDataTools.callerFor`, history, audit and kill-on-revoke treat both alike.
+    * The raw bearer rides along for handler currying (the handlers MCP calls resolve it again in
+    * MCP's view) but is a plain constructor arg (not a case field), so it never appears in
+    * `toString` or log output.
     */
   final class Pat(val p: PatPrincipal, raw: String) extends McpPrincipal:
     def isAdmin: Boolean              = p.isAdmin

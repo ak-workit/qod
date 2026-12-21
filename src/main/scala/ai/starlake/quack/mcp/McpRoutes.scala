@@ -28,7 +28,7 @@ final case class McpToolDef(
     run: (McpPrincipal, JsonObject) => IO[Either[String, Json]]
 )
 
-/** The MCP Streamable HTTP endpoint: `POST /mcp` and `POST /mcp/t/<tenant id>` (a PAT of that
+/** The MCP Streamable HTTP endpoint: `POST /mcp` and `POST /mcp/t/<tenant id>` (a token of that
   * tenant only), one JSON-RPC message per request, plain JSON response, no SSE and no session id,
   * so any HA replica answers any request.
   *
@@ -39,16 +39,18 @@ final case class McpToolDef(
   * admits session credentials and never runs unauthenticated. A token costs database lookups, so it
   * resolves on `IO.blocking`, off the compute threads.
   *
-  * Only a caller whose PAT resolved gets its body read, and the read is bounded (`BoundedBody`, the
-  * REST guard's own): past `limits.maxBodyBytes` is `413`, not whole within `limits.bodyTimeoutSec`
-  * is `408` (both say `Connection: close`, as the rest of the body stays unread, and so does the
-  * `401` of a PAT that did not resolve), and JSON nested too deep is a JSON-RPC parse error (see
-  * `BoundedBody.MaxNesting`). The bytes are read as UTF-8. `limits` has no default, so a wiring
-  * cannot forget it.
+  * Only a caller whose token was admitted gets its body read, and the read is bounded
+  * (`BoundedBody`, the REST guard's own): past `limits.maxBodyBytes` is `413`, not whole within
+  * `limits.bodyTimeoutSec` is `408` (both say `Connection: close`, as the rest of the body stays
+  * unread, and so does the `401` of a token that was not admitted), and JSON nested too deep is a
+  * JSON-RPC parse error (see `BoundedBody.MaxNesting`). The bytes are read as UTF-8. `limits` has
+  * no default, so a wiring cannot forget it.
   *
-  * `credentials` is the narrow seam (`McpCredentials.live` over `PatAuthenticator` in Main) so
-  * protocol tests need no store. What it resolves passes [[McpRoutes.admitsPat]] too, so a staff
-  * token, or any tenant-less one whose owner is no superuser, is a 401 whatever the wiring.
+  * `credentials` is the narrow seam (`McpCredentials.live` over `PatAuthenticator` and, while OAuth
+  * is on, `McpOAuthAuthenticator` in Main) so protocol tests need no store. What it resolves passes
+  * [[McpRoutes.admitsPat]] and [[McpRoutes.admitsOn]] too, so a staff token, any tenant-less one
+  * whose owner is no superuser, and a token of another tenant on a tenant URL are a 401 whatever
+  * the wiring.
   */
 final class McpRoutes(
     cfg: McpConfig,
@@ -92,10 +94,13 @@ final class McpRoutes(
     McpRoutes.bearerOf(header).flatMap { token =>
       if token.startsWith(OAuthTokens.AccessPrefix) then
         // An OAuth access token, only while OAuth is on and only on the MCP URL its grant names
-        // (issue #496); the store checks the URL and records the use in one statement.
+        // (issue #496); the store checks the URL and records the use in one statement. A tenant
+        // URL then admits only an owner of that tenant, as for a PAT, should a grant ever name
+        // another tenant's URL than its owner's.
         oauth
           .flatMap(s => credentials.oauth(token, s.resourceOf(resource)))
           .filter(McpRoutes.admitsPat)
+          .filter(McpRoutes.admitsOn(resource))
           .map(p => new McpPrincipal.Pat(p, token))
       else
         // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
@@ -143,7 +148,7 @@ final class McpRoutes(
   /** Auth first, before the body is read; then the bounded read and the dispatch. */
   private def serve(req: org.http4s.Request[IO], resource: McpResource): IO[Response[IO]] =
     val header = req.headers.get(CIString("Authorization")).map(_.head.value)
-    // A PAT costs a database lookup, so it resolves off the compute threads.
+    // A token costs a database lookup, so it resolves off the compute threads.
     IO.blocking(authenticate(header, resource)).flatMap {
       case None =>
         IO.pure(unauthorized(resource, McpRoutes.bearerOf(header).exists(_.nonEmpty)))

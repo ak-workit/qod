@@ -63,11 +63,12 @@ class McpOAuthAccessSpec extends AnyFlatSpec with Matchers:
       body: String,
       ceiling: String = "RO",
       oauth: Option[McpOAuthSettings] = Some(Settings),
-      asked: collection.mutable.Buffer[String] = collection.mutable.Buffer.empty
+      asked: collection.mutable.Buffer[String] = collection.mutable.Buffer.empty,
+      stub: Option[McpCredentials] = None
   ): Response[IO] =
     new McpRoutes(
       cfg = McpConfig(),
-      credentials = credentials(ceiling, asked),
+      credentials = stub.getOrElse(credentials(ceiling, asked)),
       tools = Tools,
       serverVersion = "test",
       limits = RestLimitsConfig(),
@@ -112,9 +113,32 @@ class McpOAuthAccessSpec extends AnyFlatSpec with Matchers:
         ) shouldBe true
     }
 
+  it should "be refused on a tenant URL its owner does not belong to, whatever the store said" in {
+    // A grant naming another tenant's URL than its owner's: the stub admits it on any URL.
+    val anyUrl = new McpCredentials {
+      def pat(token: String): Option[PatPrincipal]                     = None
+      def patUsed(patId: String): Unit                                 = ()
+      def oauth(token: String, resource: String): Option[PatPrincipal] =
+        Option.when(token == Access)(principal("RW"))
+    }
+    send("/mcp/t/globex", Ping, stub = Some(anyUrl)).status shouldBe Status.Unauthorized
+    send("/mcp/t/acme", Ping, stub = Some(anyUrl)).status shouldBe Status.Ok
+  }
+
   it should "be refused, and never asked about, while OAuth is off" in {
-    val asked = collection.mutable.Buffer.empty[String]
-    send("/mcp/t/acme", Ping, oauth = None, asked = asked).status shouldBe Status.Unauthorized
+    // Its `pat` would admit the access token, so a fall through to the PAT path would answer 200.
+    val asked  = collection.mutable.Buffer.empty[String]
+    val patToo = new McpCredentials {
+      def pat(token: String): Option[PatPrincipal] =
+        Option.when(token == Access)(principal("RW"))
+      def patUsed(patId: String): Unit                                 = ()
+      def oauth(token: String, resource: String): Option[PatPrincipal] =
+        asked += resource
+        Option.when(token == Access)(principal("RW"))
+    }
+    send("/mcp/t/acme", Ping, oauth = None, stub = Some(patToo)).status shouldBe
+      Status.Unauthorized
+    send("/mcp", Ping, oauth = None, stub = Some(patToo)).status shouldBe Status.Unauthorized
     asked shouldBe empty
   }
 
