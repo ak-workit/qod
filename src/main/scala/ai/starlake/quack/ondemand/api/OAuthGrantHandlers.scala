@@ -142,15 +142,7 @@ final class OAuthGrantHandlers(
 
   /** The caller's own user row, enabled, or the refusal every profile route answers. */
   private def self(token: Option[String]): Either[(StatusCode, ErrorResponse), RbacUser] =
-    val row = callers.resolve(token) match
-      case Right(RestCaller.Principal.Session(s)) =>
-        sup.findUser(s.profile.tenant, s.profile.username)
-      case Right(RestCaller.Principal.Pat(p)) => sup.findUserById(p.user.id)
-      case Left(_)                            => None
-    row match
-      case None                  => Left(OAuthGrantHandlers.NoIdentity)
-      case Some(u) if !u.enabled => Left(UserS3CredentialHandlers.AccountDisabled)
-      case Some(u)               => Right(u)
+    ProfileCaller.ownRow(callers, sup, token, OAuthGrantHandlers.NoIdentity)
 
 object OAuthGrantHandlers:
 
@@ -172,8 +164,8 @@ object OAuthGrantHandlers:
       revokedReason = g.revokedReason
     )
 
-  /** The profile routes' refusal of a credential that names no user row: the code of the profile S3
-    * routes' (`UserS3CredentialHandlers.NoIdentity`), with a text that names grants.
+  /** [[ProfileCaller.ownRow]]'s refusal of a credential that names no user row: the code of the
+    * profile S3 routes' (`UserS3CredentialHandlers.NoIdentity`), with a text that names grants.
     */
   val NoIdentity: (StatusCode, ErrorResponse) =
     StatusCode.Unauthorized -> ErrorResponse(

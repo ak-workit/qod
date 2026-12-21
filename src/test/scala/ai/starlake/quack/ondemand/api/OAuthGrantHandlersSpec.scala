@@ -6,7 +6,7 @@ import ai.starlake.quack.mcp.oauth.McpOAuthRevocations
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.Dtos.given
-import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.{
   LiquibaseRunner,
@@ -47,6 +47,7 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
     val alice = store.upsertUserWithHash(Some("acme"), "alice", "x", "user")
     val off   = store.upsertUserWithHash(Some("acme"), "off", "x", "user", enabled = false)
     val gina  = store.upsertUserWithHash(Some("globex"), "gina", "x", "user")
+    val adam  = store.upsertUserWithHash(Some("acme"), "adam", "x", "admin")
     store.upsertUserWithHash(None, "root", "x", "admin")
 
     private def session(user: String, tenant: Option[String], scope: SessionScope) =
@@ -61,18 +62,61 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
       "off-tok"   -> session("off", Some("acme"), SessionScope(false, Set.empty)),
       "gina-tok"  -> session("gina", Some("globex"), SessionScope(false, Set.empty)),
       "adam-tok"  -> session("adam", Some("acme"), SessionScope(false, Set("acme"))),
-      "root-tok"  -> session("root", None, SessionScope.Superuser)
+      "root-tok"  -> session("root", None, SessionScope.Superuser),
+      "ina-tok"   -> session("ina", Some("initech"), SessionScope(false, Set("initech")))
     )
 
-    val scopeOf: SessionScope.Resolver = t =>
-      t.flatMap(sessions.get).fold(SessionScope.NoAccess)(_.scope)
+    /** Personal access tokens, by a value shaped like a real one, so a row that carried it shows.
+      */
+    val AlicePat = "qod_pat_alice_0123456789abcdef"
+    val AdamPat  = "qod_pat_adam_0123456789abcdef"
 
-    val audit       = new AuditRecorder(auditRows, sessions.get)
+    private val pats: Map[String, PatPrincipal] = Map(
+      AlicePat -> PatPrincipal(
+        store.getUserById(alice).get,
+        "pat-alice",
+        SessionScope(false, Set.empty),
+        isAdmin = false,
+        TokenRestriction.Unrestricted
+      ),
+      AdamPat -> PatPrincipal(
+        store.getUserById(adam).get,
+        "pat-adam",
+        SessionScope(false, Set("acme")),
+        isAdmin = true,
+        TokenRestriction.Unrestricted
+      )
+    )
+
+    /** A PAT's session as `PatAuthenticator.sessionOf` builds it, for the audit's actor lookup. */
+    private def patSession(p: PatPrincipal) =
+      SessionTokenStore.Session(
+        AuthenticatedProfile(
+          p.user.username,
+          if p.isAdmin then "admin" else "user",
+          Set.empty,
+          Map.empty,
+          "pat",
+          p.user.tenant
+        ),
+        p.scope,
+        Instant.now()
+      )
+
+    val scopeOf: SessionScope.Resolver = t =>
+      t.flatMap(x => sessions.get(x).map(_.scope).orElse(pats.get(x).map(_.scope)))
+        .getOrElse(SessionScope.NoAccess)
+
+    val audit = new AuditRecorder(
+      auditRows,
+      t => sessions.get(t).orElse(pats.get(t).map(patSession)),
+      patIdOf = t => pats.get(t).map(_.patId)
+    )
     val revocations = new McpOAuthRevocations(ids => kills += ids, audit)
     val h           = new OAuthGrantHandlers(
       grants,
       sup,
-      RestCaller(sessionOf = sessions.get, patOf = _ => None),
+      RestCaller(sessionOf = sessions.get, patOf = pats.get),
       revocations,
       audit
     )
@@ -223,8 +267,23 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
           .revokeForUser(OAuthGrantRevokeRequest("oag-" + "1" * 32), Some("adam-tok"))(f.scopeOf)
           .unsafeRunSync()
       ) shouldBe Left((StatusCode.NotFound, "not_found"))
+      code(
+        f.h
+          .revokeForUser(OAuthGrantRevokeRequest("qod_ort_secret"), Some("adam-tok"))(f.scopeOf)
+          .unsafeRunSync()
+      ) shouldBe Left((StatusCode.NotFound, "not_found"))
       f.grants.grant(b.id).map(_.live) shouldBe Some(true)
       f.kills shouldBe empty
+      // One denied row per refusal, naming the caller; the target only for a grant-shaped id, and
+      // the tenant only where the grant was found.
+      rows(f, "auth.oauth.revoke").map(r =>
+        (r.outcome, r.actor, r.tenant, r.target, r.detail)
+      ) shouldBe List(
+        ("denied", "adam", Some("globex"), Some(b.id), Map.empty),
+        ("denied", "adam", None, Some("oag-" + "1" * 32), Map.empty),
+        ("denied", "adam", None, None, Map.empty)
+      )
+      rows(f, "auth.oauth.revoke").foreach(_.toString should not include "secret")
     }
 
   "setMcpOAuth" should "revoke and end every grant of the tenant when turned off, and restore none" in
@@ -284,4 +343,68 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
         .unsafeRunSync()
     ) shouldBe Left((StatusCode.Forbidden, "tenant_forbidden"))
     rows(f, "tenant.mcp-oauth.set").map(r => (r.outcome, r.tenant)) shouldBe List(("denied", None))
+  }
+
+  "setMcpOAuth by display name" should "answer and audit the tenant's id, its scope judged on the id" in
+    withFixture { f =>
+      f.sup.createTenant(Tenant("initech", displayName = "initech-labs")).unsafeRunSync()
+      f.sup.getTenantById("initech").map(_.displayName) shouldBe Some("initech-labs")
+      f.h
+        .setMcpOAuth(SetTenantMcpOAuthRequest("initech-labs", enabled = false), Some("ina-tok"))(
+          f.scopeOf
+        )
+        .unsafeRunSync() shouldBe
+        Right(TenantMcpOAuthResponse("initech", enabled = false, revoked = 0))
+      f.sup.getTenantById("initech").map(_.mcpOAuthDisabled) shouldBe Some(true)
+      rows(f, "tenant.mcp-oauth.set").map(r => (r.outcome, r.actor, r.tenant, r.target)) shouldBe
+        List(("ok", "ina", Some("initech"), Some("initech")))
+    }
+
+  "a personal access token" should "list and revoke its owner's grants, the row naming owner and token" in
+    withFixture { f =>
+      val g = f.grantOf(f.alice)
+      f.grantOf(f.gina, "globex")
+      f.h.listMine(Some(f.AlicePat)).unsafeRunSync().toOption.map(_.grants.map(_.id)) shouldBe
+        Some(List(g.id))
+      f.h
+        .revokeMine(OAuthGrantRevokeRequest(g.id), Some(f.AlicePat))
+        .unsafeRunSync()
+        .toOption
+        .map(e => (e.id, e.live, e.revokedReason)) shouldBe Some((g.id, false, Some("user")))
+      f.kills.toList shouldBe List(Set(g.id))
+      val revokes = rows(f, "auth.oauth.revoke")
+      revokes.map(r => (r.outcome, r.actor, r.actorRealm, r.tenant, r.target, r.patId)) shouldBe
+        List(("ok", "alice", "tenant", Some("acme"), Some(g.id), Some("pat-alice")))
+      revokes.map(_.detail) shouldBe List(
+        Map(
+          "by"       -> "user",
+          "user"     -> "alice",
+          "clientId" -> "https://claude.ai/oauth/mcp-oauth-client-metadata",
+          "access"   -> "RO",
+          "reason"   -> "user"
+        )
+      )
+      revokes.foreach(_.toString should not include "qod_pat_")
+    }
+
+  it should "name the admin's token on an admin revoke and on the opt-out's row" in withFixture {
+    f =>
+      val (g1, g2) = (f.grantOf(f.alice), f.grantOf(f.alice))
+      f.h
+        .revokeForUser(OAuthGrantRevokeRequest(g1.id), Some(f.AdamPat))(f.scopeOf)
+        .unsafeRunSync()
+        .toOption
+        .flatMap(_.revokedReason) shouldBe Some("admin")
+      rows(f, "auth.oauth.revoke").map(r =>
+        (r.actor, r.target, r.patId, r.detail.get("by"), r.detail.get("user"))
+      ) shouldBe List(("adam", Some(g1.id), Some("pat-adam"), Some("admin"), Some("alice")))
+      f.h
+        .setMcpOAuth(SetTenantMcpOAuthRequest("acme", enabled = false), Some(f.AdamPat))(f.scopeOf)
+        .unsafeRunSync() shouldBe Right(
+        TenantMcpOAuthResponse("acme", enabled = false, revoked = 1)
+      )
+      f.kills.toList shouldBe List(Set(g1.id), Set(g2.id))
+      rows(f, "tenant.mcp-oauth.set").map(r => (r.outcome, r.actor, r.patId, r.detail)) shouldBe
+        List(("ok", "adam", Some("pat-adam"), Map("old" -> "on", "new" -> "off", "revoked" -> "1")))
+      f.auditRows.events.foreach(_.toString should not include "qod_pat_")
   }
