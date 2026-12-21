@@ -125,7 +125,7 @@ class DatabaseAuthenticator(
                   "(password_hash, kind, enabled, must_change_password) -- update " +
                   "systemQuery/tenantQuery (QOD_AUTH_DB_SYSTEM_QUERY / QOD_AUTH_DB_TENANT_QUERY)"
               )
-              Left(AuthFailure.InvalidCredentials("Invalid password"))
+              Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
             else
               val storedHash = rs.getString(1)
               val role       = Option(rs.getString(2)).getOrElse("user")
@@ -137,7 +137,7 @@ class DatabaseAuthenticator(
               else if !BCrypt.verifyer().verify(password.toCharArray, storedHash).verified then
                 // Wrong password: count it.
                 counting.foreach(_.recordFailure(scope.tenantId, username))
-                Left(AuthFailure.InvalidCredentials("Invalid password"))
+                Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
               else if !enabled then
                 // Same failure shape as a wrong password so the response does
                 // not reveal that the account exists but is disabled. The
@@ -145,7 +145,7 @@ class DatabaseAuthenticator(
                 // verification ran above regardless, so timing does not
                 // distinguish the two either.
                 logger.info(s"login rejected for '$username': user is disabled")
-                Left(AuthFailure.InvalidCredentials("Invalid password"))
+                Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
               else if mustChange then
                 // Distinct, deliberately revealed failure: the password verified
                 // and the account is enabled, so the caller already holds the
@@ -169,7 +169,7 @@ class DatabaseAuthenticator(
               .verifyer()
               .verify(password.toCharArray, ai.starlake.quack.ondemand.state.UserStore.DummyHash)
             logger.info(s"login rejected for '$username': user not found")
-            Left(AuthFailure.InvalidCredentials("Invalid password"))
+            Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
         finally ps.close()
       finally conn.close()
     catch
@@ -200,6 +200,12 @@ object DatabaseAuthenticator:
     * rights come from the rows of the realm the login names.
     */
   val AuthMethod: String = "database"
+
+  /** The text of every refusal that says nothing of why: a wrong password, an unknown user, a
+    * disabled account and a short auth query all read so, as their message must not tell them
+    * apart. `AuthenticationService.refusedPassword` builds a wrong password's answer from it.
+    */
+  val WrongPassword: String = "Invalid password"
 
   /** The profile of a verified `qodstate_user` row: `kind` is the row's account kind, its `role`.
     * It carries no token role or group name: a kind is no tenant role or group, and a row's rights

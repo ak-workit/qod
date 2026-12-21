@@ -5,6 +5,7 @@ import ai.starlake.quack.edge.auth.{
   AuthScope,
   AuthenticatedProfile,
   AuthenticationService,
+  BasicAuthProvider,
   DatabaseAuthenticator
 }
 import ai.starlake.quack.edge.config.{
@@ -117,9 +118,11 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
         ai.starlake.quack.ondemand.auth.PatMaximum
       ] = (_, _) => None,
       patNoticesFor: (Option[String], String) => ai.starlake.quack.ondemand.auth.PatNotices =
-        (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty
+        (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty,
+      // A service of the test's own in place of the fake (which then answers nothing).
+      service: Option[AuthenticationService] = None
   ): AuthHandlers =
-    val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
+    lazy val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
       override def authenticateBasic(
           scope: AuthScope,
@@ -130,7 +133,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
         result
 
     new AuthHandlers(
-      authService = fakeSvc,
+      authService = service.getOrElse(fakeSvc),
       tokens = tokens,
       identitySource = ManagementIdentitySource.Db,
       tenantDisabled = _ => false,
@@ -648,8 +651,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
 
   // An OAuth value of MCP (issue #496) typed or posted as the user name, the rule FlightSQL and the
   // front door apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with
-  // no `username`, so the tenant's admins never read a token, a refresh token or a code in it. The
-  // answer is the one a plain user name gets.
+  // no `username`, so the tenant's admins never read a token, a refresh token or a code in it.
   private val OAuthSecret = "S3cr3tPart0fTheV4lue"
   private val OAuthNames  =
     List(s"qod_oat_$OAuthSecret", s"qod_ort_$OAuthSecret", s"  qod_oac_$OAuthSecret ")
@@ -660,31 +662,119 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       text should not include "qod_o"
     }
 
-  it should "write a failed login whose user name is an OAuth value as anonymous, with no username, and answer as for any name" in
-    OAuthNames.foreach { name =>
-      withClue(s"[$name]") {
-        def attempt(user: String) =
-          val telemetry = new RecordingTelemetryStore
-          val h         = makeHandlers(
-            Left(AuthFailure.InvalidCredentials("invalid credentials")),
-            scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
-            audit = new AuditRecorder(telemetry, _ => None)
+  /** A REAL authentication service whose basic chain is one provider named as the database
+    * authenticator, refusing every password as it refuses a wrong one, so a refusal it answers is
+    * the production chain's composition. It records what reached the service and the provider.
+    */
+  private final class RefusingChain:
+    val serviceCalls  = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
+    val providerCalls = scala.collection.mutable.Buffer.empty[(String, String)]
+    val service       = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
+      override def authenticateBasic(
+          scope: AuthScope,
+          username: String,
+          password: String
+      ): Either[AuthFailure, AuthenticatedProfile] =
+        serviceCalls += ((scope, username, password))
+        super.authenticateBasic(scope, username, password)
+    private val provider = new BasicAuthProvider:
+      val name = DatabaseAuthenticator.AuthMethod
+      def authenticate(
+          scope: AuthScope,
+          username: String,
+          password: String
+      ): Either[AuthFailure, AuthenticatedProfile] =
+        providerCalls += ((username, password))
+        Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
+    private val field = classOf[AuthenticationService].getDeclaredField("basicProviders")
+    field.setAccessible(true)
+    field.set(service, List(provider))
+
+  // Ruling 3 (issue #496): an OAuth value typed as the password or the user name reaches no
+  // backend, the rule FlightSQL and the front door apply (EdgeHandshake.carriesOAuthValue). The
+  // login answers what a wrong password answers, writes the failed-login row as for any wrong
+  // password (an OAuth user name as `anonymous`, with no `username`) and asks nothing.
+  private val OAuthValues =
+    List(
+      s"qod_oat_$OAuthSecret",
+      s"qod_ort_$OAuthSecret",
+      s"qod_oac_$OAuthSecret",
+      s"  qod_oat_$OAuthSecret\t"
+    )
+
+  it should "answer an OAuth value typed as the password or the user name as a wrong password, asking no backend" in {
+    for
+      value  <- OAuthValues
+      tenant <- List(Some("acme"), None)
+      asName <- List(false, true)
+    do
+      withClue(s"[$value as ${if asName then "user name" else "password"}, tenant $tenant]") {
+        val chain     = new RefusingChain
+        val telemetry = new RecordingTelemetryStore
+        val h         = makeHandlers(
+          Left(AuthFailure.InvalidCredentials("never answered")),
+          scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+          audit = new AuditRecorder(telemetry, _ => None),
+          service = Some(chain.service)
+        )
+        val wrong = h.login(LoginRequest("alice", "wrong", tenant = tenant)).unsafeRunSync()
+        wrong.left.toOption shouldBe Some(
+          (
+            StatusCode.Unauthorized,
+            ErrorResponse(
+              "invalid_credentials",
+              "Authentication failed: database: Invalid password"
+            )
           )
-          (h.login(LoginRequest(user, "pw", tenant = Some("acme"))).unsafeRunSync(), telemetry)
-        val (out, telemetry) = attempt(name)
-        out.left.toOption shouldBe attempt("alice")._1.left.toOption
-        out.left.toOption.map(_._2.error) shouldBe Some("invalid_credentials")
+        )
+        chain.serviceCalls should have size 1
+        chain.providerCalls should have size 1
+        telemetry.events.clear()
+
+        val req =
+          if asName then LoginRequest(value, "pw", tenant = tenant)
+          else LoginRequest("alice", value, tenant = tenant)
+        h.login(req).unsafeRunSync().left.toOption shouldBe wrong.left.toOption
+        chain.serviceCalls should have size 1
+        chain.providerCalls should have size 1
 
         telemetry.events should have size 1
         val e = telemetry.events.head
         e.action shouldBe "auth.login.failure"
         e.outcome shouldBe "denied"
-        e.actor shouldBe "anonymous"
-        e.tenant shouldBe Some("acme")
-        e.detail.keySet should not contain "username"
+        e.tenant shouldBe tenant
+        if asName then
+          e.actor shouldBe "anonymous"
+          e.detail.keySet should not contain "username"
+        else
+          e.actor shouldBe "alice"
+          e.detail shouldBe Map("username" -> "alice")
         holdsNoPartOf(e)
       }
-    }
+  }
+
+  it should "still answer sso_required to an OAuth value for a tenant that signs in through its identity provider" in {
+    for
+      value  <- OAuthValues
+      asName <- List(false, true)
+    do
+      withClue(s"[$value as ${if asName then "user name" else "password"}]") {
+        val chain = new RefusingChain
+        val h     = makeHandlers(
+          Right(ssoAdmin),
+          scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+          loadTenant = Map(acmeSso.id -> acmeSso).get,
+          service = Some(chain.service)
+        )
+        val req =
+          if asName then LoginRequest(value, "pw", tenant = Some("acme"))
+          else LoginRequest("alice", value, tenant = Some("acme"))
+        h.login(req).unsafeRunSync().left.toOption.map((st, err) => (st, err.error)) shouldBe
+          Some((StatusCode.BadRequest, "sso_required"))
+        chain.serviceCalls shouldBe empty
+        chain.providerCalls shouldBe empty
+      }
+  }
 
   it should "write an sso_required refusal whose user name is an OAuth value as anonymous, with no username" in
     OAuthNames.foreach { name =>

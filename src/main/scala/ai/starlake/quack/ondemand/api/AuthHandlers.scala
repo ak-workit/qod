@@ -563,6 +563,13 @@ final class AuthHandlers(
     * misconfigured tenant authenticates first and keeps its answers: `401 invalid_credentials`, or
     * `400 tenant_oidc_misconfigured`. The system login (no tenant) is unchanged under either
     * `identitySource`.
+    *
+    * An OAuth value of MCP (issue #496) typed as the password or the user name, judged as FlightSQL
+    * and the front door judge it ([[ai.starlake.quack.edge.EdgeHandshake.carriesOAuthValue]]),
+    * reaches no authentication backend, neither the database authenticator nor a manager-wide
+    * Keycloak or Azure password grant: past the `sso_required` answer, it is refused as a wrong
+    * password ([[ai.starlake.quack.edge.auth.AuthenticationService.refusedPassword]], `401
+    * invalid_credentials`) and audited as a failed login.
     */
   def login(
       req: LoginRequest,
@@ -592,7 +599,15 @@ final class AuthHandlers(
         case (Some(typed), Some(id), Right(ManagementAuthMode.Oidc)) =>
           ssoRequired(req, typed, id)
         case _ =>
-          authService.authenticateBasic(scope, req.username, req.password) match
+          // An OAuth value of MCP typed as the password or the user name reaches no backend
+          // (decision 10, the rule of FlightSQL and the front door): it is refused as a wrong
+          // password, without the authentication service, so no throttle count moves.
+          val checked =
+            if ai.starlake.quack.edge.EdgeHandshake
+                .carriesOAuthValue(None, Some((req.username, req.password)))
+            then Left(authService.refusedPassword)
+            else authService.authenticateBasic(scope, req.username, req.password)
+          checked match
             case Left(err) =>
               val (actor, typed) = typedName(req.username)
               audit.restAs(
