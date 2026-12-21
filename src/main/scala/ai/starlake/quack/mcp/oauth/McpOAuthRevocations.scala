@@ -22,6 +22,20 @@ final class McpOAuthRevocations(killGrants: Set[String] => Unit, audit: AuditRec
       record(g, AuditActions.AuthOAuthRevoke, Map("by" -> by) ++ g.revokedReason.map("reason" -> _))
     )
 
+  /** The tenant's MCP OAuth opt-out set (PR 4 serves it on REST, the CLI and the manifest): turned
+    * on, every grant of the tenant is revoked, its statements end and each is audited as the
+    * opt-out's. None when no tenant has the id `tenantId`.
+    */
+  def setTenantOptOut(
+      store: OAuthGrantStore,
+      tenantId: String,
+      disabled: Boolean
+  ): Option[List[OAuthGrantStore.Grant]] =
+    store.setTenantOptOut(tenantId, disabled).map { grants =>
+      revoked(grants, by = "opt-out", kill = true)
+      grants
+    }
+
   /** A used code or refresh token presented again (`kind`: `code` or `refresh`): its grant is
     * revoked already; its statements end and the reuse is audited.
     */

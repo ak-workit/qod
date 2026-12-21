@@ -3216,6 +3216,16 @@ object Main extends IOApp with LazyLogging:
                   mgrCfg.telemetry,
                   isLeader = () => coordinator.forall(_.isLeader)
                 )
+                // OAuth on MCP (issue #496): the leader deletes spent codes and tokens and revokes
+                // grants past their cap or unused for 30 days. Nothing while OAuth is off.
+                val mcpOAuthSweepFiber: IO[Option[cats.effect.FiberIO[Unit]]] =
+                  mcpOAuthStore.traverse(s =>
+                    ai.starlake.quack.mcp.oauth.McpOAuthSweep.loop(
+                      isLeader = () => coordinator.forall(_.isLeader),
+                      sweep = () => s.sweep(),
+                      revocations = mcpOAuthRevocations
+                    )
+                  )
 
                 // `dispatchers` builds fresh loop closures per call, so it is
                 // evaluated exactly once here.
@@ -3242,20 +3252,23 @@ object Main extends IOApp with LazyLogging:
                                         moduleDispatcherFibers.flatMap { modDispFibers =>
                                           moduleSingletonFibers.flatMap { modSingFibers =>
                                             statementDeadlineFiber.flatMap { sdFiber =>
-                                              IO.never[Unit]
-                                                .guarantee(
-                                                  fiber.cancel *> stopHaLoops *> jFiber.cancel *>
-                                                    sdFiber.cancel *>
-                                                    pFiber.cancel *>
-                                                    rlFiber.cancel *> msFiber.cancel *>
-                                                    mdFiber.cancel *> asFiber.cancel *>
-                                                    hbFiber.cancel *> mpFiber.cancel *>
-                                                    beFiber.cancel *>
-                                                    pxFiber.cancel *>
-                                                    modDispFibers.traverse_(_.cancel) *>
-                                                    modSingFibers.traverse_(_.cancel) *>
-                                                    gracefulShutdown
-                                                )
+                                              mcpOAuthSweepFiber.flatMap { oaFiber =>
+                                                IO.never[Unit]
+                                                  .guarantee(
+                                                    fiber.cancel *> stopHaLoops *> jFiber.cancel *>
+                                                      sdFiber.cancel *>
+                                                      oaFiber.traverse_(_.cancel) *>
+                                                      pFiber.cancel *>
+                                                      rlFiber.cancel *> msFiber.cancel *>
+                                                      mdFiber.cancel *> asFiber.cancel *>
+                                                      hbFiber.cancel *> mpFiber.cancel *>
+                                                      beFiber.cancel *>
+                                                      pxFiber.cancel *>
+                                                      modDispFibers.traverse_(_.cancel) *>
+                                                      modSingFibers.traverse_(_.cancel) *>
+                                                      gracefulShutdown
+                                                  )
+                                              }
                                             }
                                           }
                                         }
