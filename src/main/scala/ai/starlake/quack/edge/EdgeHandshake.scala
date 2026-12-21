@@ -687,7 +687,9 @@ object EdgeHandshake:
 
   /** Whether a credential (a bearer, a Basic password or user name) is an OAuth value, whitespace
     * around it ignored: such a value is refused, and as a user name never written to an audit row.
-    * The REST login and password change apply it to the typed user name too.
+    * The REST login refuses one typed as the password or the user name, through
+    * [[carriesOAuthValue]]; the REST login and password change also keep a typed user name that is
+    * one out of their audit rows.
     */
   def namesOAuthValue(value: String): Boolean = OAuthTokens.isOAuthValue(value.trim)
 
