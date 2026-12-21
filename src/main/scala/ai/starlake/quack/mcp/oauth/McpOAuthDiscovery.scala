@@ -61,8 +61,10 @@ object McpOAuthDiscovery:
         .fold(IO.pure(Response[IO](Status.NotFound)))(r => json(protectedResource(s, r)))
   }
 
-  /** `mcp` with the discovery documents and `tokens` (the token and revocation endpoints) beside it
-    * while OAuth is on, `mcp` alone otherwise.
+  /** `mcp` with the discovery documents and `tokens` beside it while OAuth is on, `mcp` alone
+    * otherwise. `tokens` is every `/oauth` route: the token and revocation endpoints and the
+    * authorization flow (`/oauth/authorize`, its pages and the stylesheet), all outside the API
+    * guard.
     */
   def mount(
       mcp: HttpRoutes[IO],
