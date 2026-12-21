@@ -347,7 +347,11 @@ final case class ClientConfigResponse(
     starlakeUrl: Option[String] = None,
     // The sidebar links the loaded modules declare (ManagerModule.consoleLinks), in module load
     // order then declaration order; the console shows each to its audience.
-    consoleLinks: List[ConsoleLinkView] = Nil
+    consoleLinks: List[ConsoleLinkView] = Nil,
+    // The OAuth issuer of MCP while chat clients may sign in with OAuth (QOD_MCP_OAUTH_ENABLED);
+    // None otherwise. The console shows Connected apps, the tenant's switch and Quick Connect's
+    // chat connector only while it is set; a tenant's URL is `<issuer>/mcp/t/<tenant id>`.
+    mcpOAuthIssuer: Option[String] = None
 )
 
 /** A module's console sidebar link: `audience` is `tenant`, `staff` or `everyone`; `group` is `top`

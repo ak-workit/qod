@@ -580,6 +580,17 @@ object BootPreflight extends LazyLogging:
     if v == 0 then s"personal access token lifetimes: no ceiling ($source)"
     else s"personal access token lifetimes: ceiling ${PatLifetime.show(v)} ($v s, $source)"
 
+  /** The boot line of OAuth sign-in on MCP (issue #496), printed while it is on: the issuer, the
+    * URL a tenant's chat clients add, and whether an allow-list narrows the clients. Printed with
+    * `println`, as the default log level would swallow it.
+    */
+  def mcpOAuthLine(s: ai.starlake.quack.mcp.oauth.McpOAuthSettings): String =
+    val clients =
+      if s.allowedClients.isEmpty then
+        "any client may ask, behind consent (QOD_MCP_OAUTH_ALLOWED_CLIENTS is empty)"
+      else s"${s.allowedClients.size} allowed client IDs (QOD_MCP_OAUTH_ALLOWED_CLIENTS)"
+    s"MCP OAuth: on, issuer ${s.issuer}; chat clients add ${s.issuer}/mcp/t/<tenant id>; $clients"
+
   private val PatExpiryCronName = "QOD_PAT_EXPIRY_MAIL_CRON (quack-on-demand.pat.expiryMailCron)"
 
   /** The token expiry email's schedule (owner, 2026-12-17): empty, or a schedule with no matching

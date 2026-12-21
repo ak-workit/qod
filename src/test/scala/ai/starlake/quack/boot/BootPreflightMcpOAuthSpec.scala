@@ -22,3 +22,15 @@ class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers with EitherVal
       "QOD_MGMT_PUBLIC_BASE_URL"
     )
   }
+
+  "mcpOAuthLine" should "name the issuer, the URL chat clients add and the allow-list" in {
+    val open = ai.starlake.quack.mcp.oauth.McpOAuthSettings("https://qod.example.com", Nil)
+    BootPreflight.mcpOAuthLine(open) shouldBe
+      "MCP OAuth: on, issuer https://qod.example.com; chat clients add " +
+      "https://qod.example.com/mcp/t/<tenant id>; any client may ask, behind consent " +
+      "(QOD_MCP_OAUTH_ALLOWED_CLIENTS is empty)"
+    val listed = open.copy(allowedClients = List("https://claude.ai/a", "https://claude.ai/b"))
+    BootPreflight.mcpOAuthLine(listed) should endWith(
+      "; 2 allowed client IDs (QOD_MCP_OAUTH_ALLOWED_CLIENTS)"
+    )
+  }

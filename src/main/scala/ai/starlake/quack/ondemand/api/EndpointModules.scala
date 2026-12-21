@@ -17,6 +17,7 @@ object EndpointModules:
     PatEndpoints,
     ProfileEndpoints,
     S3CredentialEndpoints,
+    OAuthGrantEndpoints,
     TelemetryEndpoints,
     FederatedSourceEndpoints,
     CatalogEndpoints,

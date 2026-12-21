@@ -688,16 +688,17 @@ object Main extends IOApp with LazyLogging:
           .from(mgrCfg.mcp, mgrCfg.auth.management.publicBaseUrl)
           .toOption
           .flatten
-    // Its grants, tokens and codes live next to the user rows they reference, in a pool of their
-    // own, as the PATs do; built only while OAuth is on.
+    mcpOAuth.foreach(s => println(BootPreflight.mcpOAuthLine(s)))
+    // Grants, tokens and codes live next to the user rows they reference, in a pool of their own,
+    // as the PATs do. Always built: users and admins list and revoke grants, and admins set the
+    // tenant opt-out, whatever the switch says; the OAuth routes use it only while OAuth is on.
+    val oauthGrantStore = ai.starlake.quack.ondemand.state.OAuthGrantStore.fromDefaultMetastore(
+      mgrCfg.defaultMetastore.asMap,
+      maxTtlSec = mgrCfg.pat.maxTtlSec,
+      tls = pgTls
+    )
     val mcpOAuthStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] =
-      mcpOAuth.map(_ =>
-        ai.starlake.quack.ondemand.state.OAuthGrantStore.fromDefaultMetastore(
-          mgrCfg.defaultMetastore.asMap,
-          maxTtlSec = mgrCfg.pat.maxTtlSec,
-          tls = pgTls
-        )
-      )
+      mcpOAuth.map(_ => oauthGrantStore)
     // An access token's principal, its owner checked as a PAT's is. MCP's view only: wired into
     // MCP, CredentialScopes' MCP view, RestCaller and audit attribution, never the API's view,
     // the REST data edge or FlightSQL (Q13).
@@ -2496,6 +2497,17 @@ object Main extends IOApp with LazyLogging:
         locationRules.dataFolderOverlap,
         auditRecorder
       )
+      // OAuth grants of MCP and the tenant opt-out (issue #496). Sessions and PATs only.
+      val oauthGrantHandlers = new ai.starlake.quack.ondemand.api.OAuthGrantHandlers(
+        oauthGrantStore,
+        sup,
+        ai.starlake.quack.ondemand.api.RestCaller(
+          sessionOf = jwtSessionOf,
+          patOf = patAuthenticator.resolve
+        ),
+        mcpOAuthRevocations,
+        auditRecorder
+      )
       // The node-to-manager credentials fetch (POST /api/internal/authz/credentials), served by the
       // node verdict listener, not the REST port; it answers only handles this replica minted
       // (issuedHandles).
@@ -2876,6 +2888,8 @@ object Main extends IOApp with LazyLogging:
         tenantLocations = Some(tenantLocationHandlers),
         workloadIdentity = Some(workloadIdentityHandlers),
         s3Credentials = Some(s3CredentialHandlers),
+        oauthGrants = Some(oauthGrantHandlers),
+        mcpOAuthIssuer = mcpOAuth.map(_.issuer),
         staffPrincipal = sup.staffPrincipal
       )
       // Nodes' verdict and credential calls: a listener of their own, bound with REST.
@@ -3092,7 +3106,7 @@ object Main extends IOApp with LazyLogging:
                   store = store,
                   userStore = userStore,
                   patStore = patStore,
-                  oauthGrantStore = mcpOAuthStore,
+                  oauthGrantStore = Some(oauthGrantStore),
                   catalogReaders = catalogReaders,
                   tracker = tracker,
                   modules = modules,
@@ -3279,10 +3293,11 @@ object Main extends IOApp with LazyLogging:
                   mgrCfg.telemetry,
                   isLeader = () => coordinator.forall(_.isLeader)
                 )
-                // OAuth on MCP (issue #496): the leader deletes spent codes and tokens and revokes
-                // grants past their cap or unused for 30 days. Nothing while OAuth is off.
+                // OAuth on MCP (issue #496): the leader deletes spent codes and tokens and grants
+                // revoked more than 30 days ago, and revokes grants past their cap or unused for
+                // 30 days. It runs while OAuth is off too, as grants made before stay listed.
                 val mcpOAuthSweepFiber: IO[Option[cats.effect.FiberIO[Unit]]] =
-                  mcpOAuthStore.traverse(s =>
+                  Option(oauthGrantStore).traverse(s =>
                     ai.starlake.quack.mcp.oauth.McpOAuthSweep.loop(
                       isLeader = () => coordinator.forall(_.isLeader),
                       sweep = () => s.sweep(),
