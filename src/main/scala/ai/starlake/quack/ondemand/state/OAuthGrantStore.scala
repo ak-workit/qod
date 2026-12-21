@@ -1,0 +1,407 @@
+package ai.starlake.quack.ondemand.state
+
+import ai.starlake.quack.mcp.oauth.{IssuedTokens, OAuthTokens, Pkce}
+import ai.starlake.quack.model.Names
+import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
+import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
+
+import java.sql.{Connection, ResultSet, Timestamp}
+import java.time.Instant
+
+/** The grants of OAuth on MCP (issue #496, changeset 0071): a grant is what a user approved for one
+  * chat client on one MCP URL at one access level; its access tokens (an hour), its refresh tokens
+  * (rotated on every use) and the codes that start it (60 s, single use) are stored as their
+  * SHA-256.
+  *
+  * Every rule of a grant's life is decided here, in SQL, on the database's clock, so HA replicas
+  * agree: a grant is live while it is not revoked, its owner is enabled and of the grant's tenant,
+  * the tenant is neither disabled nor opted out (`qodstate_tenant.mcp_oauth_disabled`), it was used
+  * within [[OAuthGrantStore.IdleDays]] days, and it is under its cap: its creation plus its owner's
+  * PAT maximum (the user's, else the tenant's, capped by `QOD_PAT_MAX_TTL_SEC`; none when 0),
+  * computed at every read through [[PatStore.maximumJoins]] as a PAT's effective expiry is, so a
+  * lowered maximum stops grants at once and nothing has to be rewritten.
+  *
+  * A code is spent by any presentation; a second one revokes its grant. A refresh token is spent by
+  * a use from its own client on its own resource; a used one presented again revokes its grant
+  * (Q12). Issuing tokens locks the grant row, so it never overlaps a revocation of the grant.
+  */
+final class OAuthGrantStore(
+    jdbcUrl: String,
+    dbUser: String,
+    dbPassword: String,
+    /** `QOD_PAT_MAX_TTL_SEC`: the ceiling of every owner's maximum, as for PATs. */
+    maxTtlSec: Long,
+    poolSize: Int = 5
+) extends AutoCloseable:
+  import OAuthGrantStore.*
+
+  Class.forName("org.postgresql.Driver")
+
+  private val dataSource: HikariDataSource =
+    val hc = new HikariConfig()
+    hc.setJdbcUrl(jdbcUrl)
+    hc.setUsername(dbUser)
+    hc.setPassword(dbPassword)
+    hc.setMaximumPoolSize(poolSize)
+    hc.setMinimumIdle(math.min(2, poolSize))
+    hc.setConnectionTimeout(5000)
+    hc.setPoolName("qod-oauth-store")
+    new HikariDataSource(ReadCommitted.pin(hc))
+
+  def close(): Unit = dataSource.close()
+
+  private def withConn[A](f: Connection => A): A =
+    val c = dataSource.getConnection
+    try f(c)
+    finally c.close()
+
+  /** `f` in one transaction, committed when it returns and rolled back when it throws. */
+  private def inTx[A](f: Connection => A): A =
+    withConn { c =>
+      c.setAutoCommit(false)
+      try
+        val a = f(c)
+        c.commit()
+        a
+      catch
+        case e: Throwable =>
+          scala.util.Try(c.rollback())
+          throw e
+      finally c.setAutoCommit(true)
+    }
+
+  /** Every grant with its owner's name, its cap and whether it is live: the one expression every
+    * read of a grant uses, so no rule can drift between them.
+    */
+  private val Grants: String =
+    s"""SELECT g.*, u.username,
+       |  g.created_at + m.max_sec * INTERVAL '1 second' AS cap_at,
+       |  (g.revoked_at IS NULL AND u.enabled AND u.tenant = g.tenant
+       |   AND NOT COALESCE(t.disabled, false) AND NOT COALESCE(t.mcp_oauth_disabled, false)
+       |   AND COALESCE(g.last_used_at, g.created_at) > NOW() - INTERVAL '$IdleDays days'
+       |   AND (m.max_sec IS NULL OR g.created_at + m.max_sec * INTERVAL '1 second' > NOW())
+       |  ) AS live
+       |FROM qodstate_oauth_grant g
+       |JOIN qodstate_user u ON u.id = g.user_id
+       |LEFT JOIN qodstate_tenant t ON t.id = u.tenant
+       |${PatStore.maximumJoins(maxTtlSec, "t.pat_max_ttl_sec")}""".stripMargin
+
+  /** A new grant, live from now. PR 3's consent writes it, with the code [[issueCode]] mints. */
+  def createGrant(g: NewGrant): Grant =
+    val id = Names.newSurrogateId(GrantIdPrefix)
+    withConn { c =>
+      val ps = c.prepareStatement(
+        """INSERT INTO qodstate_oauth_grant
+          |  (id, user_id, tenant, client_id, client_host, client_name, redirect_uri, resource,
+          |   verb_ceiling)
+          |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+      )
+      try
+        ps.setString(1, id)
+        ps.setString(2, g.userId)
+        ps.setString(3, g.tenant)
+        ps.setString(4, g.clientId)
+        ps.setString(5, g.clientHost)
+        ps.setString(6, g.clientName.orNull)
+        ps.setString(7, g.redirectUri)
+        ps.setString(8, g.resource)
+        ps.setString(9, g.verbCeiling)
+        ps.executeUpdate()
+      finally ps.close()
+      readGrant(c, id).getOrElse(sys.error(s"grant $id vanished after its insert"))
+    }
+
+  def grant(id: String): Option[Grant] = withConn(readGrant(_, id))
+
+  /** A code for grant `grantId`, good for [[CodeSeconds]] seconds: the raw value, shown once. */
+  def issueCode(
+      grantId: String,
+      codeChallenge: String,
+      redirectUri: String,
+      clientId: String,
+      resource: String
+  ): String =
+    val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"""INSERT INTO qodstate_oauth_code
+           |  (code_hash, grant_id, code_challenge, redirect_uri, client_id, resource, expires_at)
+           |VALUES (?, ?, ?, ?, ?, ?, NOW() + INTERVAL '$CodeSeconds seconds')""".stripMargin
+      )
+      try
+        ps.setString(1, OAuthTokens.hash(code))
+        ps.setString(2, grantId)
+        ps.setString(3, codeChallenge)
+        ps.setString(4, redirectUri)
+        ps.setString(5, clientId)
+        ps.setString(6, resource)
+        ps.executeUpdate()
+        code
+      finally ps.close()
+    }
+
+  /** The token request of `grant_type=authorization_code`: the code is spent in one statement
+    * whatever follows; then it must be fresh, its redirect URI and client ID must equal the
+    * request's, its resource the request's when one is sent, its challenge the verifier's S256, and
+    * its grant live. A code presented again revokes its grant (`reuse`).
+    */
+  def redeemCode(r: CodeRedemption): Redeemed =
+    if !r.code.startsWith(OAuthTokens.CodePrefix) then Redeemed.Refused
+    else
+      inTx { c =>
+        val hash = OAuthTokens.hash(r.code)
+        consumeCode(c, hash) match
+          case Some(code) =>
+            val matches =
+              code.fresh && code.redirectUri == r.redirectUri && code.clientId == r.clientId &&
+                r.resource.forall(_ == code.resource) && Pkce.matches(r.verifier, code.challenge)
+            if !matches then Redeemed.Refused
+            else
+              lockLive(c, code.grantId).fold(Redeemed.Refused)(g =>
+                Redeemed.Issued(issueTokens(c, g), g)
+              )
+          case None =>
+            spentCodeGrant(c, hash)
+              .flatMap(revokeIn(c, _, Reason.Reuse))
+              .fold(Redeemed.Refused)((g, _) => Redeemed.Reused(g))
+      }
+
+  private def consumeCode(c: Connection, hash: String): Option[CodeRow] =
+    val ps = c.prepareStatement(
+      """UPDATE qodstate_oauth_code SET used_at = NOW()
+        |WHERE code_hash = ? AND used_at IS NULL
+        |RETURNING grant_id, code_challenge, redirect_uri, client_id, resource,
+        |  expires_at > NOW() AS fresh""".stripMargin
+    )
+    try
+      ps.setString(1, hash)
+      val rs = ps.executeQuery()
+      try
+        Option.when(rs.next())(
+          CodeRow(
+            grantId = rs.getString("grant_id"),
+            challenge = rs.getString("code_challenge"),
+            redirectUri = rs.getString("redirect_uri"),
+            clientId = rs.getString("client_id"),
+            resource = rs.getString("resource"),
+            fresh = rs.getBoolean("fresh")
+          )
+        )
+      finally rs.close()
+    finally ps.close()
+
+  private def spentCodeGrant(c: Connection, hash: String): Option[String] =
+    firstString(
+      c,
+      "SELECT grant_id FROM qodstate_oauth_code WHERE code_hash = ? AND used_at IS NOT NULL",
+      hash
+    )
+
+  /** Grant `grantId` locked for this transaction, when it is live. */
+  private def lockLive(c: Connection, grantId: String): Option[Grant] =
+    val lock = c.prepareStatement("SELECT id FROM qodstate_oauth_grant WHERE id = ? FOR UPDATE")
+    try
+      lock.setString(1, grantId)
+      lock.executeQuery().close()
+    finally lock.close()
+    readGrant(c, grantId).filter(_.live)
+
+  /** A new access and refresh token for live grant `g`, each expiring no later than its cap, and
+    * the grant stamped used.
+    */
+  private def issueTokens(c: Connection, g: Grant): IssuedTokens =
+    val access  = OAuthTokens.mint(OAuthTokens.AccessPrefix)
+    val refresh = OAuthTokens.mint(OAuthTokens.RefreshPrefix)
+    val ps      = c.prepareStatement(
+      s"""INSERT INTO qodstate_oauth_token (token_hash, grant_id, kind, expires_at) VALUES
+         |  (?, ?, 'access',
+         |   LEAST(NOW() + INTERVAL '$AccessSeconds seconds', CAST(? AS TIMESTAMPTZ))),
+         |  (?, ?, 'refresh', LEAST(NOW() + INTERVAL '$IdleDays days', CAST(? AS TIMESTAMPTZ)))
+         |RETURNING kind,
+         |  GREATEST(1, CAST(EXTRACT(EPOCH FROM expires_at - NOW()) AS BIGINT)) AS left_sec""".stripMargin
+    )
+    val expiresIn =
+      try
+        ps.setString(1, OAuthTokens.hash(access))
+        ps.setString(2, g.id)
+        setInstant(ps, 3, g.capAt)
+        ps.setString(4, OAuthTokens.hash(refresh))
+        ps.setString(5, g.id)
+        setInstant(ps, 6, g.capAt)
+        val rs = ps.executeQuery()
+        try
+          Iterator
+            .continually(rs)
+            .takeWhile(_.next())
+            .map(r => (r.getString("kind"), r.getLong("left_sec")))
+            .toList
+            .collectFirst { case ("access", left) => left }
+            .getOrElse(AccessSeconds)
+        finally rs.close()
+      finally ps.close()
+    stampUsed(c, g.id)
+    IssuedTokens(access, refresh, expiresIn)
+
+  private def stampUsed(c: Connection, grantId: String): Unit =
+    val ps = c.prepareStatement("UPDATE qodstate_oauth_grant SET last_used_at = NOW() WHERE id = ?")
+    try
+      ps.setString(1, grantId)
+      ps.executeUpdate()
+      ()
+    finally ps.close()
+
+  /** Revoke grant `grantId` as `reason` unless it is revoked already: the grant as it then stands
+    * and whether this call revoked it; None when there is no such grant.
+    */
+  private def revokeIn(c: Connection, grantId: String, reason: String): Option[(Grant, Boolean)] =
+    val ps = c.prepareStatement(
+      "UPDATE qodstate_oauth_grant SET revoked_at = NOW(), revoked_reason = ? " +
+        "WHERE id = ? AND revoked_at IS NULL"
+    )
+    val changed =
+      try
+        ps.setString(1, reason)
+        ps.setString(2, grantId)
+        ps.executeUpdate() > 0
+      finally ps.close()
+    readGrant(c, grantId).map(g => (g, changed))
+
+  private def readGrant(c: Connection, id: String): Option[Grant] =
+    val ps = c.prepareStatement(s"SELECT * FROM ($Grants) gl WHERE gl.id = ?")
+    try
+      ps.setString(1, id)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(grantOf(rs)) else None
+      finally rs.close()
+    finally ps.close()
+
+  private def firstString(c: Connection, sql: String, arg: String): Option[String] =
+    val ps = c.prepareStatement(sql)
+    try
+      ps.setString(1, arg)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(rs.getString(1)) else None
+      finally rs.close()
+    finally ps.close()
+
+  private def setInstant(ps: java.sql.PreparedStatement, i: Int, at: Option[Instant]): Unit =
+    at match
+      case Some(t) => ps.setTimestamp(i, Timestamp.from(t))
+      case None    => ps.setNull(i, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+
+object OAuthGrantStore:
+
+  /** An access token's life (Q11). */
+  val AccessSeconds: Long = 3600L
+
+  /** A refresh token's lapse and a grant's idle lapse (Q11). */
+  val IdleDays: Int = 30
+
+  /** A code's life. */
+  val CodeSeconds: Int = 60
+
+  /** `oag-<32 hex>`: the width of a PAT id, so the kill broadcast's batches hold as many. */
+  val GrantIdPrefix: String = "oag"
+
+  /** The values of `qodstate_oauth_grant.revoked_reason` (changeset 0071's check). */
+  object Reason:
+    val Client = "client"
+    val User   = "user"
+    val Admin  = "admin"
+    val OptOut = "opt_out"
+    val Cap    = "cap"
+    val Idle   = "idle"
+    val Reuse  = "reuse"
+
+  final case class NewGrant(
+      userId: String,
+      tenant: String,
+      clientId: String,
+      clientHost: String,
+      clientName: Option[String],
+      redirectUri: String,
+      resource: String,
+      verbCeiling: String
+  ):
+    require(verbCeiling == "RO" || verbCeiling == "RW", "a grant's access level is RO or RW")
+
+  final case class Grant(
+      id: String,
+      userId: String,
+      username: String,
+      tenant: String,
+      clientId: String,
+      clientHost: String,
+      clientName: Option[String],
+      redirectUri: String,
+      resource: String,
+      verbCeiling: String,
+      createdAt: Instant,
+      lastUsedAt: Option[Instant],
+      capAt: Option[Instant],
+      revokedAt: Option[Instant],
+      revokedReason: Option[String],
+      live: Boolean
+  )
+
+  final case class CodeRedemption(
+      code: String,
+      verifier: String,
+      redirectUri: String,
+      clientId: String,
+      resource: Option[String]
+  )
+
+  /** A token request's outcome: tokens; a refusal (one answer for every cause); or a reuse, whose
+    * grant is revoked now and whose statements the caller ends.
+    */
+  enum Redeemed:
+    case Issued(tokens: IssuedTokens, grant: Grant)
+    case Refused
+    case Reused(grant: Grant)
+
+  private final case class CodeRow(
+      grantId: String,
+      challenge: String,
+      redirectUri: String,
+      clientId: String,
+      resource: String,
+      fresh: Boolean
+  )
+
+  private def instant(rs: ResultSet, col: String): Option[Instant] =
+    Option(rs.getTimestamp(col)).map(_.toInstant)
+
+  private[state] def grantOf(rs: ResultSet): Grant =
+    Grant(
+      id = rs.getString("id"),
+      userId = rs.getString("user_id"),
+      username = rs.getString("username"),
+      tenant = rs.getString("tenant"),
+      clientId = rs.getString("client_id"),
+      clientHost = rs.getString("client_host"),
+      clientName = Option(rs.getString("client_name")),
+      redirectUri = rs.getString("redirect_uri"),
+      resource = rs.getString("resource"),
+      verbCeiling = rs.getString("verb_ceiling"),
+      createdAt = rs.getTimestamp("created_at").toInstant,
+      lastUsedAt = instant(rs, "last_used_at"),
+      capAt = instant(rs, "cap_at"),
+      revokedAt = instant(rs, "revoked_at"),
+      revokedReason = Option(rs.getString("revoked_reason")),
+      live = rs.getBoolean("live")
+    )
+
+  /** Built from the default metastore, as [[PatStore.fromDefaultMetastore]] is. */
+  def fromDefaultMetastore(
+      meta: Map[String, String],
+      maxTtlSec: Long,
+      tls: PgTls = PgTls.fromEnv()
+  ): OAuthGrantStore =
+    def required(k: String) =
+      meta
+        .get(k)
+        .filter(_.nonEmpty)
+        .getOrElse(sys.error(s"defaultMetastore.$k must be set for OAuthGrantStore"))
+    val url = PgJdbcUrl.build(required("pgHost"), required("pgPort"), required("dbName"), tls)
+    new OAuthGrantStore(url, required("pgUser"), required("pgPassword"), maxTtlSec)
