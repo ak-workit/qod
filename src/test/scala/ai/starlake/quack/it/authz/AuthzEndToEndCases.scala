@@ -2925,12 +2925,14 @@ abstract class AuthzEndToEndCases(
   "the catalog REST endpoints that run SQL as the caller" should "honour a token's databases axis and verb ceiling (review N5)" in {
     ready()
     val (one, two, _) = rordersHistory
-    val elsewhere     = patOf("erin", "cat-elsewhere", "databases" -> Json.arr(s(files)))
-    val base          = s"/api/catalog/tenant/$Acme/database/$lake/schemas/main/tables/rorders"
+    // A token restricted on databases holds none of its owner's admin standing, so the REST
+    // guard refuses these admin routes before the route's own databases check.
+    val elsewhere = patOf("erin", "cat-elsewhere", "databases" -> Json.arr(s(files)))
+    val base      = s"/api/catalog/tenant/$Acme/database/$lake/schemas/main/tables/rorders"
     List(s"$base/preview?asOf=$two", s"$base/data-diff?from=$one&to=$two").foreach { path =>
       val (c, b) = stack.getStatus(path, elsewhere)
       withClue(s"$path: $b")(c shouldBe 403)
-      b should include("token_scope")
+      b should include("admin_required")
     }
     val restoreBody = obj(
       "tenant"   -> s(Acme),
@@ -2941,7 +2943,7 @@ abstract class AuthzEndToEndCases(
     )
     val (rc, rb) = stack.postStatus("/api/catalog/restore", restoreBody, elsewhere)
     withClue(rb)(rc shouldBe 403)
-    rb should include("token_scope")
+    rb should include("admin_required")
     // A read-only token may preview but not restore (a restore replaces the table): the REST
     // guard refuses it before the route.
     val readOnly = patOf("erin", "cat-ro", "verbCeiling" -> s("RO"))
