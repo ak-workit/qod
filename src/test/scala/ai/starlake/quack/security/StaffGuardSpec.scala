@@ -491,7 +491,8 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
     serverVersion = "test",
     limits = RestLimitsConfig(),
     textForTenant = identity,
-    managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
+    managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop,
+    oauth = None
   ).routes.orNotFound
 
   private def mcpPing(token: String): Status =

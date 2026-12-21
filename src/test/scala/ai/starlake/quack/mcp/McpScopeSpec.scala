@@ -42,7 +42,8 @@ class McpScopeSpec extends AnyFlatSpec with Matchers:
       serverVersion = "test",
       limits = RestLimitsConfig(),
       textForTenant = identity,
-      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
+      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop,
+      oauth = None
     )
 
   private def rpc(r: McpRoutes, body: String): String =

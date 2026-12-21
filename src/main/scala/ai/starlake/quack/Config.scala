@@ -499,6 +499,22 @@ final case class PatConfig(
     expiryMailCron: String = "0 8 * * *"
 )
 
+/** OAuth sign-in on the MCP endpoint for chat clients (issue #496). Off by default. */
+final case class McpOAuthConfig(
+    @field @ConfigField(
+      envVar = "QOD_MCP_OAUTH_ENABLED",
+      description = "Serve OAuth sign-in on the MCP endpoint for chat clients. Needs " +
+        "QOD_MCP_ENABLED and QOD_MGMT_PUBLIC_BASE_URL set to the manager's https:// origin."
+    )
+    enabled: Boolean = false,
+    @field @ConfigField(
+      envVar = "QOD_MCP_OAUTH_ALLOWED_CLIENTS",
+      description = "Comma-separated client IDs (the https:// URLs of their metadata documents) " +
+        "that may ask for OAuth sign-in on MCP. Empty: any client, behind the consent page."
+    )
+    allowedClients: String = ""
+)
+
 /** MCP server for AI agents at POST /mcp. Auth: a personal access token as Bearer; session JWTs and
   * passwords are never accepted there.
   */
@@ -512,7 +528,8 @@ final case class McpConfig(
       envVar = "QOD_MCP_MAX_ROWS",
       description = "Hard cap on rows returned by the run_sql MCP tool."
     )
-    maxRows: Int = 500
+    maxRows: Int = 500,
+    oauth: McpOAuthConfig = McpOAuthConfig()
 )
 
 final case class TelemetryConfig(

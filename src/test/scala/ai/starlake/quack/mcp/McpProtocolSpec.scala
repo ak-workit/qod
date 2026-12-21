@@ -104,7 +104,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
       serverVersion = "test",
       limits = RestLimitsConfig(),
       textForTenant = t => if t.contains("names-the-server") then "withheld" else t,
-      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
+      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop,
+      oauth = None
     ).routes.orNotFound
 
   private def postWith(body: String, authorization: Option[String]): Response[IO] =
@@ -301,7 +302,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
       serverVersion = "test",
       limits = limits,
       textForTenant = identity,
-      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
+      managedBucketMask = ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop,
+      oauth = None
     ).routes.orNotFound
 
   private def mcpRequest(bearer: String): Request[IO] =
@@ -393,7 +395,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
         "test",
         RestLimitsConfig(),
         identity,
-        ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop
+        ai.starlake.quack.ondemand.storage.ManagedBucketMask.Noop,
+        None
       )
     }
     thrown.getMessage should include("rest")
@@ -481,7 +484,8 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
       serverVersion = "test",
       limits = RestLimitsConfig(),
       textForTenant = identity,
-      managedBucketMask = managedMask
+      managedBucketMask = managedMask,
+      oauth = None
     ).routes.orNotFound
     val params = Json.obj("name" -> Json.fromString(tool), "arguments" -> args)
     val req    = Request[IO](Method.POST, Uri.unsafeFromString("/mcp"))

@@ -553,6 +553,12 @@ object BootPreflight extends LazyLogging:
   def checkPatMaxTtl(v: Long): Either[String, Unit] =
     PatLifetime.ceilingError(v).toLeft(())
 
+  /** OAuth sign-in on MCP (issue #496): MCP on, `QOD_MGMT_PUBLIC_BASE_URL` an https:// (or loopback
+    * http://) origin, and client IDs that are https:// URLs. Nothing to check while off.
+    */
+  def checkMcpOAuth(mcp: ai.starlake.quack.McpConfig, publicBaseUrl: String): Either[String, Unit] =
+    ai.starlake.quack.mcp.oauth.McpOAuthSettings.from(mcp, publicBaseUrl).map(_ => ())
+
   /** Refuses a negative statement time limit (`QOD_STATEMENT_TIMEOUT_SEC`); 0 is none. */
   def checkStatementTimeout(v: Int): Either[String, Unit] =
     Either.cond(
