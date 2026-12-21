@@ -8,6 +8,7 @@ import ai.starlake.quack.edge.auth.{
   IdentityNaming
 }
 import ai.starlake.quack.edge.workload.{WorkloadRefusal, WorkloadSignIn}
+import ai.starlake.quack.mcp.oauth.OAuthTokens
 import ai.starlake.quack.model.{PoolKey, Tenant}
 import ai.starlake.quack.ondemand.api.SessionTokenStore
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, AuthzRequest, HandshakeDenial}
@@ -140,8 +141,9 @@ final class EdgeHandshake(
         )
         Left(failure)
 
-  /** A workload proof and a personal access token each take their own path; any other credential
-    * the existing one.
+  /** An OAuth value of MCP is refused first ([[EdgeHandshake.carriesOAuthValue]]); then a workload
+    * proof and a personal access token each take their own path, and any other credential the
+    * existing one.
     */
   private def decide(
       bearer: Option[String],
@@ -151,12 +153,27 @@ final class EdgeHandshake(
       superuser: Boolean,
       client: Option[String]
   ): Either[EdgeHandshake.Refused, HandshakeBound] =
-    EdgeHandshake.workloadProofOf(bearer) match
-      case Some(proof) => decideWorkload(proof, poolHdr, tenantHdr, superuser, client)
-      case None        =>
-        EdgeHandshake.patTokenOf(bearer, basicPair) match
-          case Some(token) => decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
-          case None        => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
+    if EdgeHandshake.carriesOAuthValue(bearer, basicPair) then
+      import EdgeHandshake.{Refused, Who}
+      Left(
+        Refused(
+          HandshakeFailure.Unauthenticated(EdgeHandshake.OAuthValueRefused),
+          HandshakeAudit.InvalidCredentials,
+          Who(
+            None,
+            tenantHdr.map(_.trim).filter(_.nonEmpty),
+            poolHdr.map(_.trim).filter(_.nonEmpty)
+          )
+        )
+      )
+    else
+      EdgeHandshake.workloadProofOf(bearer) match
+        case Some(proof) => decideWorkload(proof, poolHdr, tenantHdr, superuser, client)
+        case None        =>
+          EdgeHandshake.patTokenOf(bearer, basicPair) match
+            case Some(token) =>
+              decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
+            case None => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
 
   /** A tenant user's token: its owner, in its owner's tenant, on the named pool, attenuated by the
     * token's restriction (which reaches the node's decide step through the AuthzRequest).
@@ -652,6 +669,18 @@ object EdgeHandshake:
   /** The bearer when it is a workload identity proof (`qod_wi_v1_...`). */
   def workloadProofOf(bearer: Option[String]): Option[String] =
     bearer.filter(_.startsWith(WorkloadSignIn.ProofPrefix))
+
+  /** Whether the bearer or the Basic password is a value of OAuth on MCP (issue #496): an access or
+    * refresh token or a code, good on MCP only (Q13). Refused before the PAT path, the workload
+    * path and every provider, so one never reaches the database authenticator or an identity
+    * provider's password grant.
+    */
+  def carriesOAuthValue(bearer: Option[String], basicPair: Option[(String, String)]): Boolean =
+    bearer.exists(OAuthTokens.isOAuthValue) ||
+      basicPair.exists((_, password) => OAuthTokens.isOAuthValue(password))
+
+  /** The refusal of an OAuth value, which names none of it. */
+  val OAuthValueRefused: String = "an OAuth token of MCP is accepted on MCP only"
 
   val WorkloadAuthMethod: String      = "workload"
   val WorkloadUnavailableHere: String =
