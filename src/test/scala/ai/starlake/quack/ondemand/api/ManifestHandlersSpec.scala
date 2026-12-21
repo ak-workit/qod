@@ -25,7 +25,8 @@ class ManifestHandlersSpec extends AnyFlatSpec with Matchers:
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
   "ManifestHandlers.export" should "return a v1 YAML manifest" in {
@@ -67,7 +68,8 @@ class ManifestHandlersSpec extends AnyFlatSpec with Matchers:
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
     val yaml =
       """apiVersion: quack-on-demand/v1

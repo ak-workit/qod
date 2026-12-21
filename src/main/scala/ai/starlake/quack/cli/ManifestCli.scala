@@ -38,7 +38,7 @@ object ManifestCli:
         System.err.println(s"invalid yaml: ${e.getMessage}")
         1
       case Right(m) =>
-        ManifestImporter.apply(
+        ManifestImporter.importManifest(
           m,
           store,
           requireEncryption = requireEncryption,
@@ -47,9 +47,17 @@ object ManifestCli:
           case Left(errs) =>
             errs.foreach(e => System.err.println(s"error: $e"))
             1
-          case Right(_) =>
+          // No manager runs in this process, so the grants a tenant's opt-out revoked are refused
+          // at once by any running manager, but their statements are not ended here.
+          case Right(applied) =>
             System.err.println(
               s"applied: ${m.tenants.size} tenants, ${m.roles.size} roles, " +
                 s"${m.groups.size} groups, ${m.users.size} users"
             )
+            if applied.revokedGrants.nonEmpty then
+              System.err.println(
+                s"revoked ${applied.revokedGrants.size} OAuth grant(s) of MCP: their tenant turned " +
+                  "OAuth off. A running manager stops their tokens at once, but ends no statement " +
+                  "they started: restart it to end those."
+              )
             0

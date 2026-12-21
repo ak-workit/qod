@@ -238,7 +238,12 @@ final case class ManifestTenant(
     // The tenant's maximum personal access token lifetime in seconds. Export always writes it, 0
     // for none. On import: absent keeps the stored value (a manifest from an earlier release never
     // loosens a limit), 0 clears it, 3600 or more sets it (above the ceiling: kept, capped at use).
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    // Whether chat clients may sign in on MCP with OAuth (issue #496): false is the tenant's
+    // opt-out. Export always writes it. On import: absent keeps the stored value, false turns
+    // OAuth off and revokes every grant of the tenant (as tenant/setMcpOAuth does), true turns it
+    // on and restores no grant.
+    mcpOAuth: Option[Boolean] = None
 ):
   /** Prints `clientSecret`, and the value of a `clientSecret` key inside `authConfig` (which the
     * importer refuses), as [[FederatedSecret.RedactedMarker]], the way
@@ -254,7 +259,7 @@ final case class ManifestTenant(
       s"authProvider=$authProvider,authConfig=$shownAuthConfig," +
       s"clientSecret=${clientSecret.map(_ => FederatedSecret.RedactedMarker)}," +
       s"tenantDbs=$tenantDbs,pools=$pools,acl=$acl,locations=$locations," +
-      s"workloadIssuers=$workloadIssuers,patMaxTtlSec=$patMaxTtlSec)"
+      s"workloadIssuers=$workloadIssuers,patMaxTtlSec=$patMaxTtlSec,mcpOAuth=$mcpOAuth)"
 
 final case class ManifestTablePermission(
     catalog: String,

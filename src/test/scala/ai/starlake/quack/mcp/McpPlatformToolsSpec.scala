@@ -186,7 +186,8 @@ class McpPlatformToolsSpec extends AnyFlatSpec with Matchers:
         sup,
         managerVersion = "test",
         hostname = "host",
-        requireEncryption = false
+        requireEncryption = false,
+        mcpOAuthRevoked = _ => ()
       )
       val cfgH     = new ConfigHandlers(ConfigFactory.load(), liveConfigEntries)
       val historyH = new HistoryHandlers(NoopTelemetryStore)

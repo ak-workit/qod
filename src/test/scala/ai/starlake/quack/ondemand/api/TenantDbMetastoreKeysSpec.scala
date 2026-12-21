@@ -239,7 +239,8 @@ class TenantDbMetastoreKeysSpec extends AnyFlatSpec with Matchers with OptionVal
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
   /** `store`'s manifest export, and every line the exporter logs meanwhile at every level (the

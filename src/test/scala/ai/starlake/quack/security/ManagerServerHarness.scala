@@ -822,7 +822,8 @@ object ManagerServerHarness:
       supervisor = sup,
       managerVersion = "test-harness",
       hostname = "localhost",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
     // MCP endpoint over the SAME handler instances the REST surface uses, mirroring
