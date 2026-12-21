@@ -814,6 +814,43 @@ final case class UserS3ListRequest(userId: String)
 
 final case class UserS3RemoveRequest(userId: String, id: String)
 
+/** One OAuth grant of MCP (issue #496), as the grant lists show it: the client, the access level
+  * and the times; never a token. `live` is false once it is revoked, its owner or tenant stops it,
+  * it lapses unused or passes its cap.
+  */
+final case class OAuthGrantEntry(
+    id: String,
+    userId: String,
+    username: String,
+    tenant: String,
+    clientId: String,
+    clientHost: String,
+    clientName: Option[String],
+    /** `RO` (read only) or `RW` (read and write). */
+    access: String,
+    createdAt: java.time.Instant,
+    lastUsedAt: Option[java.time.Instant],
+    capAt: Option[java.time.Instant],
+    live: Boolean,
+    revokedAt: Option[java.time.Instant],
+    revokedReason: Option[String]
+)
+
+final case class OAuthGrantListResponse(grants: List[OAuthGrantEntry])
+
+/** `POST /api/profile/apps/list`: the caller's own grants; no field. */
+final case class ProfileAppsListRequest()
+
+final case class OAuthGrantRevokeRequest(id: String)
+
+final case class UserAppsListRequest(userId: String)
+
+/** `tenant`: the tenant's id or display name. */
+final case class SetTenantMcpOAuthRequest(tenant: String, enabled: Boolean)
+
+/** `revoked`: the grants turning OAuth off revoked (0 when it was off already, or turned on). */
+final case class TenantMcpOAuthResponse(tenant: String, enabled: Boolean, revoked: Int)
+
 /** OPA dry run for `user` on `pool`: without `sql`, the `connect` decision the edge would send;
   * with it, the statement run through a node of the (running) pool as the user, its `statement`
   * decision evaluated against the tenant's OPA. Nothing is executed and the decision cache is not
@@ -2338,6 +2375,13 @@ object Dtos:
   given Codec[ProfileS3RemoveRequest]         = deriveCodec
   given Codec[UserS3ListRequest]              = deriveCodec
   given Codec[UserS3RemoveRequest]            = deriveCodec
+  given Codec[OAuthGrantEntry]                = deriveCodec
+  given Codec[OAuthGrantListResponse]         = deriveCodec
+  given Codec[ProfileAppsListRequest]         = deriveCodec
+  given Codec[OAuthGrantRevokeRequest]        = deriveCodec
+  given Codec[UserAppsListRequest]            = deriveCodec
+  given Codec[SetTenantMcpOAuthRequest]       = deriveCodec
+  given Codec[TenantMcpOAuthResponse]         = deriveCodec
   given Codec[SetPoolDisabledRequest]         = deriveCodec
   given Codec[ConsoleLinkView]                = deriveCodec
   given Codec[ClientConfigResponse]           = deriveCodec

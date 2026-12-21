@@ -22,13 +22,34 @@ final class McpOAuthRevocations(killGrants: Set[String] => Unit, audit: AuditRec
       record(g, AuditActions.AuthOAuthRevoke, Map("by" -> by) ++ g.revokedReason.map("reason" -> _))
     )
 
+  /** A grant its user or an admin revoked through `/api` (`by`: `user` or `admin`): its statements
+    * end and the row names the caller as the actor (the PAT revoke's rule), the grant as the
+    * target, with its user, client ID and access level. Blocks: call inside `IO.blocking`.
+    */
+  def revokedByCaller(grant: OAuthGrantStore.Grant, by: String, token: Option[String]): Unit =
+    end(Set(grant.id))
+    audit.rest(
+      token,
+      "auth",
+      AuditActions.AuthOAuthRevoke,
+      "ok",
+      tenant = Some(grant.tenant),
+      target = Some(grant.id),
+      detail = Map(
+        "by"       -> by,
+        "user"     -> grant.username,
+        "clientId" -> grant.clientId,
+        "access"   -> grant.verbCeiling
+      ) ++ grant.revokedReason.map("reason" -> _)
+    )
+
   /** The tenant's MCP OAuth opt-out set (PR 4 serves it on REST, the CLI and the manifest): turned
     * on, every grant of the tenant is revoked, its statements end and each is audited as the
     * opt-out's. None when no tenant has the id `tenantId`.
     *
     * It blocks (the store's transaction, the kill and the audit writes all run on the calling
-    * thread), so call it inside `IO.blocking`. It writes one row per revoked grant and none for the
-    * opt-out itself: the admin row naming who set it, with its actor, is PR 4's.
+    * thread), so call it inside `IO.blocking`. It writes one row per revoked grant; the row naming
+    * who set the opt-out is its caller's (`OAuthGrantHandlers.setMcpOAuth`).
     */
   def setTenantOptOut(
       store: OAuthGrantStore,
