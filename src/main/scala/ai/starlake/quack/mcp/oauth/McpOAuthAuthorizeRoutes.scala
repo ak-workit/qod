@@ -38,12 +38,12 @@ import scala.concurrent.duration.*
   *      transaction under the tenant's lock, then the code, `state` and `iss` to the client.
   *
   * A redirect answers 302 after a GET and 303 after a POST, with `no-store` and `no-referrer`. A
-  * browser applies the page's `form-action` to the redirect that follows a form POST, so one to the
-  * client's redirect URI whose origin no CSP source can name (`http://[::1]:<port>/cb`, an https
-  * URI on an IP address: [[RedirectUris.cspNameable]]) is a page that goes on by itself
-  * ([[McpOAuthPages.returnTo]]); see `afterForm`. A form is read under the limits of a core public
-  * route, refused unread when chunked, not a form or too large. A failure of a backend (the grant
-  * store, the tenant lookup) answers a 503 page, and at approve the client's
+  * browser applies the page's `form-action` to every hop of the redirect chain a form POST starts,
+  * the client's own later redirects included, so after a POST one to an http(s) redirect URI is a
+  * page that goes on by itself ([[McpOAuthPages.returnTo]]), and only one to an app's own scheme,
+  * which the page's `form-action` names, a 303; see `afterForm`. A form is read under the limits of
+  * a core public route, refused unread when chunked, not a form or too large. A failure of a
+  * backend (the grant store, the tenant lookup) answers a 503 page, and at approve the client's
   * `temporarily_unavailable`, logged by its class and SQL state only.
   */
 final class McpOAuthAuthorizeRoutes(
@@ -321,17 +321,18 @@ final class McpOAuthAuthorizeRoutes(
   /** The one answer of a form POST that leads to `location`. A location of this server's own pages
     * (the consent page, the error page) is a path under `/oauth/`, which the page's `form-action
     * 'self'` allows: a 303. Any other location is `p`'s redirect URI with its query (a usable
-    * redirect URI is absolute, so it never starts with `/`): a 303 too when a CSP source names its
-    * origin, which the page's `form-action` then lists (`formTo`); else [[McpOAuthPages.returnTo]],
-    * a page that goes on by itself, as a browser would block the 303.
+    * redirect URI is absolute, so it never starts with `/`): a 303 when it is on an app's own
+    * scheme, which the page's `form-action` then lists (`formTo`), so the click still opens the
+    * app; for http(s), [[McpOAuthPages.returnTo]], a page that goes on by itself, as a browser
+    * would hold the client's own later redirects to the page's `form-action`.
     */
   private def afterForm(p: PendingRequest, location: String): Response[IO] =
-    if !location.startsWith("/oauth/") && !RedirectUris.cspNameable(p.redirectUri) then
+    if !location.startsWith("/oauth/") && formTo(p).isEmpty then
       McpOAuthPages.returnTo(location, p.clientHost)
     else redirect(location, afterPost = true)
 
-  /** The source a page's `form-action` names for `p`'s redirect URI, None when no CSP source can
-    * name its origin (`afterForm` then answers a page in place of a redirect there).
+  /** The source a page's `form-action` names for `p`'s redirect URI: its scheme for an app's own
+    * scheme, None for http(s) (`afterForm` then answers the return page in place of a redirect).
     */
   private def formTo(p: PendingRequest): Option[String] =
     RedirectUris.formActionSource(p.redirectUri)

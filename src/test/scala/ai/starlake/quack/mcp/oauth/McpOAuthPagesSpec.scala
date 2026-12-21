@@ -30,7 +30,8 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
     0L
   )
   private val signed = SignedIn(request, "u-1", "alice", "acme", "c")
-  private val formTo = Some("https://claude.ai")
+  // An https redirect URI: its pages' form-action names this server alone.
+  private val formTo = RedirectUris.formActionSource(request.redirectUri)
 
   private val pages = List(
     "error"    -> McpOAuthPages.error(Status.BadRequest, "x"),
@@ -61,37 +62,50 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  "a page with a form" should "let it post only to this server and the client's redirect origin" in {
-    McpOAuthPages.csp(formTo) should endWith("form-action 'self' https://claude.ai")
-    McpOAuthPages.csp(None) should endWith("form-action 'self'")
-  }
-
-  it should "name only this server when no CSP source can name the redirect origin" in {
-    val ipv6   = RedirectUris.formActionSource("http://[::1]:49152/cb")
-    val pinned =
-      SignedIn(request.copy(redirectUri = "http://[::1]:49152/cb"), "u-1", "alice", "acme", "c")
-    ipv6 shouldBe None
+  "a page with a form" should "post only to this server for every http(s) redirect URI" in {
+    formTo shouldBe None
     List(
-      "tenant"   -> McpOAuthPages.tenant("blob", "claude.ai", None, ipv6),
-      "password" -> McpOAuthPages.password(
-        "blob",
-        "claude.ai",
-        "acme",
-        None,
-        Status.Ok,
-        ipv6,
-        None
-      ),
-      "consent" -> McpOAuthPages.consent("blob", pinned, ipv6)
-    ).foreach { case (name, r) =>
-      withClue(s"$name: ") {
-        val csp = header(r, "Content-Security-Policy").get
-        csp should endWith("form-action 'self'")
-        csp should not include "[::1]"
+      "https://claude.ai/api/mcp/auth_callback",
+      "http://127.0.0.1:49152/cb",
+      "http://[::1]:49152/cb"
+    ).foreach { uri =>
+      val to     = RedirectUris.formActionSource(uri)
+      val pinned = SignedIn(request.copy(redirectUri = uri), "u-1", "alice", "acme", "c")
+      List(
+        "tenant"   -> McpOAuthPages.tenant("blob", "claude.ai", None, to),
+        "password" -> McpOAuthPages.password(
+          "blob",
+          "claude.ai",
+          "acme",
+          None,
+          Status.Ok,
+          to,
+          None
+        ),
+        "consent" -> McpOAuthPages.consent("blob", pinned, to)
+      ).foreach { case (name, r) =>
+        withClue(s"$uri, $name: ") {
+          val csp = header(r, "Content-Security-Policy").get
+          csp should endWith("form-action 'self'")
+          csp should not include RedirectUris.cspSource(uri)
+        }
       }
     }
-    McpOAuthPages.csp(RedirectUris.formActionSource("http://127.0.0.1:49152/cb")) should
-      endWith("form-action 'self' http://127.0.0.1:49152")
+  }
+
+  it should "post to this server and an app's own scheme for an app's redirect URI" in {
+    val uri    = "cursor://anysphere.cursor-retrieval/cb"
+    val to     = RedirectUris.formActionSource(uri)
+    val pinned = SignedIn(request.copy(redirectUri = uri), "u-1", "alice", "acme", "c")
+    List(
+      "tenant"   -> McpOAuthPages.tenant("blob", "claude.ai", None, to),
+      "password" -> McpOAuthPages.password("blob", "claude.ai", "acme", None, Status.Ok, to, None),
+      "consent"  -> McpOAuthPages.consent("blob", pinned, to)
+    ).foreach { case (name, r) =>
+      withClue(s"$name: ") {
+        header(r, "Content-Security-Policy").get should endWith("form-action 'self' cursor:")
+      }
+    }
   }
 
   "the consent page" should "lead with the client's host, escape its name and default to RO" in {

@@ -35,11 +35,13 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
   /** A client whose document lists two redirect URIs. */
   private val TwoUris = "https://two.example.com/oauth/client"
 
-  /** Clients on a loopback redirect URI a CSP source cannot name (`[::1]`) and one it can. */
-  private val V6Client   = "https://v6.example.com/oauth/client"
-  private val V6Redirect = "http://[::1]:8123/cb"
-  private val V4Client   = "https://v4.example.com/oauth/client"
-  private val V4Redirect = "http://127.0.0.1:8123/cb"
+  /** Clients on loopback redirect URIs (`[::1]`, `127.0.0.1`) and one on an app's own scheme. */
+  private val V6Client    = "https://v6.example.com/oauth/client"
+  private val V6Redirect  = "http://[::1]:8123/cb"
+  private val V4Client    = "https://v4.example.com/oauth/client"
+  private val V4Redirect  = "http://127.0.0.1:8123/cb"
+  private val AppClient   = "https://app.example.com/oauth/client"
+  private val AppRedirect = "cursor://anysphere.cursor-retrieval/cb"
 
   private val metadata: String => Either[String, ClientMetadata] = {
     case Client  => Right(ClientMetadata(Client, List(Redirect), Some("Claude")))
@@ -51,9 +53,10 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
           None
         )
       )
-    case V6Client => Right(ClientMetadata(V6Client, List(V6Redirect), None))
-    case V4Client => Right(ClientMetadata(V4Client, List(V4Redirect), None))
-    case _        => Left(ClientMetadataFetcher.Unresolved)
+    case V6Client  => Right(ClientMetadata(V6Client, List(V6Redirect), None))
+    case V4Client  => Right(ClientMetadata(V4Client, List(V4Redirect), None))
+    case AppClient => Right(ClientMetadata(AppClient, List(AppRedirect), None))
+    case _         => Left(ClientMetadataFetcher.Unresolved)
   }
 
   private final class Fx(
@@ -211,7 +214,7 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     val r = new Fx().run(authorize(base*))
     r.status shouldBe Status.Ok
     body(r) should include("""action="/oauth/tenant"""")
-    csp(r) should endWith("form-action 'self' https://claude.ai")
+    csp(r) should endWith("form-action 'self'")
     codec.pending(hiddenRequest(r)).toOption.get.tenant shouldBe None
   }
 
@@ -315,7 +318,7 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     fx.passwords shouldBe Nil
   }
 
-  it should "send a refusal back through a page for a redirect URI no CSP source names" in {
+  it should "send a refusal back through the return page for every http(s) redirect URI" in {
     val bob =
       AuthenticatedProfile("bob", "user", Set.empty, Map.empty, DatabaseAuthenticator.AuthMethod)
     val v6      = withParam("client_id", V6Client).filterNot(_._1 == "redirect_uri")
@@ -354,8 +357,9 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
         "password" -> "pw"
       )
     )
-    r4.status shouldBe Status.SeeOther
-    location(r4).get should startWith(V4Redirect + "?error=access_denied")
+    r4.status shouldBe Status.Ok
+    location(r4) shouldBe None
+    refreshTarget(r4) should startWith(V4Redirect + "?error=access_denied")
   }
 
   private def signedIn(fx: Fx, params: List[(String, String)] = base): (String, String) =
@@ -397,10 +401,11 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
         nonce
       )
     )
-    r.status shouldBe Status.SeeOther
-    location(r) shouldBe Some(
+    r.status shouldBe Status.Ok
+    location(r) shouldBe None
+    refreshTarget(r) shouldBe
       s"$Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
-    )
+    body(r) should include("Return to the application")
     cookie(r, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
     val (g, challenge) = fx.approved.head
     (g.userId, g.tenant, g.verbCeiling, g.resource, challenge) shouldBe
@@ -420,7 +425,8 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
         nonce
       )
     )
-    location(r).get should startWith(Redirect + "?error=access_denied")
+    r.status shouldBe Status.Ok
+    refreshTarget(r) should startWith(Redirect + "?error=access_denied")
     fx.approved shouldBe Nil
     fx.recorded.events.map(_.action) should contain("auth.oauth.deny")
   }
@@ -428,25 +434,25 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
   it should "send access_denied for a tenant closed meanwhile and temporarily_unavailable on a failure" in {
     val closing  = new Fx(approveAnswer = _ => Approved.TenantClosed)
     val (b1, n1) = signedIn(closing)
-    location(
+    refreshTarget(
       closing.run(
         withCookie(
           form("/oauth/consent", "request" -> b1, "access" -> "RO", "decision" -> "approve"),
           n1
         )
       )
-    ).get should
+    ) should
       include("error=access_denied")
     val failing  = new Fx(approveAnswer = _ => throw new java.sql.SQLException("down", "08006"))
     val (b2, n2) = signedIn(failing)
-    location(
+    refreshTarget(
       failing.run(
         withCookie(
           form("/oauth/consent", "request" -> b2, "access" -> "RO", "decision" -> "approve"),
           n2
         )
       )
-    ).get should
+    ) should
       include("error=temporarily_unavailable")
   }
 
@@ -466,9 +472,8 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     fx.approved shouldBe Nil
   }
 
-  it should "return to a redirect URI no CSP source names through a page, and to 127.0.0.1 with a 303" in {
-    val v6 = withParam("client_id", V6Client).filterNot(_._1 == "redirect_uri")
-    val v4 = withParam("client_id", V4Client).filterNot(_._1 == "redirect_uri")
+  it should "return to every http(s) redirect URI through the return page, and to an app's scheme with a 303" in {
+    def named(client: String) = withParam("client_id", client).filterNot(_._1 == "redirect_uri")
     def post(params: List[(String, String)], decision: String) =
       val fx            = new Fx()
       val (blob, nonce) = signedIn(fx, params)
@@ -478,26 +483,51 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
           nonce
         )
       )
-    val approve6 = post(v6, "approve")
-    approve6.status shouldBe Status.Ok
-    location(approve6) shouldBe None
-    refreshTarget(
-      approve6
-    ) shouldBe s"$V6Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
-    body(approve6) should include("v6.example.com")
-    cookie(approve6, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
-    val deny6 = post(v6, "deny")
-    deny6.status shouldBe Status.Ok
-    refreshTarget(deny6) should startWith(V6Redirect + "?error=access_denied")
-    refreshTarget(deny6) should endWith("state=st-1&iss=https%3A%2F%2Fqod.example.com")
-    val approve4 = post(v4, "approve")
-    approve4.status shouldBe Status.SeeOther
-    location(approve4) shouldBe Some(
-      s"$V4Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
+    List(
+      (named(V6Client), V6Redirect, "v6.example.com"),
+      (named(V4Client), V4Redirect, "v4.example.com"),
+      (base, Redirect, "claude.ai")
+    ).foreach { case (params, redirect, host) =>
+      withClue(s"$redirect: ") {
+        val approve = post(params, "approve")
+        approve.status shouldBe Status.Ok
+        location(approve) shouldBe None
+        refreshTarget(
+          approve
+        ) shouldBe s"$redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
+        body(approve) should include(host)
+        cookie(approve, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
+        val deny = post(params, "deny")
+        deny.status shouldBe Status.Ok
+        location(deny) shouldBe None
+        refreshTarget(deny) should startWith(redirect + "?error=access_denied")
+        refreshTarget(deny) should endWith("state=st-1&iss=https%3A%2F%2Fqod.example.com")
+      }
+    }
+    val app     = named(AppClient)
+    val consent = {
+      val fx            = new Fx()
+      val (blob, nonce) = signedIn(fx, app)
+      fx.run(
+        withCookie(
+          Request[IO](
+            Method.GET,
+            Uri.unsafeFromString("/oauth/consent").withQueryParam("request", blob)
+          ),
+          nonce
+        )
+      )
+    }
+    csp(consent) should endWith("form-action 'self' cursor:")
+    val approveApp = post(app, "approve")
+    approveApp.status shouldBe Status.SeeOther
+    location(approveApp) shouldBe Some(
+      s"$AppRedirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
     )
-    val deny4 = post(v4, "deny")
-    deny4.status shouldBe Status.SeeOther
-    location(deny4).get should startWith(V4Redirect + "?error=access_denied")
+    cookie(approveApp, McpOAuthCookie.Name).get.maxAge shouldBe Some(0L)
+    val denyApp = post(app, "deny")
+    denyApp.status shouldBe Status.SeeOther
+    location(denyApp).get should startWith(AppRedirect + "?error=access_denied")
   }
 
   "GET /oauth/error and the stylesheet" should "answer fixed texts and the CSS" in {

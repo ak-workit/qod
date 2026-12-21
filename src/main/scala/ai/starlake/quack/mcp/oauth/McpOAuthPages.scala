@@ -12,9 +12,11 @@ import scala.util.Using
 /** The server-rendered pages of OAuth on MCP (issue #496, Q15): no JavaScript, the console's CSS
   * tokens from [[StylesheetPath]], and on every page `Cache-Control: no-store`, `Referrer-Policy:
   * no-referrer`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a CSP whose
-  * `form-action` names this server and, once it is trusted, the redirect URI's origin (browsers
-  * apply `form-action` to the redirect that follows a form POST). Every value a page shows is
-  * escaped; no page shows a client ID, a token or a blob but as the form field that carries it.
+  * `form-action` names this server and, once it is trusted, a redirect URI on an app's own scheme
+  * (browsers apply `form-action` to the redirects that follow a form POST; an http(s) redirect URI
+  * is reached through [[returnTo]] instead). Every value a page shows is escaped; no page shows a
+  * client ID, a token or a blob but as the form field that carries it, save the return page, whose
+  * refresh and link carry the code or the error to the client's redirect URI.
   */
 object McpOAuthPages:
 
@@ -44,7 +46,7 @@ object McpOAuthPages:
   val TimedOutText    = "The request took too long to arrive."
 
   /** The pages' CSP. `formTo` is the redirect URI's [[RedirectUris.formActionSource]], None when
-    * the page has no form or a CSP source cannot name that origin.
+    * the page has no form or the redirect URI is http(s).
     */
   def csp(formTo: Option[String]): String =
     "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; " +
@@ -220,12 +222,12 @@ object McpOAuthPages:
     )
 
   /** The redirect back to the client after a form POST (the consent's approve or deny, an error
-    * answered to a form), when its redirect URI is not [[RedirectUris.cspNameable]]
-    * (`http://[::1]:<port>/cb`, an https URI on an IP address). A browser applies the page's
-    * `form-action` to the redirect that follows a POST, and no CSP source can name such an origin,
-    * so a 303 there would be blocked; this page goes on to `location` by itself, which
-    * `form-action` does not govern. It names `clientHost`, the client ID's host, and says nothing
-    * of signing in.
+    * answered to a form), for every `http` or `https` redirect URI. A browser applies the page's
+    * `form-action` to every hop of the redirect chain a POST starts (Chrome does), so a 303 would
+    * reach the client's endpoint and then block its own redirect to another origin, the user left
+    * on the consent page; and no CSP source can name some origins (`http://[::1]:<port>/cb`). This
+    * page goes on to `location` by itself, a fresh navigation `form-action` does not govern. It
+    * names `clientHost`, the client ID's host, and says nothing of signing in.
     */
   def returnTo(location: String, clientHost: String): Response[IO] =
     refreshTo(location, "Return to the application", s"Returning you to $clientHost.")

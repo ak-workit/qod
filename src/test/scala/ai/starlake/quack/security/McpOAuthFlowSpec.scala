@@ -256,6 +256,21 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       .group(1)
       .replace("&amp;", "&")
 
+  /** Where the return page goes back to the client (its meta refresh), unescaped. An approve or a
+    * deny answers it for every http(s) redirect URI, as a browser would hold a 303's later hops to
+    * the consent page's `form-action`.
+    */
+  private def returnTarget(r: HttpResponse[String]): String =
+    withClue(r.body()) {
+      r.statusCode() shouldBe 200
+      r.body() should include("Return to the application")
+      """http-equiv="refresh" content="0; url=([^"]+)"""".r
+        .findFirstMatchIn(r.body())
+        .getOrElse(fail("no meta refresh"))
+        .group(1)
+        .replace("&amp;", "&")
+    }
+
   private def param(url: String, name: String): Option[String] =
     url
       .dropWhile(_ != '?')
@@ -357,8 +372,8 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         List("request" -> hidden(page), "access" -> "RW", "decision" -> "approve"),
         List(oauthCookie)
       )
-      approved.statusCode() shouldBe 303
-      val toClient = location(approved)
+      location(approved) shouldBe ""
+      val toClient = returnTarget(approved)
       toClient should startWith(Redirect + "?code=qod_oac_")
       param(toClient, "state") shouldBe Some("st-flow")
       param(toClient, "iss") shouldBe Some(Issuer)
@@ -403,6 +418,7 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       withClue(tenantPage.body())(tenantPage.statusCode() shouldBe 200)
       val unknown =
         post(h, "/oauth/tenant", List("request" -> hidden(tenantPage), "tenant" -> "nobody"))
+      withClue(unknown.body())(unknown.statusCode() shouldBe 200)
       unknown.body() should include("No tenant has this id.")
       val passwordPage = post(
         h,
@@ -427,7 +443,11 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         "/oauth/login",
         List("request" -> hidden(passwordPage), "username" -> "alice", "password" -> "pw")
       )
-      signedIn.statusCode() shouldBe 303
+      withClue(signedIn.body())(signedIn.statusCode() shouldBe 303)
+      // The MCP sign-in is no console sign-in: no session, and no login row (the consent writes
+      // its own).
+      setCookie(signedIn, "qod_session") shouldBe None
+      recorded.events.map(_.action) should not contain "auth.login"
       val oauthCookie = setCookie(signedIn, "qod_oauth").get
       val page        = get(h, location(signedIn), List(oauthCookie))
       page.statusCode() shouldBe 200
@@ -437,10 +457,10 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         List("request" -> hidden(page), "access" -> "RO", "decision" -> "approve"),
         List(oauthCookie)
       )
-      approved.statusCode() shouldBe 303
       // The request named no redirect URI: the code goes to the one the document lists.
-      location(approved) should startWith(Redirect + "?code=qod_oac_")
-      val code        = param(location(approved), "code").get
+      val toClient = returnTarget(approved)
+      toClient should startWith(Redirect + "?code=qod_oac_")
+      val code        = param(toClient, "code").get
       val (access, _) = tokensOf(post(h, "/oauth/token", codeGrant(code, s"$Issuer/mcp", None)))
       toolNames(h, "/mcp", access) should contain("my_usage")
 
@@ -453,11 +473,13 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     withServer { (h, _, recorded) =>
       val passwordPage =
         get(h, authorizePath(Some(s"$Issuer/mcp/t/${SecurityFixtures.TenantId}"), None))
+      withClue(passwordPage.body())(passwordPage.statusCode() shouldBe 200)
       val signedIn = post(
         h,
         "/oauth/login",
         List("request" -> hidden(passwordPage), "username" -> "alice", "password" -> "pw")
       )
+      withClue(signedIn.body())(signedIn.statusCode() shouldBe 303)
       val oauthCookie = setCookie(signedIn, "qod_oauth").get
       val page        = get(h, location(signedIn), List(oauthCookie))
       val before      = grantCount()
@@ -467,11 +489,15 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
         List("request" -> hidden(page), "access" -> "RO", "decision" -> "deny"),
         List(oauthCookie)
       )
-      denied.statusCode() shouldBe 303
-      location(denied) should startWith(Redirect + "?error=access_denied")
+      val toClient = returnTarget(denied)
+      toClient should startWith(Redirect + "?error=access_denied")
+      param(toClient, "state") shouldBe Some("st-flow")
+      param(toClient, "iss") shouldBe Some(Issuer)
       setCookie(denied, "qod_oauth") shouldBe Some("qod_oauth=")
       grantCount() shouldBe before
-      recorded.events.map(_.action) should contain("auth.oauth.deny")
+      val row = recorded.events.find(_.action == "auth.oauth.deny").get
+      (row.actor, row.tenant, row.outcome) shouldBe ("alice", Some(SecurityFixtures.TenantId), "ok")
+      row.detail shouldBe Map("clientId" -> Client, "access" -> "RO")
     }
 
   /** Every grant row of the spec's database. */

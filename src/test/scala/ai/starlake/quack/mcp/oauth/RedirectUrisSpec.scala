@@ -61,37 +61,18 @@ class RedirectUrisSpec extends AnyFlatSpec with Matchers:
     RedirectUris.cspSource("cursor://anysphere.cursor-retrieval/cb") shouldBe "cursor:"
   }
 
-  "RedirectUris.cspNameable" should "take an app's scheme, a DNS name and 127.0.0.1" in
+  "RedirectUris.formActionSource" should "name an app's own scheme and no http(s) origin" in {
     List(
       "https://claude.ai/cb",
+      "https://claude.ai/api/mcp/auth_callback",
       "http://127.0.0.1:3000/cb",
       "http://localhost:3000/cb",
-      "cursor://cb",
-      "https://0xg/cb"
-    ).foreach(u => withClue(s"$u: ")(RedirectUris.cspNameable(u) shouldBe true))
-
-  it should "refuse an IPv6 literal and every other host the URL Standard reads as IPv4" in
-    List(
       "http://[::1]:3000/cb",
-      "https://[::1]/cb",
-      "https://192.0.2.10/cb",
-      "https://2130706433/cb",
-      "https://0x7f.1/cb",
-      "https://0x7f/cb",
-      "https://0X1F/cb",
-      "https://0x/cb",
-      "https://claude.ai./cb"
-    ).foreach(u => withClue(s"$u: ")(RedirectUris.cspNameable(u) shouldBe false))
-
-  "RedirectUris.formActionSource" should "be the CSP source only when one can name the origin" in {
-    RedirectUris.formActionSource("https://claude.ai/api/mcp/auth_callback") shouldBe
-      Some("https://claude.ai")
-    RedirectUris.formActionSource("http://127.0.0.1:33418/cb") shouldBe
-      Some("http://127.0.0.1:33418")
+      "https://192.0.2.10/cb"
+    ).foreach(u => withClue(s"$u: ")(RedirectUris.formActionSource(u) shouldBe None))
+    RedirectUris.formActionSource("cursor://cb") shouldBe Some("cursor:")
     RedirectUris.formActionSource("cursor://anysphere.cursor-retrieval/cb") shouldBe
       Some("cursor:")
-    RedirectUris.formActionSource("http://[::1]:3000/cb") shouldBe None
-    RedirectUris.formActionSource("https://192.0.2.10/cb") shouldBe None
   }
 
   "RedirectUris.withParams" should "encode each value and join an existing query" in {
