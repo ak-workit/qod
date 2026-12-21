@@ -39,8 +39,10 @@ object PendingRequest:
   private val MaxNameCodePoints = 64
 
   /** A client's `client_name` as the consent page may show it: control, format, private-use,
-    * unassigned and separator characters dropped (no bidirectional override), trimmed, cut at 64
-    * code points; None when nothing is left.
+    * unassigned and lone surrogate code points dropped (so no bidirectional override), and line and
+    * paragraph separators (`U+2028`, `U+2029`) too; space separators (a space, `U+00A0`, `U+3000`,
+    * ...) trimmed from both ends, kept between words; cut at 64 code points and trimmed again, so a
+    * cut never leaves a space at the end; None when nothing is left.
     */
   def nameShown(raw: String): Option[String] =
     val kept = raw.codePoints().toArray.filter { cp =>
@@ -49,19 +51,26 @@ object PendingRequest:
       t != Character.UNASSIGNED && t != Character.SURROGATE &&
       t != Character.LINE_SEPARATOR && t != Character.PARAGRAPH_SEPARATOR
     }
-    val text = new String(kept, 0, kept.length).trim
-    val cps  = text.codePoints().toArray
-    Option(new String(cps, 0, math.min(cps.length, MaxNameCodePoints))).filter(_.nonEmpty)
+    val cps = trimSpaces(trimSpaces(kept).take(MaxNameCodePoints))
+    Option(new String(cps, 0, cps.length)).filter(_.nonEmpty)
 
-/** A pending request whose user signed in: the user row it binds and the nonce the `qod_oauth`
-  * cookie holds (spec step 6).
+  private def trimSpaces(cps: Array[Int]): Array[Int] =
+    def space(cp: Int) = Character.getType(cp) == Character.SPACE_SEPARATOR
+    cps.dropWhile(space).reverse.dropWhile(space).reverse
+
+/** A pending request whose user signed in (spec step 6): the user row it binds, and the digest
+  * ([[McpOAuthCookie.digestOf]]) of the nonce the `qod_oauth` cookie holds, never the nonce. The
+  * blob is signed, not encrypted, and travels in the consent page's URL, which a reverse proxy's
+  * access log, the browser's history and a pasted link all keep: whoever reads the URL can read
+  * what the blob holds. Only the browser that signed in holds the nonce, in its `HttpOnly` cookie,
+  * so consent stays bound to that browser and not to whoever holds the URL.
   */
 final case class SignedIn(
     request: PendingRequest,
     userId: String,
     username: String,
     tenant: String,
-    cookieNonce: String
+    cookieDigest: String
 )
 
 object SignedIn:
@@ -102,7 +111,8 @@ final class McpOAuthRequestCodec(
   private def read[A: Decoder](prefix: String, blob: String, max: Int): Either[BlobError, A] =
     if blob.length > max then Left(BlobError.Invalid)
     else
-      blob.split('.') match
+      // A limit of -1 keeps trailing empty parts, so a blob with a dot added is refused.
+      blob.split("\\.", -1) match
         case Array(body, sig)
             if MessageDigest.isEqual(mac(prefix, body).getBytes(UTF_8), sig.getBytes(UTF_8)) =>
           Try(new String(Base64.getUrlDecoder.decode(body), UTF_8)).toOption
