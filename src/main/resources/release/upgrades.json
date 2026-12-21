@@ -281,7 +281,7 @@
     },
     {
       "version": "0.17.4",
-      "changesets": [],
+      "changesets": ["0071-mcp-oauth"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

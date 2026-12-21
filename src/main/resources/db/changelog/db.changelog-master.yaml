@@ -145,3 +145,5 @@ databaseChangeLog:
       file: db/changelog/0069-pat-max-lifetime.yaml
   - include:
       file: db/changelog/0070-pool-statement-timeout.yaml
+  - include:
+      file: db/changelog/0071-mcp-oauth.yaml
