@@ -2629,7 +2629,7 @@ object Main extends IOApp with LazyLogging:
             ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
               new ai.starlake.quack.mcp.McpRoutes(
                 mgrCfg.mcp,
-                patAuthenticator.resolve,
+                ai.starlake.quack.mcp.McpCredentials.live(patAuthenticator),
                 dataTools.tools ++ branchTools.toList.flatMap(_.tools) ++ adminTools.tools ++
                   identityTools.tools ++ accessTools.tools ++ platformTools.tools ++
                   new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,

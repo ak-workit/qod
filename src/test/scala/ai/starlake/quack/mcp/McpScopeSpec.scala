@@ -37,7 +37,7 @@ class McpScopeSpec extends AnyFlatSpec with Matchers:
     )
     new McpRoutes(
       cfg = McpConfig(),
-      resolvePat = t => if t == token then Some(principal) else None,
+      credentials = McpCredentials.pats(t => if t == token then Some(principal) else None),
       tools = List(tool("run_sql"), tool("list_databases")),
       serverVersion = "test",
       limits = RestLimitsConfig(),

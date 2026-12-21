@@ -844,9 +844,9 @@ object ManagerServerHarness:
           ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
             new ai.starlake.quack.mcp.McpRoutes(
               ai.starlake.quack.McpConfig(),
-              livePatAuth.fold[String => Option[ai.starlake.quack.ondemand.auth.PatPrincipal]](_ =>
-                None
-              )(pa => pa.resolve),
+              livePatAuth.fold(ai.starlake.quack.mcp.McpCredentials.pats(_ => None))(pa =>
+                ai.starlake.quack.mcp.McpCredentials.live(pa)
+              ),
               dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
                 accessTools.tools ++ platformTools.tools ++
                 new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,

@@ -45,13 +45,13 @@ final case class McpToolDef(
   * `BoundedBody.MaxNesting`). The bytes are read as UTF-8. `limits` has no default, so a wiring
   * cannot forget it.
   *
-  * `resolvePat` is the narrow seam (`PatAuthenticator.resolve` in Main) so protocol tests need no
-  * store. What it resolves passes [[McpRoutes.admitsPat]] too, so a staff token, or any tenant-less
-  * one whose owner is no superuser, is a 401 whatever the wiring.
+  * `credentials` is the narrow seam (`McpCredentials.live` over `PatAuthenticator` in Main) so
+  * protocol tests need no store. What it resolves passes [[McpRoutes.admitsPat]] too, so a staff
+  * token, or any tenant-less one whose owner is no superuser, is a 401 whatever the wiring.
   */
 final class McpRoutes(
     cfg: McpConfig,
-    resolvePat: String => Option[PatPrincipal],
+    credentials: McpCredentials,
     tools: List[McpToolDef],
     serverVersion: String,
     limits: RestLimitsConfig,
@@ -90,11 +90,15 @@ final class McpRoutes(
   private def authenticate(header: Option[String], resource: McpResource): Option[McpPrincipal] =
     McpRoutes.bearerOf(header).flatMap { token =>
       // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
-      // tenant URL only a PAT of that tenant (issue #496).
-      resolvePat(token)
+      // tenant URL only a PAT of that tenant (issue #496); a refused request records no use.
+      credentials
+        .pat(token)
         .filter(McpRoutes.admitsPat)
         .filter(McpRoutes.admitsOn(resource))
-        .map(p => new McpPrincipal.Pat(p, token))
+        .map { p =>
+          credentials.patUsed(p.patId)
+          new McpPrincipal.Pat(p, token)
+        }
     }
 
   private def mayUse(principal: McpPrincipal, tool: McpToolDef): Boolean =
@@ -110,18 +114,18 @@ final class McpRoutes(
   def routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
     case req @ POST -> Root / "mcp" => serve(req, McpResource.Bare)
 
-    case req @ POST -> Root / "mcp" / "t" / segment =>
-      McpResource.tenant(segment) match
+    case req @ POST -> Root / "mcp" / "t" / _ =>
+      McpResource.tenantIn(req.uri.path) match
         case Some(resource) => serve(req, resource)
         case None           => IO.pure(Response[IO](Status.NotFound))
 
     case GET -> Root / "mcp" =>
       IO.pure(Response[IO](Status.MethodNotAllowed))
 
-    case GET -> Root / "mcp" / "t" / segment =>
+    case req @ GET -> Root / "mcp" / "t" / _ =>
       IO.pure(
         Response[IO](
-          if McpResource.tenant(segment).isDefined then Status.MethodNotAllowed
+          if McpResource.tenantIn(req.uri.path).isDefined then Status.MethodNotAllowed
           else Status.NotFound
         )
       )

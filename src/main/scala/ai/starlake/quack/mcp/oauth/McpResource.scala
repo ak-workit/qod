@@ -24,6 +24,16 @@ object McpResource:
   def tenant(segment: String): Option[McpResource] =
     Option.when(TenantSegment.matches(segment))(Tenant(segment))
 
+  /** The tenant URL whose path is `path` (`/mcp/t/<id>` or the protected resource document's,
+    * matched by the caller), read from its last segment as sent, never decoded, so each MCP URL has
+    * one spelling: `/mcp/t/%61cme` is no URL of `acme`, and a grant naming `/mcp/t/acme` is never
+    * reached through it (issue #496). A path ending in a slash names no tenant: its last segment is
+    * empty (`/mcp/t/`), though http4s keeps only the segments before it.
+    */
+  def tenantIn(path: org.http4s.Uri.Path): Option[McpResource] =
+    if path.endsWithSlash then None
+    else path.segments.lastOption.flatMap(s => tenant(s.encoded))
+
   /** The MCP URL a path names: exactly what [[McpResource.path]] renders. */
   def fromPath(path: String): Option[McpResource] =
     if path == "/mcp" then Some(Bare)

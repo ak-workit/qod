@@ -335,6 +335,40 @@ final class PatStore(
         finally ps.close()
       }
 
+  /** [[verify]] without the stamp: the live token behind `token`, its `last_used_at` left as it is.
+    * For a caller that may still refuse it (`PatAuthenticator.resolveUnstamped`, read by
+    * `McpRoutes`, whose tenant URL admits only that tenant's tokens), which records the use with
+    * [[touch]] once it admits it: a refused request is no use of the token.
+    */
+  def lookup(token: String): Option[PatRecord] =
+    if !token.startsWith(PatStore.TokenPrefix) then None
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(
+          s"SELECT ${PatStore.ReadCols} FROM ($Effective) pe " +
+            s"WHERE pe.token_hash = ? AND ${PatStore.LivePe}"
+        )
+        try
+          ps.setString(1, PatStore.sha256Hex(token))
+          val rs = ps.executeQuery()
+          try if rs.next() then Some(rowOf(rs)) else None
+          finally rs.close()
+        finally ps.close()
+      }
+
+  /** Stamp `last_used_at` on the token `patId`, unless it is revoked. */
+  def touch(patId: String): Unit =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        "UPDATE qodstate_pat SET last_used_at = NOW() WHERE id = ? AND revoked_at IS NULL"
+      )
+      try
+        ps.setString(1, patId)
+        ps.executeUpdate()
+        ()
+      finally ps.close()
+    }
+
   /** All PATs (live and revoked/expired) owned by `userId`, newest first. */
   def list(userId: String): List[PatRecord] =
     withConn { c =>

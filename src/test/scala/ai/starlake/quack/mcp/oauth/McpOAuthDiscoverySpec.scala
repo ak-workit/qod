@@ -60,6 +60,8 @@ class McpOAuthDiscoverySpec extends AnyFlatSpec with Matchers:
   it should "answer any tenant id with no lookup, and 404 what is no MCP URL" in {
     get("/.well-known/oauth-protected-resource/mcp/t/nosuchtenant").status shouldBe Status.Ok
     get("/.well-known/oauth-protected-resource/mcp/t/Acme").status shouldBe Status.NotFound
+    get("/.well-known/oauth-protected-resource/mcp/t/%61cme").status shouldBe Status.NotFound
+    get("/.well-known/oauth-protected-resource/mcp/t/").status shouldBe Status.NotFound
     get("/.well-known/oauth-protected-resource").status shouldBe Status.NotFound
     get("/.well-known/oauth-protected-resource/api").status shouldBe Status.NotFound
   }

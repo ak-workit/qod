@@ -34,10 +34,10 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
 
   private val Settings = McpOAuthSettings("https://qod.example.com", Nil)
 
-  private def routes(oauth: Option[McpOAuthSettings]) =
+  private def routes(oauth: Option[McpOAuthSettings], credentials: McpCredentials) =
     new McpRoutes(
       cfg = McpConfig(),
-      resolvePat = resolvePat,
+      credentials = credentials,
       tools = Nil,
       serverVersion = "test",
       limits = RestLimitsConfig(),
@@ -52,12 +52,13 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
       path: String,
       bearer: Option[String],
       oauth: Option[McpOAuthSettings] = None,
-      method: Method = Method.POST
+      method: Method = Method.POST,
+      credentials: McpCredentials = McpCredentials.pats(resolvePat)
   ): Response[IO] =
     val base = Request[IO](method, Uri.unsafeFromString(path)).withEntity(Ping)
     val req  =
       bearer.fold(base)(t => base.putHeaders(Header.Raw(CIString("Authorization"), s"Bearer $t")))
-    routes(oauth).run(req).unsafeRunSync()
+    routes(oauth, credentials).run(req).unsafeRunSync()
 
   private def challenge(r: Response[IO]): Option[String] =
     r.headers.get(CIString("WWW-Authenticate")).map(_.head.value)
@@ -85,6 +86,32 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
     List("Acme", "ac.me", "-acme", "a" * 129).foreach { seg =>
       withClue(s"$seg: ")(send(s"/mcp/t/$seg", Some(AcmePat)).status shouldBe Status.NotFound)
     }
+
+  it should "answer 404 for a percent-encoded segment, which is no spelling of a tenant URL" in {
+    send("/mcp/t/%61cme", Some(AcmePat)).status shouldBe Status.NotFound
+    send("/mcp/t/%61cme", None, method = Method.GET).status shouldBe Status.NotFound
+  }
+
+  it should "answer 404 for a path ending in a slash, whose last segment is no tenant id" in
+    List("/mcp/t/", "/mcp/t//").foreach { path =>
+      withClue(s"$path: ") {
+        send(path, Some(AcmePat)).status shouldBe Status.NotFound
+        send(path, None, method = Method.GET).status shouldBe Status.NotFound
+      }
+    }
+
+  "a PAT" should "be recorded used only once the URL admits it" in {
+    val used      = collection.mutable.Buffer.empty[String]
+    val recording = new McpCredentials {
+      def pat(token: String): Option[PatPrincipal] = resolvePat(token)
+      def patUsed(patId: String): Unit             = used += patId
+    }
+    send("/mcp/t/acme", Some(GlobexPat), credentials = recording).status shouldBe
+      Status.Unauthorized
+    used shouldBe empty
+    send("/mcp/t/acme", Some(AcmePat), credentials = recording).status shouldBe Status.Ok
+    used.toList shouldBe List("pat-acme")
+  }
 
   "GET /mcp/t/<tenant>" should "be 405 like GET /mcp, and 404 for no tenant id" in {
     send("/mcp/t/acme", None, method = Method.GET).status shouldBe Status.MethodNotAllowed

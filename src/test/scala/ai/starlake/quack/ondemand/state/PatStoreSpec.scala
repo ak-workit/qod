@@ -280,3 +280,23 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
           ) shouldBe 0
         }
     }
+
+  "lookup" should "find a live token without stamping it, and touch stamp it" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.lookup(token).map(_.id) shouldBe Some(record.id)
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe None
+      pats.touch(record.id)
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) should not be empty
+  }
+
+  it should "find no revoked token, and touch leave a revoked token alone" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.revoke(uid, record.id)
+      pats.lookup(token) shouldBe None
+      pats.touch(record.id)
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe None
+  }

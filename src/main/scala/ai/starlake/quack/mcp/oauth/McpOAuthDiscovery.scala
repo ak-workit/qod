@@ -55,9 +55,9 @@ object McpOAuthDiscovery:
       json(authorizationServer(s))
     case GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" =>
       json(protectedResource(s, McpResource.Bare))
-    case GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" / "t" / segment =>
+    case req @ GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" / "t" / _ =>
       McpResource
-        .tenant(segment)
+        .tenantIn(req.uri.path)
         .fold(IO.pure(Response[IO](Status.NotFound)))(r => json(protectedResource(s, r)))
   }
 
