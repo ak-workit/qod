@@ -374,6 +374,10 @@ object ManagerServerHarness:
       // OAuth sign-in on MCP (issue #496), handed to the MCP routes and mounting the discovery
       // documents beside them, as Main does. Off by default.
       mcpOAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthSettings] = None,
+      // OAuth on MCP (issue #496): the grant store behind the token and revocation routes, and the
+      // authenticator MCP's view resolves an access token with. Both None by default.
+      mcpOAuthStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] = None,
+      mcpOAuthAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthAuthenticator] = None,
       // The supervisor's metastore defaults and database admin.
       supervisorDefaults: Map[String, String] = Map.empty,
       dbAdmin: ai.starlake.quack.ondemand.state.DbAdmin =
@@ -475,7 +479,8 @@ object ManagerServerHarness:
       new ai.starlake.quack.ondemand.auth.CredentialScopes(
         sessions,
         livePatAuth,
-        sup.staffPrincipal
+        sup.staffPrincipal,
+        oauthSessionOf = t => mcpOAuthAuth.flatMap(_.sessionOf(t))
       )
     // A session JWT only, checked live (Main's jwtSessionOf): RestCaller resolves a PAT itself.
     val jwtSessionOf: String => Option[ai.starlake.quack.ondemand.api.SessionTokenStore.Session] =
@@ -690,12 +695,13 @@ object ManagerServerHarness:
     // Main's executor-identity resolver: session, PAT (when wired), else 401.
     val restCaller = RestCaller(
       sessionOf = jwtSessionOf,
-      patOf = t => livePatAuth.flatMap(_.resolve(t))
+      patOf = t => livePatAuth.flatMap(_.resolve(t)),
+      oauthOf = t => mcpOAuthAuth.flatMap(_.resolve(t))
     )
     // Mirror Main: built after the executor-identity resolver, which the pool listing shares.
     val profileHandlers = new ai.starlake.quack.ondemand.api.ProfileHandlers(
-      // Mirror Main: session JWT first, then PAT.
-      bearerSessionOf,
+      // Mirror Main: session JWT first, then PAT, then an OAuth access token of MCP.
+      t => bearerSessionOf(t).orElse(mcpOAuthAuth.flatMap(_.sessionOf(t))),
       telemetryStore,
       id => sup.getTenantById(id),
       sup,
@@ -845,7 +851,7 @@ object ManagerServerHarness:
             new ai.starlake.quack.mcp.McpRoutes(
               ai.starlake.quack.McpConfig(),
               livePatAuth.fold(ai.starlake.quack.mcp.McpCredentials.pats(_ => None))(pa =>
-                ai.starlake.quack.mcp.McpCredentials.live(pa, None)
+                ai.starlake.quack.mcp.McpCredentials.live(pa, mcpOAuthAuth)
               ),
               dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
                 accessTools.tools ++ platformTools.tools ++
@@ -856,7 +862,16 @@ object ManagerServerHarness:
               managedBucketMask = pools.managedBucketMask,
               oauth = mcpOAuth
             ).routes,
-            mcpOAuth
+            mcpOAuth,
+            (for
+              s  <- mcpOAuth
+              st <- mcpOAuthStore
+            yield new ai.starlake.quack.mcp.oauth.McpOAuthTokenRoutes(
+              s,
+              st,
+              mgrCfg.restLimits,
+              new ai.starlake.quack.mcp.oauth.McpOAuthRevocations(_ => (), audit)
+            ).routes).getOrElse(org.http4s.HttpRoutes.empty[IO])
           )
 
     val mgr = new ManagerServer(

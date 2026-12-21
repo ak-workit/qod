@@ -97,10 +97,12 @@ final class ManagerServer(
     // perimeter scope check: SCIM base URLs are routinely configured with the
     // display name, and manageableTenants holds ids. None = unknown, compare raw.
     canonicalTenantIdOf: String => Option[String] = _ => None,
-    // The MCP endpoint (POST /mcp), pre-built by Main when quack-on-demand.mcp.enabled.
-    // Mounted OUTSIDE apiKeyGuard on purpose: /mcp does its own bearer auth (a PAT,
-    // never sessions), and the guard's path filter ignores non-/api paths anyway:
-    // mounting it here keeps that invariant explicit.
+    // The MCP endpoints (POST /mcp and POST /mcp/t/<tenant>) and, while OAuth is on, the
+    // discovery documents and POST /oauth/token and /oauth/revoke (issue #496), pre-built by Main
+    // when quack-on-demand.mcp.enabled. Mounted OUTSIDE apiKeyGuard on purpose: /mcp does its own
+    // bearer auth (a PAT or an OAuth access token, never a session), the OAuth routes take no
+    // credential, each reads its body under its own limit, and the guard's path filter ignores
+    // non-/api paths anyway: mounting them here keeps that invariant explicit.
     mcpRoutes: Option[HttpRoutes[IO]] = None,
     /** The REST data edge (`RestEdgeRoutes`), mounted before every other route: it claims exactly
       * the requests under `/data/`, which then never reach the API guard, MCP or the UI.
@@ -326,7 +328,9 @@ final class ManagerServer(
   private val limits = cfg.restLimits
 
   /** The largest body a connection reads before any credential is checked: a core public route's,
-    * or, when a module has public routes, the larger of that and the module's.
+    * or, when a module has public routes, the larger of that and the module's. The OAuth token and
+    * revocation endpoints of MCP read at most a core public route's
+    * (`restLimits.maxPublicBodyBytes`), so they raise nothing here.
     */
   private val unauthenticatedBodyBytes: Long =
     if modulePublicPrefixes.nonEmpty then
@@ -457,19 +461,22 @@ final class ManagerServer(
     * `/ui/...`).
     *
     * A path holding a `.` or `..` segment, decoded, never reaches these routes, with or without a
-    * credential: it falls through to the routes after them (`/mcp`, the UI, module mounts, each
-    * with its own dot-segment handling) and else answers 404. Ember reads a target such as
-    * `//data/../api/tenant/list` as the authority `data` and the path `/../api/tenant/list`, which
-    * is outside `/api` here; no route resolves dot segments today, and this keeps the guard's
-    * reading of a path and the routes' from ever differing on one (#239).
+    * credential: it falls through to the routes after them (`/mcp`, the OAuth routes, the UI,
+    * module mounts, each with its own dot-segment handling) and else answers 404. Ember reads a
+    * target such as `//data/../api/tenant/list` as the authority `data` and the path
+    * `/../api/tenant/list`, which is outside `/api` here; no route resolves dot segments today, and
+    * this keeps the guard's reading of a path and the routes' from ever differing on one (#239).
     *
     * Request bodies are read here, whole, before a route sees one ([[withBoundedBody]]), within
     * `restLimits.bodyTimeoutSec`. A public route takes no chunked framing, as no credential has
     * been checked: a core one reads at most `restLimits.maxPublicBodyBytes`, a module's at most
     * `restLimits.maxModulePublicBodyBytes`, and an admitted caller's at most
     * `restLimits.maxBodyBytes`. A body nesting too deep is refused there too (see
-    * [[BoundedBody.MaxNesting]]). No route outside `/api` reads a body except `/mcp`, which applies
-    * the limit itself, so nothing is read here for such a path.
+    * [[BoundedBody.MaxNesting]]). No route outside `/api` reads a body except `/mcp` and, while
+    * OAuth is on, `/oauth/token` and `/oauth/revoke`, which apply the limits themselves (`/mcp`
+    * `restLimits.maxBodyBytes` once a bearer is admitted; the OAuth routes, which take no
+    * credential, `restLimits.maxPublicBodyBytes` with no chunked framing), so nothing is read here
+    * for such a path.
     *
     * What blocks on the database leaves the compute threads: a PAT is resolved on `IO.blocking`
     * ([[resolveCredential]]), and so are the two denial audit rows the guard writes. A session JWT

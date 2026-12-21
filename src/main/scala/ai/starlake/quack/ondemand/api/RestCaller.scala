@@ -15,6 +15,9 @@ import sttp.model.StatusCode
   *     owner's realm, whatever its admin scope), the same shape `McpDataTools.callerFor` builds, so
   *     per-table ACL, column masking, row filtering and the token's pools / maxRows / branchOnly
   *     all apply;
+  *   - an OAuth access token of MCP: its grant's owner, the grant's restriction and its id where a
+  *     token id goes, as for a PAT (the one credential here the guard never admits: only MCP's
+  *     tools bring one, see `oauthOf`);
   *   - no credential, or any other token (unknown, expired, revoked, a session that died between
   *     the guard and the handler): 401 `unauthorized`, and the executor must not be called.
   *
@@ -22,11 +25,17 @@ import sttp.model.StatusCode
   */
 final class RestCaller(
     sessionOf: String => Option[SessionTokenStore.Session],
-    patOf: String => Option[PatPrincipal]
+    patOf: String => Option[PatPrincipal],
+    /** An OAuth access token of MCP (issue #496), resolved to its grant's principal. Only MCP's
+      * tools reach a handler with one: `ManagerServer.apiKeyGuard` admits on `/api` only what
+      * `CredentialScopes.sessionOf` resolves, which is never an OAuth token, and reads the same
+      * header first that `Endpoints.authToken` hands the handler.
+      */
+    oauthOf: String => Option[PatPrincipal]
 ):
 
-  /** The ONE credential resolution (session, then PAT, else 401) shared by the executor caller
-    * below, the branch handlers' gate and the profile pool listing.
+  /** The ONE credential resolution (session, then PAT, then an OAuth access token of MCP, else 401)
+    * shared by the executor caller below, the branch handlers' gate and the profile pool listing.
     */
   def resolve(apiKey: Option[String]): Either[(StatusCode, ErrorResponse), RestCaller.Principal] =
     apiKey
@@ -34,6 +43,7 @@ final class RestCaller(
         sessionOf(t)
           .map(RestCaller.Principal.Session(_))
           .orElse(patOf(t).map(RestCaller.Principal.Pat(_)))
+          .orElse(oauthOf(t).map(RestCaller.Principal.Pat(_)))
       )
       .toRight(RestCaller.Unauthorized)
 
@@ -73,8 +83,9 @@ object RestCaller:
   /** With no lookup wired, every credential is refused. */
   def apply(
       sessionOf: String => Option[SessionTokenStore.Session] = _ => None,
-      patOf: String => Option[PatPrincipal] = _ => None
-  ): RestCaller = new RestCaller(sessionOf, patOf)
+      patOf: String => Option[PatPrincipal] = _ => None,
+      oauthOf: String => Option[PatPrincipal] = _ => None
+  ): RestCaller = new RestCaller(sessionOf, patOf, oauthOf)
 
   val Unauthorized: (StatusCode, ErrorResponse) =
     StatusCode.Unauthorized -> ErrorResponse(

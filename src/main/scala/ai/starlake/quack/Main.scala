@@ -678,6 +678,37 @@ object Main extends IOApp with LazyLogging:
       // token holds no platform permission. Never open: nothing grants by default.
       staffPrincipal = n => supervisorRef.get().flatMap(_.staffPrincipal(n))
     )
+    // OAuth sign-in on MCP (issue #496). The boot check refused a configuration that cannot
+    // serve it, so a Left cannot reach here; None while it, or MCP, is off.
+    val mcpOAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthSettings] =
+      if !mgrCfg.mcp.enabled then None
+      else
+        ai.starlake.quack.mcp.oauth.McpOAuthSettings
+          .from(mgrCfg.mcp, mgrCfg.auth.management.publicBaseUrl)
+          .toOption
+          .flatten
+    // Its grants, tokens and codes live next to the user rows they reference, in a pool of their
+    // own, as the PATs do; built only while OAuth is on.
+    val mcpOAuthStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] =
+      mcpOAuth.map(_ =>
+        ai.starlake.quack.ondemand.state.OAuthGrantStore.fromDefaultMetastore(
+          mgrCfg.defaultMetastore.asMap,
+          maxTtlSec = mgrCfg.pat.maxTtlSec,
+          tls = pgTls
+        )
+      )
+    // An access token's principal, its owner checked as a PAT's is. MCP's view only: wired into
+    // MCP, CredentialScopes' MCP view, RestCaller and audit attribution, never the API's view,
+    // the REST data edge or FlightSQL (Q13).
+    val mcpOAuthAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthAuthenticator] =
+      mcpOAuthStore.map(s =>
+        new ai.starlake.quack.mcp.oauth.McpOAuthAuthenticator(
+          admitAccess = s.admitAccess,
+          peekAccess = s.peekAccess,
+          userById = userStore.userById,
+          tenantDisabled = id => supervisorRef.get().exists(_.tenantDisabled(id))
+        )
+      )
 
     val secretResolver: SecretResolver =
       BootFactories.secretResolver(mgrCfg.federation.secretStore)
@@ -1092,7 +1123,8 @@ object Main extends IOApp with LazyLogging:
     val credentialScopes = new ai.starlake.quack.ondemand.auth.CredentialScopes(
       sessionTokens,
       Some(patAuthenticator),
-      sup.staffPrincipal
+      sup.staffPrincipal,
+      oauthSessionOf = t => mcpOAuthAuth.flatMap(_.sessionOf(t))
     )
     // A session JWT only, checked live like every other lookup: for the seams documented to
     // resolve no PAT (a module's sessionOf; RestCaller, which resolves a PAT itself, with its
@@ -1101,8 +1133,9 @@ object Main extends IOApp with LazyLogging:
       t => if t.startsWith(PatStore.TokenPrefix) then None else credentialScopes.sessionOf(t)
 
     // A PAT bearer must attribute to its real owner, not fall through to the
-    // anonymous actor: session lookup first, PAT second. Attribution only, so it reads the
-    // credential as presented, without the staff row check.
+    // anonymous actor: session lookup first, PAT second, then an OAuth access token of MCP (issue
+    // #496), as its grant's owner and id. Attribution only, so it reads the credential as
+    // presented, without the staff row check.
     // patIdOf feeds pat_id on every audit.rest(apiKey, ...) call site (dozens,
     // across the REST handlers the MCP admin tools curry the raw PAT bearer
     // into) with zero call-site changes.
@@ -1110,8 +1143,16 @@ object Main extends IOApp with LazyLogging:
       telemetryStore,
       // MCP's view: the admin tools audit through the REST handlers they share, as the token's
       // owner; a token restricted on tools reaches no admin route of /api.
-      sessionLookup = t => sessionTokens.get(t).orElse(patAuthenticator.mcpSessionOf(t)),
-      patIdOf = t => patAuthenticator.resolve(t).map(_.patId)
+      sessionLookup = t =>
+        sessionTokens
+          .get(t)
+          .orElse(patAuthenticator.mcpSessionOf(t))
+          .orElse(mcpOAuthAuth.flatMap(_.sessionOf(t))),
+      patIdOf = t =>
+        patAuthenticator
+          .resolve(t)
+          .map(_.patId)
+          .orElse(mcpOAuthAuth.flatMap(_.resolve(t)).map(_.patId))
     )
 
     // Starlake SSO handoff ticket store. Process-local and cheap; constructed unconditionally
@@ -1358,6 +1399,17 @@ object Main extends IOApp with LazyLogging:
       resolveTenant = (raw: String) => sup.getTenantById(raw).orElse(sup.getTenant(raw)).map(_.id),
       publicBaseUrl = mgrCfg.publicBaseUrl.trim
     )
+    // Ends a token's statements on the other replicas, over qod_pat_kill, after this replica's own
+    // kill: a revoked PAT's, and a revoked OAuth grant's of MCP (a grant id stands where a token id
+    // goes). Nothing to send outside HA.
+    val broadcastPatKill: Set[String] => Unit = ids =>
+      if haOn then
+        ai.starlake.quack.ondemand.api.PatKillBroadcast
+          .encodeBatches(ids)
+          .foreach(payload =>
+            store
+              .notifyListeners(ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel, payload)
+          )
     // Self-service personal access tokens. Identity comes from the session JWT and
     // is resolved to the owning qodstate_user row id, which is what qodstate_pat
     // keys (and FKs) on.
@@ -1371,14 +1423,19 @@ object Main extends IOApp with LazyLogging:
       maxDepth = mgrCfg.pat.maxDepth,
       // Revocation also kills: this replica synchronously, the others via qod_pat_kill.
       killStatements = ids => activeStmtHandlers.killByPats(ids),
-      broadcastKill = ids =>
-        if haOn then
-          ai.starlake.quack.ondemand.api.PatKillBroadcast
-            .encodeBatches(ids)
-            .foreach(payload =>
-              store
-                .notifyListeners(ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel, payload)
-            )
+      broadcastKill = broadcastPatKill
+    )
+    // A revoked or reused OAuth grant of MCP ends its statements (issue #496): this replica at
+    // once, the others over qod_pat_kill, as a revoked PAT does; a grant id stands where a token
+    // id goes. As for a PAT, a failing local kill does not keep the broadcast from being sent.
+    val mcpOAuthRevocations = new ai.starlake.quack.mcp.oauth.McpOAuthRevocations(
+      killGrants = ids => {
+        val local = scala.util.Try(activeStmtHandlers.killByPats(ids))
+        broadcastPatKill(ids)
+        local.get
+        ()
+      },
+      audit = auditRecorder
     )
     val historyHandlers    = new StatementHistoryHandlers(stmtHistory, sup)
     val auditHandlers      = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
@@ -2370,7 +2427,8 @@ object Main extends IOApp with LazyLogging:
       // credential included) -> 401. Never a system caller: that is the manager's own work.
       val restCaller = ai.starlake.quack.ondemand.api.RestCaller(
         sessionOf = jwtSessionOf,
-        patOf = patAuthenticator.resolve
+        patOf = patAuthenticator.resolve,
+        oauthOf = t => mcpOAuthAuth.flatMap(_.resolve(t))
       )
 
       // Self-service surface for non-admin sessions; scopes strictly to the
@@ -2378,9 +2436,10 @@ object Main extends IOApp with LazyLogging:
       // restCaller: the pool listing resolves its caller exactly as the executor-identity
       // handlers above do.
       val profileHandlers = new ai.starlake.quack.ondemand.api.ProfileHandlers(
-        // Composed bearer lookup, session JWT first then PAT: a PAT owner sees the
-        // same self-scoped profile a login session would.
-        bearerSessionOf,
+        // Composed bearer lookup, session JWT first then PAT, then an OAuth access token of MCP,
+        // which only my_usage brings here: the guard refuses one on every profile route. A PAT
+        // owner sees the same self-scoped profile a login session would.
+        t => bearerSessionOf(t).orElse(mcpOAuthAuth.flatMap(_.sessionOf(t))),
         telemetryStore,
         id => sup.getTenantById(id),
         sup,
@@ -2540,16 +2599,9 @@ object Main extends IOApp with LazyLogging:
           )
         }
 
-      // OAuth sign-in on MCP (issue #496). The boot check refused a configuration that cannot
-      // serve it, so a Left cannot reach here; None while it is off.
-      val mcpOAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthSettings] =
-        ai.starlake.quack.mcp.oauth.McpOAuthSettings
-          .from(mgrCfg.mcp, mgrCfg.auth.management.publicBaseUrl)
-          .toOption
-          .flatten
-
       // MCP endpoint (POST /mcp): the agent-facing tool surface over the SAME handler
-      // instances REST uses. Auth is a PAT only; the run_sql path goes through
+      // instances REST uses. Auth is a PAT, or an OAuth access token while OAuth is on (issue
+      // #496), never a session; the run_sql path goes through
       // routedExecutor(recordExecution = true) so DuckLake snapshots carry the acting
       // user's author stamp exactly like FlightSQL writes.
       val mcpRoutes: Option[org.http4s.HttpRoutes[IO]] =
@@ -2626,10 +2678,21 @@ object Main extends IOApp with LazyLogging:
               usageHandlers,
               mcpScopeOf
             )
+            // POST /oauth/token and /oauth/revoke, beside MCP only while OAuth is on.
+            val mcpOAuthTokenRoutes: org.http4s.HttpRoutes[IO] =
+              (for
+                s  <- mcpOAuth
+                st <- mcpOAuthStore
+              yield new ai.starlake.quack.mcp.oauth.McpOAuthTokenRoutes(
+                s,
+                st,
+                mgrCfg.restLimits,
+                mcpOAuthRevocations
+              ).routes).getOrElse(org.http4s.HttpRoutes.empty[IO])
             ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
               new ai.starlake.quack.mcp.McpRoutes(
                 mgrCfg.mcp,
-                ai.starlake.quack.mcp.McpCredentials.live(patAuthenticator, None),
+                ai.starlake.quack.mcp.McpCredentials.live(patAuthenticator, mcpOAuthAuth),
                 dataTools.tools ++ branchTools.toList.flatMap(_.tools) ++ adminTools.tools ++
                   identityTools.tools ++ accessTools.tools ++ platformTools.tools ++
                   new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
@@ -2639,14 +2702,17 @@ object Main extends IOApp with LazyLogging:
                 managedBucketMask = sup.managedBucketMask,
                 oauth = mcpOAuth
               ).routes,
-              mcpOAuth
+              mcpOAuth,
+              mcpOAuthTokenRoutes
             )
       if mgrCfg.mcp.enabled && mcpRoutes.isEmpty then
         logger.warn("mcp: enabled but a required handler is unwired; POST /mcp not mounted")
       else if mgrCfg.mcp.enabled then
         logger.info(
           "mcp: serving POST /mcp and POST /mcp/t/<tenant> (bearer auth: PAT" +
-            mcpOAuth.fold(")")(s => s"; OAuth sign-in on, issuer ${s.issuer})")
+            mcpOAuth.fold(")")(s =>
+              s"; OAuth sign-in on, issuer ${s.issuer}, tokens at /oauth/token)"
+            )
         )
       else logger.info("mcp: disabled (QOD_MCP_ENABLED=false); POST /mcp not mounted")
 

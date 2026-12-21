@@ -61,9 +61,15 @@ object McpOAuthDiscovery:
         .fold(IO.pure(Response[IO](Status.NotFound)))(r => json(protectedResource(s, r)))
   }
 
-  /** `mcp` with the documents beside it while OAuth is on, `mcp` alone otherwise. */
-  def mount(mcp: HttpRoutes[IO], oauth: Option[McpOAuthSettings]): HttpRoutes[IO] =
-    oauth.fold(mcp)(s => mcp <+> routes(s))
+  /** `mcp` with the discovery documents and `tokens` (the token and revocation endpoints) beside it
+    * while OAuth is on, `mcp` alone otherwise.
+    */
+  def mount(
+      mcp: HttpRoutes[IO],
+      oauth: Option[McpOAuthSettings],
+      tokens: HttpRoutes[IO]
+  ): HttpRoutes[IO] =
+    oauth.fold(mcp)(s => mcp <+> routes(s) <+> tokens)
 
   private def json(body: Json): IO[Response[IO]] =
     IO.pure(

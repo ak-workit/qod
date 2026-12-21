@@ -17,7 +17,13 @@ import ai.starlake.quack.spi.PlatformCaller
 final class CredentialScopes(
     sessions: SessionTokenStore,
     pats: Option[PatAuthenticator],
-    staffPrincipal: String => Option[StaffPrincipal]
+    staffPrincipal: String => Option[StaffPrincipal],
+    /** The session of an OAuth access token of MCP (issue #496), read in MCP's view only
+      * ([[mcpSessionOf]], [[mcpScopeOf]]): never by [[sessionOf]], [[scopeOf]] or
+      * [[platformCallerOf]], so the management API never admits one (Q13). None (the default)
+      * resolves none.
+      */
+    oauthSessionOf: String => Option[SessionTokenStore.Session] = _ => None
 ):
   /** `PatAuthenticator.sessionOf`'s `authMethod`. */
   private val PatAuthMethod = "pat"
@@ -74,12 +80,13 @@ final class CredentialScopes(
   /** [[sessionOf]] in MCP's view (`PatAuthenticator.mcpSessionOf`): a token restricted on `tools`
     * keeps its owner's standing, as MCP checks the axis on every call. For MCP, and for the
     * handlers MCP shares that `/api` reaches only through admin routes, which the guard refuses
-    * such a token. A session JWT resolves as in [[sessionOf]].
+    * such a token. A session JWT resolves as in [[sessionOf]]. An OAuth access token of MCP
+    * resolves here and nowhere else.
     */
   def mcpSessionOf(token: String): Option[SessionTokenStore.Session] =
     sessions.get(token) match
       case Some(s) => live(s)
-      case None    => pats.flatMap(_.mcpSessionOf(token))
+      case None    => pats.flatMap(_.mcpSessionOf(token)).orElse(oauthSessionOf(token))
 
   /** MCP's scope of `token`, from [[mcpSessionOf]]. */
   val mcpScopeOf: SessionScope.Resolver =

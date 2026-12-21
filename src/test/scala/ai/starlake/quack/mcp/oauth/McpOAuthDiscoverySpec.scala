@@ -73,11 +73,20 @@ class McpOAuthDiscoverySpec extends AnyFlatSpec with Matchers:
       """Bearer error="invalid_token", resource_metadata="https://qod.example.com/.well-known/oauth-protected-resource/mcp/t/acme""""
   }
 
-  "mount" should "add the documents beside the MCP routes only while OAuth is on" in {
-    val mcp = HttpRoutes.of[IO] { case POST -> Root / "mcp" => Ok("mcp") }
-    val doc = "/.well-known/oauth-authorization-server"
-    run(McpOAuthDiscovery.mount(mcp, None), Method.GET, doc).status shouldBe Status.NotFound
-    run(McpOAuthDiscovery.mount(mcp, Some(S)), Method.GET, doc).status shouldBe Status.Ok
-    run(McpOAuthDiscovery.mount(mcp, Some(S)), Method.POST, "/mcp").status shouldBe Status.Ok
-    run(McpOAuthDiscovery.mount(mcp, None), Method.POST, "/mcp").status shouldBe Status.Ok
+  "mount" should "add the documents and the token routes beside MCP only while OAuth is on" in {
+    val mcp    = HttpRoutes.of[IO] { case POST -> Root / "mcp" => Ok("mcp") }
+    val tokens = HttpRoutes.of[IO] { case POST -> Root / "oauth" / "token" => Ok("token") }
+    val doc    = "/.well-known/oauth-authorization-server"
+    run(McpOAuthDiscovery.mount(mcp, None, tokens), Method.GET, doc).status shouldBe Status.NotFound
+    run(McpOAuthDiscovery.mount(mcp, Some(S), tokens), Method.GET, doc).status shouldBe Status.Ok
+    run(
+      McpOAuthDiscovery.mount(mcp, Some(S), tokens),
+      Method.POST,
+      "/mcp"
+    ).status shouldBe Status.Ok
+    run(McpOAuthDiscovery.mount(mcp, None, tokens), Method.POST, "/mcp").status shouldBe Status.Ok
+    run(McpOAuthDiscovery.mount(mcp, Some(S), tokens), Method.POST, "/oauth/token").status shouldBe
+      Status.Ok
+    run(McpOAuthDiscovery.mount(mcp, None, tokens), Method.POST, "/oauth/token").status shouldBe
+      Status.NotFound
   }
