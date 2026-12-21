@@ -545,6 +545,16 @@ final class AuthHandlers(
                   )
     }
 
+  /** The actor and the `username` detail of the audit row of a public auth route, for the user name
+    * the caller typed. An OAuth value of MCP (issue #496), by the rule FlightSQL and the front door
+    * apply ([[ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue]]), is recorded as `anonymous`
+    * with no `username`, so no row keeps a token, a refresh token or a code typed as a user name.
+    * The route's answer does not change.
+    */
+  private def typedName(username: String): (String, Map[String, String]) =
+    if ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue(username) then ("anonymous", Map.empty)
+    else (username, Map("username" -> username))
+
   /** Password login. The tenant is named by its id, in any letter case (not by its display name).
     *
     * A tenant whose sign-in mode is OIDC takes no password: `400 sso_required`, answered before the
@@ -584,14 +594,15 @@ final class AuthHandlers(
         case _ =>
           authService.authenticateBasic(scope, req.username, req.password) match
             case Left(err) =>
+              val (actor, typed) = typedName(req.username)
               audit.restAs(
-                req.username,
+                actor,
                 "tenant",
                 "auth",
                 AuditActions.AuthLoginFailure,
                 "denied",
                 tenant = req.tenant,
-                detail = Map("username" -> req.username)
+                detail = typed
               )
               val (status, code) = err match
                 case AuthFailure.PasswordChangeRequired =>
@@ -635,14 +646,15 @@ final class AuthHandlers(
       id: String
   ): Either[(StatusCode, ErrorResponse), (CookieValueWithMeta, LoginResponse)] =
     if publicDenialAudit.allow("sso-required:" + id) then
+      val (actor, typed) = typedName(req.username)
       audit.restAs(
-        req.username,
+        actor,
         "tenant",
         "auth",
         AuditActions.AuthLoginFailure,
         "denied",
         tenant = Some(id),
-        detail = Map("username" -> req.username, "reason" -> "sso_required")
+        detail = typed + ("reason" -> "sso_required")
       )
     val link = java.net.URLEncoder.encode(id, java.nio.charset.StandardCharsets.UTF_8)
     Left(
@@ -712,14 +724,15 @@ final class AuthHandlers(
             req.newPassword
           ) match
             case Left(err) =>
+              val (actor, typed) = typedName(req.username)
               audit.restAs(
-                req.username,
+                actor,
                 "tenant",
                 "auth",
                 AuditActions.AuthPasswordChange,
                 "denied",
                 tenant = scopeTenant,
-                detail = Map("username" -> req.username)
+                detail = typed
               )
               // A locked row is surfaced distinctly (account_locked) so the caller is pointed at
               // the reset flow, and a throttled one (too_many_attempts) told when to try again,
@@ -754,14 +767,15 @@ final class AuthHandlers(
                     )
                   )
             case Right(()) =>
+              val (actor, typed) = typedName(req.username)
               audit.restAs(
-                req.username,
+                actor,
                 "tenant",
                 "auth",
                 AuditActions.AuthPasswordChange,
                 "ok",
                 tenant = scopeTenant,
-                detail = Map("username" -> req.username)
+                detail = typed
               )
               Right(())
   }

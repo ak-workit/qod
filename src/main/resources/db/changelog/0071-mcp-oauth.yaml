@@ -10,8 +10,11 @@ databaseChangeLog:
         # credentials, not grants of access: none is attached to the policy-version trigger, as a
         # revoke makes a token stop resolving. There is no cap_at column: a grant's cap is computed
         # at every read from its owner's PAT maximum, as a PAT's effective expiry is
-        # (OAuthGrantStore). No rollback block: Liquibase generates the drops of addColumn and
-        # createTable itself, and the release check reads a written drop as one way.
+        # (OAuthGrantStore). No rollback block, so Liquibase cannot roll this changeset back: it
+        # inverts createTable, createIndex and addColumn, but not the raw sql changes (the CHECK
+        # constraints). A rollback block would have to write the drops, which the release check
+        # reads as one way. Going back a release needs none: an earlier release reads neither these
+        # tables nor the column (rollback_without_restore true in release/upgrades.json).
         - createTable:
             tableName: qodstate_oauth_grant
             columns:
@@ -78,7 +81,8 @@ databaseChangeLog:
             indexName: qodstate_oauth_code_grant_idx
             columns:
               - column: { name: grant_id }
-        # The tenant's opt-out (spec Q-list: a tenant admin turns OAuth off for the tenant). Not on
+        # The tenant's opt-out (docs/superpowers/specs/2026-12-20-mcp-oauth-design.md, decisions Q7
+        # and Q17 and its Storage section: a tenant admin turns OAuth off for the tenant). Not on
         # the tenant trigger's column list (qod_policy_version_acl names acl_mode, the opa columns
         # and disabled), so writing it moves no policy version.
         - addColumn:

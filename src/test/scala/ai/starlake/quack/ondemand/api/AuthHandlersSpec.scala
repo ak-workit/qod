@@ -646,6 +646,77 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     e.tenant.exists(_.startsWith("tttt")) shouldBe true
   }
 
+  // An OAuth value of MCP (issue #496) typed or posted as the user name, the rule FlightSQL and the
+  // front door apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with
+  // no `username`, so the tenant's admins never read a token, a refresh token or a code in it. The
+  // answer is the one a plain user name gets.
+  private val OAuthSecret = "S3cr3tPart0fTheV4lue"
+  private val OAuthNames  =
+    List(s"qod_oat_$OAuthSecret", s"qod_ort_$OAuthSecret", s"  qod_oac_$OAuthSecret ")
+
+  private def holdsNoPartOf(e: ai.starlake.quack.ondemand.telemetry.AuditEvent): Unit =
+    (e.actor :: e.detail.values.toList).foreach { text =>
+      text should not include OAuthSecret
+      text should not include "qod_o"
+    }
+
+  it should "write a failed login whose user name is an OAuth value as anonymous, with no username, and answer as for any name" in
+    OAuthNames.foreach { name =>
+      withClue(s"[$name]") {
+        def attempt(user: String) =
+          val telemetry = new RecordingTelemetryStore
+          val h         = makeHandlers(
+            Left(AuthFailure.InvalidCredentials("invalid credentials")),
+            scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+            audit = new AuditRecorder(telemetry, _ => None)
+          )
+          (h.login(LoginRequest(user, "pw", tenant = Some("acme"))).unsafeRunSync(), telemetry)
+        val (out, telemetry) = attempt(name)
+        out.left.toOption shouldBe attempt("alice")._1.left.toOption
+        out.left.toOption.map(_._2.error) shouldBe Some("invalid_credentials")
+
+        telemetry.events should have size 1
+        val e = telemetry.events.head
+        e.action shouldBe "auth.login.failure"
+        e.outcome shouldBe "denied"
+        e.actor shouldBe "anonymous"
+        e.tenant shouldBe Some("acme")
+        e.detail.keySet should not contain "username"
+        holdsNoPartOf(e)
+      }
+    }
+
+  it should "write an sso_required refusal whose user name is an OAuth value as anonymous, with no username" in
+    OAuthNames.foreach { name =>
+      withClue(s"[$name]") {
+        val telemetry = new RecordingTelemetryStore
+        val h         = makeHandlers(
+          Right(ssoAdmin),
+          scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+          loadTenant = Map(acmeSso.id -> acmeSso).get,
+          audit = new AuditRecorder(telemetry, _ => None)
+        )
+
+        h.login(LoginRequest(name, "pw", tenant = Some("acme"))).unsafeRunSync() match
+          case Left((status, err)) =>
+            status shouldBe StatusCode.BadRequest
+            err.error shouldBe "sso_required"
+            err.message shouldBe (
+              "tenant 'acme' signs in through its identity provider: open /ui/?tenant=acme, " +
+                "or use a personal access token"
+            )
+          case Right(_) => fail("expected 400 sso_required, got a session")
+
+        telemetry.events should have size 1
+        val e = telemetry.events.head
+        e.action shouldBe "auth.login.failure"
+        e.actor shouldBe "anonymous"
+        e.tenant shouldBe Some("acme")
+        e.detail shouldBe Map("reason" -> "sso_required")
+        holdsNoPartOf(e)
+      }
+    }
+
   it should "keep authenticating an unknown tenant first (401 invalid_credentials)" in {
     val calls = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
     val h     = makeHandlers(

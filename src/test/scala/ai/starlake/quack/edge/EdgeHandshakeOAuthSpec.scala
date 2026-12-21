@@ -100,7 +100,38 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  it should "be refused with the user name 'token', as a PAT would be sent" in {
+  // FlightEdgeServer strips `Bearer ` alone, so `Bearer  qod_oat_...` arrives with a space before
+  // the value; a client may pad the Basic password the same way. Neither reaches a provider.
+  it should "be refused as the bearer or the Basic password with whitespace around it" in
+    List(" qod_oat_x", "  qod_ort_x", "\tqod_oac_x", "qod_oat_x ", " qod_ort_x\t").foreach { v =>
+      withClue(s"[$v]") {
+        val asBearer = Seen()
+        handshake(asBearer)
+          .authenticate(Some(v), None, Some("bi"), Some("acme"), false, None) shouldBe Refused
+        asBearer.nothing shouldBe true
+        val asPassword = Seen()
+        handshake(asPassword)
+          .authenticate(None, Some(("alice", v)), Some("bi"), Some("acme"), false, None) shouldBe
+          Refused
+        asPassword.nothing shouldBe true
+      }
+    }
+
+  // The trim judges the prefix only: a credential that is no OAuth value reaches its provider as
+  // it was sent, whitespace included.
+  "a padded credential that is no OAuth value" should "reach its provider untrimmed" in {
+    val seen = Seen()
+    handshake(seen)
+      .authenticate(None, Some(("alice", "  pw ")), Some("bi"), Some("acme"), false, None)
+      .isRight shouldBe true
+    handshake(seen)
+      .authenticate(Some(" a-bearer "), None, Some("bi"), Some("acme"), false, None)
+      .isRight shouldBe true
+    seen.passwords.toList shouldBe List("  pw ")
+    seen.bearers.toList shouldBe List(" a-bearer ")
+  }
+
+  "an OAuth value" should "be refused with the user name 'token', as a PAT would be sent" in {
     val seen = Seen()
     val out  = handshake(seen)
       .authenticate(None, Some(("token", "qod_oat_x")), Some("bi"), Some("acme"), false, None)

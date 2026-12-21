@@ -355,7 +355,9 @@ final class OAuthGrantStore(
 
   /** The tenant's opt-out set to `disabled`, and, when it is on, every grant of the tenant not
     * revoked yet revoked (`opt_out`), in one transaction: the grants it revoked, or None when no
-    * tenant has the id `tenantId`.
+    * tenant has the id `tenantId`. It blocks on JDBC, so call it inside `IO.blocking`. It writes no
+    * audit row and ends no statement: [[ai.starlake.quack.mcp.oauth.McpOAuthRevocations]] does both
+    * for the grants it returns, and the admin row of the opt-out itself is PR 4's.
     */
   def setTenantOptOut(tenantId: String, disabled: Boolean): Option[List[Grant]] =
     inTx { c =>

@@ -25,6 +25,10 @@ final class McpOAuthRevocations(killGrants: Set[String] => Unit, audit: AuditRec
   /** The tenant's MCP OAuth opt-out set (PR 4 serves it on REST, the CLI and the manifest): turned
     * on, every grant of the tenant is revoked, its statements end and each is audited as the
     * opt-out's. None when no tenant has the id `tenantId`.
+    *
+    * It blocks (the store's transaction, the kill and the audit writes all run on the calling
+    * thread), so call it inside `IO.blocking`. It writes one row per revoked grant and none for the
+    * opt-out itself: the admin row naming who set it, with its actor, is PR 4's.
     */
   def setTenantOptOut(
       store: OAuthGrantStore,

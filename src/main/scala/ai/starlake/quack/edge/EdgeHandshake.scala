@@ -676,18 +676,20 @@ object EdgeHandshake:
     * (issue #496): an access or refresh token or a code, good on MCP only (Q13). Refused before the
     * PAT path, the workload path and every provider, so one never reaches the database
     * authenticator or an identity provider's password grant. The user name counts too, as clients
-    * that send a token GitHub's way put it there (`<token>:` or `<token>:x-oauth-basic`).
+    * that send a token GitHub's way put it there (`<token>:` or `<token>:x-oauth-basic`). Each is
+    * judged with whitespace around it ignored, as `FlightEdgeServer` strips `Bearer ` alone and a
+    * header with two spaces after `Bearer` leaves one before the value; the trim is the judgement's
+    * alone, and a credential that passes goes on as it was sent.
     */
   def carriesOAuthValue(bearer: Option[String], basicPair: Option[(String, String)]): Boolean =
-    bearer.exists(OAuthTokens.isOAuthValue) ||
-      basicPair.exists((user, password) =>
-        namesOAuthValue(user) || OAuthTokens.isOAuthValue(password)
-      )
+    bearer.exists(namesOAuthValue) ||
+      basicPair.exists((user, password) => namesOAuthValue(user) || namesOAuthValue(password))
 
-  /** Whether a Basic user name is an OAuth value, whitespace around it ignored: such a name is
-    * refused and never written to an audit row.
+  /** Whether a credential (a bearer, a Basic password or user name) is an OAuth value, whitespace
+    * around it ignored: such a value is refused, and as a user name never written to an audit row.
+    * The REST login and password change apply it to the typed user name too.
     */
-  def namesOAuthValue(user: String): Boolean = OAuthTokens.isOAuthValue(user.trim)
+  def namesOAuthValue(value: String): Boolean = OAuthTokens.isOAuthValue(value.trim)
 
   /** The refusal of an OAuth value, which names none of it. */
   val OAuthValueRefused: String = "an OAuth token of MCP is accepted on MCP only"
