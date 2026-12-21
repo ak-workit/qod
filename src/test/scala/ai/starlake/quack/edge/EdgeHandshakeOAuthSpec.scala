@@ -149,6 +149,47 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
     rows.foreach(e => e.toString should not include "secret")
   }
 
+  it should "carry no part of a value sent as the Basic user name" in {
+    val rows  = collection.mutable.Buffer.empty[AuditEvent]
+    val audit = new HandshakeAudit(e => rows.synchronized { rows += e; () })
+    List(
+      ("qod_oat_secret", "", "h1"),
+      ("qod_ort_secret", "x-oauth-basic", "h2"),
+      (" qod_oac_secret ", "pw", "h3")
+    ).foreach { (user, password, client) =>
+      handshake(Seen(), audit)
+        .authenticate(None, Some((user, password)), Some("bi"), Some("acme"), false, Some(client))
+    }
+    rows.toList.map(e => (e.actor, e.detail.get("username"), e.detail.get("reason"))) shouldBe
+      List.fill(3)(("anonymous", None, Some(HandshakeAudit.InvalidCredentials)))
+    rows.foreach(e => e.toString should not include "secret")
+  }
+
+  "an OAuth value as the Basic user name" should "be refused, which no lookup then sees" in
+    List(
+      ("qod_oat_x", ""),
+      ("qod_oat_x", "x-oauth-basic"),
+      ("qod_ort_x", ""),
+      ("qod_oac_x", "x-oauth-basic"),
+      (" qod_oat_x ", "")
+    ).foreach { (user, password) =>
+      val seen = Seen()
+      withClue(s"[$user] [$password]") {
+        val out = handshake(seen)
+          .authenticate(None, Some((user, password)), Some("bi"), Some("acme"), false, None)
+        out shouldBe Refused
+        seen.nothing shouldBe true
+      }
+    }
+
+  "a user name that only holds a prefix" should "still be checked as a user name" in {
+    val seen = Seen()
+    handshake(seen)
+      .authenticate(None, Some(("pw-qod_oat_x", "pw")), Some("bi"), Some("acme"), false, None)
+      .map(_.user) shouldBe Right("pw-qod_oat_x")
+    seen.passwords.toList shouldBe List("pw")
+  }
+
   "a password that only holds a prefix" should "still be checked as a password" in {
     val seen = Seen()
     handshake(seen)
