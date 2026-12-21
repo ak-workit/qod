@@ -1,27 +1,47 @@
 package ai.starlake.quack.security
 
+import ai.starlake.quack.mcp.oauth.McpOAuthSettings
 import ai.starlake.quack.model.Tenant
+import ai.starlake.quack.ondemand.auth.{PatAuthenticator, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{
   LiquibaseRunner,
   OAuthGrantStore,
   PatStore,
-  PostgresControlPlaneStore
+  PostgresControlPlaneStore,
+  UserGrant,
+  UserStore
 }
 import ai.starlake.quack.ondemand.state.OAuthGrantStore.NewGrant
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import io.circe.parser.parse
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.util.Try
 
 /** The grant routes and the opt-out through the real guard (issue #496): who reaches which route,
-  * tenant scope on the admin routes, the 404s, and the issuer on the client config.
+  * tenant scope on the admin routes, the 404s, personal access tokens and their read-only ceiling,
+  * the routes served with OAuth off, and the issuer on the client config.
   */
 class OAuthGrantRoutesSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
 
   TestPostgres.dropStrayTestDatabases("qodgrantrest")
 
   private val Issuer = "https://qod.example.com"
+
+  /** One booted server over a fresh database: the grant store, and personal access tokens whose
+    * owners are the fixture's own rows (same ids), so the guard admits them as Main's does.
+    */
+  private final case class World(
+      h: ManagerServerHarness.Harness,
+      grants: OAuthGrantStore,
+      fix: SecurityFixtures.Fixture,
+      carol: String,
+      pats: PatStore
+  ):
+    /** A token of `userId` with `restriction`, minted straight into the store. */
+    def pat(userId: String, restriction: TokenRestriction): Option[String] =
+      Some(pats.mint(userId, s"routes-${System.nanoTime()}", restriction, None, 0)._2)
 
   private def withServer(
       body: (
@@ -31,6 +51,11 @@ class OAuthGrantRoutesSpec extends AnyFlatSpec with Matchers with SecurityHttpHe
           String
       ) => Unit
   ): Unit =
+    withWorld()(w => body(w.h, w.grants, w.fix, w.carol))
+
+  private def withWorld(
+      oauth: Option[McpOAuthSettings] = Some(McpOAuthSettings(Issuer, Nil))
+  )(body: World => Unit): Unit =
     TestPostgres.ensureReachable()
     val dbName = s"qodgrantrest_test_${java.util.UUID.randomUUID().toString.take(8)}"
     TestPostgres.psql("postgres", s"""CREATE DATABASE "$dbName"""")
@@ -55,17 +80,33 @@ class OAuthGrantRoutesSpec extends AnyFlatSpec with Matchers with SecurityHttpHe
       finally cp.close()
       val grants =
         new OAuthGrantStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
-      val h = ManagerServerHarness.boot(
-        fix.store,
-        oauthGrantStore = Some(grants),
-        mcpEnabled = true,
-        mcpOAuth = Some(ai.starlake.quack.mcp.oauth.McpOAuthSettings(Issuer, Nil))
-      )
-      try body(h, grants, fix, carol)
+      val users = new UserStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+      val pats  = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
+      try
+        val patAuth = new PatAuthenticator(
+          pats,
+          users.userById,
+          u => List(UserGrant(u.tenant, u.kind)),
+          tenantDisabled = _ => false
+        )
+        val h = ManagerServerHarness.boot(
+          fix.store,
+          oauthGrantStore = Some(grants),
+          patStore = Some(pats),
+          patAuth = Some(patAuth),
+          mcpEnabled = true,
+          mcpOAuth = oauth
+        )
+        try body(World(h, grants, fix, carol, pats))
+        finally h.shutdown()
       finally
-        h.shutdown()
+        pats.close()
+        users.close()
         grants.close()
     finally Try(TestPostgres.dropDatabase(dbName))
+
+  private def ceiling(verb: String) =
+    TokenRestriction.Unrestricted.copy(verbCeiling = Some(verb))
 
   private def grantOf(grants: OAuthGrantStore, user: String, tenant: String) =
     grants.createGrant(
@@ -194,3 +235,68 @@ class OAuthGrantRoutesSpec extends AnyFlatSpec with Matchers with SecurityHttpHe
     get(h.httpClient, s"${h.baseUrl}/api/config/client").body() should
       include(s"\"mcpOAuthIssuer\":\"$Issuer\"")
   }
+
+  "a personal access token" should
+    "list and revoke its owner's grants, and with a read-only ceiling only list them" in
+    withWorld() { w =>
+      val first  = grantOf(w.grants, w.fix.bobUserId, SecurityFixtures.TenantId)
+      val second = grantOf(w.grants, w.fix.bobUserId, SecurityFixtures.TenantId)
+      val rw     = w.pat(w.fix.bobUserId, ceiling("RW"))
+      val ro     = w.pat(w.fix.bobUserId, ceiling("RO"))
+      val listed = call(w.h, "/api/profile/apps/list", "{}", rw)
+      withClue(listed.body())(listed.statusCode() shouldBe 200)
+      listed.body() should (include(first.id) and include(second.id))
+      call(w.h, "/api/profile/apps/revoke", s"""{"id":"${first.id}"}""", rw)
+        .statusCode() shouldBe 200
+      w.grants.grant(first.id).flatMap(_.revokedReason) shouldBe Some("user")
+      val roListed = call(w.h, "/api/profile/apps/list", "{}", ro)
+      withClue(roListed.body())(roListed.statusCode() shouldBe 200)
+      roListed.body() should include(second.id)
+      val roRevoke = call(w.h, "/api/profile/apps/revoke", s"""{"id":"${second.id}"}""", ro)
+      (roRevoke.statusCode(), errorCode(roRevoke.body())) shouldBe
+        ((403, Some("token_read_only")))
+      w.grants.grant(second.id).map(_.live) shouldBe Some(true)
+    }
+
+  it should "let a tenant admin's read-only token list a user's grants, and refuse its revoke" in
+    withWorld() { w =>
+      val g      = grantOf(w.grants, w.fix.bobUserId, SecurityFixtures.TenantId)
+      val ro     = w.pat(w.fix.aliceUserId, ceiling("RO"))
+      val listed = call(w.h, "/api/user/apps/list", s"""{"userId":"${w.fix.bobUserId}"}""", ro)
+      withClue(listed.body())(listed.statusCode() shouldBe 200)
+      listed.body() should include(g.id)
+      val revoke = call(w.h, "/api/user/apps/revoke", s"""{"id":"${g.id}"}""", ro)
+      (revoke.statusCode(), errorCode(revoke.body())) shouldBe ((403, Some("token_read_only")))
+      w.grants.grant(g.id).map(_.live) shouldBe Some(true)
+    }
+
+  "with OAuth off, the grant routes" should
+    "still be served and the client config name no issuer" in withWorld(oauth = None) { w =>
+      val g   = grantOf(w.grants, w.fix.bobUserId, SecurityFixtures.TenantId)
+      val bob = Some(
+        w.h.mintToken(
+          SecurityFixtures.BobUsername,
+          SecurityFixtures.BobPassword,
+          Some(SecurityFixtures.TenantId)
+        )
+      )
+      val listed = call(w.h, "/api/profile/apps/list", "{}", bob)
+      withClue(listed.body())(listed.statusCode() shouldBe 200)
+      listed.body() should include(g.id)
+      val alice = Some(
+        w.h.mintToken(
+          SecurityFixtures.AliceUsername,
+          SecurityFixtures.AlicePassword,
+          Some(SecurityFixtures.TenantId)
+        )
+      )
+      val optOut =
+        call(w.h, "/api/tenant/setMcpOAuth", """{"tenant":"acme","enabled":false}""", alice)
+      withClue(optOut.body())(optOut.statusCode() shouldBe 200)
+      w.grants.grant(g.id).flatMap(_.revokedReason) shouldBe Some("opt_out")
+      val config = get(w.h.httpClient, s"${w.h.baseUrl}/api/config/client")
+      config.statusCode() shouldBe 200
+      parse(config.body()).toOption
+        .map(_.hcursor.get[Option[String]]("mcpOAuthIssuer")) shouldBe Some(Right(None))
+      config.body() should not include "\"mcpOAuthIssuer\":\""
+    }
