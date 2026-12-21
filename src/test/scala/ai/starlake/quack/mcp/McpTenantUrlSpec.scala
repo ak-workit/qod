@@ -34,11 +34,15 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
 
   private val Settings = McpOAuthSettings("https://qod.example.com", Nil)
 
-  private def routes(oauth: Option[McpOAuthSettings], credentials: McpCredentials) =
+  private def routes(
+      oauth: Option[McpOAuthSettings],
+      credentials: McpCredentials,
+      tools: List[McpToolDef]
+  ) =
     new McpRoutes(
       cfg = McpConfig(),
       credentials = credentials,
-      tools = Nil,
+      tools = tools,
       serverVersion = "test",
       limits = RestLimitsConfig(),
       textForTenant = identity,
@@ -53,12 +57,14 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
       bearer: Option[String],
       oauth: Option[McpOAuthSettings] = None,
       method: Method = Method.POST,
-      credentials: McpCredentials = McpCredentials.pats(resolvePat)
+      credentials: McpCredentials = McpCredentials.pats(resolvePat),
+      tools: List[McpToolDef] = Nil,
+      message: String = Ping
   ): Response[IO] =
-    val base = Request[IO](method, Uri.unsafeFromString(path)).withEntity(Ping)
+    val base = Request[IO](method, Uri.unsafeFromString(path)).withEntity(message)
     val req  =
       bearer.fold(base)(t => base.putHeaders(Header.Raw(CIString("Authorization"), s"Bearer $t")))
-    routes(oauth, credentials).run(req).unsafeRunSync()
+    routes(oauth, credentials, tools).run(req).unsafeRunSync()
 
   private def challenge(r: Response[IO]): Option[String] =
     r.headers.get(CIString("WWW-Authenticate")).map(_.head.value)
@@ -104,7 +110,7 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
     val used      = collection.mutable.Buffer.empty[String]
     val recording = new McpCredentials {
       def pat(token: String): Option[PatPrincipal]                     = resolvePat(token)
-      def patUsed(patId: String): Unit                                 = used += patId
+      def patUsed(patId: String): Boolean                              = { used += patId; true }
       def oauth(token: String, resource: String): Option[PatPrincipal] = None
     }
     send("/mcp/t/acme", Some(GlobexPat), credentials = recording).status shouldBe
@@ -112,6 +118,62 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
     used shouldBe empty
     send("/mcp/t/acme", Some(AcmePat), credentials = recording).status shouldBe Status.Ok
     used.toList shouldBe List("pat-acme")
+  }
+
+  it should "be refused like an unknown token, and run no tool, when its use is not recorded" in {
+    // The token was live when read, then revoked or expired before its use was recorded (or while
+    // the stamp waited on the revocation's row lock): `patUsed` answers false.
+    val runs  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val probe = McpToolDef(
+      name = "probe",
+      description = "counts its runs",
+      inputSchema = io.circe.Json.obj("type" -> io.circe.Json.fromString("object")),
+      adminOnly = false,
+      run = (_, _) => IO { runs.incrementAndGet(); Right(io.circe.Json.obj()) }
+    )
+    val call =
+      """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe","arguments":{}}}"""
+    def stamping(answer: Boolean) = new McpCredentials {
+      def pat(token: String): Option[PatPrincipal]                     = resolvePat(token)
+      def patUsed(patId: String): Boolean                              = answer
+      def oauth(token: String, resource: String): Option[PatPrincipal] = None
+    }
+    List(None, Some(Settings)).foreach { oauth =>
+      List("/mcp", "/mcp/t/acme").foreach { path =>
+        withClue(s"$path, OAuth ${oauth.isDefined}: ") {
+          val stale = send(
+            path,
+            Some(AcmePat),
+            oauth,
+            credentials = stamping(false),
+            tools = List(probe),
+            message = call
+          )
+          val unknown = send(
+            path,
+            Some("qod_pat_nope"),
+            oauth,
+            credentials = stamping(false),
+            tools = List(probe),
+            message = call
+          )
+          stale.status shouldBe Status.Unauthorized
+          stale.status shouldBe unknown.status
+          stale.headers.headers.map(h => (h.name, h.value)).toSet shouldBe
+            unknown.headers.headers.map(h => (h.name, h.value)).toSet
+          body(stale) shouldBe body(unknown)
+          runs.get shouldBe 0
+        }
+      }
+    }
+    send(
+      "/mcp/t/acme",
+      Some(AcmePat),
+      credentials = stamping(true),
+      tools = List(probe),
+      message = call
+    ).status shouldBe Status.Ok
+    runs.get shouldBe 1
   }
 
   "GET /mcp/t/<tenant>" should "be 405 like GET /mcp, and 404 for no tenant id" in {

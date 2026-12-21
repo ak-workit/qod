@@ -50,7 +50,8 @@ final case class McpToolDef(
   * is on, `McpOAuthAuthenticator` in Main) so protocol tests need no store. What it resolves passes
   * [[McpRoutes.admitsPat]] and [[McpRoutes.admitsOn]] too, so a staff token, any tenant-less one
   * whose owner is no superuser, and a token of another tenant on a tenant URL are a 401 whatever
-  * the wiring.
+  * the wiring. A PAT that passes them is admitted only when `patUsed` records its use, so one
+  * revoked or expired since it was read is the same 401.
   */
 final class McpRoutes(
     cfg: McpConfig,
@@ -105,14 +106,15 @@ final class McpRoutes(
       else
         // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
         // tenant URL only a PAT of that tenant (issue #496); a refused request records no use.
+        // The token is admitted only once its use is recorded on a still-live row: a revocation
+        // or an expiry that lands after the read (or while the stamp waits on the revocation's
+        // row lock) records nothing, and the request is refused as an unknown token is.
         credentials
           .pat(token)
           .filter(McpRoutes.admitsPat)
           .filter(McpRoutes.admitsOn(resource))
-          .map { p =>
-            credentials.patUsed(p.patId)
-            new McpPrincipal.Pat(p, token)
-          }
+          .filter(p => credentials.patUsed(p.patId))
+          .map(p => new McpPrincipal.Pat(p, token))
     }
 
   private def mayUse(principal: McpPrincipal, tool: McpToolDef): Boolean =

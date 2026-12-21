@@ -38,7 +38,7 @@ class McpOAuthAccessSpec extends AnyFlatSpec with Matchers:
       asked: collection.mutable.Buffer[String]
   ): McpCredentials = new McpCredentials {
     def pat(token: String): Option[PatPrincipal]                     = None
-    def patUsed(patId: String): Unit                                 = ()
+    def patUsed(patId: String): Boolean                              = true
     def oauth(token: String, resource: String): Option[PatPrincipal] =
       asked += resource
       Option.when(token == Access && resource == AcmeUrl)(principal(ceiling))
@@ -117,7 +117,7 @@ class McpOAuthAccessSpec extends AnyFlatSpec with Matchers:
     // A grant naming another tenant's URL than its owner's: the stub admits it on any URL.
     val anyUrl = new McpCredentials {
       def pat(token: String): Option[PatPrincipal]                     = None
-      def patUsed(patId: String): Unit                                 = ()
+      def patUsed(patId: String): Boolean                              = true
       def oauth(token: String, resource: String): Option[PatPrincipal] =
         Option.when(token == Access)(principal("RW"))
     }
@@ -131,7 +131,7 @@ class McpOAuthAccessSpec extends AnyFlatSpec with Matchers:
     val patToo = new McpCredentials {
       def pat(token: String): Option[PatPrincipal] =
         Option.when(token == Access)(principal("RW"))
-      def patUsed(patId: String): Unit                                 = ()
+      def patUsed(patId: String): Boolean                              = true
       def oauth(token: String, resource: String): Option[PatPrincipal] =
         asked += resource
         Option.when(token == Access)(principal("RW"))
