@@ -1,6 +1,6 @@
 package ai.starlake.quack.mcp.oauth
 
-import ai.starlake.quack.edge.auth.{AuthenticatedProfile, DatabaseAuthenticator, IdentityNaming}
+import ai.starlake.quack.edge.auth.{AuthenticatedProfile, IdentityNaming}
 import ai.starlake.quack.mcp.oauth.McpOAuthRequestCodec.BlobError
 import ai.starlake.quack.ondemand.auth.ManagementAuthMode
 import ai.starlake.quack.ondemand.state.RbacUser
@@ -40,12 +40,15 @@ final class McpOAuthSignIn(
             )
 
   /** After the password page: the row the password matched, by its user name. A password login
-    * hands no email (the realm rule), whichever backend answered.
+    * hands no email (the realm rule), whichever backend answered. A request of another tenant than
+    * `tenant` answers an error page, as in [[afterIdp]].
     */
   def afterPassword(p: PendingRequest, tenant: String, profile: AuthenticatedProfile): Next =
-    opened(p, tenant, ManagementAuthMode.Db) match
-      case Some(e) => redirectError(p, e)
-      case None    => bind(p, tenant, profile)(users.byName(tenant, profile.username))
+    if !p.tenant.contains(tenant) then Next(McpOAuthPages.errorLocation(BlobError.Invalid), None)
+    else
+      opened(p, tenant, ManagementAuthMode.Db) match
+        case Some(e) => redirectError(p, e)
+        case None    => bind(p, tenant, profile)(users.byName(tenant, profile.username))
 
   /** The identity provider answered an error, or its answer failed to verify. */
   def idpFailed(pendingBlob: String): Next = refused(pendingBlob, AuthorizeError.IdpFailed)
@@ -74,11 +77,10 @@ final class McpOAuthSignIn(
   private def bind(p: PendingRequest, tenant: String, profile: AuthenticatedProfile)(
       row: => Option[RbacUser]
   ): Next =
-    val mayBind =
-      !IdentityNaming.namesNoUser(profile) &&
-        (profile.authMethod == DatabaseAuthenticator.AuthMethod ||
-          IdentityNaming.userNameMayBindRow(profile))
-    (if mayBind then row else None) match
+    // The rule of every plane, whoever verified the identity: no exemption by `authMethod`, which
+    // for an SSO profile is its issuer's host, a tenant admin's choice. The database
+    // authenticator's profile carries no `email` claim, so the rule admits any name it verified.
+    (if IdentityNaming.userNameMayBindRow(profile) then row else None) match
       case None    => redirectError(p, AuthorizeError.NoAccount)
       case Some(u) =>
         val nonce  = McpOAuthRequestCodec.freshNonce()

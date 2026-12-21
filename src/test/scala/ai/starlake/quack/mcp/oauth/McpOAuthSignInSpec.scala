@@ -21,34 +21,48 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   private val Settings = McpOAuthSettings("https://qod.example.com", Nil)
   private val codec    = new McpOAuthRequestCodec("test-secret")
   private val Redirect = "https://claude.ai/api/mcp/auth_callback"
+  private val LongName = "n" * 3500
 
-  private val rows = List(
+  private val Rows = List(
     RbacUser("u-alice", Some("acme"), "alice", "user"),
     RbacUser("u-admin", Some("acme"), "boss", "admin"),
     RbacUser("u-off", Some("acme"), "off", "user", enabled = false),
     RbacUser("u-mail", Some("acme"), "carol@example.com", "user"),
-    RbacUser("u-bob", Some("globex"), "bob", "user")
-  )
-  private val users = new McpOAuthUsers(
-    (t, n) => rows.find(r => r.tenant == t && r.username == n).map(_.id),
-    id => rows.find(_.id == id)
+    RbacUser("u-long", Some("acme"), LongName, "user"),
+    RbacUser("u-bob", Some("globex"), "bob", "user"),
+    RbacUser("u-carol", Some("sso"), "carol@example.com", "user"),
+    RbacUser("u-dave", Some("sso"), "dave", "user"),
+    RbacUser("u-erin", Some("sso"), "erin", "user", enabled = false),
+    RbacUser("u-erin-mail", Some("sso"), "erin@example.com", "user")
   )
 
-  private var modes: Map[String, Either[ModeError, ManagementAuthMode]] = Map(
+  private val Modes: Map[String, Either[ModeError, ManagementAuthMode]] = Map(
     "acme"   -> Right(ManagementAuthMode.Db),
+    "globex" -> Right(ManagementAuthMode.Db),
     "sso"    -> Right(ManagementAuthMode.Oidc),
     "broken" -> Left(ModeError.MisconfiguredOidc)
   )
-  private var closed = Set.empty[String]
 
-  private val tenants = new McpOAuthTenants(
-    t => modes.getOrElse(t, Left(ModeError.TenantNotFound)),
-    t => closed.contains(t),
-    t => !closed.contains(t)
-  )
-  private val signIn = new McpOAuthSignIn(Settings, codec, tenants, users)
+  /** The tenants as `modes`, `disabled` and `optedOut` say, over [[Rows]]: built fresh by each
+    * test, so no test sees another's state.
+    */
+  private final class World(
+      modes: Map[String, Either[ModeError, ManagementAuthMode]] = Modes,
+      disabled: Set[String] = Set.empty,
+      optedOut: Set[String] = Set.empty
+  ):
+    val users = new McpOAuthUsers(
+      (t, n) => Rows.find(r => r.tenant == t && r.username == n).map(_.id),
+      id => Rows.find(_.id == id)
+    )
+    val tenants = new McpOAuthTenants(
+      t => modes.getOrElse(t, Left(ModeError.TenantNotFound)),
+      disabled.contains,
+      t => !optedOut.contains(t)
+    )
+    val signIn = new McpOAuthSignIn(Settings, codec, tenants, users)
 
-  private def pending(tenant: String = "acme") = PendingRequest(
+  private def requestFor(tenant: String = "acme") = PendingRequest(
     "https://claude.ai/oauth/mcp-oauth-client-metadata",
     Some("Claude"),
     Redirect,
@@ -72,18 +86,33 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   private def signedOf(next: McpOAuthSignIn.Next): SignedIn =
     codec.signedIn(blobOf(next)).toOption.get
 
-  "McpOAuthTenants.check" should "answer unknown, closed, misconfigured and open in that order" in {
+  private def deniedWith(next: McpOAuthSignIn.Next, e: AuthorizeError) =
+    next.location should startWith(Redirect + s"?error=${e.code}")
+    next.location should include(RedirectUris.encoded(e.description))
+    next.cookieNonce shouldBe None
+
+  "McpOAuthTenants.check" should "answer unknown, misconfigured and open" in {
+    val tenants = World().tenants
     tenants.check("nobody") shouldBe TenantCheck.Unknown
     tenants.check("broken") shouldBe TenantCheck.Misconfigured
     tenants.check("acme") shouldBe TenantCheck.Open(ManagementAuthMode.Db)
-    closed = Set("acme", "broken")
-    tenants.check("acme") shouldBe TenantCheck.Closed
-    tenants.check("broken") shouldBe TenantCheck.Closed
-    closed = Set.empty
+    tenants.check("sso") shouldBe TenantCheck.Open(ManagementAuthMode.Oidc)
+  }
+
+  it should "read a disabled tenant and an opted-out one alike, whatever their sign-in" in {
+    World(disabled = Set("acme")).tenants.check("acme") shouldBe TenantCheck.Closed
+    World(optedOut = Set("acme")).tenants.check("acme") shouldBe TenantCheck.Closed
+    World(disabled = Set("broken")).tenants.check("broken") shouldBe TenantCheck.Closed
+    World(optedOut = Set("broken")).tenants.check("broken") shouldBe TenantCheck.Closed
+  }
+
+  it should "read an unknown tenant as unknown, though it would also read as closed" in {
+    World(disabled = Set("nobody"), optedOut = Set("nobody")).tenants.check("nobody") shouldBe
+      TenantCheck.Unknown
   }
 
   "afterPassword" should "bind the row the database verified, with a fresh cookie nonce" in {
-    val next   = signIn.afterPassword(pending(), "acme", db("alice"))
+    val next   = World().signIn.afterPassword(requestFor(), "acme", db("alice"))
     val signed = signedOf(next)
     (signed.userId, signed.username, signed.tenant) shouldBe ("u-alice", "alice", "acme")
     next.cookieNonce.map(McpOAuthCookie.digestOf) shouldBe Some(signed.cookieDigest)
@@ -95,79 +124,125 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "bind an admin as any other row: the grant holds no admin standing" in {
-    signedOf(signIn.afterPassword(pending(), "acme", db("boss"))).userId shouldBe "u-admin"
+    signedOf(World().signIn.afterPassword(requestFor(), "acme", db("boss"))).userId shouldBe
+      "u-admin"
   }
 
-  it should "send the client back with access_denied for a row that cannot bind" in
+  it should "send the client back with access_denied for a row that cannot bind" in {
+    val signIn = World().signIn
     List(db("off"), db("bob"), db("nobody"), db(" ")).foreach { p =>
       withClue(s"${p.username}: ") {
-        val next = signIn.afterPassword(pending(), "acme", p)
-        next.location should startWith(Redirect + "?error=access_denied")
+        val next = signIn.afterPassword(requestFor(), "acme", p)
+        deniedWith(next, AuthorizeError.NoAccount)
         next.location should include("state=st-1")
-        next.cookieNonce shouldBe None
       }
     }
+  }
+
+  it should "answer a page, never a redirect, for a request of another tenant" in {
+    val next = World().signIn.afterPassword(requestFor("acme"), "globex", db("bob"))
+    next.location shouldBe "/oauth/error?reason=invalid"
+    next.cookieNonce shouldBe None
+  }
+
+  it should "refuse a tenant whose sign-in is now its identity provider's" in
+    deniedWith(
+      World().signIn.afterPassword(requestFor("sso"), "sso", db("dave")),
+      AuthorizeError.SignInChanged
+    )
+
+  it should "send the client back with invalid_request when the signed-in blob would be too large" in
+    deniedWith(
+      World().signIn.afterPassword(requestFor(), "acme", db(LongName)),
+      AuthorizeError.TooLarge
+    )
 
   "afterIdp" should "bind by user name, then by a verified email only" in {
-    val sso      = pending("sso")
-    modes = modes + ("sso" -> Right(ManagementAuthMode.Oidc))
-    val ssoUsers = new McpOAuthUsers(
-      (t, n) => if t.contains("sso") && n == "carol@example.com" then Some("u-carol") else None,
-      id =>
-        Option.when(id == "u-carol")(RbacUser("u-carol", Some("sso"), "carol@example.com", "user"))
-    )
-    val s        = new McpOAuthSignIn(Settings, codec, tenants, ssoUsers)
+    val signIn   = World().signIn
+    val blob     = codec.signPending(requestFor("sso"))
     val verified = idp("carol", Map("email" -> "carol@example.com", "email_verified" -> "true"))
-    signedOf(s.afterIdp("sso", verified, codec.signPending(sso))).userId shouldBe "u-carol"
+    signedOf(signIn.afterIdp("sso", verified, blob)).userId shouldBe "u-carol"
     val unverified = idp("carol", Map("email" -> "carol@example.com"))
-    s.afterIdp("sso", unverified, codec.signPending(sso)).location should include("access_denied")
+    deniedWith(signIn.afterIdp("sso", unverified, blob), AuthorizeError.NoAccount)
     // A name that came from the email claim binds only when the email is verified.
     val fromEmail = idp("carol@example.com", Map("email" -> "carol@example.com"))
-    s.afterIdp("sso", fromEmail, codec.signPending(sso)).location should include("access_denied")
+    deniedWith(signIn.afterIdp("sso", fromEmail, blob), AuthorizeError.NoAccount)
+  }
+
+  it should "bind the row of the user name, before any email's" in {
+    val dave = idp("dave", Map("email" -> "carol@example.com", "email_verified" -> "true"))
+    signedOf(
+      World().signIn.afterIdp("sso", dave, codec.signPending(requestFor("sso")))
+    ).userId shouldBe
+      "u-dave"
+  }
+
+  it should "stop at a disabled row of the user name, never falling back to the email's" in {
+    val erin = idp("erin", Map("email" -> "erin@example.com", "email_verified" -> "true"))
+    deniedWith(
+      World().signIn.afterIdp("sso", erin, codec.signPending(requestFor("sso"))),
+      AuthorizeError.NoAccount
+    )
+  }
+
+  it should "apply the unverified-email rule whatever the profile's authMethod reads" in {
+    // An SSO profile's authMethod is its issuer's host, which a tenant admin picks: an identity
+    // provider at host "database" gets no exemption from the rule.
+    val atDatabase = AuthenticatedProfile(
+      "carol@example.com",
+      "user",
+      Set.empty,
+      Map("email" -> "carol@example.com"),
+      DatabaseAuthenticator.AuthMethod
+    )
+    deniedWith(
+      World().signIn.afterIdp("sso", atDatabase, codec.signPending(requestFor("sso"))),
+      AuthorizeError.NoAccount
+    )
   }
 
   it should "refuse a tenant whose sign-in changed, closed or vanished since the request" in {
-    val sso = codec.signPending(pending("sso"))
-    modes = modes + ("sso" -> Right(ManagementAuthMode.Db))
-    signIn.afterIdp("sso", idp("carol"), sso).location should include(
-      RedirectUris.encoded(AuthorizeError.SignInChanged.description)
+    val blob            = codec.signPending(requestFor("sso"))
+    def after(w: World) = w.signIn.afterIdp("sso", idp("dave"), blob)
+    signedOf(after(World())).userId shouldBe "u-dave"
+    deniedWith(
+      after(World(modes = Modes + ("sso" -> Right(ManagementAuthMode.Db)))),
+      AuthorizeError.SignInChanged
     )
-    modes = modes + ("sso" -> Right(ManagementAuthMode.Oidc))
-    closed = Set("sso")
-    signIn.afterIdp("sso", idp("carol"), sso).location should include(
-      RedirectUris.encoded(AuthorizeError.TenantClosed.description)
+    deniedWith(after(World(disabled = Set("sso"))), AuthorizeError.TenantClosed)
+    deniedWith(after(World(optedOut = Set("sso"))), AuthorizeError.TenantClosed)
+    deniedWith(after(World(modes = Modes - "sso")), AuthorizeError.TenantNotFound)
+    deniedWith(
+      after(World(modes = Modes + ("sso" -> Left(ModeError.MisconfiguredOidc)))),
+      AuthorizeError.SignInNotConfigured
     )
-    closed = Set.empty
-    modes = modes - "sso"
-    signIn.afterIdp("sso", idp("carol"), sso).location should include(
-      RedirectUris.encoded(AuthorizeError.TenantNotFound.description)
-    )
-    modes = modes + ("sso" -> Right(ManagementAuthMode.Oidc))
   }
 
   it should "answer a page, never a redirect, for a blob it cannot trust" in {
+    val signIn = World().signIn
     signIn.afterIdp("acme", idp("alice"), "garbage").location shouldBe
       "/oauth/error?reason=invalid"
-    signIn.afterIdp("globex", idp("alice"), codec.signPending(pending())).location shouldBe
+    signIn.afterIdp("globex", idp("alice"), codec.signPending(requestFor())).location shouldBe
       "/oauth/error?reason=invalid"
     signIn.idpFailed("garbage").location shouldBe "/oauth/error?reason=invalid"
   }
 
-  "idpFailed" should "send the client back with access_denied" in {
-    signIn.idpFailed(codec.signPending(pending())).location should startWith(
-      Redirect + "?error=access_denied"
+  "idpFailed" should "send the client back with access_denied" in
+    deniedWith(
+      World().signIn.idpFailed(codec.signPending(requestFor())),
+      AuthorizeError.IdpFailed
     )
-  }
 
   "McpOAuthConsentAudit" should "record approve and deny with the client and the access" in {
-    val recorded = new RecordingTelemetryStore
-    val audit    = new McpOAuthConsentAudit(new AuditRecorder(recorded, _ => None))
-    val signed   = SignedIn(pending(), "u-alice", "alice", "acme", "zz-cookie-nonce")
+    val recorded     = new RecordingTelemetryStore
+    val audit        = new McpOAuthConsentAudit(new AuditRecorder(recorded, _ => None))
+    val cookieDigest = McpOAuthCookie.digestOf(McpOAuthRequestCodec.freshNonce())
+    val signed       = SignedIn(requestFor(), "u-alice", "alice", "acme", cookieDigest)
     audit.denied(signed, "RO")
     val deny = recorded.events.find(_.action == "auth.oauth.deny").get
     (deny.actor, deny.tenant, deny.outcome) shouldBe ("alice", Some("acme"), "ok")
     deny.detail shouldBe Map("clientId" -> signed.request.clientId, "access" -> "RO")
-    deny.detail.values.mkString should not include "zz-cookie-nonce"
+    deny.detail.values.mkString should not include cookieDigest
     deny.target shouldBe None
     val grant = OAuthGrantStore.Grant(
       "g-1",

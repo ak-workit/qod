@@ -19,7 +19,9 @@ enum TenantCheck:
 
 /** The tenant answer, from the console's own rules: the sign-in mode of `/api/auth/mode`
   * (`ManagementAuthModeResolver.modeFor`), the supervisor's disabled flag and the store's opt-out.
-  * Unknown first, so a closed tenant's answer never tells an unknown one apart. Blocking.
+  * Unknown first; then closed, before the sign-in mode, so a closed tenant reads the same whatever
+  * its sign-in: a disabled or opted-out tenant whose OIDC sign-in is incomplete reads like any
+  * closed one, never as misconfigured. Blocking.
   */
 final class McpOAuthTenants(
     modeOf: String => Either[ModeError, ManagementAuthMode],
