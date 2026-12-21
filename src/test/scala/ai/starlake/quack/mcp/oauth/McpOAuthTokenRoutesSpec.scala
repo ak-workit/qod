@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.DriverManager
 import java.util.Base64
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** The token and revocation endpoints (issue #496) over a real grant store. */
@@ -62,13 +63,17 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     Try(TestPostgres.dropDatabase(dbName))
     ()
 
-  private final class Fx(settings: McpOAuthSettings = Settings, store: OAuthGrantStore = oauth):
+  private final class Fx(
+      settings: McpOAuthSettings = Settings,
+      store: OAuthGrantStore = oauth,
+      limits: RestLimitsConfig = RestLimitsConfig()
+  ):
     val kills    = ListBuffer.empty[Set[String]]
     val recorded = new RecordingTelemetryStore
     val routes   = new McpOAuthTokenRoutes(
       settings,
       store,
-      RestLimitsConfig(),
+      limits,
       new McpOAuthRevocations(ids => kills += ids, new AuditRecorder(recorded, _ => None))
     ).routes.orNotFound
 
@@ -97,14 +102,15 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
   private def form(params: (String, String)*): String =
     params.map((k, v) => s"${enc(k)}=${enc(v)}").mkString("&")
 
-  private def redeemForm(c: String, verifier: String = Verifier): String = form(
-    "grant_type"    -> "authorization_code",
-    "code"          -> c,
-    "code_verifier" -> verifier,
-    "redirect_uri"  -> Redirect,
-    "client_id"     -> Client,
-    "resource"      -> Resource
-  )
+  private def redeemForm(c: String, verifier: String = Verifier, client: String = Client): String =
+    form(
+      "grant_type"    -> "authorization_code",
+      "code"          -> c,
+      "code_verifier" -> verifier,
+      "redirect_uri"  -> Redirect,
+      "client_id"     -> client,
+      "resource"      -> Resource
+    )
 
   private def refreshForm(token: String, client: String = Client): String =
     form("grant_type" -> "refresh_token", "refresh_token" -> token, "client_id" -> client)
@@ -219,6 +225,29 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     )
     tokensOf(r)
     r.headers.get(CIString("WWW-Authenticate")) shouldBe None
+  }
+
+  it should "spend no code it refuses before the store" in withFx { fx =>
+    val c = code(grant())
+    errorOf(post(fx, "/oauth/token", redeemForm(c, client = "http://claude.ai/m"))) shouldBe
+      (Status.Unauthorized, "invalid_client")
+    val listed = new Fx(Settings.copy(allowedClients = List("https://chatgpt.com/m")))
+    errorOf(post(listed, "/oauth/token", redeemForm(c))) shouldBe
+      (Status.Unauthorized, "invalid_client")
+    tokensOf(post(fx, "/oauth/token", redeemForm(c)))
+    fx.kills shouldBe empty
+  }
+
+  it should "answer 408 and close to a body that stalls past the body timeout" in withFx { _ =>
+    val fx  = new Fx(limits = RestLimitsConfig(bodyTimeoutSec = 1L))
+    val req = Request[IO](Method.POST, Uri.unsafeFromString("/oauth/token"))
+      .withBodyStream(
+        fs2.Stream.emits("grant_type=".getBytes(UTF_8)).covary[IO] ++ fs2.Stream.never[IO]
+      )
+      .withContentType(`Content-Type`(MediaType.application.`x-www-form-urlencoded`))
+    val r = fx.routes.run(req).unsafeRunTimed(10.seconds).get
+    errorOf(r) shouldBe (Status.RequestTimeout, "invalid_request")
+    r.headers.get(CIString("Connection")).map(_.head.value) shouldBe Some("close")
   }
 
   it should "answer invalid_grant to a wrong verifier, with nothing ended" in withFx { fx =>

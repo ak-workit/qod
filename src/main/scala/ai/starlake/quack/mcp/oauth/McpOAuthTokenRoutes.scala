@@ -23,9 +23,10 @@ import scala.concurrent.duration.*
   * description ([[OAuthError]]), and one text answers every refused code or refresh token, so an
   * answer never says why.
   *
-  * An `Authorization` header is never read: the endpoints take no client authentication (discovery
-  * says `none`), so the `invalid_client` 401 carries no `WWW-Authenticate` (RFC 6749 5.2 asks for
-  * one only after an authentication this server never accepts).
+  * A deliberate departure from RFC 6749 5.2: the endpoints take no client authentication (discovery
+  * says `none`) and ignore an `Authorization` header, so the `invalid_client` 401 carries no
+  * `WWW-Authenticate`, even to a client that attempted to authenticate through that header, for
+  * which the RFC requires one.
   *
   * A failure of the grant store (a lost control plane, a deadlock a user delete's cascade can cause
   * against a refresh) is answered 503 with no body, which RFC 7009 2.2.1 reads as "nothing was
@@ -123,6 +124,8 @@ final class McpOAuthTokenRoutes(
   private def withParams(p: Map[String, String], names: String*)(
       serve: => IO[Response[IO]]
   ): IO[Response[IO]] =
+    // Decision 5 (a code is spent by any presentation) holds for a presentation that reaches the
+    // store: a request refused here spends nothing.
     names.find(n => !p.contains(n)) match
       case Some(missing) => IO.pure(OAuthAnswers.error(OAuthError.Missing(missing)))
       case None if !admitsClient(p("client_id")) =>
@@ -138,7 +141,9 @@ final class McpOAuthTokenRoutes(
     case Redeemed.Reused(grant)     =>
       IO.blocking(revocations.reused(grant, kind)).as(OAuthAnswers.error(OAuthError.InvalidGrant))
 
-  /** RFC 7009: whatever it changed, a parsed request is answered 200. */
+  /** RFC 7009: a parsed request is answered 200 whatever it changed, unless the store fails, which
+    * answers 503 (the class scaladoc): the client must then assume the token still holds.
+    */
   private def revoke(p: Map[String, String]): IO[Response[IO]] =
     (p.get("token"), p.get("client_id")) match
       case (Some(token), Some(clientId)) =>
