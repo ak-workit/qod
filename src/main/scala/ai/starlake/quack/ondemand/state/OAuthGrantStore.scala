@@ -236,7 +236,11 @@ final class OAuthGrantStore(
             .map(r => (r.getString("kind"), r.getLong("left_sec")))
             .toList
             .collectFirst { case ("access", left) => left }
-            .getOrElse(AccessSeconds)
+            .getOrElse(
+              throw new IllegalStateException(
+                s"the token insert for grant ${g.id} returned no access token row"
+              )
+            )
         finally rs.close()
       finally ps.close()
     stampUsed(c, g.id)
@@ -344,13 +348,18 @@ object OAuthGrantStore:
       live: Boolean
   )
 
+  /** A token request's code and PKCE verifier with what they must match. Its `toString` names
+    * neither the code nor the verifier, so no log line or error message can carry one.
+    */
   final case class CodeRedemption(
       code: String,
       verifier: String,
       redirectUri: String,
       clientId: String,
       resource: Option[String]
-  )
+  ):
+    override def toString: String =
+      s"CodeRedemption(<redacted>, <redacted>, $redirectUri, $clientId, $resource)"
 
   /** A token request's outcome: tokens; a refusal (one answer for every cause); or a reuse, whose
     * grant is revoked now and whose statements the caller ends.

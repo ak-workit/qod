@@ -134,6 +134,8 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       redeem(fx, codeFor(fx, g), client = Client + "x") shouldBe Redeemed.Refused
       redeem(fx, codeFor(fx, g), resource = Some(Resource + "x")) shouldBe Redeemed.Refused
       fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
+      one(fx.url, s"SELECT count(*) FROM qodstate_oauth_token WHERE grant_id = '${g.id}'") shouldBe
+        "0"
       issued(redeem(fx, codeFor(fx, g), resource = None))
     }
 
@@ -180,6 +182,12 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
   it should "refuse a value that is no code" in withStore { fx =>
     redeem(fx, "qod_ort_nope") shouldBe Redeemed.Refused
     redeem(fx, OAuthTokens.mint(OAuthTokens.CodePrefix)) shouldBe Redeemed.Refused
+  }
+
+  it should "name neither its code nor its verifier when a redemption is printed" in {
+    val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
+    CodeRedemption(code, Verifier, Redirect, Client, Some(Resource)).toString should
+      (not include code and not include Verifier)
   }
 
   "a grant" should "keep a client name, take no other access level and start live" in
