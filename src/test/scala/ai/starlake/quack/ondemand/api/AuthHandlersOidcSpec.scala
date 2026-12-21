@@ -25,6 +25,15 @@ import ai.starlake.quack.edge.config.{
   JwtAuthConfig,
   KeycloakAuthConfig
 }
+import ai.starlake.quack.mcp.oauth.{
+  AuthorizeError,
+  McpOAuthRequestCodec,
+  McpOAuthSettings,
+  McpOAuthSignIn,
+  McpOAuthTenants,
+  McpOAuthUsers,
+  PendingRequest
+}
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.auth.{
   GrantsLookup,
@@ -34,8 +43,8 @@ import ai.starlake.quack.ondemand.auth.{
   ManagementIdentitySource,
   SessionScope
 }
-import ai.starlake.quack.ondemand.state.UserGrant
-import ai.starlake.quack.ondemand.telemetry.AuditRecorder
+import ai.starlake.quack.ondemand.state.{RbacUser, UserGrant}
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.secrets.SecretRefResolver
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
@@ -44,6 +53,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import sttp.model.StatusCode
 
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.DurationInt
 
 /** Unit tests for the OIDC methods on [[AuthHandlers]]: `oidcStart`, `oidcCallback`, `oidcLogout`.
@@ -241,10 +252,12 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       events: ManagerEventSink = ManagerEventSink.noop,
       loadTenant: String => Option[Tenant] = oidcTenant,
       audit: AuditRecorder = AuditRecorder.noop,
-      starlakeNotifier: StarlakeNotifier = NoopStarlakeNotifier
+      starlakeNotifier: StarlakeNotifier = NoopStarlakeNotifier,
+      authService: AuthenticationService = dummyAuthService,
+      mcpSignIn: Option[McpOAuthSignIn] = None
   ): AuthHandlers =
     new AuthHandlers(
-      authService = dummyAuthService,
+      authService = authService,
       tokens = tokens,
       identitySource = ManagementIdentitySource.Oidc,
       tenantDisabled = _ => false,
@@ -255,7 +268,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       events = events,
       starlakeNotifier = starlakeNotifier,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      enrichSession = s => Some(s),
+      mcpSignIn = mcpSignIn
     )
 
   // ---- helper: run a real startAuth + callback round-trip ----
@@ -309,11 +323,11 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       events: ManagerEventSink = ManagerEventSink.noop,
       identity: StubIdentity = StubIdentity()
   ): (StatusCode, String, String, SessionTokenStore) =
-    val svc                            = buildSvc(seed, identity)
-    val started                        = svc.startAuth(scope, returnTo, seed).toOption.get
-    val tokens                         = new SessionTokenStore
-    val handlers                       = makeHandlersWith(directory, Some(svc), tokens, events)
-    val (status, location, session, _) =
+    val svc                               = buildSvc(seed, identity)
+    val started                           = svc.startAuth(scope, returnTo, seed).toOption.get
+    val tokens                            = new SessionTokenStore
+    val handlers                          = makeHandlersWith(directory, Some(svc), tokens, events)
+    val (status, location, session, _, _) =
       handlers
         .oidcCallback(
           Some(s"code-$seed"),
@@ -448,7 +462,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
         tokens,
         loadTenant = dbTenant
       )
-    val (status, location, session, _) =
+    val (status, location, session, _, _) =
       handlers
         .oidcCallback(
           Some(s"code-$seed"),
@@ -508,7 +522,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
           tokens,
           loadTenant = loader
         )
-      val (status, location, session, _) =
+      val (status, location, session, _, _) =
         handlers
           .oidcCallback(
             Some(s"code-$seed"),
@@ -531,7 +545,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val superuserGrants                      = List(UserGrant(None, "admin"))
     val (handlers, svc, state, stateCookieV) =
       roundTrip(OidcScope.System, "/ui/", seed, superuserGrants)
-    val (status, location, session, cleared) =
+    val (status, location, session, cleared, _) =
       handlers
         .oidcCallback(Some("code-5"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -551,7 +565,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val tenantGrants                       = List(UserGrant(Some("acme"), "admin"))
     val (handlers, _, state, stateCookieV) =
       roundTrip(OidcScope.System, "/ui/", seed, tenantGrants)
-    val (status, location, session, _) =
+    val (status, location, session, _, _) =
       handlers
         .oidcCallback(Some("code-6"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -595,11 +609,11 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
   // ================================================================
 
   it should "302 to /ui/?error=invalid_state when state cookie does not match" in {
-    val seed                     = "s7"
-    val svc                      = buildSvc(seed)
-    val started                  = svc.startAuth(OidcScope.System, "/ui/", seed).toOption.get
-    val handlers                 = makeHandlers(List(UserGrant(None, "admin")), Some(svc))
-    val (status, location, _, _) =
+    val seed                        = "s7"
+    val svc                         = buildSvc(seed)
+    val started                     = svc.startAuth(OidcScope.System, "/ui/", seed).toOption.get
+    val handlers                    = makeHandlers(List(UserGrant(None, "admin")), Some(svc))
+    val (status, location, _, _, _) =
       handlers
         .oidcCallback(
           Some("code-7"),
@@ -621,7 +635,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val tenantGrants                       = List(UserGrant(Some("acme"), "admin"))
     val (handlers, _, state, stateCookieV) =
       roundTrip(OidcScope.Tenant("acme"), "/ui/?tenant=acme", seed, tenantGrants)
-    val (status, location, session, cleared) =
+    val (status, location, session, cleared, _) =
       handlers
         .oidcCallback(Some("code-8"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -641,7 +655,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val wrongGrants                        = List(UserGrant(Some("globex"), "admin"))
     val (handlers, _, state, stateCookieV) =
       roundTrip(OidcScope.Tenant("acme"), "/ui/?tenant=acme", seed, wrongGrants)
-    val (status, location, session, _) =
+    val (status, location, session, _, _) =
       handlers
         .oidcCallback(Some("code-9"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -658,7 +672,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val seed                               = "s10"
     val (handlers, _, state, stateCookieV) =
       roundTrip(OidcScope.System, "/ui/", seed, List.empty)
-    val (status, location, session, _) =
+    val (status, location, session, _, _) =
       handlers
         .oidcCallback(Some("code-10"), Some(state), Some(stateCookieV), None)
         .unsafeRunSync()
@@ -1246,7 +1260,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     sqlCk shouldBe None
     val q  = DriverHandoffSpec.queryOf(location)
     val cb = driverHandlers(Some(svcEchoing(q("nonce"))), None, tokens = tokens)
-    val (status, back, session, _) =
+    val (status, back, session, _, _) =
       cb.oidcCallback(Some("code"), Some(q("state")), Some(oidcCk.get.value), None).unsafeRunSync()
     status shouldBe StatusCode.Found
     session shouldBe None // the browser's console session is left as it is
@@ -1258,7 +1272,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val starter                    = driverHandlers(Some(svcEchoing("n")), None)
     val Right((_, location, _, _)) = startDriver(starter, Some("acme")): @unchecked
     val q                          = DriverHandoffSpec.queryOf(location)
-    val (_, back, session, _)      =
+    val (_, back, session, _, _)   =
       driverHandlers(Some(svcEchoing(q("nonce"))), None)
         .oidcCallback(Some("code"), Some(q("state")), Some("wrong-cookie"), None)
         .unsafeRunSync()
@@ -1269,7 +1283,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val starter                         = driverHandlers(Some(svcEchoing("n")), None)
     val Right((_, location, oidcCk, _)) = startDriver(starter, Some("acme")): @unchecked
     val q                               = DriverHandoffSpec.queryOf(location)
-    val (_, back, _, _)                 =
+    val (_, back, _, _, _)              =
       driverHandlers(Some(svcEchoing(q("nonce"))), None, loadTenant = dbTenant)
         .oidcCallback(Some("code"), Some(q("state")), Some(oidcCk.get.value), None)
         .unsafeRunSync()
@@ -1279,7 +1293,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val seed    = "console-seed"
     val svc     = buildSvc(seed)
     val started = svc.startAuth(OidcScope.Tenant("acme"), "/ui/", seed).toOption.get
-    val (status, location, session, _) =
+    val (status, location, session, _, _) =
       driverHandlers(Some(svc), None)
         .oidcCallback(Some("c"), Some(started.stateParam), Some(started.stateCookieValue), None)
         .unsafeRunSync()
@@ -1320,3 +1334,147 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     oidcCk shouldBe None
     sqlCk shouldBe None
     loopback(location)("error") shouldBe DriverHandoff.OidcNotConfigured
+
+  // ================================================================
+  // MCP OAuth (issue #496): a sign-in started from /oauth/authorize
+  // ================================================================
+
+  private val mcpCodec    = new McpOAuthRequestCodec("test-secret")
+  private val McpRedirect = "https://claude.ai/api/mcp/auth_callback"
+
+  private def mcpSignIn(mode: ManagementAuthMode = ManagementAuthMode.Oidc) =
+    new McpOAuthSignIn(
+      McpOAuthSettings("https://qod.example.com", Nil),
+      mcpCodec,
+      new McpOAuthTenants(_ => Right(mode), _ => false, _ => true),
+      new McpOAuthUsers(
+        (t, n) => Option.when(t.contains("acme") && n == "alice")("u-alice"),
+        id => Option.when(id == "u-alice")(RbacUser("u-alice", Some("acme"), "alice", "user"))
+      )
+    )
+
+  private def mcpPending: String =
+    mcpCodec.signPending(
+      PendingRequest(
+        "https://claude.ai/oauth/mcp-oauth-client-metadata",
+        Some("Claude"),
+        McpRedirect,
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        Some("st-1"),
+        "/mcp/t/acme",
+        Some("acme"),
+        McpOAuthRequestCodec.freshNonce(),
+        mcpCodec.now()
+      )
+    )
+
+  private def mcpCallback(
+      signIn: Option[McpOAuthSignIn],
+      seed: String,
+      breakCookie: Boolean = false
+  ) =
+    val svc     = buildSvc(seed)
+    val started = svc
+      .startAuth(OidcScope.Tenant("acme"), "/ui/", seed, mcpRequest = Some(mcpPending))
+      .toOption
+      .get
+    val handlers = makeHandlersWith((_, _, _) => Nil, Some(svc), mcpSignIn = signIn)
+    handlers
+      .oidcCallback(
+        Some(s"code-$seed"),
+        Some(started.stateParam),
+        Some(if breakCookie then "x::y" else started.stateCookieValue),
+        None
+      )
+      .unsafeRunSync()
+
+  "oidcCallback with an MCP request" should "go to the consent page with qod_oauth and no session" in {
+    val (status, location, session, state, oauth) = mcpCallback(Some(mcpSignIn()), "mcp-1")
+    status shouldBe StatusCode.Found
+    location should startWith("/oauth/consent?request=")
+    session shouldBe None
+    state.maxAge shouldBe Some(0L)
+    val c = oauth.get
+    (c.path, c.maxAge, c.httpOnly, c.secure) shouldBe (Some("/oauth"), Some(600L), true, true)
+    c.value should fullyMatch regex "[A-Za-z0-9_-]{43}"
+  }
+
+  it should "send the client access_denied when the IdP's answer fails, leaving the session" in {
+    val (_, location, session, _, oauth) =
+      mcpCallback(Some(mcpSignIn()), "mcp-2", breakCookie = true)
+    location should startWith(McpRedirect + "?error=access_denied")
+    location should include("state=st-1")
+    (session, oauth) shouldBe (None, None)
+  }
+
+  it should "send the client access_denied when the tenant no longer signs in through its IdP" in {
+    val (_, location, _, _, oauth) =
+      mcpCallback(Some(mcpSignIn(ManagementAuthMode.Db)), "mcp-3")
+    location should startWith(McpRedirect + "?error=access_denied")
+    oauth shouldBe None
+  }
+
+  it should "answer the OAuth error page when MCP OAuth is not wired" in {
+    val (_, location, session, _, oauth) = mcpCallback(None, "mcp-4")
+    location shouldBe "/oauth/error?reason=unavailable"
+    (session, oauth) shouldBe (None, None)
+  }
+
+  "mcpSsoStart" should "start the tenant's sign-in with the pending request in the state" in {
+    val svc      = buildSvc("mcp-5")
+    val handlers = makeHandlersWith((_, _, _) => Nil, Some(svc), mcpSignIn = Some(mcpSignIn()))
+    val blob     = mcpPending
+    val (location, state) = handlers.mcpSsoStart("acme", blob, None).toOption.get
+    location should startWith("https://idp.example.com/authorize?")
+    val param = URLDecoder.decode(location.split("&state=")(1).takeWhile(_ != '&'), UTF_8)
+    svc.mcpRequestOf(param, System.currentTimeMillis()) shouldBe Some(blob)
+    state.value should startWith(param + "::")
+    state.maxAge shouldBe Some(600L)
+  }
+
+  it should "refuse a tenant whose sign-in is not OIDC" in {
+    val handlers =
+      makeHandlersWith((_, _, _) => Nil, Some(buildSvc("mcp-6")), loadTenant = dbTenant)
+    handlers.mcpSsoStart("acme", mcpPending, None) shouldBe Left(AuthorizeError.SignInNotConfigured)
+  }
+
+  private final class CountingAuth(answer: Either[AuthFailure, AuthenticatedProfile])
+      extends AuthenticationService(emptyConfig, "x", lockoutStore = None):
+    @volatile var asked: List[AuthScope] = Nil
+    override val hasProviders: Boolean   = true
+    override def authenticateBasic(
+        scope: AuthScope,
+        username: String,
+        password: String
+    ): Either[AuthFailure, AuthenticatedProfile] =
+      asked = scope :: asked
+      answer
+
+  private val alice =
+    AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DatabaseAuthenticator.AuthMethod)
+
+  "mcpPassword" should "check the password in the tenant and audit a failure only" in {
+    val recorded = new RecordingTelemetryStore
+    val audit    = new AuditRecorder(recorded, _ => None)
+    val ok       = new CountingAuth(Right(alice))
+    makeHandlersWith((_, _, _) => Nil, None, audit = audit, authService = ok)
+      .mcpPassword("acme", "alice", "pw")
+      .map(_.username) shouldBe Right("alice")
+    ok.asked shouldBe List(AuthScope.Tenant("acme"))
+    recorded.events shouldBe empty
+    val bad = new CountingAuth(Left(AuthFailure.InvalidCredentials("wrong")))
+    makeHandlersWith((_, _, _) => Nil, None, audit = audit, authService = bad)
+      .mcpPassword("acme", "alice", "nope")
+      .isLeft shouldBe true
+    val row = recorded.events.find(_.action == AuditActions.AuthLoginFailure).get
+    (row.actor, row.outcome, row.tenant) shouldBe ("alice", "denied", Some("acme"))
+    row.detail shouldBe Map("username" -> "alice", "via" -> "mcp-oauth")
+  }
+
+  it should "refuse an OAuth value before any backend sees it" in {
+    val auth = new CountingAuth(Right(alice))
+    val h    = makeHandlersWith((_, _, _) => Nil, None, authService = auth)
+    h.mcpPassword("acme", "alice", "qod_oat_" + "a" * 43).isLeft shouldBe true
+    h.mcpPassword("acme", "qod_ort_" + "b" * 43, "pw").isLeft shouldBe true
+    auth.asked shouldBe Nil
+  }

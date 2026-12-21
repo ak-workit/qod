@@ -159,8 +159,9 @@ object AuthEndpoints:
       .out(header[String]("Location"))
       .out(setCookie(OidcSsoService.STATE_COOKIE))
 
-  // The session cookie is optional: a login started for a JDBC driver (`driver/start`) hands the
-  // token to the driver and leaves the browser's console session as it is.
+  // The session cookie is optional: a login started for a JDBC driver (`driver/start`) or an MCP
+  // client (`/oauth/authorize`) leaves the browser's console session as it is. The `qod_oauth`
+  // cookie is set only when an MCP client's sign-in goes on to the consent page (issue #496).
   val oidcCallback: PublicEndpoint[
     (Option[String], Option[String], Option[String], Option[String]),
     Unit,
@@ -168,7 +169,8 @@ object AuthEndpoints:
         sttp.model.StatusCode,
         String,
         Option[sttp.model.headers.CookieValueWithMeta],
-        sttp.model.headers.CookieValueWithMeta
+        sttp.model.headers.CookieValueWithMeta,
+        Option[sttp.model.headers.CookieValueWithMeta]
     ),
     Any
   ] =
@@ -182,6 +184,7 @@ object AuthEndpoints:
       .out(header[String]("Location"))
       .out(setCookieOpt(SessionTokenStore.CookieName))
       .out(setCookie(OidcSsoService.STATE_COOKIE))
+      .out(setCookieOpt(ai.starlake.quack.mcp.oauth.McpOAuthCookie.Name))
 
   val oidcLogout: PublicEndpoint[
     (Option[String], Option[String]),
