@@ -141,9 +141,14 @@ final class OAuthGrantStore(
     }
 
   /** The token request of `grant_type=authorization_code`: the code is spent in one statement
-    * whatever follows; then it must be fresh, its redirect URI and client ID must equal the
-    * request's, its resource the request's when one is sent, its challenge the verifier's S256, and
-    * its grant live. A code presented again revokes its grant (`reuse`).
+    * whatever follows; then it must be fresh, its client ID must equal the request's, its redirect
+    * URI and its resource the request's when the request sends them, its challenge the verifier's
+    * S256, and its grant live. A code presented again revokes its grant (`reuse`).
+    *
+    * The redirect URI is optional as OAuth 2.1 (10.2) makes it: PKCE, mandatory here, is what
+    * prevents a code injected into another client's flow, so a token request that sends none is
+    * redeemed even when the authorization request sent one (RFC 6749 4.1.3 would require it), and
+    * one that sends one is held to it, as an OAuth 2.0 client expects.
     */
   def redeemCode(r: CodeRedemption): Redeemed =
     if !r.code.startsWith(OAuthTokens.CodePrefix) then Redeemed.Refused
@@ -153,8 +158,9 @@ final class OAuthGrantStore(
         consumeCode(c, hash) match
           case Some(code) =>
             val matches =
-              code.fresh && code.redirectUri == r.redirectUri && code.clientId == r.clientId &&
-                r.resource.forall(_ == code.resource) && Pkce.matches(r.verifier, code.challenge)
+              code.fresh && r.redirectUri.forall(_ == code.redirectUri) &&
+                code.clientId == r.clientId && r.resource.forall(_ == code.resource) &&
+                Pkce.matches(r.verifier, code.challenge)
             if !matches then Redeemed.Refused
             else
               lockLive(c, code.grantId).fold(Redeemed.Refused)(g =>
@@ -625,13 +631,14 @@ object OAuthGrantStore:
       live: Boolean
   )
 
-  /** A token request's code and PKCE verifier with what they must match. Its `toString` names
-    * neither the code nor the verifier, so no log line or error message can carry one.
+  /** A token request's code and PKCE verifier with what they must match; `redirectUri` and
+    * `resource` only when the request sends them. Its `toString` names neither the code nor the
+    * verifier, so no log line or error message can carry one.
     */
   final case class CodeRedemption(
       code: String,
       verifier: String,
-      redirectUri: String,
+      redirectUri: Option[String],
       clientId: String,
       resource: Option[String]
   ):

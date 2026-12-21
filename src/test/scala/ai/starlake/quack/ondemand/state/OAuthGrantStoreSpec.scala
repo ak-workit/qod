@@ -104,7 +104,7 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       fx: Fx,
       code: String,
       verifier: String = Verifier,
-      redirect: String = Redirect,
+      redirect: Option[String] = Some(Redirect),
       client: String = Client,
       resource: Option[String] = Some(Resource)
   ): Redeemed =
@@ -148,7 +148,7 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     withStore { fx =>
       val g = grantFor(fx)
       redeem(fx, codeFor(fx, g), verifier = "x" * 43) shouldBe Redeemed.Refused
-      redeem(fx, codeFor(fx, g), redirect = Redirect + "x") shouldBe Redeemed.Refused
+      redeem(fx, codeFor(fx, g), redirect = Some(Redirect + "x")) shouldBe Redeemed.Refused
       redeem(fx, codeFor(fx, g), client = Client + "x") shouldBe Redeemed.Refused
       redeem(fx, codeFor(fx, g), resource = Some(Resource + "x")) shouldBe Redeemed.Refused
       fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
@@ -156,6 +156,12 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
         "0"
       issued(redeem(fx, codeFor(fx, g), resource = None))
     }
+
+  it should "redeem with no redirect URI, as OAuth 2.1 sends none (10.2)" in withStore { fx =>
+    val g = grantFor(fx)
+    issued(redeem(fx, codeFor(fx, g), redirect = None))
+    fx.oauth.grant(g.id).flatMap(_.lastUsedAt) should not be empty
+  }
 
   it should "revoke the grant it started when presented again, even after a refusal" in
     withStore { fx =>
@@ -204,7 +210,7 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
 
   it should "name neither its code nor its verifier when a redemption is printed" in {
     val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
-    CodeRedemption(code, Verifier, Redirect, Client, Some(Resource)).toString should
+    CodeRedemption(code, Verifier, Some(Redirect), Client, Some(Resource)).toString should
       (not include code and not include Verifier)
   }
 

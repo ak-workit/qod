@@ -110,14 +110,16 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
   private def form(params: (String, String)*): String =
     params.map((k, v) => s"${enc(k)}=${enc(v)}").mkString("&")
 
-  private def redeemForm(c: String, verifier: String = Verifier, client: String = Client): String =
+  private def redeemForm(
+      c: String,
+      verifier: String = Verifier,
+      client: String = Client,
+      redirect: Option[String] = Some(Redirect)
+  ): String =
     form(
-      "grant_type"    -> "authorization_code",
-      "code"          -> c,
-      "code_verifier" -> verifier,
-      "redirect_uri"  -> Redirect,
-      "client_id"     -> client,
-      "resource"      -> Resource
+      List("grant_type" -> "authorization_code", "code" -> c, "code_verifier" -> verifier) ++
+        redirect.map("redirect_uri" -> _) ++
+        List("client_id" -> client, "resource" -> Resource)*
     )
 
   private def refreshForm(token: String, client: String = Client): String =
@@ -171,6 +173,27 @@ class McpOAuthTokenRoutesSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     json(r).get[String]("access_token").map(_.startsWith("qod_oat_")) shouldBe Right(true)
     json(r).get[String]("refresh_token").map(_.startsWith("qod_ort_")) shouldBe Right(true)
     cacheControl(r) shouldBe Some("no-store")
+  }
+
+  it should "trade a code sent with no redirect_uri, or an empty one (OAuth 2.1 10.2)" in
+    withFx { fx =>
+      tokensOf(post(fx, "/oauth/token", redeemForm(code(grant()), redirect = None)))
+      tokensOf(
+        post(fx, "/oauth/token", redeemForm(code(grant()), redirect = None) + "&redirect_uri=")
+      )
+      fx.kills shouldBe empty
+    }
+
+  it should "answer invalid_grant to a redirect_uri other than the code's" in withFx { fx =>
+    errorOf(
+      post(fx, "/oauth/token", redeemForm(code(grant()), redirect = Some(Redirect + "x")))
+    ) shouldBe (Status.BadRequest, "invalid_grant")
+    val twice =
+      post(fx, "/oauth/token", redeemForm(code(grant())) + "&redirect_uri=" + enc(Redirect))
+    errorOf(twice) shouldBe (Status.BadRequest, "invalid_request")
+    json(twice).get[String]("error_description") shouldBe
+      Right("a parameter is sent more than once")
+    fx.kills shouldBe empty
   }
 
   it should "read a form that names its charset" in withFx { fx =>
