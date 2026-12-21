@@ -36,7 +36,7 @@ object McpOAuthDiscovery:
 
   def protectedResource(s: McpOAuthSettings, r: McpResource): Json =
     Json.obj(
-      "resource"                 -> Json.fromString(s.issuer + r.path),
+      "resource"                 -> Json.fromString(s.resourceOf(r)),
       "authorization_servers"    -> Json.arr(Json.fromString(s.issuer)),
       "bearer_methods_supported" -> Json.arr(Json.fromString("header"))
     )

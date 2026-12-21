@@ -103,8 +103,9 @@ class McpTenantUrlSpec extends AnyFlatSpec with Matchers:
   "a PAT" should "be recorded used only once the URL admits it" in {
     val used      = collection.mutable.Buffer.empty[String]
     val recording = new McpCredentials {
-      def pat(token: String): Option[PatPrincipal] = resolvePat(token)
-      def patUsed(patId: String): Unit             = used += patId
+      def pat(token: String): Option[PatPrincipal]                     = resolvePat(token)
+      def patUsed(patId: String): Unit                                 = used += patId
+      def oauth(token: String, resource: String): Option[PatPrincipal] = None
     }
     send("/mcp/t/acme", Some(GlobexPat), credentials = recording).status shouldBe
       Status.Unauthorized

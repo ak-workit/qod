@@ -2,7 +2,7 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.{McpConfig, RestLimitsConfig}
 import ai.starlake.quack.edge.BoundedBody
-import ai.starlake.quack.mcp.oauth.{McpOAuthDiscovery, McpOAuthSettings, McpResource}
+import ai.starlake.quack.mcp.oauth.{McpOAuthDiscovery, McpOAuthSettings, McpResource, OAuthTokens}
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, TokenRestriction}
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
@@ -33,10 +33,11 @@ final case class McpToolDef(
   * so any HA replica answers any request.
   *
   * Auth first, before the body is even read: `Authorization: Bearer <t>` where `t` is a live
-  * personal access token, and nothing else. A session JWT fails by construction (no `qod_pat_`
-  * prefix, so the PAT lookup refuses it), which is the design: `/mcp` never admits session
-  * credentials and never runs unauthenticated. A PAT costs database lookups, so it resolves on
-  * `IO.blocking`, off the compute threads.
+  * personal access token or, while OAuth is on, an OAuth access token whose grant names the MCP URL
+  * the request came to (issue #496), and nothing else. A session JWT fails by construction (no
+  * `qod_pat_` or `qod_oat_` prefix, so both lookups refuse it), which is the design: `/mcp` never
+  * admits session credentials and never runs unauthenticated. A token costs database lookups, so it
+  * resolves on `IO.blocking`, off the compute threads.
   *
   * Only a caller whose PAT resolved gets its body read, and the read is bounded (`BoundedBody`, the
   * REST guard's own): past `limits.maxBodyBytes` is `413`, not whole within `limits.bodyTimeoutSec`
@@ -89,16 +90,24 @@ final class McpRoutes(
 
   private def authenticate(header: Option[String], resource: McpResource): Option[McpPrincipal] =
     McpRoutes.bearerOf(header).flatMap { token =>
-      // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
-      // tenant URL only a PAT of that tenant (issue #496); a refused request records no use.
-      credentials
-        .pat(token)
-        .filter(McpRoutes.admitsPat)
-        .filter(McpRoutes.admitsOn(resource))
-        .map { p =>
-          credentials.patUsed(p.patId)
-          new McpPrincipal.Pat(p, token)
-        }
+      if token.startsWith(OAuthTokens.AccessPrefix) then
+        // An OAuth access token, only while OAuth is on and only on the MCP URL its grant names
+        // (issue #496); the store checks the URL and records the use in one statement.
+        oauth
+          .flatMap(s => credentials.oauth(token, s.resourceOf(resource)))
+          .filter(McpRoutes.admitsPat)
+          .map(p => new McpPrincipal.Pat(p, token))
+      else
+        // A tenant-less PAT reaches MCP only when its owner is a superuser (issue #274), and a
+        // tenant URL only a PAT of that tenant (issue #496); a refused request records no use.
+        credentials
+          .pat(token)
+          .filter(McpRoutes.admitsPat)
+          .filter(McpRoutes.admitsOn(resource))
+          .map { p =>
+            credentials.patUsed(p.patId)
+            new McpPrincipal.Pat(p, token)
+          }
     }
 
   private def mayUse(principal: McpPrincipal, tool: McpToolDef): Boolean =

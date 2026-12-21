@@ -8,7 +8,12 @@ import scala.util.Try
   * document and header names it (clients compare it as a string), and the operator's allow-list of
   * client IDs (empty: any client, behind the consent page).
   */
-final case class McpOAuthSettings(issuer: String, allowedClients: List[String])
+final case class McpOAuthSettings(issuer: String, allowedClients: List[String]):
+
+  /** The absolute URL of MCP URL `r` (RFC 8707's resource): what a grant names and the protected
+    * resource document announces.
+    */
+  def resourceOf(r: McpResource): String = issuer + r.path
 
 object McpOAuthSettings:
 

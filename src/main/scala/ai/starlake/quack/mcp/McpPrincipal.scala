@@ -2,8 +2,9 @@ package ai.starlake.quack.mcp
 
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, TokenRestriction}
 
-/** The one credential `/mcp` admits: a personal access token. Session JWTs, passwords and any other
-  * bearer are refused at the route, so every tool sees a PAT principal.
+/** The credential `/mcp` admits: a personal access token or, while OAuth is on, an OAuth access
+  * token (issue #496). Session JWTs, passwords and any other bearer are refused at the route, so
+  * every tool sees a PAT principal.
   */
 sealed trait McpPrincipal:
   def isAdmin: Boolean
@@ -27,6 +28,11 @@ object McpPrincipal:
   /** A personal access token, resolved to its owning user's live principal. The raw bearer rides
     * along for handler currying but is a plain constructor arg (not a case field), so it never
     * appears in `toString` or log output.
+    *
+    * A personal access token, or, while OAuth is on, an OAuth access token (issue #496), whose
+    * grant id stands where a token id goes (`patId`), so `McpDataTools.callerFor`, history, audit
+    * and kill-on-revoke treat both alike. `rawToken` is the access token the handlers MCP calls
+    * resolve again in MCP's view.
     */
   final class Pat(val p: PatPrincipal, raw: String) extends McpPrincipal:
     def isAdmin: Boolean              = p.isAdmin

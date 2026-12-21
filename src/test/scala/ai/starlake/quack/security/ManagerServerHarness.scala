@@ -845,7 +845,7 @@ object ManagerServerHarness:
             new ai.starlake.quack.mcp.McpRoutes(
               ai.starlake.quack.McpConfig(),
               livePatAuth.fold(ai.starlake.quack.mcp.McpCredentials.pats(_ => None))(pa =>
-                ai.starlake.quack.mcp.McpCredentials.live(pa)
+                ai.starlake.quack.mcp.McpCredentials.live(pa, None)
               ),
               dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
                 accessTools.tools ++ platformTools.tools ++
