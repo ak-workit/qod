@@ -24,3 +24,8 @@ class OAuthTokensSpec extends AnyFlatSpec with Matchers:
     List("qod_pat_x", "pw-qod_oat_x", "").map(OAuthTokens.isOAuthValue) shouldBe
       List(false, false, false)
   }
+
+  "IssuedTokens" should "never print either token" in {
+    val shown = IssuedTokens("qod_oat_secretA", "qod_ort_secretR", 3600L).toString
+    shown should (not include "qod_oat_secretA" and not include "qod_ort_secretR")
+  }

@@ -44,13 +44,13 @@ object OAuthForm:
           .map(_._2)
 
   /** `s` with `+` read as a space and `%XX` as a byte, then as strict UTF-8 with no control
-    * character; None when any of that fails.
+    * character (C0, DEL or C1: `Character.isISOControl`); None when any of that fails.
     */
   private def decode(s: String): Option[String] =
     bytesOf(s, 0, Vector.empty)
       .flatMap(bytes => utf8(bytes.toArray))
       .filterNot(
-        _.exists(c => c < ' ' || c == '\u007f')
+        _.exists(Character.isISOControl)
       )
 
   @annotation.tailrec

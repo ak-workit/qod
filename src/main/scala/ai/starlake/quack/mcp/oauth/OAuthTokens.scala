@@ -31,5 +31,8 @@ object OAuthTokens:
     value.startsWith(AccessPrefix) || value.startsWith(RefreshPrefix) ||
       value.startsWith(CodePrefix)
 
-/** A token answer: the raw values, shown once, and the access token's remaining life. */
-final case class IssuedTokens(access: String, refresh: String, expiresInSec: Long)
+/** A token answer: the raw values, shown once, and the access token's remaining life. Its
+  * `toString` names neither value, so no log line or error message can carry one.
+  */
+final case class IssuedTokens(access: String, refresh: String, expiresInSec: Long):
+  override def toString: String = s"IssuedTokens(<redacted>, <redacted>, $expiresInSec)"

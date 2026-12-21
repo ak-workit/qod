@@ -32,11 +32,20 @@ class OAuthFormSpec extends AnyFlatSpec with Matchers:
     parse("a=&a=2") shouldBe Left(Refusal.Duplicate)
   }
 
+  it should "compare names as decoded, so an escaped repeat is a duplicate" in {
+    parse("a=1&%61=2") shouldBe Left(Refusal.Duplicate)
+  }
+
   it should "refuse broken escapes, bad UTF-8, control characters, raw non-ASCII and no key" in {
     List("a=%zz", "a=%4", "a=%ff", "a=%00", "=1", "a=%0A").foreach(s =>
       withClue(s)(parse(s) shouldBe Left(Refusal.Malformed))
     )
     OAuthForm.parse("a=é".getBytes("UTF-8")) shouldBe Left(Refusal.Malformed)
+  }
+
+  it should "refuse a raw DEL byte and a decoded C1 control character" in {
+    OAuthForm.parse(Array[Byte]('a', '=', 'x', 0x7f)) shouldBe Left(Refusal.Malformed)
+    parse("a=%C2%85") shouldBe Left(Refusal.Malformed)
   }
 
   it should "read UTF-8 escapes" in {
