@@ -201,3 +201,123 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       g.live shouldBe true
       an[IllegalArgumentException] should be thrownBy grantFor(fx, ceiling = "DDL")
     }
+
+  "a refresh token" should "rotate into a new pair, the old access token living out its hour" in
+    withStore { fx =>
+      val g      = grantFor(fx)
+      val first  = issued(redeem(fx, codeFor(fx, g)))
+      val second = issued(fx.oauth.refresh(first.refresh, Client, Some(Resource)))
+      second.refresh should not be first.refresh
+      second.access should not be first.access
+      fx.oauth.admitAccess(second.access, Resource).map(_.grant.id) shouldBe Some(g.id)
+      fx.oauth.admitAccess(first.access, Resource).map(_.grant.id) shouldBe Some(g.id)
+    }
+
+  it should "revoke its grant when presented again" in withStore { fx =>
+    val g      = grantFor(fx)
+    val first  = issued(redeem(fx, codeFor(fx, g)))
+    val second = issued(fx.oauth.refresh(first.refresh, Client, None))
+    fx.oauth.refresh(first.refresh, Client, None) match
+      case Redeemed.Reused(r) => r.id shouldBe g.id
+      case other              => fail(s"expected a reuse, got $other")
+    fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
+    fx.oauth.admitAccess(second.access, Resource) shouldBe None
+    fx.oauth.refresh(second.refresh, Client, None) shouldBe Redeemed.Refused
+  }
+
+  it should "be refused, and not spent, for another client or another resource" in withStore { fx =>
+    val t = issued(redeem(fx, codeFor(fx, grantFor(fx))))
+    fx.oauth.refresh(t.refresh, "https://other.example/meta", None) shouldBe Redeemed.Refused
+    fx.oauth.refresh(t.refresh, Client, Some(Resource + "x")) shouldBe Redeemed.Refused
+    issued(fx.oauth.refresh(t.refresh, Client, Some(Resource)))
+  }
+
+  it should "lapse with a grant unused for 30 days" in withStore { fx =>
+    val g = grantFor(fx)
+    val t = issued(redeem(fx, codeFor(fx, g)))
+    exec(
+      fx.url,
+      "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '40 days', " +
+        s"last_used_at = NOW() - INTERVAL '31 days' WHERE id = '${g.id}'"
+    )
+    fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    fx.oauth.admitAccess(t.access, Resource) shouldBe None
+    fx.oauth.grant(g.id).map(_.live) shouldBe Some(false)
+  }
+
+  it should "stop at its grant's cap, its owner's PAT maximum" in withStore { fx =>
+    val g = grantFor(fx)
+    val t = issued(redeem(fx, codeFor(fx, g)))
+    exec(fx.url, s"UPDATE qodstate_user SET pat_max_ttl_sec = 7200 WHERE id = '${fx.alice}'")
+    exec(
+      fx.url,
+      s"UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '3 hours' WHERE id = '${g.id}'"
+    )
+    fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    val after = fx.oauth.grant(g.id).get
+    after.capAt.exists(_.isBefore(java.time.Instant.now())) shouldBe true
+    after.live shouldBe false
+  }
+
+  it should "issue an access token that ends at the cap when the cap falls inside the hour" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(fx.url, s"UPDATE qodstate_user SET pat_max_ttl_sec = 7200 WHERE id = '${fx.alice}'")
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '90 minutes' " +
+          s"WHERE id = '${g.id}'"
+      )
+      val next = issued(fx.oauth.refresh(t.refresh, Client, None))
+      next.expiresInSec should (be > 1700L and be <= 1800L)
+    }
+
+  it should "stop at the manager-wide ceiling when the owner has no maximum" in
+    withStoreCapped(7200L) { fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(
+        fx.url,
+        s"UPDATE qodstate_oauth_grant SET created_at = NOW() - INTERVAL '3 hours' WHERE id = '${g.id}'"
+      )
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+    }
+
+  "an access token" should "be admitted only on its grant's resource, live and unexpired" in
+    withStore { fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      val a = fx.oauth.admitAccess(t.access, Resource).get
+      a.grant.id shouldBe g.id
+      a.accessExpiresAt.isAfter(java.time.Instant.now()) shouldBe true
+      fx.oauth.admitAccess(t.access, "https://qod.example.com/mcp/t/globex") shouldBe None
+      fx.oauth.admitAccess(t.refresh, Resource) shouldBe None
+      exec(fx.url, s"UPDATE qodstate_user SET enabled = false WHERE id = '${fx.alice}'")
+      fx.oauth.admitAccess(t.access, Resource) shouldBe None
+      exec(fx.url, s"UPDATE qodstate_user SET enabled = true WHERE id = '${fx.alice}'")
+      exec(fx.url, "UPDATE qodstate_tenant SET disabled = true WHERE id = 'acme'")
+      fx.oauth.admitAccess(t.access, Resource) shouldBe None
+      exec(fx.url, "UPDATE qodstate_tenant SET disabled = false WHERE id = 'acme'")
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = true WHERE id = 'acme'")
+      fx.oauth.admitAccess(t.access, Resource) shouldBe None
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = false WHERE id = 'acme'")
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_token SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE token_hash = '${OAuthTokens.hash(t.access)}'"
+      )
+      fx.oauth.admitAccess(t.access, Resource) shouldBe None
+    }
+
+  it should "stamp its grant used only when admitted, and peek stamp nothing" in withStore { fx =>
+    val g = grantFor(fx)
+    val t = issued(redeem(fx, codeFor(fx, g)))
+    exec(fx.url, "UPDATE qodstate_oauth_grant SET last_used_at = NULL")
+    fx.oauth.admitAccess(t.access, Resource + "x") shouldBe None
+    fx.oauth.grant(g.id).flatMap(_.lastUsedAt) shouldBe None
+    fx.oauth.peekAccess(t.access).map(_.grant.id) shouldBe Some(g.id)
+    fx.oauth.grant(g.id).flatMap(_.lastUsedAt) shouldBe None
+    fx.oauth.admitAccess(t.access, Resource).map(_.grant.id) shouldBe Some(g.id)
+    fx.oauth.grant(g.id).flatMap(_.lastUsedAt) should not be empty
+  }

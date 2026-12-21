@@ -197,6 +197,114 @@ final class OAuthGrantStore(
       hash
     )
 
+  /** The token request of `grant_type=refresh_token`: the token is spent only for its own client
+    * and, when the request names one, its own resource, so another client cannot burn it; it must
+    * be fresh and its grant live. A used refresh token presented again, by any client, revokes its
+    * grant (`reuse`, Q12).
+    */
+  def refresh(token: String, clientId: String, resource: Option[String]): Redeemed =
+    if !token.startsWith(OAuthTokens.RefreshPrefix) then Redeemed.Refused
+    else
+      inTx { c =>
+        val hash = OAuthTokens.hash(token)
+        consumeRefresh(c, hash, clientId, resource) match
+          case Some((grantId, true)) =>
+            lockLive(c, grantId).fold(Redeemed.Refused)(g => Redeemed.Issued(issueTokens(c, g), g))
+          case Some((_, false)) => Redeemed.Refused
+          case None             =>
+            spentRefreshGrant(c, hash)
+              .flatMap(revokeIn(c, _, Reason.Reuse))
+              .fold(Redeemed.Refused)((g, _) => Redeemed.Reused(g))
+      }
+
+  /** Spend refresh token `hash` when it is unused and its grant's client and, when given, resource
+    * are the request's: its grant and whether it was still fresh. The UPDATE locks the token row
+    * only, so the grant is locked after it, in [[lockLive]].
+    */
+  private def consumeRefresh(
+      c: Connection,
+      hash: String,
+      clientId: String,
+      resource: Option[String]
+  ): Option[(String, Boolean)] =
+    val ps = c.prepareStatement(
+      """UPDATE qodstate_oauth_token tk SET used_at = NOW()
+        |FROM qodstate_oauth_grant g
+        |WHERE tk.token_hash = ? AND tk.kind = 'refresh' AND tk.used_at IS NULL
+        |  AND g.id = tk.grant_id AND g.client_id = ?
+        |  AND (CAST(? AS TEXT) IS NULL OR g.resource = ?)
+        |RETURNING tk.grant_id, tk.expires_at > NOW() AS fresh""".stripMargin
+    )
+    try
+      ps.setString(1, hash)
+      ps.setString(2, clientId)
+      resource match
+        case Some(r) =>
+          ps.setString(3, r)
+          ps.setString(4, r)
+        case None =>
+          ps.setNull(3, java.sql.Types.VARCHAR)
+          ps.setNull(4, java.sql.Types.VARCHAR)
+      val rs = ps.executeQuery()
+      try Option.when(rs.next())((rs.getString("grant_id"), rs.getBoolean("fresh")))
+      finally rs.close()
+    finally ps.close()
+
+  private def spentRefreshGrant(c: Connection, hash: String): Option[String] =
+    firstString(
+      c,
+      "SELECT grant_id FROM qodstate_oauth_token " +
+        "WHERE token_hash = ? AND kind = 'refresh' AND used_at IS NOT NULL",
+      hash
+    )
+
+  /** An unexpired access token of a live grant, with its own expiry. */
+  private val AccessHit: String =
+    s"""SELECT gl.*, tk.expires_at AS access_expires_at
+       |FROM qodstate_oauth_token tk JOIN ($Grants) gl ON gl.id = tk.grant_id
+       |WHERE tk.token_hash = ? AND tk.kind = 'access' AND tk.expires_at > NOW() AND gl.live""".stripMargin
+
+  /** On `/mcp`: the live grant behind access token `token` when it names `resource`, the absolute
+    * MCP URL the request came to; the grant is stamped used in the same statement, so a request
+    * refused for any of these reasons records no use.
+    */
+  def admitAccess(token: String, resource: String): Option[Access] =
+    if !token.startsWith(OAuthTokens.AccessPrefix) then None
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(
+          s"""WITH hit AS ($AccessHit AND gl.resource = ?)
+             |UPDATE qodstate_oauth_grant g SET last_used_at = NOW() FROM hit WHERE g.id = hit.id
+             |RETURNING hit.*""".stripMargin
+        )
+        try
+          ps.setString(1, OAuthTokens.hash(token))
+          ps.setString(2, resource)
+          val rs = ps.executeQuery()
+          try if rs.next() then Some(accessOf(rs)) else None
+          finally rs.close()
+        finally ps.close()
+      }
+
+  /** For the handlers MCP calls in the process with a token McpRoutes admitted: [[admitAccess]]'s
+    * read with no resource and no stamp.
+    */
+  def peekAccess(token: String): Option[Access] =
+    if !token.startsWith(OAuthTokens.AccessPrefix) then None
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(AccessHit)
+        try
+          ps.setString(1, OAuthTokens.hash(token))
+          val rs = ps.executeQuery()
+          try if rs.next() then Some(accessOf(rs)) else None
+          finally rs.close()
+        finally ps.close()
+      }
+
+  private def accessOf(rs: ResultSet): Access =
+    Access(grantOf(rs), rs.getTimestamp("access_expires_at").toInstant)
+
   /** Grant `grantId` locked for this transaction, when it is live. */
   private def lockLive(c: Connection, grantId: String): Option[Grant] =
     val lock = c.prepareStatement("SELECT id FROM qodstate_oauth_grant WHERE id = ? FOR UPDATE")
@@ -368,6 +476,9 @@ object OAuthGrantStore:
     case Issued(tokens: IssuedTokens, grant: Grant)
     case Refused
     case Reused(grant: Grant)
+
+  /** An admitted access token: its grant and its own expiry. */
+  final case class Access(grant: Grant, accessExpiresAt: Instant)
 
   private final case class CodeRow(
       grantId: String,
