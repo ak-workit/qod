@@ -11,6 +11,7 @@ import ai.starlake.quack.edge.auth.{
   DriverHandoff,
   IdentityNaming,
   OidcScope,
+  OidcSsoError,
   OidcSsoService,
   SqlTokenOidcService
 }
@@ -344,10 +345,13 @@ final class AuthHandlers(
             // it is.
             state.flatMap(svc.mcpRequestOf(_, now)) match
               case Some(blob) =>
-                val next = mcpSignIn.fold(McpOAuthSignIn.Next(McpUnavailable, None))(
-                  _.idpFailed(blob)
+                (
+                  StatusCode.Found,
+                  mcpFailedLocation(err, blob),
+                  None,
+                  clearStateCookie(forwardedProto),
+                  None
                 )
-                (StatusCode.Found, next.location, None, clearStateCookie(forwardedProto), None)
               case None =>
                 state.flatMap(svc.handoffOf(_, now)) match
                   case Some(h) =>
@@ -435,6 +439,25 @@ final class AuthHandlers(
 
   /** Where an MCP sign-in goes when MCP OAuth is not wired: the OAuth error page. */
   private val McpUnavailable = s"${McpOAuthPages.ErrorPath}?reason=unavailable"
+
+  /** Where a failed callback of an MCP sign-in goes. Back to the client (`access_denied`) only
+    * after [[OidcSsoError.IdpError]], which `completeAuth` answers once the state verified and its
+    * cookie matched: the browser that started the sign-in came back from the identity provider (a
+    * cancel there, its error, a failed exchange). Any other failure, a missing or another state
+    * cookie among them ([[OidcSsoError.InvalidState]]), is anyone's link to a state copied from a
+    * sign-in they started, so it lands on the OAuth error page and never on the client's redirect
+    * URI (RFC 9700 4.11.2): expired or unreadable as the pending request reads, else started in
+    * another browser.
+    */
+  private def mcpFailedLocation(err: OidcSsoError, blob: String): String =
+    mcpSignIn.fold(McpUnavailable) { si =>
+      err match
+        case OidcSsoError.IdpError => si.idpFailed(blob).location
+        case _                     =>
+          si.codecOf.pending(blob) match
+            case Left(e)  => McpOAuthPages.errorLocation(e)
+            case Right(_) => McpOAuthPages.OtherBrowserLocation
+    }
 
   /** The start of an MCP client's sign-in at a tenant's identity provider (issue #496, step 5a):
     * the console's own start, with the pending request in the state, so the callback goes on to the

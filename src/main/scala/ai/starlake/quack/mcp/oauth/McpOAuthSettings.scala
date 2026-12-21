@@ -19,7 +19,14 @@ final case class McpOAuthSettings(issuer: String, allowedClients: List[String]):
     * when one is set. The one rule of the authorization and token endpoints.
     */
   def admitsClient(clientId: String): Boolean =
-    ClientIdUrl.valid(clientId) && (allowedClients.isEmpty || allowedClients.contains(clientId))
+    ClientIdUrl.valid(clientId) && (allowedClients.isEmpty || trusts(clientId))
+
+  /** Whether the operator vouches for `clientId`: only when an allow-list is set and lists it, by
+    * the comparison [[admitsClient]] makes. With no list any client ID is admitted, and its
+    * redirect URI is only what a metadata document anyone can host lists, so before the user has
+    * signed in an error goes to the client only when this holds (RFC 9700 4.11.2).
+    */
+  def trusts(clientId: String): Boolean = allowedClients.contains(clientId)
 
   /** Whether the `qod_oauth` cookie carries `Secure`: always but on an `http://` issuer, which the
     * boot admits on a loopback host only (Q18), where a browser would drop a `Secure` cookie.

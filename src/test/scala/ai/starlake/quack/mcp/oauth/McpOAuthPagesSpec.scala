@@ -162,6 +162,8 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
   "the error texts" should "follow the reason" in {
     McpOAuthPages.errorText("expired") shouldBe McpOAuthPages.ExpiredText
     McpOAuthPages.errorText("unavailable") shouldBe McpOAuthPages.NotServedText
+    McpOAuthPages.errorText("other-browser") shouldBe McpOAuthPages.OtherBrowserSignInText
+    McpOAuthPages.OtherBrowserLocation shouldBe "/oauth/error?reason=other-browser"
     McpOAuthPages.errorText("<x>") shouldBe McpOAuthPages.InvalidText
     McpOAuthPages.errorLocation(McpOAuthRequestCodec.BlobError.Expired) shouldBe
       "/oauth/error?reason=expired"

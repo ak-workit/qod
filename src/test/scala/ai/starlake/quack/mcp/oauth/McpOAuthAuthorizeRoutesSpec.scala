@@ -5,7 +5,7 @@ import ai.starlake.quack.edge.auth.{AuthFailure, AuthenticatedProfile, DatabaseA
 import ai.starlake.quack.ondemand.auth.{ManagementAuthMode, ModeError}
 import ai.starlake.quack.ondemand.state.OAuthGrantStore.{Approved, Grant, NewGrant}
 import ai.starlake.quack.ondemand.state.RbacUser
-import ai.starlake.quack.ondemand.telemetry.AuditRecorder
+import ai.starlake.quack.ondemand.telemetry.{AuditEvent, AuditRecorder}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -20,8 +20,9 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 
 /** The authorization routes (issue #496) over stubs: what step 1 answers with a page, what goes
-  * back to the client once its redirect URI is trusted, the tenant page, the password page, the IdP
-  * hand-off, the cookie that binds consent, and the consent's two answers.
+  * back to the client once its redirect URI is settled (before sign-in only for an allow-listed
+  * client, A7), the tenant page, the password page, the IdP hand-off, the cookie that binds
+  * consent, the consent's two answers and the form POSTs' origin check.
   */
 class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
 
@@ -59,6 +60,9 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     case _         => Left(ClientMetadataFetcher.Unresolved)
   }
 
+  /** An allow-list that lists every client of the spec but [[TwoUris]]. */
+  private val Listed = McpOAuthSettings(Issuer, List(Client, V6Client, V4Client, AppClient))
+
   private final class Fx(
       modes: Map[String, ManagementAuthMode] =
         Map("acme" -> ManagementAuthMode.Db, "sso" -> ManagementAuthMode.Oidc),
@@ -72,9 +76,13 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
           DatabaseAuthenticator.AuthMethod
         )
       ),
-      approveAnswer: NewGrant => Approved = g => Approved.Issued(grantOf(g), "qod_oac_code1")
+      approveAnswer: NewGrant => Approved = g => Approved.Issued(grantOf(g), "qod_oac_code1"),
+      settings: McpOAuthSettings = Settings,
+      ssoFails: Boolean = false,
+      aliceEnabled: Boolean = true,
+      val recorded: RecordingTelemetryStore = new RecordingTelemetryStore,
+      onAuditDrop: Int => Unit = _ => ()
   ):
-    val recorded  = new RecordingTelemetryStore
     var approved  = List.empty[(NewGrant, String)]
     var passwords = List.empty[(String, String)]
 
@@ -90,24 +98,30 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     )
     private val users = new McpOAuthUsers(
       (t, n) => Option.when(t.contains("acme") && n == "alice")("u-alice"),
-      id => Option.when(id == "u-alice")(RbacUser("u-alice", Some("acme"), "alice", "user"))
+      id =>
+        Option.when(id == "u-alice")(
+          RbacUser("u-alice", Some("acme"), "alice", "user", enabled = aliceEnabled)
+        )
     )
     val routes = new McpOAuthAuthorizeRoutes(
-      Settings,
+      settings,
       codec,
       metadata,
       tenants,
-      new McpOAuthSignIn(Settings, codec, tenants, users),
+      new McpOAuthSignIn(settings, codec, tenants, users),
       (t, u, p) => { passwords = (t, u) :: passwords; passwordAnswer },
       (t, blob, _) =>
-        Right(
-          (
-            s"https://idp.example.com/authorize?state=for-$t",
-            ResponseCookie("qod_oidc_state", "st::v", path = Some("/api"))
+        if ssoFails then Left(AuthorizeError.IdpFailed)
+        else
+          Right(
+            (
+              s"https://idp.example.com/authorize?state=for-$t",
+              ResponseCookie("qod_oidc_state", "st::v", path = Some("/api"))
+            )
           )
-        ),
+      ,
       (g, c) => { approved = (g, c) :: approved; approveAnswer(g) },
-      new McpOAuthConsentAudit(new AuditRecorder(recorded, _ => None)),
+      new McpOAuthConsentAudit(new AuditRecorder(recorded, _ => None, onAuditDrop)),
       RestLimitsConfig()
     ).routes.orNotFound
 
@@ -165,6 +179,17 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
       .group(1)
       .replace("&amp;", "&")
 
+  /** `fixed` as a page shows it. */
+  private def shown(fixed: String) = McpOAuthPages.escape(fixed)
+
+  /** A refusal answered with this server's page: `status`, the text, no `Location`, no refresh. */
+  private def refusedHere(r: Response[IO], status: Status, text: String) =
+    r.status shouldBe status
+    location(r) shouldBe None
+    val html = body(r)
+    html should include(shown(text))
+    html should not include "http-equiv"
+
   /** Where a 200 page's meta refresh goes, unescaped. */
   private def refreshTarget(r: Response[IO]): String =
     """http-equiv="refresh" content="0; url=([^"]+)"""".r
@@ -191,8 +216,27 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     }
   }
 
-  it should "send the client its error once the redirect URI is trusted" in {
+  it should "answer a step 2 error with a page, before sign-in, for a client the allow-list does not list" in {
     val fx = new Fx()
+    refusedHere(
+      fx.run(authorize(withParam("response_type", "token")*)),
+      Status.BadRequest,
+      AuthorizeError.ResponseType.description
+    )
+    refusedHere(
+      fx.run(authorize((base :+ ("resource" -> "https://evil.example.com/mcp"))*)),
+      Status.BadRequest,
+      AuthorizeError.Resource.description
+    )
+    refusedHere(
+      fx.run(authorize(withParam("code_challenge_method", "plain")*)),
+      Status.BadRequest,
+      AuthorizeError.ChallengeMethod.description
+    )
+  }
+
+  it should "send the client its step 2 error once the redirect URI is settled, when the allow-list lists it" in {
+    val fx = new Fx(settings = Listed)
     val r  = fx.run(authorize(withParam("response_type", "token")*))
     r.status shouldBe Status.Found
     location(r).get should startWith(Redirect + "?error=unsupported_response_type")
@@ -203,7 +247,7 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "send its error to the only redirect URI the document lists when the request names none" in {
-    val fx = new Fx()
+    val fx = new Fx(settings = Listed)
     val r  =
       fx.run(authorize(withParam("response_type", "token").filterNot(_._1 == "redirect_uri")*))
     r.status shouldBe Status.Found
@@ -229,12 +273,26 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     cookie(sso, "qod_oidc_state").map(_.path) shouldBe Some(Some("/api"))
   }
 
-  it should "deny an unknown or closed tenant named by the resource, one text for closed" in {
-    val fx      = new Fx()
-    val unknown = fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/nobody"))*))
+  it should "deny an unknown or closed tenant named by the resource with a page, unless the allow-list lists the client" in {
+    def at(fx: Fx, t: String) = fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/$t"))*))
+    val fx                    = new Fx()
+    refusedHere(at(fx, "nobody"), Status.Forbidden, AuthorizeError.TenantNotFound.description)
+    refusedHere(at(fx, "shut"), Status.Forbidden, AuthorizeError.TenantClosed.description)
+    val listed  = new Fx(settings = Listed)
+    val unknown = at(listed, "nobody")
+    unknown.status shouldBe Status.Found
     location(unknown).get should include("error=access_denied")
-    val shut = fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/shut"))*))
-    location(shut).get should include(RedirectUris.encoded(AuthorizeError.TenantClosed.description))
+    location(at(listed, "shut")).get should include(
+      RedirectUris.encoded(AuthorizeError.TenantClosed.description)
+    )
+  }
+
+  it should "answer an identity provider start that fails with a page, unless the allow-list lists the client" in {
+    def at(fx: Fx) = fx.run(authorize((base :+ ("resource" -> s"$Issuer/mcp/t/sso"))*))
+    refusedHere(at(new Fx(ssoFails = true)), Status.Forbidden, AuthorizeError.IdpFailed.description)
+    val listed = at(new Fx(ssoFails = true, settings = Listed))
+    listed.status shouldBe Status.Found
+    location(listed).get should startWith(Redirect + "?error=access_denied")
   }
 
   private def pendingBlob(fx: Fx) = hiddenRequest(fx.run(authorize(base*)))
@@ -259,6 +317,20 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     sso.status shouldBe Status.Ok
     body(sso) should include("""http-equiv="refresh"""")
     cookie(sso, "qod_oidc_state").isDefined shouldBe true
+  }
+
+  it should "answer a closed tenant with a page, unless the allow-list lists the client" in {
+    val fx = new Fx()
+    refusedHere(
+      fx.run(form("/oauth/tenant", "request" -> pendingBlob(fx), "tenant" -> "shut")),
+      Status.Forbidden,
+      AuthorizeError.TenantClosed.description
+    )
+    val listed = new Fx(settings = Listed)
+    val r      =
+      listed.run(form("/oauth/tenant", "request" -> pendingBlob(listed), "tenant" -> "shut"))
+    r.status shouldBe Status.Ok
+    refreshTarget(r) should startWith(Redirect + "?error=access_denied")
   }
 
   it should "refuse a body that is no form, chunked or too large, unread" in {
@@ -339,15 +411,28 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     refreshTarget(r) should startWith(V6Redirect + "?error=access_denied")
     refreshTarget(r) should endWith("state=st-1&iss=https%3A%2F%2Fqod.example.com")
     body(r) should include("v6.example.com")
+    // A tenant closed since the request, before any password: no sign-in yet, so the client's
+    // redirect URI only for an allow-listed client.
     val closing = new Fx()
     val blob    = passwordBlob(closing, v6)
     closing.shut = Set("acme")
-    val c = closing.run(
-      form("/oauth/login", "request" -> blob, "username" -> "alice", "password" -> "pw")
+    refusedHere(
+      closing.run(
+        form("/oauth/login", "request" -> blob, "username" -> "alice", "password" -> "pw")
+      ),
+      Status.Forbidden,
+      AuthorizeError.TenantClosed.description
+    )
+    closing.passwords shouldBe Nil
+    val closingListed = new Fx(settings = Listed)
+    val listedBlob    = passwordBlob(closingListed, v6)
+    closingListed.shut = Set("acme")
+    val c = closingListed.run(
+      form("/oauth/login", "request" -> listedBlob, "username" -> "alice", "password" -> "pw")
     )
     c.status shouldBe Status.Ok
     refreshTarget(c) should include(RedirectUris.encoded(AuthorizeError.TenantClosed.description))
-    closing.passwords shouldBe Nil
+    closingListed.passwords shouldBe Nil
     val noRowV4 = new Fx(passwordAnswer = Right(bob))
     val r4      = noRowV4.run(
       form(
@@ -360,6 +445,31 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     r4.status shouldBe Status.Ok
     location(r4) shouldBe None
     refreshTarget(r4) should startWith(V4Redirect + "?error=access_denied")
+  }
+
+  it should "answer a sign-in mode changed since the request with a page, checking no password" in {
+    val blob    = passwordBlob(new Fx())
+    val changed = new Fx(modes = Map("acme" -> ManagementAuthMode.Oidc))
+    refusedHere(
+      changed.run(
+        form("/oauth/login", "request" -> blob, "username" -> "alice", "password" -> "pw")
+      ),
+      Status.Forbidden,
+      AuthorizeError.SignInChanged.description
+    )
+    changed.passwords shouldBe Nil
+  }
+
+  it should "still send a refusal after a verified password back to the client: a disabled row" in {
+    val fx = new Fx(aliceEnabled = false)
+    val r  = fx.run(
+      form("/oauth/login", "request" -> passwordBlob(fx), "username" -> "alice", "password" -> "pw")
+    )
+    r.status shouldBe Status.Ok
+    refreshTarget(r) should startWith(Redirect + "?error=access_denied")
+    refreshTarget(r) should include(RedirectUris.encoded(AuthorizeError.NoAccount.description))
+    cookie(r, McpOAuthCookie.Name) shouldBe None
+    fx.passwords shouldBe List(("acme", "alice"))
   }
 
   private def signedIn(fx: Fx, params: List[(String, String)] = base): (String, String) =
@@ -528,6 +638,126 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     val denyApp = post(app, "deny")
     denyApp.status shouldBe Status.SeeOther
     location(denyApp).get should startWith(AppRedirect + "?error=access_denied")
+  }
+
+  it should "answer temporarily_unavailable only for the approve call's failure, never after the code" in {
+    final class FailingSink extends RecordingTelemetryStore:
+      override def appendAudit(es: List[AuditEvent]): Unit =
+        throw new IllegalStateException("sink down")
+    def approveWith(fx: Fx) =
+      val (blob, nonce) = signedIn(fx)
+      fx.run(
+        withCookie(
+          form("/oauth/consent", "request" -> blob, "access" -> "RO", "decision" -> "approve"),
+          nonce
+        )
+      )
+    // The recorder swallows its sink's failure: the issued code still goes to the client.
+    val r1 = approveWith(new Fx(recorded = new FailingSink))
+    r1.status shouldBe Status.Ok
+    refreshTarget(r1) shouldBe
+      s"$Redirect?code=qod_oac_code1&state=st-1&iss=https%3A%2F%2Fqod.example.com"
+    // A throw that escapes the audit write after the code was issued tells the client nothing to
+    // retry: the generic page, one grant.
+    val escaping = new Fx(
+      recorded = new FailingSink,
+      onAuditDrop = _ => throw new IllegalStateException("drop counter down")
+    )
+    val r2 = approveWith(escaping)
+    refusedHere(r2, Status.ServiceUnavailable, McpOAuthPages.UnavailableText)
+    body(r2) should not include "temporarily_unavailable"
+    escaping.approved.size shouldBe 1
+  }
+
+  /** A valid request of each form POST, as its page sends it, on `fx`. */
+  private def posts(fx: Fx): Map[String, Request[IO]] =
+    val (blob, nonce) = signedIn(fx)
+    Map(
+      "tenant" -> form("/oauth/tenant", "request" -> pendingBlob(fx), "tenant" -> "acme"),
+      "login"  -> form(
+        "/oauth/login",
+        "request"  -> passwordBlob(fx),
+        "username" -> "alice",
+        "password" -> "pw"
+      ),
+      "consent" -> withCookie(
+        form("/oauth/consent", "request" -> blob, "access" -> "RO", "decision" -> "approve"),
+        nonce
+      )
+    )
+
+  private def withHeaders(req: Request[IO], headers: List[(String, String)]) =
+    req.putHeaders(headers.map((n, v) => Header.Raw(CIString(n), v))*)
+
+  "the form POSTs" should "refuse another origin before anything else" in
+    List(
+      List("Sec-Fetch-Site" -> "cross-site"),
+      List("Sec-Fetch-Site" -> "same-site"),
+      List("Sec-Fetch-Site" -> "none"),
+      List("Sec-Fetch-Site" -> "cross-site", "Origin" -> "null"),
+      List("Origin"         -> "https://evil.example.com"),
+      List("Origin"         -> "http://qod.example.com"),
+      List("Origin"         -> "https://qod.example.com.evil.example")
+    ).foreach { headers =>
+      List("tenant", "login", "consent").foreach { name =>
+        withClue(s"$name, $headers: ") {
+          val fx     = new Fx()
+          val req    = withHeaders(posts(fx)(name), headers)
+          val before = (fx.passwords, fx.approved, fx.recorded.events.toList)
+          val r      = fx.run(req)
+          refusedHere(r, Status.Forbidden, McpOAuthPages.ForeignPostText)
+          r.headers.get(CIString("Connection")).map(_.head.value) shouldBe Some("close")
+          cookie(r, McpOAuthCookie.Name) shouldBe None
+          // No password check, no grant, no audit row.
+          (fx.passwords, fx.approved, fx.recorded.events.toList) shouldBe before
+        }
+      }
+    }
+
+  it should "let the browser's own POSTs through: same-origin, Origin null, the issuer's origin or neither" in {
+    val answers = Map("tenant" -> Status.Ok, "login" -> Status.SeeOther, "consent" -> Status.Ok)
+    List(
+      List("Sec-Fetch-Site" -> "same-origin"),
+      List("Sec-Fetch-Site" -> "same-origin", "Origin" -> "null"),
+      List("Origin"         -> "null"),
+      List("Origin"         -> Issuer),
+      List("Origin"         -> "HTTPS://QOD.Example.COM"),
+      Nil
+    ).foreach { headers =>
+      List("tenant", "login", "consent").foreach { name =>
+        withClue(s"$name, $headers: ") {
+          val fx = new Fx()
+          val r  = fx.run(withHeaders(posts(fx)(name), headers))
+          r.status shouldBe answers(name)
+          body(r) should not include shown(McpOAuthPages.ForeignPostText)
+        }
+      }
+    }
+  }
+
+  "McpOAuthAuthorizeRoutes.foreignPost" should "read Sec-Fetch-Site first, then Origin against the issuer's" in {
+    import McpOAuthAuthorizeRoutes.foreignPost
+    foreignPost(Nil, Nil, Issuer) shouldBe false
+    foreignPost(List("same-origin"), Nil, Issuer) shouldBe false
+    foreignPost(List("same-site"), Nil, Issuer) shouldBe true
+    foreignPost(List("cross-site"), Nil, Issuer) shouldBe true
+    foreignPost(List("none"), Nil, Issuer) shouldBe true
+    foreignPost(List("same-origin", "cross-site"), Nil, Issuer) shouldBe true
+    // Sec-Fetch-Site decides alone when present: a browser that sends it sends no other origin.
+    foreignPost(List("same-origin"), List("https://evil.example.com"), Issuer) shouldBe false
+    foreignPost(Nil, List("null"), Issuer) shouldBe false
+    foreignPost(Nil, List(Issuer), Issuer) shouldBe false
+    foreignPost(Nil, List("HTTPS://QOD.EXAMPLE.COM"), Issuer) shouldBe false
+    foreignPost(Nil, List("https://qod.example.com:8443"), "https://qod.example.com:8443") shouldBe
+      false
+    // The port as written, and nothing but an origin.
+    foreignPost(Nil, List("https://qod.example.com:443"), Issuer) shouldBe true
+    foreignPost(Nil, List("http://qod.example.com"), Issuer) shouldBe true
+    foreignPost(Nil, List("https://evil.example.com"), Issuer) shouldBe true
+    foreignPost(Nil, List("https://qod.example.com/oauth"), Issuer) shouldBe true
+    foreignPost(Nil, List("https://user@qod.example.com"), Issuer) shouldBe true
+    foreignPost(Nil, List("not an origin"), Issuer) shouldBe true
+    foreignPost(Nil, List(Issuer, "https://evil.example.com"), Issuer) shouldBe true
   }
 
   "GET /oauth/error and the stylesheet" should "answer fixed texts and the CSS" in {

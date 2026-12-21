@@ -145,6 +145,15 @@ class McpOAuthSettingsSpec extends AnyFlatSpec with Matchers with EitherValues:
     listed.admitsClient("https://chatgpt.com/oauth/client.json") shouldBe false
   }
 
+  "McpOAuthSettings.trusts" should "hold only for a client a set allow-list lists" in {
+    val open = McpOAuthSettings("https://qod.example.com", Nil)
+    open.trusts("https://claude.ai/oauth/x") shouldBe false
+    val listed = McpOAuthSettings("https://qod.example.com", List("https://claude.ai/oauth/x"))
+    listed.trusts("https://claude.ai/oauth/x") shouldBe true
+    listed.trusts("https://claude.ai/oauth/x/") shouldBe false
+    listed.trusts("https://chatgpt.com/oauth/client.json") shouldBe false
+  }
+
   "McpOAuthSettings.secureCookies" should "be off only on a plain-HTTP loopback issuer" in {
     McpOAuthSettings("https://qod.example.com", Nil).secureCookies shouldBe true
     McpOAuthSettings("http://127.0.0.1:20900", Nil).secureCookies shouldBe false

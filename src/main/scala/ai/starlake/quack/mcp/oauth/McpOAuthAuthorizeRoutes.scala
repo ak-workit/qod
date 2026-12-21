@@ -25,8 +25,12 @@ import scala.concurrent.duration.*
   *      client's metadata document and settles the redirect URI against it
   *      ([[AuthorizeQuery.redirectOf]]: the one named, when the document lists it, or the
   *      document's only one when none is named). Until then every failure is a page, never a
-  *      redirect (RFC 6749 4.1.2.1); after it, a failure goes back to the client with a fixed
-  *      description, its `state` and `iss`.
+  *      redirect (RFC 6749 4.1.2.1). After it and until the user has signed in, a failure goes back
+  *      to the client with a fixed description, its `state` and `iss` only when the allow-list
+  *      lists the client ([[McpOAuthSettings.trusts]]), else it is a page: with an empty allow-list
+  *      a redirect URI is whatever a metadata document anyone can host lists, and the issuer must
+  *      not send an anonymous visitor there (RFC 9700 4.11.2; see `beforeSignIn`). Once the user
+  *      has signed in, a refusal always goes back to the client.
   *   2. The request is signed into a pending blob ([[McpOAuthRequestCodec]]); nothing is stored.
   *   3. The bare MCP URL asks for the tenant (`POST /oauth/tenant`); `/mcp/t/<id>` names it.
   *   4. A `db` tenant shows the password page (`POST /oauth/login`, the console's own chain); an
@@ -36,6 +40,10 @@ import scala.concurrent.duration.*
   *      the `qod_oauth` cookie that binds it to the browser that signed in.
   *   6. `POST /oauth/consent` denies (`access_denied`) or approves: the grant and its code in one
   *      transaction under the tenant's lock, then the code, `state` and `iss` to the client.
+  *
+  * The three form POSTs (tenant, login, consent) answer a 403 page, before anything else, when the
+  * request came from another origin than the issuer ([[McpOAuthAuthorizeRoutes.foreignPost]]):
+  * `SameSite=Lax` sends the `qod_oauth` cookie on a POST from a same-site page too.
   *
   * A redirect answers 302 after a GET and 303 after a POST, with `no-store` and `no-referrer`. A
   * browser applies the page's `form-action` to every hop of the redirect chain a form POST starts,
@@ -62,11 +70,12 @@ final class McpOAuthAuthorizeRoutes(
   def routes: HttpRoutes[IO] = HttpRoutes.of[IO] {
     case req @ GET -> Root / "oauth" / "authorize" => guarded("authorize")(authorize(req))
     case req @ POST -> Root / "oauth" / "tenant"   =>
-      withForm(req)(f => guarded("tenant")(tenantPosted(req, f)))
-    case req @ POST -> Root / "oauth" / "login"   => withForm(req)(f => guarded("login")(login(f)))
+      fromOwnPages(req)(withForm(req)(f => guarded("tenant")(tenantPosted(req, f))))
+    case req @ POST -> Root / "oauth" / "login" =>
+      fromOwnPages(req)(withForm(req)(f => guarded("login")(login(f))))
     case req @ GET -> Root / "oauth" / "consent"  => guarded("consent")(consentPage(req))
     case req @ POST -> Root / "oauth" / "consent" =>
-      withForm(req)(f => guarded("consent")(consentPosted(req, f)))
+      fromOwnPages(req)(withForm(req)(f => guarded("consent")(consentPosted(req, f))))
     case req @ GET -> Root / "oauth" / "error" =>
       IO.pure(
         McpOAuthPages.error(
@@ -93,10 +102,10 @@ final class McpOAuthAuthorizeRoutes(
             AuthorizeQuery.redirectOf(c, md.redirectUris) match
               case Left(e)            => IO.pure(McpOAuthPages.error(Status.BadRequest, e.text))
               case Right(redirectUri) =>
-                // The redirect URI is trusted from here: errors go back to the client, and only
-                // to this one, whether the request named it or the document did.
+                // The redirect URI is settled from here: an error goes back to this one, whether
+                // the request named it or the document did, when the allow-list lists the client.
                 AuthorizeQuery.request(pairs, settings) match
-                  case Left(e) =>
+                  case Left(e) if settings.trusts(c.clientId) =>
                     IO.pure(
                       redirect(
                         McpOAuthRedirects
@@ -104,6 +113,7 @@ final class McpOAuthAuthorizeRoutes(
                         afterPost = false
                       )
                     )
+                  case Left(e)  => IO.pure(refusalPage(e))
                   case Right(r) =>
                     val p = PendingRequest(
                       clientId = c.clientId,
@@ -124,13 +134,13 @@ final class McpOAuthAuthorizeRoutes(
                     }
         }
 
-  /** `p` signed, or the client's `invalid_request` when the blob would pass its cap. */
+  /** `p` signed, or `invalid_request` ([[beforeSignIn]]) when the blob would pass its cap. */
   private def signed(p: PendingRequest, afterPost: Boolean)(
       next: String => IO[Response[IO]]
   ): IO[Response[IO]] =
     val blob = codec.signPending(p)
     if blob.length > McpOAuthRequestCodec.MaxPendingChars then
-      IO.pure(back(p, AuthorizeError.TooLarge, afterPost))
+      IO.pure(beforeSignIn(p, AuthorizeError.TooLarge, afterPost))
     else next(blob)
 
   // ---- step 3 and 4: the tenant and its sign-in ----
@@ -149,17 +159,19 @@ final class McpOAuthAuthorizeRoutes(
         )
       case TenantCheck.Open(ManagementAuthMode.Oidc) =>
         IO.blocking(ssoStart(tenant, blob, forwardedProto(req))).map {
-          case Left(e)                        => back(p, e, afterPost)
+          case Left(e)                        => beforeSignIn(p, e, afterPost)
           case Right((location, stateCookie)) =>
             // From a form's POST the page's form-action would refuse a redirect to the
             // provider, so a page goes on by itself.
             if afterPost then McpOAuthPages.continueTo(location).addCookie(stateCookie)
             else redirect(location, afterPost = false).addCookie(stateCookie)
         }
-      case TenantCheck.Unknown       => IO.pure(back(p, AuthorizeError.TenantNotFound, afterPost))
-      case TenantCheck.Closed        => IO.pure(back(p, AuthorizeError.TenantClosed, afterPost))
+      case TenantCheck.Unknown =>
+        IO.pure(beforeSignIn(p, AuthorizeError.TenantNotFound, afterPost))
+      case TenantCheck.Closed =>
+        IO.pure(beforeSignIn(p, AuthorizeError.TenantClosed, afterPost))
       case TenantCheck.Misconfigured =>
-        IO.pure(back(p, AuthorizeError.SignInNotConfigured, afterPost))
+        IO.pure(beforeSignIn(p, AuthorizeError.SignInNotConfigured, afterPost))
     }
 
   private def tenantPosted(req: Request[IO], form: Map[String, String]): IO[Response[IO]] =
@@ -219,11 +231,15 @@ final class McpOAuthAuthorizeRoutes(
                   case Right(profile) =>
                     IO.blocking(signIn.afterPassword(p, t, profile)).map(toConsent(p, _))
                 }
-            case TenantCheck.Open(_)       => IO.pure(back(p, AuthorizeError.SignInChanged, true))
-            case TenantCheck.Closed        => IO.pure(back(p, AuthorizeError.TenantClosed, true))
-            case TenantCheck.Unknown       => IO.pure(back(p, AuthorizeError.TenantNotFound, true))
+            // No password has verified yet: the refusals before sign-in.
+            case TenantCheck.Open(_) =>
+              IO.pure(beforeSignIn(p, AuthorizeError.SignInChanged, true))
+            case TenantCheck.Closed =>
+              IO.pure(beforeSignIn(p, AuthorizeError.TenantClosed, true))
+            case TenantCheck.Unknown =>
+              IO.pure(beforeSignIn(p, AuthorizeError.TenantNotFound, true))
             case TenantCheck.Misconfigured =>
-              IO.pure(back(p, AuthorizeError.SignInNotConfigured, true))
+              IO.pure(beforeSignIn(p, AuthorizeError.SignInNotConfigured, true))
           }
     }
 
@@ -264,26 +280,27 @@ final class McpOAuthAuthorizeRoutes(
                 settings.resourceOf(resource),
                 a
               )
-              IO.blocking(approve(grant, p.codeChallenge))
-                .flatMap {
-                  case Approved.Issued(g, code) =>
-                    IO.blocking(consentAudit.approved(g))
-                      .as(
-                        afterForm(
-                          p,
-                          McpOAuthRedirects
-                            .code(p.redirectUri, code, p.clientState, settings.issuer)
-                        ).addCookie(cleared)
-                      )
-                  case Approved.TenantClosed =>
-                    IO.pure(back(p, AuthorizeError.TenantClosed, true).addCookie(cleared))
-                  case Approved.UserGone =>
-                    IO.pure(back(p, AuthorizeError.NoAccount, true).addCookie(cleared))
-                }
-                .handleErrorWith(e =>
+              // Only the approve call's failure is the client's temporarily_unavailable: once a
+              // code is issued, a later throw (the audit write, the answer) must not tell the
+              // client to try again, which would write a second grant; it reaches `guarded`.
+              IO.blocking(approve(grant, p.codeChallenge)).attempt.flatMap {
+                case Left(e) =>
                   logFailure("approve", e)
                     .as(back(p, AuthorizeError.Unavailable, true).addCookie(cleared))
-                )
+                case Right(Approved.Issued(g, code)) =>
+                  IO.blocking(consentAudit.approved(g))
+                    .as(
+                      afterForm(
+                        p,
+                        McpOAuthRedirects
+                          .code(p.redirectUri, code, p.clientState, settings.issuer)
+                      ).addCookie(cleared)
+                    )
+                case Right(Approved.TenantClosed) =>
+                  IO.pure(back(p, AuthorizeError.TenantClosed, true).addCookie(cleared))
+                case Right(Approved.UserGone) =>
+                  IO.pure(back(p, AuthorizeError.NoAccount, true).addCookie(cleared))
+              }
             case _ => IO.pure(McpOAuthPages.blobError(BlobError.Invalid))
         case _ => IO.pure(McpOAuthPages.blobError(BlobError.Invalid))
     }
@@ -317,6 +334,44 @@ final class McpOAuthAuthorizeRoutes(
   private def back(p: PendingRequest, e: AuthorizeError, afterPost: Boolean): Response[IO] =
     val location = signIn.redirectError(p, e).location
     if afterPost then afterForm(p, location) else redirect(location, afterPost = false)
+
+  /** A refusal reached before the user has signed in: [[back]] only for a client the allow-list
+    * lists, else [[refusalPage]]. RFC 9700 4.11.2: an authorization server redirects automatically
+    * only to a redirect URI it trusts, and authenticates the user first; with an empty allow-list
+    * any client is admitted, so an attacker's document could name any URI.
+    */
+  private def beforeSignIn(p: PendingRequest, e: AuthorizeError, afterPost: Boolean): Response[IO] =
+    if settings.trusts(p.clientId) then back(p, e, afterPost) else refusalPage(e)
+
+  /** This server's page for error `e`: its fixed description, no `Location`, and the status its
+    * code reads as (403 for `access_denied`, 503 for `temporarily_unavailable` and `server_error`,
+    * else 400).
+    */
+  private def refusalPage(e: AuthorizeError): Response[IO] =
+    val status = e.code match
+      case "access_denied"                            => Status.Forbidden
+      case "temporarily_unavailable" | "server_error" => Status.ServiceUnavailable
+      case _                                          => Status.BadRequest
+    McpOAuthPages.error(status, e.description)
+
+  /** `serve`, unless the POST came from another origin than the issuer: then a 403 page, before the
+    * body is read, an audit row written, a password checked or a grant made.
+    */
+  private def fromOwnPages(req: Request[IO])(serve: => IO[Response[IO]]): IO[Response[IO]] =
+    def values(name: String) =
+      req.headers.get(CIString(name)).fold(List.empty[String])(_.toList.map(_.value))
+    if McpOAuthAuthorizeRoutes.foreignPost(
+        values("Sec-Fetch-Site"),
+        values("Origin"),
+        settings.issuer
+      )
+    then
+      IO.pure(
+        McpOAuthPages
+          .error(Status.Forbidden, McpOAuthPages.ForeignPostText)
+          .putHeaders(Connection.close)
+      )
+    else IO.defer(serve)
 
   /** The one answer of a form POST that leads to `location`. A location of this server's own pages
     * (the consent page, the error page) is a path under `/oauth/`, which the page's `form-action
@@ -387,3 +442,37 @@ final class McpOAuthAuthorizeRoutes(
       case s: SQLException => Option(s.getSQLState).fold("")(st => s" (SQL state $st)")
       case _               => ""
     IO(logger.error(s"mcp oauth: the $step step failed: ${e.getClass.getName}$state"))
+
+object McpOAuthAuthorizeRoutes:
+
+  /** Whether a POST to one of the sign-in's forms came from another origin than `issuer`, from its
+    * `Sec-Fetch-Site` and `Origin` values: refused when a `Sec-Fetch-Site` is present and is not
+    * `same-origin`; with none, when an `Origin` is present, is not `null` and is not the issuer's
+    * origin (scheme and authority compared ASCII case-insensitively, the port as written). A
+    * request with neither passes. The pages send `Referrer-Policy: no-referrer`, so a browser sends
+    * `Origin: null` on their own POSTs and `null` cannot be refused: `Sec-Fetch-Site` carries the
+    * check in a browser that sends it.
+    */
+  def foreignPost(secFetchSite: List[String], origin: List[String], issuer: String): Boolean =
+    if secFetchSite.nonEmpty then secFetchSite.exists(_ != "same-origin")
+    else
+      val own = originOf(issuer, header = false)
+      origin.exists(o => o != "null" && (own.isEmpty || originOf(o, header = true) != own))
+
+  /** `u`'s scheme and authority, ASCII-lowercased; for an `Origin` header value, None when it holds
+    * more than an origin (user info, a path, a query or a fragment).
+    */
+  private def originOf(u: String, header: Boolean): Option[(String, String)] =
+    scala.util
+      .Try(new java.net.URI(u))
+      .toOption
+      .filter(x => x.getScheme != null && x.getRawAuthority != null && x.getRawUserInfo == null)
+      .filter(x =>
+        !header ||
+          (Option(x.getRawPath).forall(_.isEmpty) && x.getRawQuery == null &&
+            x.getRawFragment == null)
+      )
+      .map(x => (asciiLower(x.getScheme), asciiLower(x.getRawAuthority)))
+
+  private def asciiLower(s: String): String =
+    s.map(c => if c >= 'A' && c <= 'Z' then (c + ('a' - 'A')).toChar else c)

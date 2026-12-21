@@ -28,6 +28,7 @@ import ai.starlake.quack.edge.config.{
 import ai.starlake.quack.mcp.oauth.{
   AuthorizeError,
   McpOAuthCookie,
+  McpOAuthPages,
   McpOAuthRequestCodec,
   McpOAuthSettings,
   McpOAuthSignIn,
@@ -1371,12 +1372,17 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       )
     )
 
+  /** The callback of an MCP sign-in started with `seed`. `cookie` maps the start's own state cookie
+    * to the one the callback carries; `idpFails` has the identity provider's answer fail to verify
+    * (its token names another nonce) while the state and its cookie match.
+    */
   private def mcpCallback(
       signIn: Option[McpOAuthSignIn],
       seed: String,
-      breakCookie: Boolean = false
+      cookie: String => Option[String] = Some(_),
+      idpFails: Boolean = false
   ) =
-    val svc     = buildSvc(seed)
+    val svc     = buildSvc(if idpFails then s"$seed-other" else seed)
     val started = svc
       .startAuth(OidcScope.Tenant("acme"), "/ui/", seed, mcpRequest = Some(mcpPending))
       .toOption
@@ -1386,7 +1392,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       .oidcCallback(
         Some(s"code-$seed"),
         Some(started.stateParam),
-        Some(if breakCookie then "x::y" else started.stateCookieValue),
+        cookie(started.stateCookieValue),
         None
       )
       .unsafeRunSync()
@@ -1409,11 +1415,31 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "send the client access_denied when the IdP's answer fails, leaving the session" in {
+    // The state and its cookie match: the browser that started the sign-in came back.
     val (_, location, session, _, oauth) =
-      mcpCallback(Some(mcpSignIn()), "mcp-2", breakCookie = true)
+      mcpCallback(Some(mcpSignIn()), "mcp-2", idpFails = true)
     location should startWith(McpRedirect + "?error=access_denied")
     location should include("state=st-1")
     (session, oauth) shouldBe (None, None)
+  }
+
+  it should "land on the OAuth error page, never the client, without the state's own cookie" in {
+    // Another start's cookie, a forged one and none: anyone's link to a copied state.
+    val other = buildSvc("mcp-8")
+      .startAuth(OidcScope.Tenant("acme"), "/ui/", "mcp-8", mcpRequest = Some(mcpPending))
+      .toOption
+      .get
+      .stateCookieValue
+    List[String => Option[String]](_ => Some(other), _ => Some("x::y"), _ => None).foreach {
+      cookie =>
+        val (status, location, session, state, oauth) =
+          mcpCallback(Some(mcpSignIn()), "mcp-9", cookie = cookie)
+        status shouldBe StatusCode.Found
+        location shouldBe McpOAuthPages.OtherBrowserLocation
+        location should not include McpRedirect
+        (session, oauth) shouldBe (None, None)
+        state.maxAge shouldBe Some(0L)
+    }
   }
 
   it should "send the client access_denied when the tenant no longer signs in through its IdP" in {
