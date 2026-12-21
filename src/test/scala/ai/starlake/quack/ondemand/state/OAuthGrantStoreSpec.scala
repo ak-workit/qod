@@ -8,6 +8,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.sql.DriverManager
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Try
 
 /** `OAuthGrantStore` (issue #496) against a fresh database: codes, refresh rotation, access tokens,
@@ -225,6 +227,33 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     fx.oauth.refresh(second.refresh, Client, None) shouldBe Redeemed.Refused
   }
 
+  it should "revoke its grant when another client presents it used" in withStore { fx =>
+    val g     = grantFor(fx)
+    val first = issued(redeem(fx, codeFor(fx, g)))
+    issued(fx.oauth.refresh(first.refresh, Client, None))
+    fx.oauth.refresh(first.refresh, "https://other.example/meta", None) match
+      case Redeemed.Reused(r) => r.id shouldBe g.id
+      case other              => fail(s"expected a reuse, got $other")
+    fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
+  }
+
+  it should "be refused once expired, and revoke its grant when presented again" in withStore {
+    fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(
+        fx.url,
+        "UPDATE qodstate_oauth_token SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE token_hash = '${OAuthTokens.hash(t.refresh)}'"
+      )
+      fx.oauth.refresh(t.refresh, Client, None) shouldBe Redeemed.Refused
+      fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
+      fx.oauth.refresh(t.refresh, Client, None) match
+        case Redeemed.Reused(r) => r.id shouldBe g.id
+        case other              => fail(s"expected a reuse, got $other")
+      fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("reuse")
+  }
+
   it should "be refused, and not spent, for another client or another resource" in withStore { fx =>
     val t = issued(redeem(fx, codeFor(fx, grantFor(fx))))
     fx.oauth.refresh(t.refresh, "https://other.example/meta", None) shouldBe Redeemed.Refused
@@ -320,4 +349,39 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     fx.oauth.grant(g.id).flatMap(_.lastUsedAt) shouldBe None
     fx.oauth.admitAccess(t.access, Resource).map(_.grant.id) shouldBe Some(g.id)
     fx.oauth.grant(g.id).flatMap(_.lastUsedAt) should not be empty
+  }
+
+  it should "not be admitted, nor stamp its grant, past a revocation it waited on" in withStore {
+    fx =>
+      val g = grantFor(fx)
+      val t = issued(redeem(fx, codeFor(fx, g)))
+      exec(fx.url, "UPDATE qodstate_oauth_grant SET last_used_at = NULL")
+      def lockWaits: Int = one(
+        fx.url,
+        "SELECT count(*) FROM pg_stat_activity " +
+          "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+      ).toInt
+      val revoker = DriverManager.getConnection(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        revoker.setAutoCommit(false)
+        val ps = revoker.prepareStatement(
+          "UPDATE qodstate_oauth_grant SET revoked_at = NOW(), revoked_reason = 'admin' WHERE id = ?"
+        )
+        try
+          ps.setString(1, g.id)
+          ps.executeUpdate() shouldBe 1
+        finally ps.close()
+        val admitted = Future(fx.oauth.admitAccess(t.access, Resource))(ExecutionContext.global)
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        while lockWaits == 0 && System.nanoTime() < deadline do Thread.sleep(20)
+        withClue("admitAccess never waited on the revocation's row lock: ") {
+          lockWaits should be > 0
+        }
+        revoker.commit()
+        Await.result(admitted, 10.seconds) shouldBe None
+      finally
+        Try(revoker.rollback())
+        revoker.close()
+      fx.oauth.grant(g.id).flatMap(_.revokedReason) shouldBe Some("admin")
+      fx.oauth.grant(g.id).flatMap(_.lastUsedAt) shouldBe None
   }

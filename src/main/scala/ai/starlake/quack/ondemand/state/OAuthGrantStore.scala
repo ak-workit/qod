@@ -266,7 +266,9 @@ final class OAuthGrantStore(
 
   /** On `/mcp`: the live grant behind access token `token` when it names `resource`, the absolute
     * MCP URL the request came to; the grant is stamped used in the same statement, so a request
-    * refused for any of these reasons records no use.
+    * refused for any of these reasons records no use. The UPDATE checks `revoked_at` again: the CTE
+    * reads the statement's snapshot, and an UPDATE that waited on a revocation's row lock re-reads
+    * only its own WHERE on the revoked row, as [[PatStore]]'s `verify` does.
     */
   def admitAccess(token: String, resource: String): Option[Access] =
     if !token.startsWith(OAuthTokens.AccessPrefix) then None
@@ -274,7 +276,8 @@ final class OAuthGrantStore(
       withConn { c =>
         val ps = c.prepareStatement(
           s"""WITH hit AS ($AccessHit AND gl.resource = ?)
-             |UPDATE qodstate_oauth_grant g SET last_used_at = NOW() FROM hit WHERE g.id = hit.id
+             |UPDATE qodstate_oauth_grant g SET last_used_at = NOW() FROM hit
+             |WHERE g.id = hit.id AND g.revoked_at IS NULL
              |RETURNING hit.*""".stripMargin
         )
         try
