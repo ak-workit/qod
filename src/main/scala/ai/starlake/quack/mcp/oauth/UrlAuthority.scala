@@ -11,10 +11,13 @@ private[oauth] object UrlAuthority:
   private val DefaultPorts = Map("https" -> 443, "http" -> 80)
 
   /** Whether `u`'s authority is written exactly as `<host>` or `<host>:<port>`: a host java.net.URI
-    * reads as one (a name, an IPv4 address or a bracketed IPv6 address), all lowercase and not
-    * ending in `.`; no user info; no `:` without a port; and a port, when there is one, in
-    * 1..65535, other than the scheme's default (443 for https, 80 for http) and with no leading
-    * zero. Any scheme other than `https` or `http`, in lowercase, is refused.
+    * reads as one, all lowercase and not ending in `.`; no user info; no `:` without a port; and a
+    * port, when there is one, in 1..65535, other than the scheme's default (443 for https, 80 for
+    * http) and with no leading zero. Any scheme other than `https` or `http`, in lowercase, is
+    * refused. The host's own spelling is checked for case and a trailing dot only: an IP address
+    * literal has several spellings (`[::1]`, `[0:0:0:0:0:0:0:1]`) and passes in any of them, so
+    * this is no one-spelling rule for addresses. The issuer is the operator's own text;
+    * [[ClientIdUrl]] admits DNS names only.
     */
   def isCanonical(u: URI): Boolean =
     val host = u.getHost

@@ -113,23 +113,41 @@ class McpOAuthSettingsSpec extends AnyFlatSpec with Matchers with EitherValues:
       }
     }
 
-  it should "show the user info of a refused value as ***" in {
+  it should "never print a refused value holding @" in {
     val entry = McpOAuthSettings.from(cfg(clients = "https://u@claude.ai/a"), Origin).left.value
     entry should include("QOD_MCP_OAUTH_ALLOWED_CLIENTS")
-    entry should include("https://***@claude.ai/a")
+    entry should include("a value holding '@' (not shown)")
     entry should not include "u@"
     List(
-      "https://u:p@qod.example.com"    -> "https://***@qod.example.com",
-      "https://u:p@ss@qod.example.com" -> "https://***@qod.example.com"
-    ).foreach { case (base, shown) =>
+      "https://u:p@qod.example.com",
+      "https://u:p@ss@qod.example.com",
+      "https://u:p/ss@qod.example.com",
+      "https://u:p?ss@qod.example.com",
+      "https://u:p#ss@qod.example.com",
+      "u:p@qod.example.com"
+    ).foreach { base =>
       withClue(s"'$base': ") {
         val err = McpOAuthSettings.from(cfg(), base).left.value
         err should include("QOD_MGMT_PUBLIC_BASE_URL")
-        err should include(shown)
+        err should include("a value holding '@' (not shown)")
         err should not include "u:p"
-        err should not include "ss@"
+        err.replace("'@'", "") should not include "@"
       }
     }
+  }
+
+  "McpOAuthSettings.admitsClient" should "take a client ID URL, on the allow-list when one is set" in {
+    val open = McpOAuthSettings("https://qod.example.com", Nil)
+    open.admitsClient("https://claude.ai/oauth/x") shouldBe true
+    open.admitsClient("https://127.0.0.1/x") shouldBe false
+    val listed = McpOAuthSettings("https://qod.example.com", List("https://claude.ai/oauth/x"))
+    listed.admitsClient("https://claude.ai/oauth/x") shouldBe true
+    listed.admitsClient("https://chatgpt.com/oauth/client.json") shouldBe false
+  }
+
+  "McpOAuthSettings.secureCookies" should "be off only on a plain-HTTP loopback issuer" in {
+    McpOAuthSettings("https://qod.example.com", Nil).secureCookies shouldBe true
+    McpOAuthSettings("http://127.0.0.1:20900", Nil).secureCookies shouldBe false
   }
 
   "ClientIdUrl.valid" should "take the clients' own client IDs" in

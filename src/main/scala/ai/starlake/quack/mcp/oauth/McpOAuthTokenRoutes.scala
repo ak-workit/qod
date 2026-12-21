@@ -88,11 +88,6 @@ final class McpOAuthTokenRoutes(
       Header.Raw(CIString("Pragma"), "no-cache")
     )
 
-  /** A client the token endpoint serves: a client ID URL, on the allow-list when there is one. */
-  private def admitsClient(clientId: String): Boolean =
-    ClientIdUrl.valid(clientId) &&
-      (settings.allowedClients.isEmpty || settings.allowedClients.contains(clientId))
-
   private def token(p: Map[String, String]): IO[Response[IO]] =
     p.get("grant_type") match
       case None => IO.pure(OAuthAnswers.error(OAuthError.Missing("grant_type")))
@@ -128,7 +123,7 @@ final class McpOAuthTokenRoutes(
     // store: a request refused here spends nothing.
     names.find(n => !p.contains(n)) match
       case Some(missing) => IO.pure(OAuthAnswers.error(OAuthError.Missing(missing)))
-      case None if !admitsClient(p("client_id")) =>
+      case None if !settings.admitsClient(p("client_id")) =>
         IO.pure(OAuthAnswers.error(OAuthError.InvalidClient))
       case None => serve
 
