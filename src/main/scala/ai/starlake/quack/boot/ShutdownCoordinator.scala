@@ -5,7 +5,12 @@ import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.ondemand.ha.HaCoordinator
 import ai.starlake.quack.ondemand.module.ModuleEventBus
 import ai.starlake.quack.ondemand.runtime.QuackBackend
-import ai.starlake.quack.ondemand.state.{PatStore, PostgresControlPlaneStore, UserStore}
+import ai.starlake.quack.ondemand.state.{
+  OAuthGrantStore,
+  PatStore,
+  PostgresControlPlaneStore,
+  UserStore
+}
 import ai.starlake.quack.ondemand.telemetry.{EventJournal, TelemetryStore}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -35,6 +40,8 @@ final class ShutdownCoordinator(
     store: PostgresControlPlaneStore,
     userStore: UserStore,
     patStore: PatStore,
+    // MCP's OAuth grants (issue #496), present while OAuth is on: its own Hikari pool.
+    oauthGrantStore: Option[OAuthGrantStore],
     catalogReaders: CatalogReaders,
     tracker: NodeLoadTracker,
     modules: List[ai.starlake.quack.spi.ManagerModule],
@@ -74,13 +81,15 @@ final class ShutdownCoordinator(
         catch case _: Throwable => ()
         try telemetryStore.close()
         catch case _: Throwable => ()
-          // Drain the JDBC connection pools. Both close()s are
+          // Drain the JDBC connection pools. Every close() is
           // idempotent + no-op if already closed.
         try store.close()
         catch case _: Throwable => ()
         try userStore.close()
         catch case _: Throwable => ()
         try patStore.close()
+        catch case _: Throwable => ()
+        try oauthGrantStore.foreach(_.close())
         catch case _: Throwable => ()
           // Stop the idle-eviction sweeper, then close every cached
           // catalog reader's Hikari pool.

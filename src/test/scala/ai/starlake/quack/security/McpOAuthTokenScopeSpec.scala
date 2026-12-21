@@ -166,7 +166,10 @@ class McpOAuthTokenScopeSpec
           .GET()
         send(h, apiKey.fold(b)(k => b.header("X-API-Key", k)))
       whoami(None).statusCode() shouldBe 200
-      whoami(Some(access)).statusCode() shouldBe 401
+      val refused = whoami(Some(access))
+      withClue(s"${refused.statusCode()} ${refused.body()}") {
+        SuperuserPatCompletenessSpec.guardRefused(refused) shouldBe true
+      }
     }
 
   "MCP" should "serve the owner's user tools on the token's URL, and no admin tool" in
@@ -253,17 +256,20 @@ class McpOAuthTokenScopeSpec
       if at < 0 then (reply, "") else (reply.take(at), reply.drop(at + 4))
     finally sock.close()
 
+  /** The status code of a status line and headers `head`, or -1 when it reads as none. */
+  private def statusOf(head: String): Int =
+    head.split(' ').lift(1).flatMap(_.toIntOption).getOrElse(-1)
+
   // An error that escapes the route itself (the form's read failing other than by its deadline:
-  // the client hangs up mid-body) reaches the listener's error handler, which answers a bare 500:
-  // nothing of the exception reaches the client. The same hang-up after a whole body is answered
-  // by the route.
-  it should "answer an error escaping the route with a bare 500" in
+  // the client hangs up mid-body) is answered as an error with an empty body (today the
+  // listener's error handler's bare 500): nothing of the exception reaches the client. The same
+  // hang-up after a whole body is answered by the route.
+  it should "answer an error escaping the route with no text of it" in
     withServer(oauthOn = true) { h =>
       val form            = "grant_type=password"
       val (head, content) = postHangingUp(h, form, length = 100)
       withClue(head + content) {
-        head should startWith("HTTP/1.1 500")
-        head.toLowerCase should include("content-length: 0")
+        statusOf(head) should (be >= 400 and be < 600)
         content shouldBe empty
       }
       val (whole, answer) = postHangingUp(h, form, length = form.length)

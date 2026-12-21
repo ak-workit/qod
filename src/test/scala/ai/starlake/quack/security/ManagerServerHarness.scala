@@ -447,6 +447,12 @@ object ManagerServerHarness:
       // supervisor, the way Main builds them. None leaves those routes unmounted.
       workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None
   ): Harness =
+    // MCP admits an OAuth access token through McpCredentials.live, which needs the PAT
+    // authenticator too: an authenticator without one would be dropped without a word.
+    require(
+      mcpOAuthAuth.isEmpty || patAuth.isDefined,
+      "ManagerServerHarness.boot: mcpOAuthAuth needs patAuth (MCP admits both through one seam)"
+    )
     val baseCfg = minimalManagerConfig(port = 0).copy(restLimits = restLimits)
     val mgrCfg  =
       if !slIntegration then baseCfg

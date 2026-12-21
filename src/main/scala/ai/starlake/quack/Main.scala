@@ -1118,8 +1118,9 @@ object Main extends IOApp with LazyLogging:
             )
     )
 
-    // The one credential resolver (session JWT, then PAT) behind every scope and session lookup
-    // below: it also ends a staff session whose row stopped qualifying (issue #274).
+    // The one credential resolver (session JWT, then PAT; in MCP's view only, then an OAuth access
+    // token of MCP, issue #496) behind every scope and session lookup below: it also ends a staff
+    // session whose row stopped qualifying (issue #274).
     val credentialScopes = new ai.starlake.quack.ondemand.auth.CredentialScopes(
       sessionTokens,
       Some(patAuthenticator),
@@ -1427,13 +1428,20 @@ object Main extends IOApp with LazyLogging:
     )
     // A revoked or reused OAuth grant of MCP ends its statements (issue #496): this replica at
     // once, the others over qod_pat_kill, as a revoked PAT does; a grant id stands where a token
-    // id goes. As for a PAT, a failing local kill does not keep the broadcast from being sent.
+    // id goes. As for a PAT, a failing local kill does not keep the broadcast from being sent, and
+    // each failure is logged on its own (counts only, never a token) before the first is rethrown.
     val mcpOAuthRevocations = new ai.starlake.quack.mcp.oauth.McpOAuthRevocations(
       killGrants = ids => {
         val local = scala.util.Try(activeStmtHandlers.killByPats(ids))
-        broadcastPatKill(ids)
+        local.failed.foreach(e =>
+          logger.warn(s"mcp oauth: local statement kill failed for ${ids.size} revoked grant(s)", e)
+        )
+        val cast = scala.util.Try(broadcastPatKill(ids))
+        cast.failed.foreach(e =>
+          logger.warn(s"mcp oauth: kill broadcast failed for ${ids.size} revoked grant(s)", e)
+        )
         local.get
-        ()
+        cast.get
       },
       audit = auditRecorder
     )
@@ -3021,6 +3029,7 @@ object Main extends IOApp with LazyLogging:
                   store = store,
                   userStore = userStore,
                   patStore = patStore,
+                  oauthGrantStore = mcpOAuthStore,
                   catalogReaders = catalogReaders,
                   tracker = tracker,
                   modules = modules,
