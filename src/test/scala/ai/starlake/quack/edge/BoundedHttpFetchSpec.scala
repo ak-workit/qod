@@ -7,9 +7,11 @@ import org.scalatest.matchers.should.Matchers
 import java.net.{InetSocketAddress, URI}
 import java.net.http.HttpRequest
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** `BoundedHttp.fetch` (issue #496): the answer with its content type, the cap and the busy pool
-  * typed so that a caller can show them.
+  * typed so that a caller can show them, and a redirect answered as it is: following one would
+  * reach an address the caller never checked.
   */
 class BoundedHttpFetchSpec extends AnyFlatSpec with Matchers:
 
@@ -52,4 +54,43 @@ class BoundedHttpFetchSpec extends AnyFlatSpec with Matchers:
       "test",
       new BoundedHttp.Exchanges(4)
     ) shouldBe Left(BoundedHttp.Unanswered.Failed)
+  }
+
+  it should "answer a redirect as it is, never following it" in {
+    val followed = new AtomicBoolean(false)
+    val server   = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+    val base     = s"http://127.0.0.1:${server.getAddress.getPort}"
+    server.createContext(
+      "/doc",
+      ex => {
+        ex.getResponseHeaders.add("Location", s"$base/internal")
+        ex.sendResponseHeaders(302, -1)
+        ex.close()
+      }
+    )
+    server.createContext(
+      "/internal",
+      ex => {
+        followed.set(true)
+        ex.sendResponseHeaders(200, -1)
+        ex.close()
+      }
+    )
+    server.start()
+    try
+      BoundedHttp
+        .fetch(request(s"$base/doc"), 1024, 5000, "test", new BoundedHttp.Exchanges(4))
+        .map(_.status) shouldBe Right(302)
+      followed.get shouldBe false
+    finally server.stop(0)
+  }
+
+  it should "answer a full pool as busy, with nothing sent" in {
+    val exchanges = new BoundedHttp.Exchanges(4)
+    val held      = exchanges.drain()
+    // Port 1 refuses connections: an exchange started there would answer Failed, not Busy.
+    try
+      BoundedHttp.fetch(request("http://127.0.0.1:1/doc"), 1024, 2000, "test", exchanges) shouldBe
+        Left(BoundedHttp.Unanswered.Busy)
+    finally exchanges.give(held)
   }

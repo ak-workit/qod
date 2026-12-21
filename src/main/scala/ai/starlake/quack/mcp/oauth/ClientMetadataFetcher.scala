@@ -119,5 +119,9 @@ object ClientMetadataFetcher:
       case Some(request) =>
         BoundedHttp.fetch(request, ClientMetadata.MaxBytes, TimeoutMs, "client metadata", exchanges)
 
+  /** Whether `contentType`, which the server chose, names `application/json`, with or without
+    * parameters. Read up to the first `;`, never by `split`, which answers no part at all for a
+    * value made of semicolons.
+    */
   private def isJson(contentType: String): Boolean =
-    contentType.split(';').head.trim.equalsIgnoreCase("application/json")
+    contentType.takeWhile(_ != ';').trim.equalsIgnoreCase("application/json")

@@ -112,6 +112,19 @@ class ClientMetadataSpec extends AnyFlatSpec with Matchers with EitherValues:
       include("application/json")
   }
 
+  it should "read a Content-Type made of semicolons, or none, as not JSON, never as an error" in {
+    List(";", ";;", " ; charset=utf-8").foreach { ct =>
+      withClue(s"'$ct': ") {
+        new Fx(reply = () => answer(ct = ct)).fetcher.of(Client).left.value shouldBe
+          ClientMetadataFetcher.NotJsonType
+      }
+    }
+    new Fx(reply = () => Right(BoundedHttp.Answer(200, None, Doc))).fetcher
+      .of(Client)
+      .left
+      .value shouldBe ClientMetadataFetcher.NotJsonType
+  }
+
   it should "show a limit's own text and nothing of a failure" in {
     new Fx(reply =
       () => Left(BoundedHttp.Unanswered.Limited("client metadata response exceeds 5 KiB"))
