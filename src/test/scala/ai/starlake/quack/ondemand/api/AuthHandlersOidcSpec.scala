@@ -1346,9 +1346,15 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
   private val mcpCodec    = new McpOAuthRequestCodec("test-secret")
   private val McpRedirect = "https://claude.ai/api/mcp/auth_callback"
 
-  private def mcpSignIn(mode: ManagementAuthMode = ManagementAuthMode.Oidc) =
+  private val McpClient = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+
+  /** `trusted`: the client is allow-listed, so a refusal after the provider goes back to it. */
+  private def mcpSignIn(
+      mode: ManagementAuthMode = ManagementAuthMode.Oidc,
+      trusted: Boolean = true
+  ) =
     new McpOAuthSignIn(
-      McpOAuthSettings("https://qod.example.com", Nil),
+      McpOAuthSettings("https://qod.example.com", if trusted then List(McpClient) else Nil),
       mcpCodec,
       new McpOAuthTenants(_ => Right(mode), _ => false, _ => true),
       new McpOAuthUsers(
@@ -1423,6 +1429,29 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     location should startWith(McpRedirect + "?error=access_denied")
     location should include("state=st-1")
     (session, oauth) shouldBe (None, None)
+  }
+
+  it should "go to the consent page with qod_oauth for an unlisted client too" in {
+    // The consent page is the first step that needs the user's click: it answers every client.
+    val (status, location, session, _, oauth) =
+      mcpCallback(Some(mcpSignIn(trusted = false)), "mcp-13")
+    status shouldBe StatusCode.Found
+    location should startWith("/oauth/consent?request=")
+    session shouldBe None
+    oauth.map(_.value) should not be empty
+  }
+
+  it should "land on the OAuth error page, never an unlisted client, when the IdP's answer fails" in {
+    // The provider can answer with no click (a session there): only a listed client gets the user.
+    val (status, location, session, _, oauth) =
+      mcpCallback(Some(mcpSignIn(trusted = false)), "mcp-11", idpFails = true)
+    status shouldBe StatusCode.Found
+    location shouldBe McpOAuthPages.refusalLocation(AuthorizeError.IdpFailed)
+    (session, oauth) shouldBe (None, None)
+    val (_, changed, _, _, noCookie) =
+      mcpCallback(Some(mcpSignIn(ManagementAuthMode.Db, trusted = false)), "mcp-12")
+    changed shouldBe McpOAuthPages.refusalLocation(AuthorizeError.SignInChanged)
+    noCookie shouldBe None
   }
 
   it should "land on the OAuth error page, never the client, without the state's own cookie" in {

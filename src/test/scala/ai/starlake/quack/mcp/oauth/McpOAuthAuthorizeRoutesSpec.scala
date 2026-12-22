@@ -851,3 +851,20 @@ class McpOAuthAuthorizeRoutesSpec extends AnyFlatSpec with Matchers:
     fx.run(Request[IO](Method.GET, Uri.unsafeFromString(McpOAuthPages.StylesheetPath)))
       .status shouldBe Status.Ok
   }
+
+  it should "answer a refusal's page by its name, and an unknown name as an invalid request" in {
+    val fx      = new Fx()
+    val refused = fx.run(
+      Request[IO](
+        Method.GET,
+        Uri.unsafeFromString(McpOAuthPages.refusalLocation(AuthorizeError.NoAccount))
+      )
+    )
+    refused.status shouldBe Status.Forbidden
+    body(refused) should include(AuthorizeError.NoAccount.description)
+    refused.headers.get(CIString("Location")) shouldBe None
+    val unknown =
+      fx.run(Request[IO](Method.GET, Uri.unsafeFromString("/oauth/error?refusal=Whatever")))
+    unknown.status shouldBe Status.BadRequest
+    body(unknown) should include(McpOAuthPages.InvalidText)
+  }

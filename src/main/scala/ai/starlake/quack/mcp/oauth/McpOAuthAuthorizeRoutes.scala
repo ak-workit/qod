@@ -29,8 +29,10 @@ import scala.concurrent.duration.*
   *      to the client with a fixed description, its `state` and `iss` only when the allow-list
   *      lists the client ([[McpOAuthSettings.trusts]]), else it is a page: with an empty allow-list
   *      a redirect URI is whatever a metadata document anyone can host lists, and the issuer must
-  *      not send an anonymous visitor there (RFC 9700 4.11.2; see `beforeSignIn`). Once the user
-  *      has signed in, a refusal always goes back to the client.
+  *      not send an anonymous visitor there (RFC 9700 4.11.2; see `beforeSignIn`). After the
+  *      password page, a refusal goes back to the client. After the identity provider, which may
+  *      sign a user in with no click, the same allow-list rule holds until the consent page
+  *      ([[McpOAuthSignIn.beforeConsent]]); from the consent page on, a refusal goes back.
   *   2. The request is signed into a pending blob ([[McpOAuthRequestCodec]]); nothing is stored.
   *   3. The bare MCP URL asks for the tenant (`POST /oauth/tenant`); `/mcp/t/<id>` names it.
   *   4. A `db` tenant shows the password page (`POST /oauth/login`, the console's own chain); an
@@ -77,12 +79,14 @@ final class McpOAuthAuthorizeRoutes(
     case req @ POST -> Root / "oauth" / "consent" =>
       fromOwnPages(req)(withForm(req)(f => guarded("consent")(consentPosted(req, f))))
     case req @ GET -> Root / "oauth" / "error" =>
-      IO.pure(
-        McpOAuthPages.error(
-          Status.BadRequest,
-          McpOAuthPages.errorText(req.uri.query.params.getOrElse("reason", ""))
-        )
-      )
+      val params = req.uri.query.params
+      IO.pure(params.get("refusal").flatMap(McpOAuthPages.refusalOf) match
+        case Some(e) => McpOAuthPages.refusal(e)
+        case None    =>
+          McpOAuthPages.error(
+            Status.BadRequest,
+            McpOAuthPages.errorText(params.getOrElse("reason", ""))
+          ))
     case GET -> Root / "oauth" / "static" / "oauth.css" => IO.pure(McpOAuthPages.stylesheet)
   }
 
@@ -219,7 +223,7 @@ final class McpOAuthAuthorizeRoutes(
               val pass = form.getOrElse("password", "")
               if user.isEmpty || pass.isEmpty then IO.pure(again(McpOAuthPages.EnterBoth))
               else
-                IO.blocking(password(t, user, pass)).flatMap {
+                IO.blocking(signIn.withPassword(p, t, user)(password(t, user, pass))).flatMap {
                   case Left(AuthFailure.PasswordChangeRequired) =>
                     IO.pure(again(McpOAuthPages.MustChange, console = true))
                   case Left(AuthFailure.AccountLocked)      => IO.pure(again(McpOAuthPages.Locked))
@@ -227,9 +231,8 @@ final class McpOAuthAuthorizeRoutes(
                     IO.pure(again(McpOAuthPages.TooMany, Status.TooManyRequests))
                   case Left(AuthFailure.Unavailable) =>
                     IO.pure(again(McpOAuthPages.UnavailableText, Status.ServiceUnavailable))
-                  case Left(_)        => IO.pure(again(McpOAuthPages.WrongPassword))
-                  case Right(profile) =>
-                    IO.blocking(signIn.afterPassword(p, t, profile)).map(toConsent(p, _))
+                  case Left(_)     => IO.pure(again(McpOAuthPages.WrongPassword))
+                  case Right(next) => IO.pure(toConsent(p, next))
                 }
             // No password has verified yet: the refusals before sign-in.
             case TenantCheck.Open(_) =>
@@ -347,16 +350,8 @@ final class McpOAuthAuthorizeRoutes(
   private def beforeSignIn(p: PendingRequest, e: AuthorizeError, afterPost: Boolean): Response[IO] =
     if settings.trusts(p.clientId) then back(p, e, afterPost) else refusalPage(e)
 
-  /** This server's page for error `e`: its fixed description, no `Location`, and the status its
-    * code reads as (403 for `access_denied`, 503 for `temporarily_unavailable` and `server_error`,
-    * else 400).
-    */
-  private def refusalPage(e: AuthorizeError): Response[IO] =
-    val status = e.code match
-      case "access_denied"                            => Status.Forbidden
-      case "temporarily_unavailable" | "server_error" => Status.ServiceUnavailable
-      case _                                          => Status.BadRequest
-    McpOAuthPages.error(status, e.description)
+  /** This server's page for error `e` ([[McpOAuthPages.refusal]]). */
+  private def refusalPage(e: AuthorizeError): Response[IO] = McpOAuthPages.refusal(e)
 
   /** `serve`, unless the POST came from another origin than the issuer: then a 403 page, before the
     * body is read, an audit row written, a password checked or a grant made.

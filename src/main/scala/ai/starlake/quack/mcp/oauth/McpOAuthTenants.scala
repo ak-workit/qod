@@ -44,6 +44,9 @@ final class McpOAuthUsers(
     userIdOf: (Option[String], String) => Option[String],
     userById: String => Option[RbacUser]
 ):
+  /** The id of the row named `username` in tenant `tenant`, enabled or not. */
+  def idOf(tenant: String, username: String): Option[String] = userIdOf(Some(tenant), username)
+
   def byName(tenant: String, username: String): Option[RbacUser] =
     userIdOf(Some(tenant), username)
       .flatMap(userById)

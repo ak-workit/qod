@@ -120,6 +120,26 @@ object McpOAuthPages:
     case BlobError.Expired => s"$ErrorPath?reason=expired"
     case BlobError.Invalid => s"$ErrorPath?reason=invalid"
 
+  /** The error page's location for refusal `e` of a client the allow-list does not list
+    * ([[McpOAuthSignIn.beforeConsent]]), read back by [[refusalOf]].
+    */
+  def refusalLocation(e: AuthorizeError): String = s"$ErrorPath?refusal=$e"
+
+  /** The refusal a `refusal` parameter names, by its case name. */
+  def refusalOf(name: String): Option[AuthorizeError] =
+    AuthorizeError.values.find(_.toString == name)
+
+  /** This server's page for refusal `e`: its fixed description, no `Location`, and the status its
+    * code reads as (403 for `access_denied`, 503 for `temporarily_unavailable` and `server_error`,
+    * else 400).
+    */
+  def refusal(e: AuthorizeError): Response[IO] =
+    val status = e.code match
+      case "access_denied"                            => Status.Forbidden
+      case "temporarily_unavailable" | "server_error" => Status.ServiceUnavailable
+      case _                                          => Status.BadRequest
+    error(status, e.description)
+
   /** Where the OIDC callback sends a fresh sign-in whose state cookie is missing or another one:
     * started in another browser, or replaced by a later sign-in in this one (`qod_oidc_state` is
     * one cookie on `/api`, so a second sign-in in another tab overwrites it).

@@ -1,6 +1,6 @@
 package ai.starlake.quack.mcp.oauth
 
-import ai.starlake.quack.edge.auth.{AuthenticatedProfile, DatabaseAuthenticator}
+import ai.starlake.quack.edge.auth.{AuthFailure, AuthenticatedProfile, DatabaseAuthenticator}
 import ai.starlake.quack.ondemand.auth.{ManagementAuthMode, ModeError}
 import ai.starlake.quack.ondemand.state.{OAuthGrantStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry.AuditRecorder
@@ -18,10 +18,13 @@ import java.util.Base64
   */
 class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
 
-  private val Settings = McpOAuthSettings("https://qod.example.com", Nil)
-  private val codec    = new McpOAuthRequestCodec("test-secret")
-  private val Redirect = "https://claude.ai/api/mcp/auth_callback"
-  private val LongName = "n" * 3500
+  private val ClientId = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+  // The client is allow-listed unless a test says otherwise: then a refusal goes back to it.
+  private val Settings  = McpOAuthSettings("https://qod.example.com", List(ClientId))
+  private val Untrusted = McpOAuthSettings("https://qod.example.com", Nil)
+  private val codec     = new McpOAuthRequestCodec("test-secret")
+  private val Redirect  = "https://claude.ai/api/mcp/auth_callback"
+  private val LongName  = "n" * 3500
 
   private val Rows = List(
     RbacUser("u-alice", Some("acme"), "alice", "user"),
@@ -33,7 +36,8 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
     RbacUser("u-carol", Some("sso"), "carol@example.com", "user"),
     RbacUser("u-dave", Some("sso"), "dave", "user"),
     RbacUser("u-erin", Some("sso"), "erin", "user", enabled = false),
-    RbacUser("u-erin-mail", Some("sso"), "erin@example.com", "user")
+    RbacUser("u-erin-mail", Some("sso"), "erin@example.com", "user"),
+    RbacUser("u-long-sso", Some("sso"), LongName, "user")
   )
 
   private val Modes: Map[String, Either[ModeError, ManagementAuthMode]] = Map(
@@ -49,21 +53,23 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   private final class World(
       modes: Map[String, Either[ModeError, ManagementAuthMode]] = Modes,
       disabled: Set[String] = Set.empty,
-      optedOut: Set[String] = Set.empty
+      optedOut: Set[String] = Set.empty,
+      settings: McpOAuthSettings = Settings
   ):
-    val users = new McpOAuthUsers(
-      (t, n) => Rows.find(r => r.tenant == t && r.username == n).map(_.id),
-      id => Rows.find(_.id == id)
+    var rows: List[RbacUser] = Rows
+    val users                = new McpOAuthUsers(
+      (t, n) => rows.find(r => r.tenant == t && r.username == n).map(_.id),
+      id => rows.find(_.id == id)
     )
     val tenants = new McpOAuthTenants(
       t => modes.getOrElse(t, Left(ModeError.TenantNotFound)),
       disabled.contains,
       t => !optedOut.contains(t)
     )
-    val signIn = new McpOAuthSignIn(Settings, codec, tenants, users)
+    val signIn = new McpOAuthSignIn(settings, codec, tenants, users)
 
   private def requestFor(tenant: String = "acme") = PendingRequest(
-    "https://claude.ai/oauth/mcp-oauth-client-metadata",
+    ClientId,
     Some("Claude"),
     Redirect,
     "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
@@ -78,6 +84,21 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
     AuthenticatedProfile(name, "user", Set.empty, Map.empty, DatabaseAuthenticator.AuthMethod)
   private def idp(name: String, claims: Map[String, String] = Map.empty) =
     AuthenticatedProfile(name, "admin", Set("admin"), claims, "oidc")
+
+  /** The password page's step, as the routes run it, for a check that answers `profile`. */
+  private def viaPassword(
+      signIn: McpOAuthSignIn,
+      p: PendingRequest,
+      tenant: String,
+      profile: AuthenticatedProfile
+  ): McpOAuthSignIn.Next =
+    signIn.withPassword(p, tenant, profile.username)(Right(profile)).toOption.get
+
+  /** This server's error page for `e`, never the client's redirect URI. */
+  private def pageFor(next: McpOAuthSignIn.Next, e: AuthorizeError) =
+    next.location shouldBe McpOAuthPages.refusalLocation(e)
+    next.location should not include Redirect
+    next.cookieNonce shouldBe None
 
   private def blobOf(next: McpOAuthSignIn.Next): String =
     next.location should startWith(McpOAuthPages.ConsentPath + "?request=")
@@ -112,7 +133,7 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   }
 
   "afterPassword" should "bind the row the database verified, with a fresh cookie nonce" in {
-    val next   = World().signIn.afterPassword(requestFor(), "acme", db("alice"))
+    val next   = viaPassword(World().signIn, requestFor(), "acme", db("alice"))
     val signed = signedOf(next)
     (signed.userId, signed.username, signed.tenant) shouldBe ("u-alice", "alice", "acme")
     next.cookieNonce.map(McpOAuthCookie.digestOf) shouldBe Some(signed.cookieDigest)
@@ -124,7 +145,7 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "bind an admin as any other row: the grant holds no admin standing" in {
-    signedOf(World().signIn.afterPassword(requestFor(), "acme", db("boss"))).userId shouldBe
+    signedOf(viaPassword(World().signIn, requestFor(), "acme", db("boss"))).userId shouldBe
       "u-admin"
   }
 
@@ -132,7 +153,7 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
     val signIn = World().signIn
     List(db("off"), db("bob"), db("nobody"), db(" ")).foreach { p =>
       withClue(s"${p.username}: ") {
-        val next = signIn.afterPassword(requestFor(), "acme", p)
+        val next = viaPassword(signIn, requestFor(), "acme", p)
         deniedWith(next, AuthorizeError.NoAccount)
         next.location should include("state=st-1")
       }
@@ -140,22 +161,83 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "answer a page, never a redirect, for a request of another tenant" in {
-    val next = World().signIn.afterPassword(requestFor("acme"), "globex", db("bob"))
+    val next = viaPassword(World().signIn, requestFor("acme"), "globex", db("bob"))
     next.location shouldBe "/oauth/error?reason=invalid"
     next.cookieNonce shouldBe None
   }
 
   it should "refuse a tenant whose sign-in is now its identity provider's" in
     deniedWith(
-      World().signIn.afterPassword(requestFor("sso"), "sso", db("dave")),
+      viaPassword(World().signIn, requestFor("sso"), "sso", db("dave")),
       AuthorizeError.SignInChanged
     )
 
   it should "send the client back with invalid_request when the signed-in blob would be too large" in
     deniedWith(
-      World().signIn.afterPassword(requestFor(), "acme", db(LongName)),
+      viaPassword(World().signIn, requestFor(), "acme", db(LongName)),
       AuthorizeError.TooLarge
     )
+
+  it should "bind nothing when the row was deleted and created again under the name during the check" in {
+    val w    = World()
+    val next = w.signIn.withPassword(requestFor(), "acme", "alice") {
+      // The check verified the old row's password; the name now holds another row.
+      w.rows = RbacUser("u-alice-2", Some("acme"), "alice", "user") ::
+        w.rows.filterNot(_.id == "u-alice")
+      Right(db("alice"))
+    }
+    deniedWith(next.toOption.get, AuthorizeError.NoAccount)
+  }
+
+  it should "bind nothing for a row created under the name during the check" in {
+    val w    = World()
+    val next = w.signIn.withPassword(requestFor(), "acme", "newcomer") {
+      w.rows = RbacUser("u-new", Some("acme"), "newcomer", "user") :: w.rows
+      Right(db("newcomer"))
+    }
+    deniedWith(next.toOption.get, AuthorizeError.NoAccount)
+  }
+
+  it should "bind by name a profile an identity provider's password grant verified" in {
+    // The provider proved the name, not a row: the realm rule binds the row that holds it now.
+    val w    = World()
+    val next = w.signIn.withPassword(requestFor(), "acme", "alice") {
+      w.rows = RbacUser("u-alice-2", Some("acme"), "alice", "user") ::
+        w.rows.filterNot(_.id == "u-alice")
+      Right(AuthenticatedProfile("alice", "user", Set.empty, Map.empty, "keycloak"))
+    }
+    signedOf(next.toOption.get).userId shouldBe "u-alice-2"
+  }
+
+  it should "answer a failed check as it is, binding nothing" in {
+    val refused = Left(AuthFailure.InvalidCredentials("wrong password"))
+    World().signIn.withPassword(requestFor(), "acme", "alice")(refused) shouldBe refused
+  }
+
+  it should "send an untrusted client back too: the user typed their password" in {
+    val signIn = World(settings = Untrusted).signIn
+    deniedWith(viaPassword(signIn, requestFor(), "acme", db("off")), AuthorizeError.NoAccount)
+    deniedWith(
+      viaPassword(signIn, requestFor("sso"), "sso", db("dave")),
+      AuthorizeError.SignInChanged
+    )
+    deniedWith(viaPassword(signIn, requestFor(), "acme", db(LongName)), AuthorizeError.TooLarge)
+  }
+
+  it should "answer unavailable, checking no password, when the row cannot be looked up" in {
+    val failing = new McpOAuthSignIn(
+      Settings,
+      codec,
+      World().tenants,
+      new McpOAuthUsers((_, _) => throw new IllegalStateException("pool exhausted"), _ => None)
+    )
+    var checked = false
+    failing.withPassword(requestFor(), "acme", "alice") {
+      checked = true
+      Right(db("alice"))
+    } shouldBe Left(AuthFailure.Unavailable)
+    checked shouldBe false
+  }
 
   "afterIdp" should "bind by user name, then by a verified email only" in {
     val signIn   = World().signIn
@@ -232,6 +314,43 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
       World().signIn.idpFailed(codec.signPending(requestFor())),
       AuthorizeError.IdpFailed
     )
+
+  "afterIdp, idpFailed and refused" should "answer a client the allow-list does not list with this server's page" in {
+    // The provider may sign a user in with no click: nothing before the consent page sends an
+    // untrusted client's redirect URI a visitor.
+    val blob            = codec.signPending(requestFor("sso"))
+    def after(w: World) = w.signIn.afterIdp("sso", idp("dave"), blob)
+    pageFor(
+      World(settings = Untrusted).signIn.afterIdp("sso", idp("nobody"), blob),
+      AuthorizeError.NoAccount
+    )
+    pageFor(
+      after(World(settings = Untrusted, modes = Modes + ("sso" -> Right(ManagementAuthMode.Db)))),
+      AuthorizeError.SignInChanged
+    )
+    pageFor(after(World(settings = Untrusted, optedOut = Set("sso"))), AuthorizeError.TenantClosed)
+    pageFor(
+      after(World(settings = Untrusted, modes = Modes - "sso")),
+      AuthorizeError.TenantNotFound
+    )
+    pageFor(
+      World(settings = Untrusted).signIn.afterIdp("sso", idp(LongName), blob),
+      AuthorizeError.TooLarge
+    )
+    pageFor(World(settings = Untrusted).signIn.idpFailed(blob), AuthorizeError.IdpFailed)
+    pageFor(
+      World(settings = Untrusted).signIn.refused(blob, AuthorizeError.SignInNotConfigured),
+      AuthorizeError.SignInNotConfigured
+    )
+    // A row that binds still reaches the consent page, whose click is the user's.
+    signedOf(after(World(settings = Untrusted))).userId shouldBe "u-dave"
+  }
+
+  it should "send a listed client back with the same refusals" in {
+    val blob = codec.signPending(requestFor("sso"))
+    deniedWith(World().signIn.afterIdp("sso", idp("nobody"), blob), AuthorizeError.NoAccount)
+    deniedWith(World().signIn.afterIdp("sso", idp(LongName), blob), AuthorizeError.TooLarge)
+  }
 
   "McpOAuthConsentAudit" should "record approve and deny with the client and the access" in {
     val recorded     = new RecordingTelemetryStore
