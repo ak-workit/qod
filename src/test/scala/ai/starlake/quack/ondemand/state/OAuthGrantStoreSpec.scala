@@ -2,7 +2,13 @@ package ai.starlake.quack.ondemand.state
 
 import ai.starlake.quack.mcp.oauth.{IssuedTokens, OAuthTokens}
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.state.OAuthGrantStore.{CodeRedemption, Grant, NewGrant, Redeemed}
+import ai.starlake.quack.ondemand.state.OAuthGrantStore.{
+  Approved,
+  CodeRedemption,
+  Grant,
+  NewGrant,
+  Redeemed
+}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -97,14 +103,13 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
       )
     )
 
-  private def codeFor(fx: Fx, g: Grant): String =
-    fx.oauth.issueCode(g.id, Challenge, Redirect, Client, g.resource)
+  private def codeFor(fx: Fx, g: Grant): String = fx.oauth.issueCode(g.id, Challenge)
 
   private def redeem(
       fx: Fx,
       code: String,
       verifier: String = Verifier,
-      redirect: String = Redirect,
+      redirect: Option[String] = Some(Redirect),
       client: String = Client,
       resource: Option[String] = Some(Resource)
   ): Redeemed =
@@ -148,7 +153,7 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
     withStore { fx =>
       val g = grantFor(fx)
       redeem(fx, codeFor(fx, g), verifier = "x" * 43) shouldBe Redeemed.Refused
-      redeem(fx, codeFor(fx, g), redirect = Redirect + "x") shouldBe Redeemed.Refused
+      redeem(fx, codeFor(fx, g), redirect = Some(Redirect + "x")) shouldBe Redeemed.Refused
       redeem(fx, codeFor(fx, g), client = Client + "x") shouldBe Redeemed.Refused
       redeem(fx, codeFor(fx, g), resource = Some(Resource + "x")) shouldBe Redeemed.Refused
       fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
@@ -156,6 +161,12 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
         "0"
       issued(redeem(fx, codeFor(fx, g), resource = None))
     }
+
+  it should "redeem with no redirect URI, as OAuth 2.1 sends none (10.2)" in withStore { fx =>
+    val g = grantFor(fx)
+    issued(redeem(fx, codeFor(fx, g), redirect = None))
+    fx.oauth.grant(g.id).flatMap(_.lastUsedAt) should not be empty
+  }
 
   it should "revoke the grant it started when presented again, even after a refusal" in
     withStore { fx =>
@@ -204,7 +215,7 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
 
   it should "name neither its code nor its verifier when a redemption is printed" in {
     val code = OAuthTokens.mint(OAuthTokens.CodePrefix)
-    CodeRedemption(code, Verifier, Redirect, Client, Some(Resource)).toString should
+    CodeRedemption(code, Verifier, Some(Redirect), Client, Some(Resource)).toString should
       (not include code and not include Verifier)
   }
 
@@ -673,4 +684,98 @@ class OAuthGrantStoreSpec extends AnyFlatSpec with Matchers:
         Try(user.rollback())
         user.close()
       fx.oauth.grant(g.id).map(_.live) shouldBe Some(true)
+    }
+
+  private def newGrant(fx: Fx, userId: String, tenant: String = "acme", ceiling: String = "RO") =
+    NewGrant(userId, tenant, Client, "claude.ai", Some("Claude"), Redirect, Resource, ceiling)
+
+  private def grantCount(fx: Fx): Int =
+    one(fx.url, "SELECT count(*) FROM qodstate_oauth_grant").toInt
+
+  "approve" should "write a grant and a code that redeems into tokens" in
+    withStore { fx =>
+      fx.oauth.approve(newGrant(fx, fx.alice, ceiling = "RW"), Challenge) match
+        case Approved.Issued(g, code) =>
+          g.verbCeiling shouldBe "RW"
+          g.tenant shouldBe "acme"
+          code should startWith(OAuthTokens.CodePrefix)
+          issued(
+            fx.oauth.redeemCode(
+              CodeRedemption(code, Verifier, Some(Redirect), Client, Some(Resource))
+            )
+          ).access should startWith("qod_oat_")
+        case other => fail(s"expected a grant, got $other")
+    }
+
+  it should "refuse a disabled or opted-out tenant, writing nothing" in
+    withStore { fx =>
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = true WHERE id = 'acme'")
+      fx.oauth.approve(newGrant(fx, fx.alice), Challenge) shouldBe Approved.TenantClosed
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = false, disabled = true")
+      fx.oauth.approve(newGrant(fx, fx.alice), Challenge) shouldBe Approved.TenantClosed
+      grantCount(fx) shouldBe 0
+    }
+
+  it should "refuse a user of another tenant or a disabled one" in
+    withStore { fx =>
+      fx.oauth.approve(newGrant(fx, fx.bob), Challenge) shouldBe Approved.UserGone
+      exec(fx.url, s"UPDATE qodstate_user SET enabled = false WHERE id = '${fx.alice}'")
+      fx.oauth.approve(newGrant(fx, fx.alice), Challenge) shouldBe Approved.UserGone
+      grantCount(fx) shouldBe 0
+    }
+
+  it should "wait for an opt-out in flight and then refuse, holding the tenant's row" in
+    withStore { fx =>
+      given ExecutionContext = ExecutionContext.global
+      val c = DriverManager.getConnection(fx.url, TestPostgres.pgUser, TestPostgres.pgPass)
+      try
+        c.setAutoCommit(false)
+        c.createStatement()
+          .executeUpdate("UPDATE qodstate_tenant SET mcp_oauth_disabled = true WHERE id = 'acme'")
+        val approving = Future(fx.oauth.approve(newGrant(fx, fx.alice), Challenge))
+        val deadline  = System.nanoTime() + 10.seconds.toNanos
+        while lockWaits(fx.url) == 0 && System.nanoTime() < deadline do Thread.sleep(20)
+        lockWaits(fx.url) shouldBe 1
+        approving.isCompleted shouldBe false
+        c.commit()
+        Await.result(approving, 10.seconds) shouldBe Approved.TenantClosed
+      finally c.close()
+      grantCount(fx) shouldBe 0
+    }
+
+  it should "write a grant that a later opt-out revokes" in
+    withStore { fx =>
+      val g = fx.oauth.approve(newGrant(fx, fx.alice), Challenge) match
+        case Approved.Issued(g, _) => g
+        case other                 => fail(s"expected a grant, got $other")
+      fx.oauth.setTenantOptOut("acme", disabled = true).get.map(_.id) shouldBe List(g.id)
+    }
+
+  "issueCode" should "take the client, the redirect URI and the resource from its grant" in
+    withStore { fx =>
+      val other = "https://qod.example.com/mcp"
+      val g     = grantFor(fx, resource = other)
+      val code  = fx.oauth.issueCode(g.id, Challenge)
+      one(
+        fx.url,
+        "SELECT client_id || ' ' || redirect_uri || ' ' || resource FROM qodstate_oauth_code " +
+          s"WHERE code_hash = '${OAuthTokens.hash(code)}'"
+      ) shouldBe s"$Client $Redirect $other"
+      issued(
+        fx.oauth.redeemCode(CodeRedemption(code, Verifier, Some(Redirect), Client, Some(other)))
+      )
+    }
+
+  "createGrant" should "refuse a tenant that does not accept OAuth" in
+    withStore { fx =>
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = true WHERE id = 'acme'")
+      an[IllegalStateException] should be thrownBy grantFor(fx)
+    }
+
+  "tenantAcceptsOAuth" should "follow the opt-out and know no unknown tenant" in
+    withStore { fx =>
+      fx.oauth.tenantAcceptsOAuth("acme") shouldBe true
+      exec(fx.url, "UPDATE qodstate_tenant SET mcp_oauth_disabled = true WHERE id = 'acme'")
+      fx.oauth.tenantAcceptsOAuth("acme") shouldBe false
+      fx.oauth.tenantAcceptsOAuth("nobody") shouldBe false
     }

@@ -11,9 +11,11 @@ import ai.starlake.quack.edge.auth.{
   DriverHandoff,
   IdentityNaming,
   OidcScope,
+  OidcSsoError,
   OidcSsoService,
   SqlTokenOidcService
 }
+import ai.starlake.quack.mcp.oauth.{AuthorizeError, McpOAuthCookie, McpOAuthPages, McpOAuthSignIn}
 import ai.starlake.quack.ondemand.auth.{
   GrantsLookup,
   LoginRealm,
@@ -169,7 +171,13 @@ final class AuthHandlers(
     /** The caller's token warnings, by tenant and user name (`PatNotices.of` over the caller's
       * tokens), for [[whoami]]. Display only, so it has a default.
       */
-    patNoticesFor: (Option[String], String) => PatNotices = (_, _) => PatNotices.Empty
+    patNoticesFor: (Option[String], String) => PatNotices = (_, _) => PatNotices.Empty,
+    /** The step after an MCP OAuth sign-in (issue #496): the OIDC callback hands a login started
+      * from `/oauth/authorize` to it. None when MCP OAuth is off: such a callback then answers the
+      * OAuth error page, and no session is minted either way. That page (`/oauth/error`) is mounted
+      * only while MCP OAuth is on.
+      */
+    mcpSignIn: Option[McpOAuthSignIn] = None
 ) extends LazyLogging:
 
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
@@ -305,14 +313,23 @@ final class AuthHandlers(
       state: Option[String],
       stateCookie: Option[String],
       forwardedProto: Option[String]
-  ): IO[(StatusCode, String, Option[CookieValueWithMeta], CookieValueWithMeta)] = IO.blocking {
+  ): IO[
+    (
+        StatusCode,
+        String,
+        Option[CookieValueWithMeta],
+        CookieValueWithMeta,
+        Option[CookieValueWithMeta]
+    )
+  ] = IO.blocking {
     oidc match
       case None =>
         (
           StatusCode.Found,
           "/ui/?error=auth_mode_disabled",
           Some(clearCookie(forwardedProto)),
-          clearStateCookie(forwardedProto)
+          clearStateCookie(forwardedProto),
+          None
         )
       case Some(svc) =>
         val now = System.currentTimeMillis()
@@ -323,23 +340,52 @@ final class AuthHandlers(
           now
         ) match
           case Left(err) =>
-            // A failed login started for a JDBC driver goes to the driver, which then fails at
-            // once; the browser's console session is left as it is.
-            state.flatMap(svc.handoffOf(_, now)) match
-              case Some(h) =>
+            // A failed login started for an MCP client goes where `mcpFailedLocation` says: back to
+            // the client only after the identity provider's own failure (`IdpError`), else the
+            // OAuth error page. One started for a JDBC driver goes to the driver. In both the
+            // browser's console session is left as it is.
+            state.flatMap(svc.mcpRequestOf(_, now)) match
+              case Some(blob) =>
                 (
                   StatusCode.Found,
-                  DriverHandoff.errorLocation(h, err.code),
+                  mcpFailedLocation(err, blob),
                   None,
-                  clearStateCookie(forwardedProto)
+                  clearStateCookie(forwardedProto),
+                  None
                 )
               case None =>
-                (
-                  StatusCode.Found,
-                  s"/ui/?error=${err.code}",
-                  Some(clearCookie(forwardedProto)),
-                  clearStateCookie(forwardedProto)
-                )
+                state.flatMap(svc.handoffOf(_, now)) match
+                  case Some(h) =>
+                    (
+                      StatusCode.Found,
+                      DriverHandoff.errorLocation(h, err.code),
+                      None,
+                      clearStateCookie(forwardedProto),
+                      None
+                    )
+                  case None =>
+                    (
+                      StatusCode.Found,
+                      s"/ui/?error=${err.code}",
+                      Some(clearCookie(forwardedProto)),
+                      clearStateCookie(forwardedProto),
+                      None
+                    )
+          case Right(result) if result.mcpRequest.isDefined =>
+            // An MCP client's sign-in: the consent page next, with the qod_oauth cookie its
+            // nonce binds; no console session. The tenant's mode is read again inside
+            // afterIdp, which refuses a tenant that stopped signing in through its IdP.
+            val blob = result.mcpRequest.get
+            val next = (mcpSignIn, result.scope) match
+              case (Some(si), OidcScope.Tenant(t)) => si.afterIdp(t, result.profile, blob)
+              case (Some(si), OidcScope.System)    =>
+                si.refused(blob, AuthorizeError.SignInNotConfigured)
+              case (None, _) => McpOAuthSignIn.Next(McpUnavailable, None)
+            val oauthCookie = for
+              si    <- mcpSignIn
+              nonce <- next.cookieNonce
+            yield McpOAuthCookie.tapir(nonce, si.secureCookies)
+            (StatusCode.Found, next.location, None, clearStateCookie(forwardedProto), oauthCookie)
           case Right(result) if result.handoff.isDefined =>
             // A JDBC driver's login: the validated id_token goes to the driver, encrypted to its
             // key, and no console session is minted. The Flight handshake makes its own checks
@@ -349,7 +395,7 @@ final class AuthHandlers(
               case OidcScope.Tenant(t) if tenantSsoEnabled(t) =>
                 DriverHandoff.deliver(h, result.idToken)
               case _ => DriverHandoff.errorLocation(h, DriverHandoff.OidcNotConfigured)
-            (StatusCode.Found, location, None, clearStateCookie(forwardedProto))
+            (StatusCode.Found, location, None, clearStateCookie(forwardedProto), None)
           case Right(result) if result.scope match
                 case OidcScope.System    => false
                 case OidcScope.Tenant(t) => !tenantSsoEnabled(t)
@@ -358,7 +404,8 @@ final class AuthHandlers(
               StatusCode.Found,
               "/ui/?error=oidc_not_configured",
               Some(clearCookie(forwardedProto)),
-              clearStateCookie(forwardedProto)
+              clearStateCookie(forwardedProto),
+              None
             )
           case Right(result) =>
             // mintSessionFor names a tenant-scope login's realm on the profile.
@@ -378,11 +425,79 @@ final class AuthHandlers(
                   StatusCode.Found,
                   s"/ui/?error=${err.error}",
                   Some(clearCookie(forwardedProto)),
-                  clearStateCookie(forwardedProto)
+                  clearStateCookie(forwardedProto),
+                  None
                 )
               case Right((cookie, _)) =>
-                (StatusCode.Found, result.returnTo, Some(cookie), clearStateCookie(forwardedProto))
+                (
+                  StatusCode.Found,
+                  result.returnTo,
+                  Some(cookie),
+                  clearStateCookie(forwardedProto),
+                  None
+                )
   }
+
+  /** Where an MCP sign-in goes when MCP OAuth is not wired: the OAuth error page. */
+  private val McpUnavailable = s"${McpOAuthPages.ErrorPath}?reason=unavailable"
+
+  /** Where a failed callback of an MCP sign-in goes. Back to the client (`access_denied`) only
+    * after [[OidcSsoError.IdpError]], which `completeAuth` answers once the state verified and its
+    * cookie matched: the browser that started the sign-in came back from the identity provider (a
+    * cancel there, its error, a failed exchange). Any other failure, a missing or another state
+    * cookie among them ([[OidcSsoError.InvalidState]]), is anyone's link to a state copied from a
+    * sign-in they started, so it lands on the OAuth error page and never on the client's redirect
+    * URI (RFC 9700 4.11.2): expired or unreadable as the pending request reads, else unmatched to
+    * this browser (started in another one, or replaced by a sign-in started since in this one, as
+    * `qod_oidc_state` is one cookie).
+    */
+  private def mcpFailedLocation(err: OidcSsoError, blob: String): String =
+    mcpSignIn.fold(McpUnavailable) { si =>
+      err match
+        case OidcSsoError.IdpError => si.idpFailed(blob).location
+        case _                     =>
+          si.codecOf.pending(blob) match
+            case Left(e)  => McpOAuthPages.errorLocation(e)
+            case Right(_) => McpOAuthPages.OtherBrowserLocation
+    }
+
+  /** The start of an MCP client's sign-in at a tenant's identity provider (issue #496, step 5a):
+    * the console's own start, with the pending request in the state, so the callback goes on to the
+    * consent page. Answers the provider's location and the `qod_oidc_state` cookie, set as
+    * `/api/auth/oidc/start` sets it. Blocking (discovery).
+    */
+  def mcpSsoStart(
+      tenant: String,
+      pendingBlob: String,
+      forwardedProto: Option[String]
+  ): Either[AuthorizeError, (String, CookieValueWithMeta)] =
+    oidc match
+      case None                                 => Left(AuthorizeError.SignInNotConfigured)
+      case Some(_) if !tenantSsoEnabled(tenant) => Left(AuthorizeError.SignInNotConfigured)
+      case Some(svc)                            =>
+        val seed = java.util.UUID.randomUUID().toString
+        svc.startAuth(OidcScope.Tenant(tenant), "/ui/", seed, mcpRequest = Some(pendingBlob)) match
+          case Left(_)    => Left(AuthorizeError.IdpFailed)
+          case Right(req) =>
+            Right((req.redirectLocation, stateCookie(req.stateCookieValue, forwardedProto)))
+
+  /** The password of the OAuth password page (issue #496, step 5b), checked by the console's own
+    * password check ([[passwordChecked]]) in tenant `tenant`: the same chain, throttle and lockout,
+    * an OAuth value refused before any backend. A failure writes the console login's failure row,
+    * with `via=mcp-oauth`; a success writes nothing (the consent writes the row). Blocking.
+    */
+  def mcpPassword(
+      tenant: String,
+      username: String,
+      password: String
+  ): Either[AuthFailure, AuthenticatedProfile] =
+    passwordChecked(
+      AuthScope.Tenant(tenant),
+      username,
+      password,
+      auditTenant = Some(tenant),
+      via = Some("mcp-oauth")
+    )
 
   /** Public logout of the browser's SSO session: always the same redirect, with the cookie cleared.
     * Only a session that is live earns a revoke, an audit row and a call to Starlake, so a cookie
@@ -599,26 +714,14 @@ final class AuthHandlers(
         case (Some(typed), Some(id), Right(ManagementAuthMode.Oidc)) =>
           ssoRequired(req, typed, id)
         case _ =>
-          // An OAuth value of MCP typed as the password or the user name reaches no backend
-          // (decision 10, the rule of FlightSQL and the front door): it is refused as a wrong
-          // password, without the authentication service, so no throttle count moves.
-          val checked =
-            if ai.starlake.quack.edge.EdgeHandshake
-                .carriesOAuthValue(None, Some((req.username, req.password)))
-            then Left(authService.refusedPassword)
-            else authService.authenticateBasic(scope, req.username, req.password)
-          checked match
+          passwordChecked(
+            scope,
+            req.username,
+            req.password,
+            auditTenant = req.tenant,
+            via = None
+          ) match
             case Left(err) =>
-              val (actor, typed) = typedName(req.username)
-              audit.restAs(
-                actor,
-                "tenant",
-                "auth",
-                AuditActions.AuthLoginFailure,
-                "denied",
-                tenant = req.tenant,
-                detail = typed
-              )
               val (status, code) = err match
                 case AuthFailure.PasswordChangeRequired =>
                   (StatusCode.Unauthorized, "password_change_required")
@@ -643,6 +746,39 @@ final class AuthHandlers(
                   // email is whatever its holder typed, so it must not name a qodstate_user row.
                   mintSessionFor(profile, required, forwardedProto, m, "rest", lookupEmail = None)
   }
+
+  /** The password check of every sign-in form that takes one: the console's login ([[login]]) and
+    * the MCP OAuth password page ([[mcpPassword]]), so a rule added here reaches both. An OAuth
+    * value of MCP typed as the password or the user name reaches no backend (decision 10, the rule
+    * of FlightSQL and the front door): it is refused as a wrong password, without the
+    * authentication service, so no throttle count moves. Any other pair goes to the authentication
+    * chain in `scope`. A failure writes one `auth.login.failure` row under `auditTenant`, its
+    * `username` as [[typedName]] keeps it, plus `via` when the form names one; a success writes
+    * nothing, the caller's next step does.
+    */
+  private def passwordChecked(
+      scope: AuthScope,
+      username: String,
+      password: String,
+      auditTenant: Option[String],
+      via: Option[String]
+  ): Either[AuthFailure, AuthenticatedProfile] =
+    val checked =
+      if ai.starlake.quack.edge.EdgeHandshake.carriesOAuthValue(None, Some((username, password)))
+      then Left(authService.refusedPassword)
+      else authService.authenticateBasic(scope, username, password)
+    if checked.isLeft then
+      val (actor, typed) = typedName(username)
+      audit.restAs(
+        actor,
+        "tenant",
+        "auth",
+        AuditActions.AuthLoginFailure,
+        "denied",
+        tenant = auditTenant,
+        detail = typed ++ via.map("via" -> _)
+      )
+    checked
 
   /** The answer to a password login naming a tenant that signs in through its identity provider:
     * `400 sso_required`, audited as a denied login with reason `sso_required` under the tenant id

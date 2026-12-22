@@ -15,7 +15,12 @@ final case class OidcStateClaims(
     /** A JDBC driver's handoff ([[DriverHandoff.encoded]]) when the login was started for one, so
       * the callback hands the token to the driver rather than minting a console session.
       */
-    handoff: Option[String] = None
+    handoff: Option[String] = None,
+    /** An MCP OAuth pending request (`McpOAuthRequestCodec`'s signed blob) when the login was
+      * started from `/oauth/authorize`, so the callback goes on to the consent page rather than
+      * minting a console session. Never together with [[handoff]].
+      */
+    mcpRequest: Option[String] = None
 )
 
 final case class OidcPkce(verifier: String, challenge: String)
@@ -41,13 +46,18 @@ class OidcStateCodec(secret: String, ttlMillis: Long):
     b64.encodeToString(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8)))
 
   def sign(claims: OidcStateClaims): String =
+    require(
+      claims.handoff.isEmpty || claims.mcpRequest.isEmpty,
+      "a state carries a driver handoff or an MCP request, never both"
+    )
     val payload = List(
       enc(claims.scope),
       enc(claims.tenant.getOrElse("")),
       enc(claims.nonce),
       enc(claims.returnTo),
       claims.iatMillis.toString,
-      enc(claims.handoff.getOrElse(""))
+      enc(claims.handoff.getOrElse("")),
+      enc(claims.mcpRequest.getOrElse(""))
     ).mkString("|")
     s"${enc(payload)}.${hmac(payload)}"
 
@@ -57,9 +67,10 @@ class OidcStateCodec(secret: String, ttlMillis: Long):
         val payload = dec(encPayload)
         if !constantTimeEq(hmac(payload), sig) then Left("state signature mismatch")
         else
-          // A state signed before the handoff field existed has five fields and no handoff.
+          // Five fields: a state with neither a handoff nor an MCP request (or signed before
+          // either existed); six: a handoff; seven: an MCP request, the sixth field empty.
           payload.split('|') match
-            case Array(s, t, n, r, iat, rest*) if rest.length <= 1 =>
+            case Array(s, t, n, r, iat, rest*) if rest.length <= 2 =>
               val iatMillis = iat.toLong
               if nowMillis - iatMillis > ttlMillis then Left("state expired")
               else
@@ -70,7 +81,8 @@ class OidcStateCodec(secret: String, ttlMillis: Long):
                     nonce = dec(n),
                     returnTo = dec(r),
                     iatMillis = iatMillis,
-                    handoff = rest.headOption.map(dec).filter(_.nonEmpty)
+                    handoff = rest.headOption.map(dec).filter(_.nonEmpty),
+                    mcpRequest = rest.lift(1).map(dec).filter(_.nonEmpty)
                   )
                 )
             case _ => Left("state payload malformed")

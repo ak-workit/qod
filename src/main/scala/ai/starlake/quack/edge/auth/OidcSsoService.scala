@@ -26,7 +26,9 @@ final case class OidcCallbackResult(
     returnTo: String,
     idToken: String,
     /** The JDBC driver this login was started for, if any ([[DriverHandoff]]). */
-    handoff: Option[DriverHandoff] = None
+    handoff: Option[DriverHandoff] = None,
+    /** The MCP OAuth pending request this login was started for, if any. */
+    mcpRequest: Option[String] = None
 )
 
 /** Server-side authorization-code flow for admin-UI SSO. Provider-agnostic: endpoints come from
@@ -56,7 +58,8 @@ class OidcSsoService(
       scope: OidcScope,
       returnTo: String,
       seed: String,
-      handoff: Option[DriverHandoff] = None
+      handoff: Option[DriverHandoff] = None,
+      mcpRequest: Option[String] = None
   ): Either[OidcSsoError, OidcAuthRequest] =
     resolver.endpointsFor(scope, mgmt).map { ep =>
       val nonce  = codec.genNonce(seed)
@@ -71,7 +74,8 @@ class OidcSsoService(
           nonce,
           safeReturn(returnTo),
           nowMillis(),
-          handoff.map(_.encoded)
+          handoff.map(_.encoded),
+          mcpRequest
         )
       val state       = codec.sign(claims)
       val cookieValue = s"$state::${pkce.verifier}"
@@ -126,7 +130,8 @@ class OidcSsoService(
                                 scope,
                                 claims.returnTo,
                                 idToken,
-                                claims.handoff.flatMap(DriverHandoff.decode)
+                                claims.handoff.flatMap(DriverHandoff.decode),
+                                claims.mcpRequest
                               )
                             )
                           else Left(OidcSsoError.IdpError)
@@ -158,6 +163,16 @@ class OidcSsoService(
       .flatMap(_.toOption)
       .flatMap(_.handoff)
       .flatMap(DriverHandoff.decode)
+
+  /** The MCP OAuth pending request a state signed by this manager carries, when it is still fresh:
+    * what a failed callback reads to send the client its error.
+    */
+  def mcpRequestOf(state: String, now: Long): Option[String] =
+    scala.util
+      .Try(codec.verify(state, now))
+      .toOption
+      .flatMap(_.toOption)
+      .flatMap(_.mcpRequest)
 
   def endSessionUrl(scope: OidcScope, idTokenHint: Option[String]): Option[String] =
     resolver

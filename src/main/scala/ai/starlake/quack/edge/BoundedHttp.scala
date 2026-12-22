@@ -315,10 +315,41 @@ object BoundedHttp extends LazyLogging:
       secret: Option[String]
   ): Either[String, (Int, String)] =
     exchanges.run(request, capBytes, timeoutMs, what, redirects) match
-      case Ended.Answered(status, body) => Right((status, body))
-      case Ended.Limited(text)          => Left(text)
-      case Ended.Raised(error)          => Left(describe(error, secret))
-      case Ended.Refused                => Left(Busy)
+      case Ended.Answered(status, _, body) => Right((status, body))
+      case Ended.Limited(text)             => Left(text)
+      case Ended.Raised(error)             => Left(describe(error, secret))
+      case Ended.Refused                   => Left(Busy)
+
+  /** A server's answer as [[fetch]] gives it: the status, the `Content-Type` the server sent, and
+    * the body read within the cap.
+    */
+  final case class Answer(status: Int, contentType: Option[String], body: String)
+
+  /** Why [[fetch]] has no answer. `Limited` carries this object's own text (the cap, the deadline),
+    * which holds nothing a server chose; `Failed` carries nothing, since the JDK's message can
+    * quote what the server sent.
+    */
+  enum Unanswered:
+    case Busy
+    case Limited(text: String)
+    case Failed
+
+  /** `request` sent as [[send]] sends it, never following a redirect, and answered with its content
+    * type and typed failures a caller may show (the client metadata fetch of MCP OAuth, issue
+    * #496).
+    */
+  def fetch(
+      request: HttpRequest,
+      capBytes: Int,
+      timeoutMs: Long,
+      what: String,
+      exchanges: Exchanges
+  ): Either[Unanswered, Answer] =
+    exchanges.run(request, capBytes, timeoutMs, what, HttpClient.Redirect.NEVER) match
+      case Ended.Answered(status, contentType, body) => Right(Answer(status, contentType, body))
+      case Ended.Limited(text)                       => Left(Unanswered.Limited(text))
+      case Ended.Raised(_)                           => Left(Unanswered.Failed)
+      case Ended.Refused                             => Left(Unanswered.Busy)
 
   /** A code-to-token exchange: `form` POSTed to the token endpoint `url`, and the body of its
     * answer when the status is 200, else why not. It is read like any identity provider's answer,
@@ -356,9 +387,9 @@ object BoundedHttp extends LazyLogging:
         )
       catch case NonFatal(e) => Ended.Raised(e)
     ended match
-      case Ended.Answered(200, body) => Right(body)
-      case Ended.Answered(code, _)   => Left(refused(code))
-      case Ended.Limited(text)       =>
+      case Ended.Answered(200, _, body) => Right(body)
+      case Ended.Answered(code, _, _)   => Left(refused(code))
+      case Ended.Limited(text)          =>
         logger.warn(s"token exchange failed: $text")
         Left(TokenEndpointFailed)
       case Ended.Raised(error) =>
@@ -387,7 +418,7 @@ object BoundedHttp extends LazyLogging:
   /** How an exchange ended. */
   private enum Ended:
     /** The server answered, within the limits. */
-    case Answered(status: Int, body: String)
+    case Answered(status: Int, contentType: Option[String], body: String)
 
     /** A limit of this object's was passed (the cap, the deadline): the text is its own, and holds
       * nothing a server chose.
@@ -437,7 +468,12 @@ object BoundedHttp extends LazyLogging:
       val resp = future.get(timeoutMs, TimeUnit.MILLISECONDS)
       resp.body() match
         case Left(err)       => Ended.Limited(err)
-        case Right(bodyText) => Ended.Answered(resp.statusCode(), bodyText)
+        case Right(bodyText) =>
+          Ended.Answered(
+            resp.statusCode(),
+            Option(resp.headers().firstValue("Content-Type").orElse(null)),
+            bodyText
+          )
     catch
       case _: TimeoutException =>
         future.cancel(true)

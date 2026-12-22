@@ -23,6 +23,10 @@ import scala.concurrent.duration.*
   * description ([[OAuthError]]), and one text answers every refused code or refresh token, so an
   * answer never says why.
   *
+  * A code grant requires `code`, `code_verifier` and `client_id`; `redirect_uri` is optional, as
+  * OAuth 2.1 (10.2) makes it, PKCE being mandatory here, and one sent must equal the code's
+  * ([[OAuthGrantStore.redeemCode]]).
+  *
   * A deliberate departure from RFC 6749 5.2: the endpoints take no client authentication (discovery
   * says `none`) and ignore an `Authorization` header, so the `invalid_client` 401 carries no
   * `WWW-Authenticate`, even to a client that attempted to authenticate through that header, for
@@ -88,22 +92,17 @@ final class McpOAuthTokenRoutes(
       Header.Raw(CIString("Pragma"), "no-cache")
     )
 
-  /** A client the token endpoint serves: a client ID URL, on the allow-list when there is one. */
-  private def admitsClient(clientId: String): Boolean =
-    ClientIdUrl.valid(clientId) &&
-      (settings.allowedClients.isEmpty || settings.allowedClients.contains(clientId))
-
   private def token(p: Map[String, String]): IO[Response[IO]] =
     p.get("grant_type") match
       case None => IO.pure(OAuthAnswers.error(OAuthError.Missing("grant_type")))
       case Some("authorization_code") =>
-        withParams(p, "code", "code_verifier", "redirect_uri", "client_id")(
+        withParams(p, "code", "code_verifier", "client_id")(
           IO.blocking(
             store.redeemCode(
               CodeRedemption(
                 p("code"),
                 p("code_verifier"),
-                p("redirect_uri"),
+                p.get("redirect_uri"),
                 p("client_id"),
                 p.get("resource")
               )
@@ -128,7 +127,7 @@ final class McpOAuthTokenRoutes(
     // store: a request refused here spends nothing.
     names.find(n => !p.contains(n)) match
       case Some(missing) => IO.pure(OAuthAnswers.error(OAuthError.Missing(missing)))
-      case None if !admitsClient(p("client_id")) =>
+      case None if !settings.admitsClient(p("client_id")) =>
         IO.pure(OAuthAnswers.error(OAuthError.InvalidClient))
       case None => serve
 

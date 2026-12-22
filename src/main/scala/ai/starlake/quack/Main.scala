@@ -74,6 +74,7 @@ import ai.starlake.quack.ondemand.state.{
 import cats.effect.{ExitCode, IO, IOApp}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.foldable.*
+import cats.syntax.semigroupk.*
 import cats.syntax.traverse.*
 import com.typesafe.scalalogging.LazyLogging
 import pureconfig._
@@ -707,6 +708,15 @@ object Main extends IOApp with LazyLogging:
           peekAccess = s.peekAccess,
           userById = userStore.userById,
           tenantDisabled = id => supervisorRef.get().exists(_.tenantDisabled(id))
+        )
+      )
+    // The authorization flow (issue #496): the signed requests under the session secret, the
+    // tenant answer from the console's own rules, and the row a sign-in binds. Built only while
+    // OAuth is on.
+    val mcpOAuthCodec: Option[ai.starlake.quack.mcp.oauth.McpOAuthRequestCodec] =
+      mcpOAuth.map(_ =>
+        new ai.starlake.quack.mcp.oauth.McpOAuthRequestCodec(
+          mgrCfg.auth.management.sessionJwtSecret
         )
       )
 
@@ -1346,6 +1356,25 @@ object Main extends IOApp with LazyLogging:
       if mgrCfg.auth.management.slIntegrationOn then
         new HttpStarlakeNotifier(mgrCfg.auth.management.slUrl)
       else NoopStarlakeNotifier
+    val mcpOAuthTenants: Option[ai.starlake.quack.mcp.oauth.McpOAuthTenants] =
+      mcpOAuthStore.map(st =>
+        new ai.starlake.quack.mcp.oauth.McpOAuthTenants(
+          modeOf = t => mgmtAuth.authModeResolver.modeFor(Some(t)),
+          disabled = sup.tenantDisabled,
+          acceptsOAuth = st.tenantAcceptsOAuth
+        )
+      )
+    val mcpOAuthSignIn: Option[ai.starlake.quack.mcp.oauth.McpOAuthSignIn] =
+      for
+        s  <- mcpOAuth
+        c  <- mcpOAuthCodec
+        ts <- mcpOAuthTenants
+      yield new ai.starlake.quack.mcp.oauth.McpOAuthSignIn(
+        s,
+        c,
+        ts,
+        new ai.starlake.quack.mcp.oauth.McpOAuthUsers(userStore.userIdOf, userStore.userById)
+      )
     val authHandlers = new AuthHandlers(
       authService = authService,
       tokens = sessionTokens,
@@ -1377,7 +1406,8 @@ object Main extends IOApp with LazyLogging:
           .fold(ai.starlake.quack.ondemand.auth.PatNotices.Empty)(u =>
             ai.starlake.quack.ondemand.auth.PatNotices
               .of(patStore.list(u.id), java.time.Instant.now())
-          )
+          ),
+      mcpSignIn = mcpOAuthSignIn
     )
 
     // Public password-recovery handler. The reset token reuses the SESSION JWT
@@ -2686,7 +2716,8 @@ object Main extends IOApp with LazyLogging:
               usageHandlers,
               mcpScopeOf
             )
-            // POST /oauth/token and /oauth/revoke, beside MCP only while OAuth is on.
+            // POST /oauth/token and /oauth/revoke, and the authorization flow under /oauth,
+            // beside MCP only while OAuth is on.
             val mcpOAuthTokenRoutes: org.http4s.HttpRoutes[IO] =
               (for
                 s  <- mcpOAuth
@@ -2696,6 +2727,37 @@ object Main extends IOApp with LazyLogging:
                 st,
                 mgrCfg.restLimits,
                 mcpOAuthRevocations
+              ).routes).getOrElse(org.http4s.HttpRoutes.empty[IO])
+            val mcpOAuthAuthorizeRoutes: org.http4s.HttpRoutes[IO] =
+              (for
+                s  <- mcpOAuth
+                st <- mcpOAuthStore
+                c  <- mcpOAuthCodec
+                ts <- mcpOAuthTenants
+                si <- mcpOAuthSignIn
+              yield new ai.starlake.quack.mcp.oauth.McpOAuthAuthorizeRoutes(
+                s,
+                c,
+                ai.starlake.quack.mcp.oauth.ClientMetadataFetcher.live().of,
+                ts,
+                si,
+                authHandlers.mcpPassword,
+                (tenant, blob, proto) =>
+                  authHandlers
+                    .mcpSsoStart(tenant, blob, proto)
+                    .map((location, cookie) =>
+                      (
+                        location,
+                        ai.starlake.quack.mcp.oauth.McpOAuthCookie
+                          .fromTapir(
+                            ai.starlake.quack.edge.auth.OidcSsoService.STATE_COOKIE,
+                            cookie
+                          )
+                      )
+                    ),
+                st.approve,
+                new ai.starlake.quack.mcp.oauth.McpOAuthConsentAudit(auditRecorder),
+                mgrCfg.restLimits
               ).routes).getOrElse(org.http4s.HttpRoutes.empty[IO])
             ai.starlake.quack.mcp.oauth.McpOAuthDiscovery.mount(
               new ai.starlake.quack.mcp.McpRoutes(
@@ -2711,7 +2773,7 @@ object Main extends IOApp with LazyLogging:
                 oauth = mcpOAuth
               ).routes,
               mcpOAuth,
-              mcpOAuthTokenRoutes
+              mcpOAuthTokenRoutes <+> mcpOAuthAuthorizeRoutes
             )
       if mgrCfg.mcp.enabled && mcpRoutes.isEmpty then
         logger.warn("mcp: enabled but a required handler is unwired; POST /mcp not mounted")
@@ -2719,7 +2781,8 @@ object Main extends IOApp with LazyLogging:
         logger.info(
           "mcp: serving POST /mcp and POST /mcp/t/<tenant> (bearer auth: PAT" +
             mcpOAuth.fold(")")(s =>
-              s"; OAuth sign-in on, issuer ${s.issuer}, tokens at /oauth/token)"
+              s"; OAuth sign-in on, issuer ${s.issuer}, sign-in at /oauth/authorize, " +
+                "tokens at /oauth/token)"
             )
         )
       else logger.info("mcp: disabled (QOD_MCP_ENABLED=false); POST /mcp not mounted")

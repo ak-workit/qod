@@ -27,12 +27,15 @@ object AuditActions:
   val AuthPatCreate = "auth.pat.create"
   val AuthPatRevoke = "auth.pat.revoke"
   val AuthPatDelete = "auth.pat.delete"
-  // OAuth sign-in on MCP (issue #496): a grant revoked (by its client, the user, an admin, the
-  // tenant's opt-out or the sweep) and a used code or refresh token presented again, which revokes
-  // its grant. Each names the user, the tenant, the client ID, the access level and the grant id;
-  // token issue and refresh are not audited. PR 3 adds approve and deny.
-  val AuthOAuthReuse  = "auth.oauth.reuse"
-  val AuthOAuthRevoke = "auth.oauth.revoke"
+  // OAuth sign-in on MCP (issue #496): a consent approved or denied, a grant revoked (by its
+  // client, the user, an admin, the tenant's opt-out or the sweep) and a used code or refresh
+  // token presented again, which revokes its grant. Each names the user, the tenant, the client ID
+  // and the access level, and every row but a deny the grant id; token issue and refresh are not
+  // audited.
+  val AuthOAuthApprove = "auth.oauth.approve"
+  val AuthOAuthDeny    = "auth.oauth.deny"
+  val AuthOAuthReuse   = "auth.oauth.reuse"
+  val AuthOAuthRevoke  = "auth.oauth.revoke"
   // Starlake SSO handoff: a single-use ticket minted from a live QoD session and
   // redeemed server-to-server for the session grant it carries. The ticket value
   // itself is never audited, only the mint/redeem events.
@@ -177,6 +180,8 @@ object AuditActions:
     AuthPatCreate,
     AuthPatRevoke,
     AuthPatDelete,
+    AuthOAuthApprove,
+    AuthOAuthDeny,
     AuthOAuthReuse,
     AuthOAuthRevoke,
     AuthSsoTicketMint,

@@ -99,9 +99,9 @@ class McpOAuthTokenScopeSpec
         "RO"
       )
     )
-    val code = oauth.issueCode(g.id, Challenge, Redirect, Client, Resource)
+    val code = oauth.issueCode(g.id, Challenge)
     oauth.redeemCode(
-      OAuthGrantStore.CodeRedemption(code, Verifier, Redirect, Client, Some(Resource))
+      OAuthGrantStore.CodeRedemption(code, Verifier, Some(Redirect), Client, Some(Resource))
     ) match
       case OAuthGrantStore.Redeemed.Issued(t, _) => t.access
       case other                                 => fail(s"no token: $other")
