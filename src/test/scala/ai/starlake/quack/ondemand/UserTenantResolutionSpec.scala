@@ -2,7 +2,14 @@ package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.api.{UserCreateRequest, UserHandlers}
+import ai.starlake.quack.ondemand.api.{
+  AddTenantLocationRequest,
+  PoolPermissionHandlers,
+  TenantLocationHandlers,
+  TenantLocationListRequest,
+  UserCreateRequest,
+  UserHandlers
+}
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.rbac.UserMemberships
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
@@ -150,3 +157,37 @@ class UserTenantResolutionSpec extends AnyFlatSpec with Matchers:
     w.stored("alpha") shouldBe Set("ann")
     w.stored("beta") shouldBe Set("ben")
   }
+
+  "The pool grant list" should "answer nothing for a tenant it cannot find, never every tenant" in
+    withWorld { w =>
+      def tenants(tenant: Option[String], as: String): Set[String] =
+        new PoolPermissionHandlers(w.sup, w.handlers)
+          .list(tenant, None, None, Some(as))(scopeOf)
+          .unsafeRunSync() match
+          case Right(r)  => r.permissions.map(_.tenantId).toSet
+          case Left(err) => fail(s"pool grant list refused: $err")
+      tenants(None, as = "root") shouldBe Set("alpha", "beta")
+      tenants(Some("ALPHA"), as = "root") shouldBe Set("alpha")
+      // `zeta` is only alpha's label.
+      tenants(Some("zeta"), as = "root") shouldBe Set.empty
+      tenants(Some("nosuch"), as = "root") shouldBe Set.empty
+      tenants(None, as = "alpha") shouldBe Set("alpha")
+      tenants(Some("zeta"), as = "alpha") shouldBe Set.empty
+    }
+
+  "A tenant admin" should "name their tenant in any letter case, and no other tenant" in
+    withWorld { w =>
+      val handlers                        = new TenantLocationHandlers(w.sup, Some("/files"))
+      def add(tenant: String, as: String) =
+        handlers
+          .add(AddTenantLocationRequest(tenant, "/files/alpha/in"), Some(as))(scopeOf)
+          .unsafeRunSync()
+      add("ALPHA", as = "beta").left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
+      add("ALPHA", as = "alpha").isRight shouldBe true
+      w.store.listTenantLocations("alpha").map(_.location) shouldBe List("/files/alpha/in/")
+      handlers
+        .list(TenantLocationListRequest("Alpha"), Some("alpha"))(scopeOf)
+        .unsafeRunSync()
+        .toOption
+        .map(_.locations.size) shouldBe Some(1)
+    }

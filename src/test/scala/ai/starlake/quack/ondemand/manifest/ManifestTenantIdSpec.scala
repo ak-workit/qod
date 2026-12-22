@@ -106,6 +106,38 @@ class ManifestTenantIdSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "keep a stored tenant's display name when its entry gives none" in {
+    val s = store()
+    imported(manifest(tenants = List(ManifestTenant(name = "t-acme"))), s) shouldBe Right(())
+    tenant(s, "t-acme").displayName shouldBe "Acme"
+    // A blank stored one is none: the tenant takes its id.
+    s.upsertTenant(tenant(s, "t-acme").copy(displayName = ""))
+    imported(manifest(tenants = List(ManifestTenant(name = "t-acme"))), s) shouldBe Right(())
+    tenant(s, "t-acme").displayName shouldBe "t-acme"
+  }
+
+  it should "refuse a display name another tenant holds, before anything is written" in {
+    val s = store()
+    // `hub` gives no display name, so it takes its id, which t-acme's entry takes too.
+    val m = manifest(tenants =
+      List(
+        ManifestTenant(name = "t-acme", displayName = "hub"),
+        ManifestTenant(name = "hub")
+      )
+    )
+    imported(m, s).left.toOption.toList.flatten shouldBe List(
+      "tenant 'hub': display name 'hub' is taken by tenant 't-acme'"
+    )
+    imported(
+      manifest(tenants = List(ManifestTenant("t-acme", displayName = "initech"))),
+      s
+    ).left.toOption.toList.flatten shouldBe List(
+      "tenant 't-acme': display name 'initech' is taken by tenant 't-globex'"
+    )
+    s.listTenants().map(t => t.id -> t.displayName).toMap shouldBe
+      Map("initech" -> "zz initech", "t-globex" -> "initech", "t-acme" -> "Acme")
+  }
+
   it should "create a tenant whose id is the label of another tenant it lists" in {
     val s = store()
     s.upsertTenant(Tenant(id = "t-acme", displayName = "hub"))

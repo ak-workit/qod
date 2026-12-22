@@ -62,6 +62,13 @@ class SessionScopeSpec extends AnyFlatSpec with Matchers:
     SessionScope.tenantsFilter(admin, Some("acme")) shouldBe Some(Set("acme"))
   }
 
+  it should "read a requested tenant in any letter case" in {
+    SessionScope.tenantsFilter(admin, Some("ACME")) shouldBe Some(Set("acme"))
+    // A superuser's filter keeps the name as written too: older rows can hold it so.
+    SessionScope.tenantsFilter(SessionScope.Superuser, Some("ACME")) shouldBe
+      Some(Set("ACME", "acme"))
+  }
+
   it should "fall back to the full manageable set on a non-manageable request (no leak)" in {
     SessionScope.tenantsFilter(admin, Some("initech")) shouldBe Some(Set("acme", "globex"))
   }

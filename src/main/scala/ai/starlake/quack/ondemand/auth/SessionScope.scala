@@ -1,5 +1,7 @@
 package ai.starlake.quack.ondemand.auth
 
+import java.util.Locale
+
 /** Authorization envelope attached to a UI session.
   *
   * `superuser = true` => cross-tenant; `manageableTenants` is ignored. Otherwise the session is
@@ -18,6 +20,14 @@ final case class SessionScope(
     platformPermissions: Set[String] = Set.empty
 ):
   def has(permission: String): Boolean = superuser || platformPermissions.contains(permission)
+
+  /** Whether `tenant`, a tenant id as a request spells it, is one of [[manageableTenants]]: ids are
+    * lowercase, and a request may write one in any letter case.
+    */
+  def manages(tenant: String): Boolean =
+    manageableTenants.contains(tenant) || manageableTenants.contains(
+      tenant.toLowerCase(Locale.ROOT)
+    )
 
 object SessionScope:
   /** Convenience: a superuser scope (no tenant restriction). */
@@ -48,18 +58,19 @@ object SessionScope:
 
   /** The telemetry tenant-scoping rule, shared by the audit / history / usage / active-statement
     * handlers (`None` result = no tenant restriction):
-    *   - superuser: the requested tenant filter passes through unchanged;
+    *   - superuser: the requested tenant filter passes through, as written and in lowercase, as ids
+    *     are (an older row can hold a name as it was typed);
     *   - anyone else: pinned to `manageableTenants`; a requested tenant narrows WITHIN them, and a
     *     non-manageable request falls back to the full manageable set (no error, so a foreign
     *     tenant's existence never leaks through a differential response). [[NoAccess]] sees
     *     nothing.
     */
   def tenantsFilter(scope: SessionScope, requested: Option[String]): Option[Set[String]] =
-    if scope.superuser then requested.map(Set(_))
+    if scope.superuser then requested.map(t => Set(t, t.toLowerCase(Locale.ROOT)))
     else
       Some(
         requested
-          .filter(scope.manageableTenants.contains)
-          .map(Set(_))
+          .filter(scope.manages)
+          .map(t => Set(t.toLowerCase(Locale.ROOT)))
           .getOrElse(scope.manageableTenants)
       )

@@ -188,6 +188,14 @@ class AuditRecorderSpec extends AnyFlatSpec with Matchers:
       List(("alice", Some("tx"), Some("tg"), Map("username" -> "ab")))
   }
 
+  // The audit view of a tenant's admin reads the rows of the id, which is lowercase.
+  it should "keep the tenant's id in lowercase, however the request spelled it" in {
+    val store = new RecordingStore
+    new AuditRecorder(store, _ => None)
+      .rest(None, "control-plane", "pool.create", "ok", tenant = Some("ACME"), target = Some("BI"))
+    store.events.map(e => (e.tenant, e.target)).toList shouldBe List((Some("acme"), Some("BI")))
+  }
+
   it should "drop every control character, the C0 ones, DEL and the C1 ones, but read a tab, a newline or a carriage return as a space" in {
     val store = new RecordingStore
     val r     = new AuditRecorder(store, _ => None)

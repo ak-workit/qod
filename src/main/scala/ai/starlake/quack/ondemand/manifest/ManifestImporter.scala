@@ -126,6 +126,33 @@ object ManifestImporter extends LazyLogging:
     s"tenant '$name' is a display name, and a manifest names a tenant by its id: write " +
       s"'${tenant.id}'"
 
+  /** The display name this import leaves on the tenant of `mt`: the entry's, else the one `stored`
+    * holds, else the tenant's id. A blank one is none.
+    */
+  private def labelOf(mt: ManifestTenant, stored: Option[Tenant]): String =
+    val written = mt.displayName.trim
+    if written.nonEmpty then written
+    else stored.map(_.displayName).filter(_.trim.nonEmpty).getOrElse(mt.name)
+
+  /** One error per entry of `entries` whose display name another tenant holds when that entry is
+    * written, entries being written in order: the store keeps display names unique, and would fail
+    * part way.
+    */
+  private def takenLabels(entries: List[ManifestTenant], stored: List[Tenant]): List[String] =
+    val held = stored.map(t => t.id -> t.displayName).toMap
+    entries
+      .foldLeft((List.empty[String], held)) { case ((errs, held), mt) =>
+        val label = labelOf(mt, stored.find(_.id == mt.name))
+        held.collectFirst { case (id, `label`) if id != mt.name => id } match
+          case Some(other) =>
+            (
+              errs :+ s"tenant '${mt.name}': display name '$label' is taken by tenant '$other'",
+              held
+            )
+          case None => (errs, held.updated(mt.name, label))
+      }
+      ._1
+
   // ------------------------------------------------------------------
   // validate
   // ------------------------------------------------------------------
@@ -147,7 +174,9 @@ object ManifestImporter extends LazyLogging:
     // From here on every tenant is named by its id, as apply() names it.
     val m            = withTenantIds(written, storedTenants)
     val knownTenants = m.tenants.map(_.name).toSet ++ storedTenants.map(_.id)
-    labelledEntries(m, storedTenants).foreach((name, t) => errs += displayNameError(name, t))
+    val labelled     = labelledEntries(m, storedTenants)
+    labelled.foreach((name, t) => errs += displayNameError(name, t))
+    errs ++= takenLabels(m.tenants.filterNot(t => labelled.exists(_._1 == t.name)), storedTenants)
     def displayNameRefusal(name: String): Option[String] =
       if knownTenants.contains(name) then None
       else storedTenants.find(_.displayName == name).map(displayNameError(name, _))
@@ -980,11 +1009,15 @@ object ManifestImporter extends LazyLogging:
 
       // 1. Snapshot existing password hashes for every user mentioned in
       //    the manifest so the "no password field" path can carry them
-      //    forward.
+      //    forward. Only of a tenant stored now: the users a tenant delete of an earlier release
+      //    left behind (#265) are none of the tenant this import creates under their id.
       val snapshot: Map[(Option[String], String), String] =
-        m.users.flatMap { u =>
-          store.getPasswordHash(u.tenant, u.username).map(h => (u.tenant, u.username) -> h)
-        }.toMap
+        m.users
+          .filter(_.tenant.forall(id => snap.tenants.exists(_.id == id)))
+          .flatMap { u =>
+            store.getPasswordHash(u.tenant, u.username).map(h => (u.tenant, u.username) -> h)
+          }
+          .toMap
 
       // 2. Tenants + their nested collections (tenant-dbs, pools).
       m.tenants.foreach { mt =>
@@ -1017,13 +1050,12 @@ object ManifestImporter extends LazyLogging:
           )
 
         val tenantId = tenantIdFor(store, mt.name).getOrElse {
-          // The manifest's name is the new tenant's id. displayName falls back
-          // to it when the manifest leaves it blank.
+          // The manifest's name is the new tenant's id.
           val newId = Names.normalize(mt.name, "tenant id")
           store.createTenantWithBuiltins(
             Tenant(
               id = newId,
-              displayName = if mt.displayName.trim.nonEmpty then mt.displayName.trim else newId,
+              displayName = labelOf(mt, None),
               disabled = mt.disabled,
               authProvider = mt.authProvider,
               authConfig = storedAuthConfig,
@@ -1046,7 +1078,7 @@ object ManifestImporter extends LazyLogging:
           store.upsertTenant(
             Tenant(
               id = tenantId,
-              displayName = if mt.displayName.trim.nonEmpty then mt.displayName.trim else mt.name,
+              displayName = labelOf(mt, existingTenant),
               disabled = mt.disabled,
               authProvider = mt.authProvider,
               authConfig = storedAuthConfig,

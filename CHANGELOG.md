@@ -6,8 +6,9 @@
 
 - **Breaking: a tenant's display name no longer names it anywhere.** The tenant's id, in any letter
   case, is the only name a request, a login, a connection, a SCIM base URL or a manifest may use;
-  the display name is a label for the console and the listings. Logins and connections already
-  worked so. The calls on users, roles, groups, pool grants and MCP OAuth, their `qod` commands and
+  the display name is a label for the console and the listings. Two URLs take the id in lowercase
+  only, as before: the REST data edge's (`/data/v1/tenant/<id>/...`) and a tenant's MCP URL
+  (`/mcp/t/<id>`). Logins and connections already worked so. The calls on users, roles, groups, pool grants and MCP OAuth, their `qod` commands and
   MCP tools, SCIM base URLs and a manifest import took either one, and one tenant's display name can
   be another tenant's id, so a name could reach the wrong tenant. Before upgrading, look for display
   names in what calls QoD (`qod tenant list` shows both): scripts, SCIM connectors (their base URL)
@@ -30,6 +31,18 @@
 - **A manifest import writes each entry on the tenant it names.** With one tenant's display name
   equal to another tenant's id, an entry for the second could be written on the first: its sign-in,
   its MCP OAuth switch, its roles, groups and users. The import is superuser-only.
+- **A manifest import that leaves out a tenant's display name keeps it.** It reset the name to the
+  tenant's id, and failed part way when another tenant already held that name. An import
+  whose entry takes a display name another tenant still holds, entries being written in order, is
+  now refused before it writes anything.
+- **The pool grant list answers nothing for a tenant it cannot find.** `GET
+  /api/pool/permission/list?tenant=<unknown>`, its `qod` command and its MCP tool answered the grants
+  of every tenant the caller may see.
+- **A tenant admin may name their tenant in any letter case on every call.** The calls on pools,
+  databases, tenant settings, local folders, federated sources and workload identities, the MCP
+  tools and the audit, history and usage filters took a superuser's `ACME` for `acme`, and answered
+  a tenant admin `403 tenant_forbidden` or ignored the filter. Audit rows now hold the id in
+  lowercase.
 - **An import refuses a user whose tenant was deleted while it ran.** It stored the user with no
   tenant, which made one of kind `admin` a superuser.
 - **Turning off MCP OAuth acts on the tenant it names.** A display name was looked up in lowercase,
