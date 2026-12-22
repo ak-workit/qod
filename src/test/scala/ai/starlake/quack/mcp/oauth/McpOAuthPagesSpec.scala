@@ -46,7 +46,9 @@ class McpOAuthPagesSpec extends AnyFlatSpec with Matchers:
   "every page" should "carry the security headers and no script" in
     pages.foreach { case (name, r) =>
       withClue(s"$name: ") {
-        header(r, "Cache-Control") shouldBe Some("no-store")
+        // no-transform: a proxy that rewrites HTML (Cloudflare's Email Address Obfuscation) must
+        // leave the page as written, else the consent page's user reads "[email protected]".
+        header(r, "Cache-Control") shouldBe Some("no-store, no-transform")
         header(r, "Referrer-Policy") shouldBe Some("no-referrer")
         header(r, "X-Frame-Options") shouldBe Some("DENY")
         header(r, "X-Content-Type-Options") shouldBe Some("nosniff")
