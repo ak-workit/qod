@@ -760,6 +760,46 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       }
   }
 
+  // Decision 15 (issue #496): a PAT typed as the user name is no OAuth value, so it goes to the
+  // authentication chain like any user name; the failed login's row records it as `anonymous`.
+  it should "write a failed password login whose user name is a PAT as anonymous, asking the chain" in {
+    for
+      name   <- List(s"qod_pat_$OAuthSecret", s"  qod_pat_$OAuthSecret\t")
+      tenant <- List(Some("acme"), None)
+    do
+      withClue(s"[tenant $tenant]") {
+        val chain     = new RefusingChain
+        val telemetry = new RecordingTelemetryStore
+        val h         = makeHandlers(
+          Left(AuthFailure.InvalidCredentials("never answered")),
+          scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+          audit = new AuditRecorder(telemetry, _ => None),
+          service = Some(chain.service)
+        )
+        h.login(LoginRequest(name, "pw", tenant = tenant)).unsafeRunSync().left.toOption shouldBe
+          Some(
+            (
+              StatusCode.Unauthorized,
+              ErrorResponse(
+                "invalid_credentials",
+                "Authentication failed: database: Invalid password"
+              )
+            )
+          )
+        chain.serviceCalls.map(_._2) shouldBe List(name)
+        chain.providerCalls.map(_._1) shouldBe List(name)
+
+        telemetry.events should have size 1
+        val e = telemetry.events.head
+        e.action shouldBe "auth.login.failure"
+        e.outcome shouldBe "denied"
+        e.tenant shouldBe tenant
+        e.actor shouldBe "anonymous"
+        e.detail.keySet should not contain "username"
+        holdsNoPartOf(e)
+      }
+  }
+
   it should "still answer sso_required to an OAuth value for a tenant that signs in through its identity provider" in {
     for
       value  <- OAuthValues

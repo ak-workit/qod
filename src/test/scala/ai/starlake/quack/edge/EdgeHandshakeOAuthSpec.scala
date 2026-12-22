@@ -208,7 +208,8 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
   it should "carry no PAT sent as the Basic user name with a password" in {
     val rows  = collection.mutable.Buffer.empty[AuditEvent]
     val audit = new HandshakeAudit(e => rows.synchronized { rows += e; () })
-    handshake(Seen(), audit, wrongPasswords = true)
+    val seen  = Seen()
+    handshake(seen, audit, wrongPasswords = true)
       .authenticate(
         None,
         Some(("qod_pat_secret", "wrong")),
@@ -217,7 +218,10 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
         false,
         Some("h1")
       )
-    rows.toList.map(e => (e.actor, e.detail.get("username"))) shouldBe List(("anonymous", None))
+    // No OAuth value: the pair reached the password check, which refused it.
+    seen.passwords.toList shouldBe List("wrong")
+    rows.toList.map(e => (e.actor, e.detail.get("username"), e.detail.get("reason"))) shouldBe
+      List(("anonymous", None, Some(HandshakeAudit.InvalidCredentials)))
     rows.foreach(e => e.toString should not include "secret")
   }
 
