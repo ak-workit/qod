@@ -347,7 +347,11 @@ final case class ClientConfigResponse(
     starlakeUrl: Option[String] = None,
     // The sidebar links the loaded modules declare (ManagerModule.consoleLinks), in module load
     // order then declaration order; the console shows each to its audience.
-    consoleLinks: List[ConsoleLinkView] = Nil
+    consoleLinks: List[ConsoleLinkView] = Nil,
+    // The OAuth issuer of MCP while chat clients may sign in with OAuth (QOD_MCP_OAUTH_ENABLED);
+    // None otherwise. The console shows Connected apps, the tenant's switch and Quick Connect's
+    // chat connector only while it is set; a tenant's URL is `<issuer>/mcp/t/<tenant id>`.
+    mcpOAuthIssuer: Option[String] = None
 )
 
 /** A module's console sidebar link: `audience` is `tenant`, `staff` or `everyone`; `group` is `top`
@@ -588,7 +592,9 @@ final case class TenantResponse(
     // client can grey out its delete instead of asking for a name it will refuse.
     deleteEnabled: Boolean = true,
     /** The maximum personal access token lifetime set on this row, in seconds; absent: none. */
-    patMaxTtlSec: Option[Long] = None
+    patMaxTtlSec: Option[Long] = None,
+    /** Whether chat clients may sign in on MCP with OAuth for this tenant (the opt-out off). */
+    mcpOAuth: Boolean = true
 )
 final case class TenantListResponse(tenants: List[TenantResponse])
 final case class TenantOpRequest(name: String)
@@ -811,6 +817,43 @@ final case class ProfileS3RemoveRequest(id: String)
 final case class UserS3ListRequest(userId: String)
 
 final case class UserS3RemoveRequest(userId: String, id: String)
+
+/** One OAuth grant of MCP (issue #496), as the grant lists show it: the client, the access level
+  * and the times; never a token. `live` is false once it is revoked, its owner or tenant stops it,
+  * it lapses unused or passes its cap.
+  */
+final case class OAuthGrantEntry(
+    id: String,
+    userId: String,
+    username: String,
+    tenant: String,
+    clientId: String,
+    clientHost: String,
+    clientName: Option[String],
+    /** `RO` (read only) or `RW` (read and write). */
+    access: String,
+    createdAt: java.time.Instant,
+    lastUsedAt: Option[java.time.Instant],
+    capAt: Option[java.time.Instant],
+    live: Boolean,
+    revokedAt: Option[java.time.Instant],
+    revokedReason: Option[String]
+)
+
+final case class OAuthGrantListResponse(grants: List[OAuthGrantEntry])
+
+/** `POST /api/profile/apps/list`: the caller's own grants; no field. */
+final case class ProfileAppsListRequest()
+
+final case class OAuthGrantRevokeRequest(id: String)
+
+final case class UserAppsListRequest(userId: String)
+
+/** `tenant`: the tenant's id or display name. */
+final case class SetTenantMcpOAuthRequest(tenant: String, enabled: Boolean)
+
+/** `revoked`: the grants turning OAuth off revoked (0 when it was off already, or turned on). */
+final case class TenantMcpOAuthResponse(tenant: String, enabled: Boolean, revoked: Int)
 
 /** OPA dry run for `user` on `pool`: without `sql`, the `connect` decision the edge would send;
   * with it, the statement run through a node of the (running) pool as the user, its `statement`
@@ -1089,7 +1132,12 @@ final case class WhoamiResponse(
     /** The caller's own tokens worth a warning that are expiring (the console's banner). */
     expiringTokens: List[PatNoticeEntry] = Nil,
     /** The caller's tokens a maximum stopped, used in the last 7 days. */
-    stoppedTokens: List[PatNoticeEntry] = Nil
+    stoppedTokens: List[PatNoticeEntry] = Nil,
+    /** For a session of a tenant, on a manager that offers OAuth sign-in to chat clients (issue
+      * #496): whether the tenant allows it (false: it turned it off). None for any other session
+      * and when the manager does not offer it. Quick Connect reads it.
+      */
+    mcpOAuth: Option[Boolean] = None
 )
 
 /** `POST /api/auth/refresh`'s answer: seconds until the renewed browser session expires. */
@@ -1298,7 +1346,11 @@ final case class StatementHistoryRowEntry(
     bytesRead: Option[Long] = None,
     splitReason: Option[String] = None,
     tasks: List[StatementTaskEntry] = Nil,
-    computeMs: Option[Long] = None
+    computeMs: Option[Long] = None,
+    /** The client host of the OAuth grant of MCP that ran the statement (issue #496), while the
+      * grant exists; None for any other statement.
+      */
+    client: Option[String] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],
@@ -2336,6 +2388,13 @@ object Dtos:
   given Codec[ProfileS3RemoveRequest]         = deriveCodec
   given Codec[UserS3ListRequest]              = deriveCodec
   given Codec[UserS3RemoveRequest]            = deriveCodec
+  given Codec[OAuthGrantEntry]                = deriveCodec
+  given Codec[OAuthGrantListResponse]         = deriveCodec
+  given Codec[ProfileAppsListRequest]         = deriveCodec
+  given Codec[OAuthGrantRevokeRequest]        = deriveCodec
+  given Codec[UserAppsListRequest]            = deriveCodec
+  given Codec[SetTenantMcpOAuthRequest]       = deriveCodec
+  given Codec[TenantMcpOAuthResponse]         = deriveCodec
   given Codec[SetPoolDisabledRequest]         = deriveCodec
   given Codec[ConsoleLinkView]                = deriveCodec
   given Codec[ClientConfigResponse]           = deriveCodec

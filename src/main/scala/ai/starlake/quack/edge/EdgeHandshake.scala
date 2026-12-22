@@ -5,6 +5,7 @@ import ai.starlake.quack.edge.auth.{
   AuthScope,
   AuthenticatedProfile,
   AuthenticationService,
+  CredentialNames,
   IdentityNaming
 }
 import ai.starlake.quack.edge.workload.{WorkloadRefusal, WorkloadSignIn}
@@ -125,11 +126,11 @@ final class EdgeHandshake(
       case Left(EdgeHandshake.Refused(failure, reason, who))                  =>
         // A token's Basic user name is whatever the client typed ('token' or anything else):
         // only the owner the token resolved to (decidePat's Who) names the user. A user name that
-        // is an OAuth value is never recorded.
+        // is a credential (a PAT or an OAuth value) is never recorded.
         val sent =
           if EdgeHandshake.patTokenOf(bearer, basicPair).isDefined then who.user
           else who.user.orElse(basicPair.map(_._1))
-        val named = sent.filterNot(EdgeHandshake.namesOAuthValue)
+        val named = sent.filterNot(CredentialNames.isCredential)
         audit.refused(
           edge,
           HandshakeRefusal(
@@ -686,10 +687,10 @@ object EdgeHandshake:
       basicPair.exists((user, password) => namesOAuthValue(user) || namesOAuthValue(password))
 
   /** Whether a credential (a bearer, a Basic password or user name) is an OAuth value, whitespace
-    * around it ignored: such a value is refused, and as a user name never written to an audit row.
-    * The REST login refuses one typed as the password or the user name, through
-    * [[carriesOAuthValue]]; the REST login and password change also keep a typed user name that is
-    * one out of their audit rows.
+    * around it ignored: such a value is refused. The REST login refuses one typed as the password
+    * or the user name, through [[carriesOAuthValue]]. A typed user name that is any credential QoD
+    * mints, a PAT included, is kept out of audit rows by
+    * [[ai.starlake.quack.edge.auth.CredentialNames.isCredential]].
     */
   def namesOAuthValue(value: String): Boolean = OAuthTokens.isOAuthValue(value.trim)
 

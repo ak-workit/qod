@@ -32,6 +32,9 @@ import type {
   ProfileS3AddRequest,
   S3Credential,
   S3CredentialListResponse,
+  OAuthGrantEntry,
+  OAuthGrantListResponse,
+  TenantMcpOAuthResponse,
   SetTenantDisabledRequest,
   SetTenantPatMaxTtlRequest,
   TenantPatMaxTtlResponse,
@@ -284,6 +287,12 @@ export const api = {
   // An admin's view of one user's credentials: list and remove, never add.
   listUserS3Credentials:  (userId: string) => post<S3CredentialListResponse>('/user/s3/list', { userId }),
   removeUserS3Credential: (userId: string, id: string) => post<S3Credential>('/user/s3/remove', { userId, id }),
+  // ----- chat clients connected to MCP with OAuth (issue #496): grants, never a token -----
+  // The caller's own grants, self-scoped like the S3 routes; then an admin's view of one user's.
+  listMyApps:   () => post<OAuthGrantListResponse>('/profile/apps/list', {}),
+  revokeMyApp:  (id: string) => post<OAuthGrantEntry>('/profile/apps/revoke', { id }),
+  listUserApps: (userId: string) => post<OAuthGrantListResponse>('/user/apps/list', { userId }),
+  revokeUserApp: (id: string) => post<OAuthGrantEntry>('/user/apps/revoke', { id }),
   // Per-tenant login mode (unauthenticated). Drives the password-form vs. SSO-redirect branch.
   authMode: (tenant?: string) =>
     get<AuthModeResponse>('/auth/mode' + (tenant ? `?tenant=${encodeURIComponent(tenant)}` : '')),
@@ -346,6 +355,7 @@ export const api = {
   setTenantAuth:    (req: SetTenantAuthRequest)     => post<TenantResponse>('/tenant/setAuth',     req),
   setTenantAcl:     (req: SetTenantAclRequest)      => post<TenantResponse>('/tenant/setAcl',      req),
   setTenantPatMaxTtl: (req: SetTenantPatMaxTtlRequest) => post<TenantPatMaxTtlResponse>('/tenant/setPatMaxTtl', req),
+  setTenantMcpOAuth: (tenant: string, enabled: boolean) => post<TenantMcpOAuthResponse>('/tenant/setMcpOAuth', { tenant, enabled }),
   listTenantLocations:  (tenant: string) =>
     post<TenantLocationListResponse>('/tenant/location/list', { tenant }),
   addTenantLocation:    (req: AddTenantLocationRequest) =>

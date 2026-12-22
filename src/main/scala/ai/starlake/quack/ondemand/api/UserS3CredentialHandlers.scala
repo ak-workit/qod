@@ -129,15 +129,7 @@ final class UserS3CredentialHandlers(
 
   /** The caller's own user row, enabled, or the refusal every profile route answers. */
   private def self(token: Option[String]): Either[(StatusCode, ErrorResponse), RbacUser] =
-    val row = callers.resolve(token) match
-      case Right(RestCaller.Principal.Session(s)) =>
-        sup.findUser(s.profile.tenant, s.profile.username)
-      case Right(RestCaller.Principal.Pat(p)) => sup.findUserById(p.user.id)
-      case Left(_)                            => None
-    row match
-      case None                  => Left(UserS3CredentialHandlers.NoIdentity)
-      case Some(u) if !u.enabled => Left(UserS3CredentialHandlers.AccountDisabled)
-      case Some(u)               => Right(u)
+    ProfileCaller.ownRow(callers, sup, token, UserS3CredentialHandlers.NoIdentity)
 
   private def input(req: ProfileS3AddRequest): UserS3CredentialRules.Input =
     UserS3CredentialRules.Input(
@@ -172,9 +164,6 @@ object UserS3CredentialHandlers:
       "no_session_identity",
       "S3 credentials need a logged-in session or a personal access token of their owner"
     )
-
-  val AccountDisabled: (StatusCode, ErrorResponse) =
-    StatusCode.Forbidden -> ErrorResponse("account_disabled", "this account is disabled")
 
   def errorOf(e: SupervisorError): (StatusCode, ErrorResponse) = e match
     case SupervisorError.NotFound(m)        => StatusCode.NotFound -> ErrorResponse("not_found", m)

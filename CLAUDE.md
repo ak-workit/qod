@@ -96,7 +96,7 @@ after them):
 
 5. **Node verdict listener** on the REST port + 1 (`QOD_INTERNAL_PORT`, `quack-on-demand.nodeAuthz.internalPort`; the chart's 20901; [NodeInternalServer.scala](src/main/scala/ai/starlake/quack/edge/authz/NodeInternalServer.scala)): the only place serving `POST /api/internal/authz/decide` and `/credentials`, in plain HTTP, so clients filling the REST port's slots cannot stop authorization. It binds loopback for a loopback decide URL, the URL's own address when that is a literal address of this host, else the REST bind address (`BootPreflight.internalBindHost`; no name is looked up). A call's body, up to 1 MiB, is read before its signature can be checked, as the signature covers it, so a client that reaches this port can hold a slot and about 1.4 MiB of heap per connection: at most 256 slots (`QOD_INTERNAL_MAX_CONNECTIONS`), a 5 s body deadline, a 10 s idle timeout. Keep clients off this port with the network: filling it stops authorization, and on Kubernetes with no NetworkPolicy any pod reaches it. `BootPreflight.checkInternalPort` refuses a port equal to another listener's or in the node port range.
 
-**Read-only REST data edge** under `/data/v1` on the manager port `:20900`, plain HTTP like the rest of it, TLS being the reverse proxy's ([RestEdgeRoutes.scala](src/main/scala/ai/starlake/quack/edge/rest/RestEdgeRoutes.scala) → [RestEdgeHandlers.scala](src/main/scala/ai/starlake/quack/edge/rest/RestEdgeHandlers.scala)), off by default (`quack-data-edge` block, `QOD_DATA_EDGE_*`): `GET /data/v1/tenant/{t}/database/{db}/schemas[/{s}/tables[/{t}[/rows]]]`, JSON or CSV. `ManagerServer` mounts `RestEdgeRoutes` ahead of every other route (`dataEdgeRoutes`): every request whose first path segment is `data` is answered by the edge, a 404 included, so `/data/../api/...` or an encoded `..` never reaches a manager route, and any other request falls through to the manager untouched. The edge's own gates: `GET` only (405), a `GET` with a body is a 400 with `Connection: close`, a fresh `X-Request-Id` per request, and at most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) requests answered at once, past which `503 edge_busy`, so data traffic cannot take all of the manager listener's work. **PAT bearer only** ([RestAuth.scala](src/main/scala/ai/starlake/quack/edge/rest/RestAuth.scala)): never the static key, a cookie or Basic; a superuser PAT gets the same 401 as garbage; the path tenant must be the token's; a token restricted on the `tools` axis must list the reserved name `rest` (`TokenRestriction.RestTool`, which no MCP tool may take). The edge is a thin translator with **no policy of its own**: each request becomes ONE `SELECT` built by the pure [RestSql.scala](src/main/scala/ai/starlake/quack/edge/rest/RestSql.scala) (identifiers only from a `SELECT * ... LIMIT 0` schema probe, values only as `CAST(<SqlLiterals literal> AS <type>)`, three-part names from the router's `FlightSqlRouter.sessionPath`, `*` when no `select` names columns, never an ordinal) and runs through the routed executor ([RoutedExecutor.scala](src/main/scala/ai/starlake/quack/boot/RoutedExecutor.scala)) exactly like MCP `run_sql`, with `source = "rest-data"` (and OPA `client.edge = "rest-data"`; plain `rest` already means the admin REST API in the audit origin and the branch-creation probe in OPA) on the `ExecCaller` for audit and history. The schema probe runs on the unrecording executor (`recordExecution = false`, like FlightSQL's prepare probe), and a refused one is recorded once through `FlightSqlRouter.recordRefusedProbe` (#211); the data statement and the listings are recorded. A missing and an ungranted object answer the same 404 (a table with a deny-policy column too, since the probe's `SELECT *` is refused), and nothing about an object is answered before its probe at the current state succeeds: the target's misses (no pool, a pool the token excludes) are that 404 too, and the kind, the view history and the snapshot selector come after the probe. Only `asOf*` pins a DuckLake read to a snapshot (a second probe at it; the router's time-travel guard refusing it for a policy holder, the table's name history not stable, is `400 invalid_selector`, `ProtectedWriteGuard.isUnstableHistoryRefusal`, any other refusal there the 404); a current read carries no `AT` and its `X-QoD-Snapshot` is the latest snapshot when it did not move while the statement ran. A view gets no `AT` clause and `asOf*` on it is a 400 until `RestViewTimeTravelSpec` passes on a real DuckLake. `/rows` pages share a fifth of the heap (`RestPageBudget`: a data statement reserves twice `QOD_DATA_EDGE_MAX_RESPONSE_BYTES`, at most 64 MiB, keeps its body's buffer, and `RestEdgeRoutes` gives it back once the body is written; none free within the statement bound is `503 edge_busy`). `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` must exceed `PROXY_RESUME_HOLD_TIMEOUT_SEC` (boot refuses otherwise) and an edge timeout on a pool that was cold answers 503 `pool_resuming`; `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` cuts a page at a row boundary. Its endpoints are registered in `EndpointModules` for OpenAPI but served ONLY through `RestEdgeRoutes`, never among `ManagerServer`'s API routes, whose `apiKeyGuard` accepts exactly the credentials (session cookie, static key) the edge refuses. Exposure is the reverse proxy's: it publishes the `/data/` prefix alone and rate-limits per client and per `Authorization` value (the edge has no per-client throttle); in-cluster callers bypass it, and a NetworkPolicy cannot tell `/data/` from the admin API on the same port (README, "Exposing the data edge"). `RestEdgeEndToEndSpec` runs it against live nodes (cancelled without `duckdb` and its extensions). Its connections are the manager port's, under that port's `QOD_REST_MAX_CONNECTIONS` and `QOD_REST_MAX_HEADER_BYTES`.
+**Read-only REST data edge** under `/data/v1` on the manager port `:20900`, plain HTTP like the rest of it, TLS being the reverse proxy's ([RestEdgeRoutes.scala](src/main/scala/ai/starlake/quack/edge/rest/RestEdgeRoutes.scala) → [RestEdgeHandlers.scala](src/main/scala/ai/starlake/quack/edge/rest/RestEdgeHandlers.scala)), off by default (`quack-data-edge` block, `QOD_DATA_EDGE_*`): `GET /data/v1/tenant/{t}/database/{db}/schemas[/{s}/tables[/{t}[/rows]]]`, JSON or CSV. `ManagerServer` mounts `RestEdgeRoutes` ahead of every other route (`dataEdgeRoutes`): every request whose first path segment is `data` is answered by the edge, a 404 included, so `/data/../api/...` or an encoded `..` never reaches a manager route, and any other request falls through to the manager untouched. The edge's own gates: `GET` only (405), a `GET` with a body is a 400 with `Connection: close`, a fresh `X-Request-Id` per request, and at most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) requests answered at once, past which `503 edge_busy`, so data traffic cannot take all of the manager listener's work. **PAT bearer only** ([RestAuth.scala](src/main/scala/ai/starlake/quack/edge/rest/RestAuth.scala)): never the static key, a cookie or Basic; a superuser PAT gets the same 401 as garbage; the path tenant must be the token's; a token restricted on the `tools` axis must list the reserved name `rest` (`TokenRestriction.RestTool`, which no MCP tool may take). The edge is a thin translator with **no policy of its own**: each request becomes ONE `SELECT` built by the pure [RestSql.scala](src/main/scala/ai/starlake/quack/edge/rest/RestSql.scala) (identifiers only from a `SELECT * ... LIMIT 0` schema probe, values only as `CAST(<SqlLiterals literal> AS <type>)`, three-part names from the router's `FlightSqlRouter.sessionPath`, `*` when no `select` names columns, never an ordinal) and runs through the routed executor ([RoutedExecutor.scala](src/main/scala/ai/starlake/quack/boot/RoutedExecutor.scala)) exactly like MCP `run_sql`, with `source = "rest-data"` (and OPA `client.edge = "rest-data"`; plain `rest` already means the admin REST API in the audit origin and the branch-creation probe in OPA) on the `ExecCaller` for audit and history. The schema probe runs on the unrecording executor (`recordExecution = false`, like FlightSQL's prepare probe), and a refused one is recorded once through `FlightSqlRouter.recordRefusedProbe` (#211); the data statement and the listings are recorded. A missing and an ungranted object answer the same 404 (a table with a deny-policy column too, since the probe's `SELECT *` is refused), and nothing about an object is answered before its probe at the current state succeeds: the target's misses (no pool, a pool the token excludes) are that 404 too, and the kind, the view history and the snapshot selector come after the probe. Only `asOf*` pins a DuckLake read to a snapshot (a second probe at it; the router's time-travel guard refusing it for a policy holder, the table's name history not stable, is `400 invalid_selector`, `ProtectedWriteGuard.isUnstableHistoryRefusal`, any other refusal there the 404); a current read carries no `AT` and its `X-QoD-Snapshot` is the latest snapshot when it did not move while the statement ran. A view gets no `AT` clause and `asOf*` on it is a 400 until `RestViewTimeTravelSpec` passes on a real DuckLake. `/rows` pages share a fifth of the heap (`RestPageBudget`: a data statement reserves twice `QOD_DATA_EDGE_MAX_RESPONSE_BYTES`, at most 64 MiB, keeps its body's buffer, and `RestEdgeRoutes` gives it back once the body is written; none free within the statement bound is `503 edge_busy`). `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` must exceed `PROXY_RESUME_HOLD_TIMEOUT_SEC` (boot refuses otherwise) and an edge timeout on a pool that was cold answers 503 `pool_resuming`; `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` cuts a page at a row boundary. Its endpoints are registered in `EndpointModules` for OpenAPI but served ONLY through `RestEdgeRoutes`, never among `ManagerServer`'s API routes, whose `apiKeyGuard` accepts exactly the credentials (session cookie, static key) the edge refuses. Exposure is the reverse proxy's: it publishes the `/data/` prefix alone (plus MCP OAuth's paths when that feature serves chat clients: "MCP OAuth for chat clients" below) and rate-limits per client and per `Authorization` value (the edge has no per-client throttle); in-cluster callers bypass it, and a NetworkPolicy cannot tell `/data/` from the admin API on the same port (README, "Exposing the data edge"). `RestEdgeEndToEndSpec` runs it against live nodes (cancelled without `duckdb` and its extensions). Its connections are the manager port's, under that port's `QOD_REST_MAX_CONNECTIONS` and `QOD_REST_MAX_HEADER_BYTES`.
 
 **Limits on unauthenticated work** (docs/superpowers/specs/2026-11-01-unauthenticated-work-limits-design.md). `BoundedBody` reads a request body under a size and a time limit on REST, MCP and the node routes, in arrays of at most 64 KiB while it arrives (G1 gives a larger array whole regions, so one growing array cost twice its size while a client stalled), and refuses JSON nested past 256 levels (`BoundedBody.MaxNesting`, REST `400 json_too_deep`): circe's failure message prints the value it refused, its printer recurses per level and a `StackOverflowError` is fatal under `IOApp`, so 8 KB of `[[[...]]]` halted the JVM, inside any size limit and inside Tapir, where nothing can catch it. A request reading a body before a credential (:9494, public REST routes, node routes) refuses chunked framing with 411 before pulling it, as Ember rescans a chunk-size line per read. REST (`quack-on-demand.restLimits`, `QOD_REST_*`) applies it inside `apiKeyGuard`: 64 KiB on core public routes and 1 MiB on a module's public route (`QOD_REST_MAX_MODULE_PUBLIC_BODY_BYTES`), both read before the route; 16 MiB, after admission, everywhere else under `/api` and on `/mcp`; the guard reads no body outside `/api` (`/mcp` applies the limit itself), so a module route that reads one lives under `/api`. :9494 (`QuackBodyRead`) reads the message header first: a CONNECTION_REQUEST gets 64 KiB and 30 s, a message naming a live session 256 MiB (`QOD_QUACK_MAX_BODY_BYTES`) and 300 s (`QOD_QUACK_CONNECT_BODY_TIMEOUT_SEC` <= `QOD_QUACK_BODY_TIMEOUT_SEC` <= 86400, refused at boot otherwise), and anything else is answered from the bytes already read; with TLS on, its reads have a 60 s deadline, as Ember runs the handshake before its own timeouts start. `QuackCredentials` refuses a token of more than 32 `key=value` pairs before it decodes any.
 
@@ -2124,6 +2124,113 @@ issuer's key set lock; a Google account's (a person's) ID token carries the same
 only when a mapping names its `sub`, so map service accounts' unique ids only. The `oidc` kind
 (Kubernetes) comes in a later release.
 
+### MCP OAuth for chat clients (issue #496)
+
+Chat clients (claude.ai and Claude Desktop's custom connectors, Claude Code) sign in to MCP with
+OAuth and no token to copy (design: docs/superpowers/specs/2026-12-20-mcp-oauth-design.md). Off by
+default: `QOD_MCP_OAUTH_ENABLED` (`quack-on-demand.mcp.oauth.enabled`) needs MCP on
+(`QOD_MCP_ENABLED`) and `QOD_MGMT_PUBLIC_BASE_URL` (`quack-on-demand.auth.management.publicBaseUrl`)
+set to an origin (`https://`, or `http://` on a loopback host; no path, user info, query or
+fragment; a lowercase host, a port only when it is not the scheme's default), which is the
+issuer, written identically everywhere (`McpOAuthSettings`); boot refuses otherwise. Write it with
+no path and no trailing `/`: boot accepts a trailing `/`, but `ManagementAuthWiring.publicBaseUrlOf`
+only trims, so the OIDC redirect URI (the console's sign-in, MCP's included) would then read
+`https://<host>//api/auth/oidc/callback`. Boot prints the issuer, the tenant URL's form and whether the client allow-list is empty
+or how many client IDs it holds, on one line (`BootPreflight.mcpOAuthLine`,
+`MCP OAuth: on, issuer ...`, by `println`). QoD is its own authorization server: clients identify by
+a Client ID Metadata Document (an `https://` URL with a path, `ClientIdUrl`, fetched through
+`ClientMetadataFetcher` after every address its host resolves to is checked public, `BoundedHttp`,
+kept 5 minutes per replica and a failure 10 s), PKCE S256 only, exact redirect URIs (loopback ports
+free), `iss` on every authorization response (RFC 9207). `QOD_MCP_OAUTH_ALLOWED_CLIENTS`
+(comma-separated client IDs, compared exactly; boot refuses an entry that is not a client ID URL)
+restricts which clients may ask (any other gets the page "This client cannot sign in here"); empty
+admits any client behind consent. Before the user signs in, a client the list does not name gets its
+errors on a QoD page ("Sign-in stopped"), never a redirect (A7).
+
+Served only with the switch on: `/.well-known/oauth-authorization-server`,
+`/.well-known/oauth-protected-resource/mcp[/t/<tenant id>]`, `/oauth/authorize`, the tenant,
+sign-in, consent and error pages under `/oauth/`, `/oauth/token`, `/oauth/revoke`, and the
+`WWW-Authenticate` challenge on MCP's 401 naming the URL's protected resource document (RFC 9728).
+The tenant URL `/mcp/t/<tenant id>` (`McpResource`; a tenant id outside `[a-z0-9][a-z0-9_-]{0,127}`
+has none) is served whatever the switch says and takes a PAT of that tenant only; bare `/mcp` takes
+OAuth too, its sign-in asking for the tenant (`POST /oauth/tenant`). The sign-in is the tenant's own
+console sign-in (its password chain on `/oauth/login`, or its OIDC provider through the console's
+callback; `McpOAuthTenants`, under which a disabled or opted-out tenant reads "the tenant does not
+accept this authorization"), binding an enabled row of that tenant only (`McpOAuthUsers`, by user
+name, then for OIDC by a verified email; tenant users and tenant admins; superusers keep PATs, Q2,
+and staff have no MCP); consent is asked on every authorization and bound to the browser by the
+`qod_oauth` cookie; the POSTs refuse another origin by `Sec-Fetch-Site`, else `Origin`
+(`McpOAuthAuthorizeRoutes.foreignPost`).
+
+A grant (`qodstate_oauth_grant`, `oag-<32 hex>`, Liquibase `0071`) holds the user, the tenant, the
+client, the redirect URI, the MCP URL the client asked for (`resource`: the tenant URL, or bare
+`/mcp`) and the access level the user chose, `RO` or `RW` (no DDL, never admin standing, Q3, Q27);
+tokens are `qod_oat_` (access, 1 h), `qod_ort_` (refresh, rotated on every refresh, each good for 30
+days) and `qod_oac_` (codes, 60 s, single use), the first two never past the grant's cap, all stored
+as SHA-256 only (`OAuthTokens`). A grant is live while not revoked, its owner enabled and of its
+tenant, the tenant neither disabled nor opted out, used within 30 days and under its cap, the
+owner's PAT maximum from its creation, all decided in SQL on the database's clock
+(`OAuthGrantStore`). A used code or refresh token presented again revokes its grant (`reuse`,
+reported once). An access token reaches only the MCP URL its grant names, never `/api`, `/data/v1`
+or FlightSQL; its principal is the user narrowed by the grant
+(`McpOAuthAuthenticator.restrictionOf`: the access level as the verb ceiling, `dropAdmin`), and its
+statements are recorded as the user with the grant id where a PAT id goes (history and audit), so
+revoking a grant kills them (`killByPats`, the `qod_pat_kill` broadcast).
+
+Grants are managed whatever the switch says, on REST (`POST /api/profile/apps/list|revoke`, the
+caller's own, on the profile allowlist; `POST /api/user/apps/list|revoke`, `TenantScopeCheck`; a PAT
+reaches them, one with an `RO` ceiling the two lists only, `ReadOnlyCeilingRoutes.ReadsByPost`; a
+revoke of an unknown, malformed, another user's or an already revoked grant is one `404 not_found`),
+the CLI (`qod profile apps`, `qod user apps`) and the console (the Connected apps card of Profile >
+Access tokens and of the admin user view, shown while the issuer is set or a grant is listed);
+revoked grants stay listed 30 days; no MCP tool. A tenant opts out with
+`POST /api/tenant/setMcpOAuth` (a tenant id or display name;
+`qod tenant set-mcp-oauth <tenant> --enabled|--disabled`, the Chat clients card of the access
+control page, manifest `tenants[].mcpOAuth`, which export always writes as `true` or `false` and
+whose absent key keeps the stored value on import): `qodstate_tenant.mcp_oauth_disabled`, not on the
+policy-version trigger (no verdict changes). Turning it off revokes every grant of the tenant in the
+transaction that sets the flag (`OAuthGrantStore.optOutIn`, the tenant row updated first so a
+concurrent approval, which holds it `FOR SHARE`, waits), then ends their statements and audits each;
+turning it back on restores none (Q17). A manifest import turning it off revokes inside the import's
+transaction, and the manager ends their statements and audits each after the commit, before it
+reloads its caches (`ManifestHandlers.mcpOAuthRevoked`, A3; `qod manifest import` is that REST
+call); the jar's own offline `manifest import` subcommand (`ManifestCli.importFrom`, no manager in
+its process) revokes the rows but ends no statement and writes no audit row, and says so. The grant
+store and the leader's sweep (`McpOAuthSweep`, every 10 minutes: spent codes and tokens deleted,
+grants past their cap or unused for 30 days revoked and audited, ending no statement, and grants
+revoked more than 30 days ago, `RevokedKeptDays`, deleted with their tokens and codes) run whatever
+the switch says; with it off no token is used, so every grant lapses 30 days after its last use and
+is deleted 30 days later. Audit: `auth.oauth.approve`, `auth.oauth.deny`, `auth.oauth.revoke` (`by`:
+`client`, `user`, `admin`, `opt-out` or `sweep`), `auth.oauth.reuse`, `tenant.mcp-oauth.set`; token
+issue and refresh are not audited. History shows a grant's client host beside its statements
+(`StatementHistoryRowEntry.client`, one batched lookup per page, display only). The console reads
+the issuer from the open client config (`ClientConfigResponse.mcpOAuthIssuer`) and the caller's
+tenant choice from whoami (`mcpOAuth`, kept in `AuthContext`): Quick Connect leads with a card of
+its own naming the tenant URL, the token-based MCP setups carry a note naming it, and neither names
+it once the tenant opted out (A4). New user names may not start with `qod_pat_`, `qod_oat_`,
+`qod_ort_` or `qod_oac_` (`CredentialNames.Prefixes`, read from `PatStore.TokenPrefix` and
+`OAuthTokens.Prefixes`; `400 invalid_user` on REST, on every path through
+`PoolSupervisor.createUser`; an existing row keeps its name and a manifest import restores one), and
+a typed user name that is such a credential is written to an audit row as `anonymous`. Residuals
+(spec, "Security notes and residuals"): the DNS rebinding race of the metadata fetch; anonymous
+authorization requests naming many client URLs make the manager fetch documents (bounded, not rate
+limited: that is the reverse proxy's); a changed document is seen within 5 minutes; a sign-in
+refused after the IdP leaves the callback as a 302 to the client, which an IdP page with a strict
+`form-action` blocks, showing no error; with an empty allow-list, an authorization link someone else
+built for an OIDC tenant ends at their redirect URI when the user cancels at the IdP (A7; the
+allow-list removes it). HTTPS is the reverse proxy's (the manager port is plain HTTP), and it must
+pass `Sec-Fetch-Site` and `Origin` through unchanged; the manager needs outbound HTTPS to the
+clients' metadata hosts. The proxy publishes at the issuer `/mcp` and every path under it,
+`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` and every
+path under it, and `/oauth/` and every path under it (a chat client calls `/mcp`, the two discovery
+documents, `/oauth/token` and `/oauth/revoke`; the user's browser opens the other `/oauth/` pages,
+the password sign-in `/oauth/login` among them), and, for a tenant that signs in through its
+identity provider, `/api/auth/oidc/callback`, where the provider sends the browser back
+(`OidcSsoService.CALLBACK_PATH`); a user who must change a password first is pointed to the
+console (a link to `/ui/?tenant=<id>`, `McpOAuthPages.MustChange`), so for such a user the proxy
+also publishes `/ui/` and every path under it and the routes the console's sign-in calls,
+`/api/config/client`, `/api/auth/mode`, `/api/auth/login` and `/api/auth/change-password`.
+
 ### SCIM 2.0 provisioning (`/api/scim/v2/{tenant}`)
 
 `ScimEndpoints` / `ScimHandlers` (in `ondemand/api/`) serve RFC 7643/7644 Users and Groups
@@ -2145,7 +2252,7 @@ from CLI parity (`cli/tests/test_rest_parity.py`) as machine-to-machine. See `Sc
 
 On the wire:
 - `AuthHandlers.login` returns the session's canonical JWT in the JSON body (`LoginResponse.token`, for the CLI and scripts, which send it as `X-API-Key`) AND its browser form as `Set-Cookie: qod_session=<jwt>; HttpOnly; Secure; SameSite=Lax; Path=/api`, with no `Max-Age`, so the browser drops it when it closes (unless it restores its session, as Chrome's "Continue where you left off" does).
-- `ManagerServer.apiKeyGuard` admits a session or a live PAT and nothing else, on the `X-API-Key` header (CLI, scripts; the name is historical) OR the `qod_session` cookie (browser), plus `Authorization: Bearer` on `/api/scim/**`. `/mcp`, outside the guard, admits only a live PAT as `Authorization: Bearer` (sessions are refused there).
+- `ManagerServer.apiKeyGuard` admits a session or a live PAT and nothing else, on the `X-API-Key` header (CLI, scripts; the name is historical) OR the `qod_session` cookie (browser), plus `Authorization: Bearer` on `/api/scim/**`. `/mcp`, outside the guard, admits only a live PAT as `Authorization: Bearer`, or, while MCP OAuth is on, an OAuth access token on the MCP URL its grant names ("MCP OAuth for chat clients" above); sessions are refused there.
 - UI does not stash a token in localStorage; fetch's same-origin credentials policy auto-attaches the cookie.
 
 **Personal access tokens on FlightSQL.** `EdgeHandshake` takes a `qod_pat_` credential, as the Bearer (the Arrow JDBC driver's `token=`) or as the Basic password with the user `token` or the owner's name (`EdgeHandshake.patTokenOf`, `decidePat`), before the external bearer chain. It resolves through `PatAuthenticator.resolve` (unknown, revoked, expired, a disabled owner: `invalid, revoked or expired token`). Only a tenant user's token: a tenant-less owner, or the `superuser` header, is refused (`PatNotTenant`), since nothing on the node checks a superuser. The owner's tenant binds (a `tenant` header naming another is `TenantForbidden`), the `pool` header picks the pool, `databases` / `pools` are checked there, and the token's `TokenRestriction` rides `AuthzRequest.restriction`, so `roles`, `verbCeiling` and `branchOnly` attenuate the effective set and reach the node's decide step. `dropAdmin` is not enforced by the node (`DecideContext` only forwards it to OPA); it matters for the SQL admin dialect, which a token session never uses: `FlightProducerImpl` passes `adminDispatch = patId.isEmpty` on every `router.execute`, as REST and MCP pass `false` (`RoutedExecutor.viaRouter`), so a claimed admin statement (`CREATE USER`, `GRANT`, `UNDROP TABLE`, ...) goes to the node like any statement. `tools`, `maxRows` and `stmtTimeoutMs` are only the routed executor's, so a token carrying one is refused (`TokenRestriction.flightSqlRefusal`). The session records the token (`ConnectionContext.Entry.patId`, `patLease`), ends no later than its effective expiry, reads the token again by id at most every `PatLifetime.RecheckSec` (10 s) before a statement (`PatLease` over `PatStore.recheck`: read-only, no `last_used_at` stamp), ends when that read finds it stopped (`ConnectionContext.statementEntry`: the statement gets the expired-session refusal, the next handshake `invalid, revoked or expired token`), and answers a read that fails with a retryable `UNAVAILABLE`, keeping the session, passes `patId` to every `router.execute` (history, audit, `killByPats`), and `ActiveStatementHandlers.killByPats`, which revocation runs here and over `qod_pat_kill`, drops it (`ConnectionContext.dropByPats`). The Quack front door builds its handshake without `patOf` and still refuses tokens. `qod sql` sends `QOD_TOKEN` as the password of `token` when no SQL password is set.
@@ -2270,8 +2377,8 @@ session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes suc
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
 `/api/auth/logout`, `/api/auth/refresh`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
 `/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
-`/api/profile/s3/{list,add,remove}`, and `/api/auth/sso/ticket` when the
-Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
+`/api/profile/s3/{list,add,remove}`, their own OAuth grants of MCP `/api/profile/apps/{list,revoke}`,
+and `/api/auth/sso/ticket` when the Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
 decides) and answers `403 admin_required` on everything else; the UI mounts
@@ -2299,7 +2406,8 @@ sidebar entry, above the module links, of a tenant admin and a tenant user (`QUI
 rules `notStaff` and `notSuperuser`), and their landing: the profile layout's catch-all and the
 admin layout's bare `/` (with or without `?tenant=`) and unknown paths go there (`adminCatchAll`;
 old bookmarks still map through `legacyRedirect`); a superuser keeps the dashboard and staff their
-first page. One card: a database select (always shown; `name (N tables)`, `(1 table)`, `(no tables
+first page. While MCP OAuth is on, a chat client card comes first ("MCP OAuth for chat clients"
+above). Then one card: a database select (always shown; `name (N tables)`, `(1 table)`, `(no tables
 yet)`, the bare name when the count is unknown or -1; branches hidden), read from
 `/api/database/list` for a tenant admin and `/api/profile/databases` for anyone else; a pool select
 of that database's pools from `/api/profile/pools` (a database change selects its first pool);

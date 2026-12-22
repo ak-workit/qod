@@ -195,7 +195,9 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         "/api/profile/usage",
         "/api/profile/statements",
         "/api/profile/recoverable",
-        "/api/profile/undrop"
+        "/api/profile/undrop",
+        "/api/profile/apps/list",
+        "/api/profile/apps/revoke"
       )
       for path <- refused do
         val r = call(h, path, Some(staff))

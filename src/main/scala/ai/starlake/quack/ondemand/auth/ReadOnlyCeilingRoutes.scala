@@ -10,11 +10,14 @@ object ReadOnlyCeilingRoutes:
 
   private val ReadsByPost: Set[List[String]] = Set(
     List("api", "auth", "pat", "list"),
+    // A user's OAuth grants of MCP (issue #496): the lists only; a revoke writes.
+    List("api", "profile", "apps", "list"),
     List("api", "profile", "s3", "list"),
     List("api", "tenant", "location", "list"),
     // Not tenant/workload/check: it calls STS, as tenant/opaTest calls OPA.
     List("api", "tenant", "workload", "issuer", "list"),
     List("api", "tenant", "workload", "mapping", "list"),
+    List("api", "user", "apps", "list"),
     List("api", "user", "s3", "list")
   )
 

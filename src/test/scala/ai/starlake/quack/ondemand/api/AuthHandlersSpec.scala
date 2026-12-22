@@ -119,6 +119,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       ] = (_, _) => None,
       patNoticesFor: (Option[String], String) => ai.starlake.quack.ondemand.auth.PatNotices =
         (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty,
+      tenantMcpOAuth: String => Option[Boolean] = _ => None,
       // A service of the test's own in place of the fake (which then answers nothing).
       service: Option[AuthenticationService] = None
   ): AuthHandlers =
@@ -147,7 +148,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       publicDenialAudit = publicDenialAudit,
       enrichSession = enrichSession,
       patMaximumFor = patMaximumFor,
-      patNoticesFor = patNoticesFor
+      patNoticesFor = patNoticesFor,
+      tenantMcpOAuth = tenantMcpOAuth
     )
 
   "login" should "forward tenant scope to the auth service and surface manageableTenants" in {
@@ -649,17 +651,24 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     e.tenant.exists(_.startsWith("tttt")) shouldBe true
   }
 
-  // An OAuth value of MCP (issue #496) typed or posted as the user name, the rule FlightSQL and the
-  // front door apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with
-  // no `username`, so the tenant's admins never read a token, a refresh token or a code in it.
+  // A credential QoD mints (an OAuth value of MCP, issue #496, or a PAT) typed or posted as the user
+  // name, the rule FlightSQL and the front door apply (CredentialNames.isCredential): the row is
+  // still written, as `anonymous` with no `username`, so the tenant's admins never read a token, a
+  // refresh token or a code in it.
   private val OAuthSecret = "S3cr3tPart0fTheV4lue"
   private val OAuthNames  =
-    List(s"qod_oat_$OAuthSecret", s"qod_ort_$OAuthSecret", s"  qod_oac_$OAuthSecret ")
+    List(
+      s"qod_oat_$OAuthSecret",
+      s"qod_ort_$OAuthSecret",
+      s"  qod_oac_$OAuthSecret ",
+      s"qod_pat_$OAuthSecret"
+    )
 
   private def holdsNoPartOf(e: ai.starlake.quack.ondemand.telemetry.AuditEvent): Unit =
     (e.actor :: e.detail.values.toList).foreach { text =>
       text should not include OAuthSecret
       text should not include "qod_o"
+      text should not include "qod_pat_"
     }
 
   /** A REAL authentication service whose basic chain is one provider named as the database
@@ -749,6 +758,46 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
         else
           e.actor shouldBe "alice"
           e.detail shouldBe Map("username" -> "alice")
+        holdsNoPartOf(e)
+      }
+  }
+
+  // Decision 15 (issue #496): a PAT typed as the user name is no OAuth value, so it goes to the
+  // authentication chain like any user name; the failed login's row records it as `anonymous`.
+  it should "write a failed password login whose user name is a PAT as anonymous, asking the chain" in {
+    for
+      name   <- List(s"qod_pat_$OAuthSecret", s"  qod_pat_$OAuthSecret\t")
+      tenant <- List(Some("acme"), None)
+    do
+      withClue(s"[tenant $tenant]") {
+        val chain     = new RefusingChain
+        val telemetry = new RecordingTelemetryStore
+        val h         = makeHandlers(
+          Left(AuthFailure.InvalidCredentials("never answered")),
+          scala.collection.mutable.Buffer.empty[(AuthScope, String, String)],
+          audit = new AuditRecorder(telemetry, _ => None),
+          service = Some(chain.service)
+        )
+        h.login(LoginRequest(name, "pw", tenant = tenant)).unsafeRunSync().left.toOption shouldBe
+          Some(
+            (
+              StatusCode.Unauthorized,
+              ErrorResponse(
+                "invalid_credentials",
+                "Authentication failed: database: Invalid password"
+              )
+            )
+          )
+        chain.serviceCalls.map(_._2) shouldBe List(name)
+        chain.providerCalls.map(_._1) shouldBe List(name)
+
+        telemetry.events should have size 1
+        val e = telemetry.events.head
+        e.action shouldBe "auth.login.failure"
+        e.outcome shouldBe "denied"
+        e.tenant shouldBe tenant
+        e.actor shouldBe "anonymous"
+        e.detail.keySet should not contain "username"
         holdsNoPartOf(e)
       }
   }
@@ -1738,6 +1787,55 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     (resp.username, resp.expiringTokens, resp.stoppedTokens) shouldBe ("alice", Nil, Nil)
     // The read was attempted for the session's caller, and its failure did not fail whoami.
     asked.toList shouldBe List((Some("t-abc123"), "alice"))
+  }
+
+  it should "answer whoami with whether the session's tenant lets chat clients use OAuth" in {
+    val tokens  = new SessionTokenStore
+    val profile =
+      AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DbAuthMethod, Some("acme"))
+    // A database-authenticator profile is its own grant (the profile-only sessions above), so the
+    // login needs no directory.
+    // Each answer with the tenants whoami asked about: only the session's own, once.
+    def whoFor(answer: Option[Boolean]) =
+      val asked = scala.collection.mutable.Buffer.empty[String]
+      val h     = makeHandlers(
+        Right(profile),
+        noCalls(),
+        tokens = tokens,
+        tenantMcpOAuth = t => { asked += t; answer }
+      )
+      val token =
+        sessionOf(h.login(LoginRequest("alice", "pw", tenant = Some("acme"))).unsafeRunSync()).token
+      (h.whoami(Some(token), None).unsafeRunSync().toOption.get.mcpOAuth, asked.toList)
+    whoFor(Some(true)) shouldBe (Some(true), List("acme"))
+    whoFor(Some(false)) shouldBe (Some(false), List("acme"))
+    whoFor(None) shouldBe (None, List("acme"))
+  }
+
+  it should "answer whoami without mcpOAuth for a tenant-less session and when reading it fails" in {
+    val tenantUser =
+      AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DbAuthMethod, Some("acme"))
+    val root    = AuthenticatedProfile("root", "admin", Set.empty, Map.empty, DbAuthMethod, None)
+    val store   = new SessionTokenStore
+    val asked   = scala.collection.mutable.Buffer.empty[String]
+    val failing = makeHandlers(
+      Right(tenantUser),
+      noCalls(),
+      store,
+      tenantMcpOAuth = t => {
+        asked += t
+        throw new java.sql.SQLException("control plane unreachable")
+      }
+    )
+    val userToken = store.mintWithScope(tenantUser, SessionScope(superuser = false, Set.empty))
+    val result    = failing.whoami(Some(userToken), None).unsafeRunSync()
+    withClue(result)(result shouldBe a[Right[?, ?]])
+    (result.toOption.get.username, result.toOption.get.mcpOAuth) shouldBe ("alice", None)
+    asked.toList shouldBe List("acme")
+    // A session with no tenant (a superuser) is never asked about.
+    val rootToken = store.mintWithScope(root, SessionScope(superuser = true, Set.empty))
+    failing.whoami(Some(rootToken), None).unsafeRunSync().toOption.get.mcpOAuth shouldBe None
+    asked.toList shouldBe List("acme")
   }
 
   // ----- cookie Secure auto-derive from request scheme -----

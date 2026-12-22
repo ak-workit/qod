@@ -14,6 +14,11 @@ object OAuthTokens:
   val RefreshPrefix: String = "qod_ort_"
   val CodePrefix: String    = "qod_oac_"
 
+  /** The three prefixes: what [[isOAuthValue]] reads, and
+    * [[ai.starlake.quack.edge.auth.CredentialNames.Prefixes]] beside the PAT's.
+    */
+  val Prefixes: List[String] = List(AccessPrefix, RefreshPrefix, CodePrefix)
+
   private val random = new SecureRandom()
 
   def mint(prefix: String): String =
@@ -27,9 +32,7 @@ object OAuthTokens:
   /** Whether `value` is one of the three: good on MCP's token endpoint and `/mcp` only, so the
     * management API, the REST data edge and FlightSQL refuse it outright (Q13).
     */
-  def isOAuthValue(value: String): Boolean =
-    value.startsWith(AccessPrefix) || value.startsWith(RefreshPrefix) ||
-      value.startsWith(CodePrefix)
+  def isOAuthValue(value: String): Boolean = Prefixes.exists(value.startsWith)
 
 /** A token answer: the raw values, shown once, and the access token's remaining life. Its
   * `toString` names neither value, so no log line or error message can carry one.

@@ -230,3 +230,21 @@ def s3_remove(
 ):
     """Remove one of the user's S3 credentials."""
     call(ctx, "POST", "/api/user/s3/remove", body={"userId": user_id, "id": credential_id})
+
+
+apps_app = typer.Typer(help="Chat clients a user signed in to MCP with OAuth, as an admin sees them: list and revoke.")
+app.add_typer(apps_app, name="apps")
+
+
+@apps_app.command("list")
+@covers("POST", "/api/user/apps/list", {"userId": "USER_ID"})
+def apps_list(ctx: typer.Context, user_id: str = typer.Argument(..., metavar="USER_ID")):
+    """The chat clients the user signed in to MCP with OAuth, one grant each (never a token)."""
+    call(ctx, "POST", "/api/user/apps/list", body={"userId": user_id})
+
+
+@apps_app.command("revoke")
+@covers("POST", "/api/user/apps/revoke", {"id": "ID"})
+def apps_revoke(ctx: typer.Context, grant_id: str = typer.Argument(..., metavar="ID", help="The grant id (from `qod user apps list`).")):
+    """Revoke one of the user's grants: its client is signed out and its running statements end."""
+    call(ctx, "POST", "/api/user/apps/revoke", body={"id": grant_id})

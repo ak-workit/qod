@@ -42,19 +42,25 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   private val pools     = TrieMap.empty[String, Pool]
   private val nodes     = TrieMap.empty[String, RunningNode]
 
-  // Mirrors Postgres: an existing row's acl and its maximum token lifetime change only through
-  // their column-scoped writes, while authClientSecret is written with authConfig (both taken
-  // from `t`).
+  // Mirrors Postgres: an existing row's acl, its maximum token lifetime and its MCP OAuth opt-out
+  // change only through their column-scoped writes, while authClientSecret is written with
+  // authConfig (both taken from `t`).
   def upsertTenant(t: Tenant): Unit =
     tenants.updateWith(t.id) {
       case Some(old) =>
         // As Liquibase 0060: the disabled flag moves the tenant's policy version.
         if old.disabled != t.disabled then bumpPolicyVersion(t.id)
-        Some(t.copy(acl = old.acl, patMaxTtlSec = old.patMaxTtlSec))
+        Some(
+          t.copy(
+            acl = old.acl,
+            patMaxTtlSec = old.patMaxTtlSec,
+            mcpOAuthDisabled = old.mcpOAuthDisabled
+          )
+        )
       case None =>
         bumpPolicyVersion(t.id)
-        // As the Postgres INSERT, which never writes pat_max_ttl_sec.
-        Some(t.copy(patMaxTtlSec = None))
+        // As the Postgres INSERT, which never writes pat_max_ttl_sec or mcp_oauth_disabled.
+        Some(t.copy(patMaxTtlSec = None, mcpOAuthDisabled = false))
     }
 
   def updateTenantAcl(tenantId: String, acl: TenantAcl): Unit =
@@ -64,6 +70,11 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit =
     tenants.updateWith(tenantId)(_.map(_.copy(patMaxTtlSec = sec.filter(_ > 0))))
     ()
+
+  // Mirrors Postgres for the column; this store holds no grants, so it revokes none.
+  def updateTenantMcpOAuthDisabled(tenantId: String, disabled: Boolean): List[String] =
+    tenants.updateWith(tenantId)(_.map(_.copy(mcpOAuthDisabled = disabled)))
+    Nil
 
   // Mirrors Liquibase 0050's sequence: a new tenant row and every bump take the next value of one
   // shared counter. No trigger here: a test that needs a version moves it with bumpPolicyVersion.

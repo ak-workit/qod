@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { PatScope, ProfilePool } from '../api/types';
 import { flightSqlUrlFor, poolChoices, quackFor, setupToolsFor, type ConnectConfig } from '../connect/access';
+import { oauthMcpNote } from '../connect/chatConnector';
 import { dbtNote, duckdbNote } from '../connect/quickConnect';
 import { setupFor, type Credential } from '../connect/setups';
 import { isMcp, labelOf, type ToolId } from '../connect/tools';
@@ -22,11 +23,15 @@ interface Props {
   readOnly?: boolean;
   /** The tab selected first; Claude Code when absent, else the first tab offered. */
   initialTool?: ToolId;
+  /** Whether the viewer's tenant lets chat clients sign in with OAuth (whoami's `mcpOAuth`): false
+   *  drops the MCP setups' OAuth note; null when whoami named no answer. */
+  mcpOAuth: boolean | null;
 }
 
 /** One tab per tool, each a finished connection setup signed in with `cred`. */
 export default function ConnectTabs({
   cred, tenant, origin, pools, scope, clientConfig, who, pool: fixedPool, readOnly = false, initialTool,
+  mcpOAuth,
 }: Props) {
   const pageHost = typeof window === 'undefined' ? 'localhost' : window.location.hostname;
   const quack = clientConfig ? quackFor(clientConfig, pageHost) : null;
@@ -42,7 +47,8 @@ export default function ConnectTabs({
   const tls = clientConfig?.flightSqlTls === true;
   const current = tools.includes(selected) ? selected : tools[0];
   const sql = !isMcp(current);
-  const note = dbtNote(current, readOnly) ?? duckdbNote(current, cred.kind);
+  const note = dbtNote(current, readOnly) ?? duckdbNote(current, cred.kind)
+    ?? oauthMcpNote(current, clientConfig?.mcpOAuthIssuer, tenant, who.superuser, mcpOAuth);
   const flightSqlUrl = clientConfig ? flightSqlUrlFor(clientConfig, pageHost) : 'grpc://localhost:31338';
   const snips = sql && !pool ? [] : setupFor(current, {
     origin, flightSqlUrl, tenant, pool, cred, tlsVerify: !(tls && skipVerify), quack,

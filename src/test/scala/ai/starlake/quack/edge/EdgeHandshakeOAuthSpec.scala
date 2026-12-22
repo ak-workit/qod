@@ -36,8 +36,11 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
     def nothing: Boolean =
       passwords.isEmpty && bearers.isEmpty && pats.isEmpty && requests.isEmpty
 
-  /** A chain whose password check and bearer provider accept anything, recording what they saw. */
-  private def recordingChain(seen: Seen) =
+  /** A chain whose password check and bearer provider accept anything, recording what they saw.
+    * With `wrongPasswords`, its password check refuses every password, as the database
+    * authenticator refuses a wrong one.
+    */
+  private def recordingChain(seen: Seen, wrongPasswords: Boolean = false) =
     InMemoryAuthService.realServiceWithChains(
       basic = List(new BasicAuthProvider:
         val name = "any-password"
@@ -47,7 +50,9 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
             password: String
         ): Either[AuthFailure, AuthenticatedProfile] =
           seen.passwords += password
-          Right(DatabaseAuthenticator.profileFor(username, "user", scope.tenantId))),
+          if wrongPasswords then
+            Left(AuthFailure.InvalidCredentials(DatabaseAuthenticator.WrongPassword))
+          else Right(DatabaseAuthenticator.profileFor(username, "user", scope.tenantId))),
       bearer = List(new BearerAuthProvider:
         val name                                                              = "any-bearer"
         def authenticate(token: String): Either[String, AuthenticatedProfile] =
@@ -56,9 +61,13 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
       tenantOidcRegistry = None
     )
 
-  private def handshake(seen: Seen, audit: HandshakeAudit = HandshakeAudit.noop) =
+  private def handshake(
+      seen: Seen,
+      audit: HandshakeAudit = HandshakeAudit.noop,
+      wrongPasswords: Boolean = false
+  ) =
     new EdgeHandshake(
-      recordingChain(seen),
+      recordingChain(seen, wrongPasswords),
       lookupPool = (t, pool) =>
         if t == "acme" && pool == "bi" then Right("acme_db") else Left(s"pool '$pool' not found"),
       resolveTenant = raw => Option.when(raw == "acme")(Tenant("acme", "Acme Corporation")),
@@ -193,6 +202,26 @@ class EdgeHandshakeOAuthSpec extends AnyFlatSpec with Matchers:
     }
     rows.toList.map(e => (e.actor, e.detail.get("username"), e.detail.get("reason"))) shouldBe
       List.fill(3)(("anonymous", None, Some(HandshakeAudit.InvalidCredentials)))
+    rows.foreach(e => e.toString should not include "secret")
+  }
+
+  it should "carry no PAT sent as the Basic user name with a password" in {
+    val rows  = collection.mutable.Buffer.empty[AuditEvent]
+    val audit = new HandshakeAudit(e => rows.synchronized { rows += e; () })
+    val seen  = Seen()
+    handshake(seen, audit, wrongPasswords = true)
+      .authenticate(
+        None,
+        Some(("qod_pat_secret", "wrong")),
+        Some("bi"),
+        Some("acme"),
+        false,
+        Some("h1")
+      )
+    // No OAuth value: the pair reached the password check, which refused it.
+    seen.passwords.toList shouldBe List("wrong")
+    rows.toList.map(e => (e.actor, e.detail.get("username"), e.detail.get("reason"))) shouldBe
+      List(("anonymous", None, Some(HandshakeAudit.InvalidCredentials)))
     rows.foreach(e => e.toString should not include "secret")
   }
 

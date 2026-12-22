@@ -12,6 +12,7 @@ import ai.starlake.quack.ondemand.manifest.{
 import ai.starlake.quack.ondemand.state.{ControlPlaneStore, FederatedSourceStore}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
+import com.typesafe.scalalogging.LazyLogging
 import io.circe.syntax.*
 import io.circe.yaml.v12.{parser, Printer}
 import sttp.model.StatusCode
@@ -33,8 +34,13 @@ final class ManifestHandlers(
     /** QOD_TENANT_FILES_ROOT: an imported local location must lie under it, as on location/add. */
     tenantFilesRoot: Option[String] = None,
     /** QOD_PAT_MAX_TTL_SEC, for the import's report of values above it. */
-    patCeilingSec: Long = 0L
-):
+    patCeilingSec: Long = 0L,
+    /** Ends and audits the OAuth grants of MCP an import revoked (Main:
+      * `McpOAuthRevocations.revoked`, `by` `opt-out`). No default: an online import must end them,
+      * as `tenant/setMcpOAuth` does.
+      */
+    mcpOAuthRevoked: List[String] => Unit
+) extends LazyLogging:
   private val Yaml = Printer.builder.withDropNullKeys(true).build()
 
   /** Keeps key order, so equal RBAC prints byte for byte equal. */
@@ -148,7 +154,7 @@ final class ManifestHandlers(
           )
         )
       case Right((m, _)) =>
-        ManifestImporter.apply(
+        ManifestImporter.importManifest(
           m,
           store,
           federatedStore,
@@ -160,7 +166,21 @@ final class ManifestHandlers(
             Left(
               StatusCode.BadRequest -> ErrorResponse("invalid-manifest", errs.mkString("; "))
             )
-          case Right(_) => Right(importDone(m, apiKey))
+          // The import committed. The grants it revoked are ended and audited first, so a cache
+          // reload or broadcast that fails in importDone cannot leave their statements running;
+          // a failure ending or auditing them is logged at ERROR and never fails the answer.
+          case Right(applied) =>
+            if applied.revokedGrants.nonEmpty then
+              scala.util
+                .Try(mcpOAuthRevoked(applied.revokedGrants))
+                .failed
+                .foreach(e =>
+                  logger.error(
+                    s"manifest import: ending or auditing ${applied.revokedGrants.size} revoked " +
+                      s"OAuth grant(s) failed: ${e.getMessage}"
+                  )
+                )
+            Right(importDone(m, apiKey))
 
   /** After a committed import: reload caches, tell the replicas, record it. */
   private def importDone(

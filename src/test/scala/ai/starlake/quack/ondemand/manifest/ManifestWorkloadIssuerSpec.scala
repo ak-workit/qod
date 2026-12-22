@@ -303,7 +303,8 @@ class ManifestWorkloadIssuerSpec extends AnyFlatSpec with Matchers:
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
     val yaml =
       """apiVersion: quack-on-demand/v1

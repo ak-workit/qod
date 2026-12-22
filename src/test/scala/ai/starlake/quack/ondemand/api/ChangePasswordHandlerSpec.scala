@@ -312,21 +312,23 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
       store.findUser(None, "alice").get.mustChangePassword shouldBe true
     }
 
-  // An OAuth value of MCP (issue #496) typed as the user name, the rule FlightSQL and the front door
-  // apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with no
-  // `username`, and the answer is the one a plain user name gets.
+  // A credential QoD mints (an OAuth value of MCP, issue #496, or a PAT) typed as the user name, the
+  // rule FlightSQL and the front door apply (CredentialNames.isCredential): the row is still
+  // written, as `anonymous` with no `username`, and the answer is the one a plain user name gets.
   private val OAuthSecret = "S3cr3tPart0fTheV4lue"
 
   private def holdsNoPartOf(e: AuditEvent): Unit =
     (e.actor :: e.detail.values.toList).foreach { text =>
       text should not include OAuthSecret
       text should not include "qod_o"
+      text should not include "qod_pat_"
     }
 
-  it should "write a denied change whose user name is an OAuth value as anonymous, with no username" in
+  it should "write a denied change whose user name is an OAuth value or a PAT as anonymous, with no username" in
     withFreshDb { (_, userStore, _) =>
       userStore.upsertUser(None, "alice", "temp", "admin", mustChangePassword = Some(true))
-      List(s"qod_ort_$OAuthSecret", s" qod_oat_$OAuthSecret ").foreach { name =>
+      val names = List(s"qod_ort_$OAuthSecret", s" qod_oat_$OAuthSecret ", s"qod_pat_$OAuthSecret")
+      names.foreach { name =>
         withClue(s"[$name]") {
           val telemetry = new RecordingTelemetryStore
           val out       = handlers(Some(userStore), new AuditRecorder(telemetry, _ => None))
@@ -349,23 +351,27 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  it should "write a change whose user name is an OAuth value as anonymous, with no username" in
+  it should "write a change whose user name is an OAuth value or a PAT as anonymous, with no username" in
     withFreshDb { (_, userStore, _) =>
-      val name = s"qod_ort_$OAuthSecret"
-      userStore.upsertUser(None, name, "temp", "admin", mustChangePassword = Some(true))
-      val telemetry = new RecordingTelemetryStore
-      val out       = handlers(Some(userStore), new AuditRecorder(telemetry, _ => None))
-        .changePassword(ChangePasswordRequest(None, name, "temp", "real"))
-        .unsafeRunSync()
+      // Rows so named exist only from before the names were refused, or from a manifest import.
+      List(s"qod_ort_$OAuthSecret", s"qod_pat_$OAuthSecret").foreach { name =>
+        withClue(s"[${name.take(8)}]") {
+          userStore.upsertUser(None, name, "temp", "admin", mustChangePassword = Some(true))
+          val telemetry = new RecordingTelemetryStore
+          val out       = handlers(Some(userStore), new AuditRecorder(telemetry, _ => None))
+            .changePassword(ChangePasswordRequest(None, name, "temp", "real"))
+            .unsafeRunSync()
 
-      out shouldBe Right(())
-      telemetry.events should have size 1
-      val e = telemetry.events.head
-      e.action shouldBe "auth.password.change"
-      e.outcome shouldBe "ok"
-      e.actor shouldBe "anonymous"
-      e.detail.keySet should not contain "username"
-      holdsNoPartOf(e)
+          out shouldBe Right(())
+          telemetry.events should have size 1
+          val e = telemetry.events.head
+          e.action shouldBe "auth.password.change"
+          e.outcome shouldBe "ok"
+          e.actor shouldBe "anonymous"
+          e.detail.keySet should not contain "username"
+          holdsNoPartOf(e)
+        }
+      }
     }
 
   it should "503 auth_disabled when no UserStore is wired" in {

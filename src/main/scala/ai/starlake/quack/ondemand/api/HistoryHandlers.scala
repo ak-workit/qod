@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.state.OAuthGrantStore
 import ai.starlake.quack.ondemand.telemetry.{
   RollupQuery,
   StatementQuery,
@@ -8,6 +9,7 @@ import ai.starlake.quack.ondemand.telemetry.{
   TelemetryStore
 }
 import cats.effect.IO
+import com.typesafe.scalalogging.LazyLogging
 import sttp.model.StatusCode
 
 /** REST handler for `GET /api/history/trends`, `GET /api/history/statements` and `GET
@@ -24,8 +26,16 @@ import sttp.model.StatusCode
   *
   * Pagination for statements: `before` is an opaque cursor string (last row id from a prior
   * response). An invalid cursor is silently ignored. `limit` defaults to 50, clamped to [1, 500].
+  *
+  * `clientsOf` answers the client host of each OAuth grant of a set that still exists
+  * (`OAuthGrantStore.clientHosts` in production), read once per page of statements so that a row an
+  * OAuth grant of MCP ran names its chat client (issue #496). Display only: the default answers
+  * none, and a failing lookup answers the page without it.
   */
-final class HistoryHandlers(store: TelemetryStore):
+final class HistoryHandlers(
+    store: TelemetryStore,
+    clientsOf: Set[String] => Map[String, String] = _ => Map.empty
+):
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
 
   def trends(
@@ -113,8 +123,9 @@ final class HistoryHandlers(store: TelemetryStore):
           afterId = afterId
         )
       )
+      val clients = HistoryHandlers.clientsFor(rows, clientsOf)
       StatementSearchResponse(
-        statements = rows.map(HistoryHandlers.rowEntry),
+        statements = rows.map(HistoryHandlers.rowEntry(_, clients)),
         nextAfter = afterId.map(a => rows.lastOption.map(_.id).getOrElse(a).toString),
         nextBefore = if afterId.isDefined then None else rows.lastOption.map(_.id.toString)
       )
@@ -134,10 +145,38 @@ final class HistoryHandlers(store: TelemetryStore):
     )
   }
 
-object HistoryHandlers:
+object HistoryHandlers extends LazyLogging:
 
-  /** A history row as the statement lists answer it. */
-  def rowEntry(r: StatementRow): StatementHistoryRowEntry =
+  /** The client host of each OAuth grant that ran one of `rows`, in one lookup: display only, so a
+    * failing lookup answers none and logs one WARN, never failing the history answer.
+    */
+  def clientsFor(
+      rows: List[StatementRow],
+      clientsOf: Set[String] => Map[String, String]
+  ): Map[String, String] =
+    val ids = rows.flatMap(_.event.patId).filter(OAuthGrantStore.isGrantId).toSet
+    if ids.isEmpty then Map.empty
+    else
+      scala.util
+        .Try(clientsOf(ids))
+        .fold(
+          e =>
+            logger.warn(
+              s"history: reading the clients of ${ids.size} grant(s) failed: ${e.getMessage}"
+            )
+            Map.empty
+          ,
+          identity
+        )
+
+  /** A history row as the statement lists answer it, `clients` naming the client host of each OAuth
+    * grant of the page ([[clientsFor]]): a row a grant ran carries its grant's, while the grant
+    * exists.
+    */
+  def rowEntry(
+      r: StatementRow,
+      clients: Map[String, String] = Map.empty
+  ): StatementHistoryRowEntry =
     StatementHistoryRowEntry(
       id = r.id.toString,
       ts = r.event.ts.toString,
@@ -157,7 +196,8 @@ object HistoryHandlers:
       bytesRead = r.event.bytesRead,
       splitReason = r.event.splitReason,
       tasks = r.event.tasks.map(t => StatementTaskEntry(t.node, t.mode, t.durationMs, t.status)),
-      computeMs = r.event.computeMs
+      computeMs = r.event.computeMs,
+      client = r.event.patId.flatMap(clients.get)
     )
 
   /** The one answer of a statement no caller may see the run of. */

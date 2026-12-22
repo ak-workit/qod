@@ -21,9 +21,10 @@ import java.time.Instant
   * computed at every read through [[PatStore.maximumJoins]] as a PAT's effective expiry is, so a
   * lowered maximum stops grants at once and nothing has to be rewritten.
   *
-  * A code is spent by any presentation; a second one revokes its grant. A refresh token is spent
-  * only by a refresh that issues tokens; one so spent presented again revokes its grant (Q12).
-  * Issuing tokens locks the grant row, so it never overlaps a revocation of the grant.
+  * A code is spent by any presentation; the next one revokes its grant and is the one reported as a
+  * reuse. A refresh token is spent only by a refresh that issues tokens; one so spent presented
+  * again revokes its grant (Q12). Issuing tokens locks the grant row, so it never overlaps a
+  * revocation of the grant.
   */
 final class OAuthGrantStore(
     jdbcUrl: String,
@@ -232,10 +233,13 @@ final class OAuthGrantStore(
               lockLive(c, code.grantId).fold(Redeemed.Refused)(g =>
                 Redeemed.Issued(issueTokens(c, g), g)
               )
+          // A reuse is reported by the presentation that revoked the grant, and only by it: a later
+          // one, or one after the grant was revoked another way, is refused, so a replay does not
+          // end statements and write a row every time for 30 days.
           case None =>
-            spentCodeGrant(c, hash)
-              .flatMap(revokeIn(c, _, Reason.Reuse))
-              .fold(Redeemed.Refused)((g, _) => Redeemed.Reused(g))
+            spentCodeGrant(c, hash).flatMap(revokeIn(c, _, Reason.Reuse)) match
+              case Some((g, true)) => Redeemed.Reused(g)
+              case _               => Redeemed.Refused
       }
 
   private def consumeCode(c: Connection, hash: String): Option[CodeRow] =
@@ -294,9 +298,9 @@ final class OAuthGrantStore(
             }
           case Some((_, false)) => Redeemed.Refused
           case None             =>
-            spentRefreshGrant(c, hash)
-              .flatMap(revokeIn(c, _, Reason.Reuse))
-              .fold(Redeemed.Refused)((g, _) => Redeemed.Reused(g))
+            spentRefreshGrant(c, hash).flatMap(revokeIn(c, _, Reason.Reuse)) match
+              case Some((g, true)) => Redeemed.Reused(g)
+              case _               => Redeemed.Refused
       }
 
   /** Refresh token `hash` locked for this transaction when it is unused and its grant's client and,
@@ -454,39 +458,94 @@ final class OAuthGrantStore(
     * revoked yet revoked (`opt_out`), in one transaction: the grants it revoked, or None when no
     * tenant has the id `tenantId`. It blocks on JDBC, so call it inside `IO.blocking`. It writes no
     * audit row and ends no statement: [[ai.starlake.quack.mcp.oauth.McpOAuthRevocations]] does both
-    * for the grants it returns, and the admin row of the opt-out itself is PR 4's.
+    * for the grants it returns.
     */
   def setTenantOptOut(tenantId: String, disabled: Boolean): Option[List[Grant]] =
-    inTx { c =>
-      val ps = c.prepareStatement("UPDATE qodstate_tenant SET mcp_oauth_disabled = ? WHERE id = ?")
-      val found =
-        try
-          ps.setBoolean(1, disabled)
-          ps.setString(2, tenantId)
-          ps.executeUpdate() > 0
-        finally ps.close()
-      Option.when(found) {
-        if !disabled then Nil
-        else
-          val rv = c.prepareStatement(
-            "UPDATE qodstate_oauth_grant SET revoked_at = NOW(), revoked_reason = ? " +
-              "WHERE tenant = ? AND revoked_at IS NULL RETURNING id"
-          )
-          val ids =
-            try
-              rv.setString(1, Reason.OptOut)
-              rv.setString(2, tenantId)
-              idsOf(rv)
-            finally rv.close()
-          ids.flatMap(readGrant(c, _))
-      }
+    inTx(c => optOutIn(c, tenantId, disabled).map(readGrants(c, _)))
+
+  /** The grants a list of user `userId`'s shows (spec, "Managing grants"): every grant not revoked,
+    * live or lapsed, and those revoked within [[RevokedKeptDays]] days; newest first.
+    */
+  def grantsOf(userId: String): List[Grant] =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"""SELECT * FROM ($Grants) gl
+           |WHERE gl.user_id = ?
+           |  AND (gl.revoked_at IS NULL
+           |       OR gl.revoked_at > NOW() - INTERVAL '$RevokedKeptDays days')
+           |ORDER BY gl.created_at DESC, gl.id""".stripMargin
+      )
+      try
+        ps.setString(1, userId)
+        val rs = ps.executeQuery()
+        try Iterator.continually(rs).takeWhile(_.next()).map(grantOf).toList
+        finally rs.close()
+      finally ps.close()
     }
+
+  /** Revoke grant `grantId` as `reason` ([[Reason.User]] or [[Reason.Admin]]) when it exists, is
+    * not revoked yet and, with `owner`, is that user's: the grant as revoked, else None. The caller
+    * ends its statements and audits it (`McpOAuthRevocations.revokedByCaller`).
+    */
+  def revokeGrant(grantId: String, owner: Option[String], reason: String): Option[Grant] =
+    require(
+      reason == Reason.User || reason == Reason.Admin,
+      "a grant revoked by id is revoked by its user or an admin"
+    )
+    if !isGrantId(grantId) then None
+    else
+      inTx { c =>
+        val owned = readGrant(c, grantId).exists(g => owner.forall(_ == g.userId))
+        if !owned then None
+        else revokeIn(c, grantId, reason).collect { case (g, true) => g }
+      }
+
+  /** Grants `ids`, in one read: those a manifest import revoked, to end and audit them. */
+  def grantsByIds(ids: List[String]): List[Grant] =
+    if ids.isEmpty then Nil else withConn(readGrants(_, ids))
+
+  /** The client host of each grant of `ids` that still exists, for statement history (Q19): a grant
+    * the sweep or a user delete removed is absent.
+    */
+  def clientHosts(ids: Set[String]): Map[String, String] =
+    if ids.isEmpty then Map.empty
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(
+          "SELECT id, client_host FROM qodstate_oauth_grant WHERE id = ANY(?)"
+        )
+        try
+          ps.setArray(1, c.createArrayOf("text", ids.toArray[AnyRef]))
+          val rs = ps.executeQuery()
+          try
+            Iterator
+              .continually(rs)
+              .takeWhile(_.next())
+              .map(r => r.getString(1) -> r.getString(2))
+              .toMap
+          finally rs.close()
+        finally ps.close()
+      }
+
+  /** Grants `ids` in one statement (`ANY(?)`), for the opt-out and the sweep, which revoke many. */
+  private def readGrants(c: Connection, ids: List[String]): List[Grant] =
+    if ids.isEmpty then Nil
+    else
+      val ps = c.prepareStatement(s"SELECT * FROM ($Grants) gl WHERE gl.id = ANY(?) ORDER BY gl.id")
+      try
+        ps.setArray(1, c.createArrayOf("text", ids.toArray[AnyRef]))
+        val rs = ps.executeQuery()
+        try Iterator.continually(rs).takeWhile(_.next()).map(grantOf).toList
+        finally rs.close()
+      finally ps.close()
 
   /** One pass of the sweep: expired codes and access tokens deleted, used refresh tokens past
     * [[IdleDays]] days and expired unused ones deleted, and live-looking grants past their cap
     * (`cap`) or unused for [[IdleDays]] days (`idle`) marked revoked, a grant past both reading
     * `cap`. A used code stays until it expires, so its second presentation still revokes its grant.
-    * The grants it revoked, and how many rows it deleted.
+    * Grants revoked more than [[RevokedKeptDays]] days ago are deleted, their tokens and codes with
+    * them; a code or refresh token of such a grant is then refused without a reuse. The grants it
+    * revoked, and how many rows it deleted ([[Swept]]).
     */
   def sweep(): Swept =
     inTx { c =>
@@ -506,7 +565,11 @@ final class OAuthGrantStore(
       // condition on the row it locked.
       val capped = revokeWhere(c, Reason.Cap, "gl.cap_at <= NOW()", recheck = None)
       val idle   = revokeWhere(c, Reason.Idle, idleOf("gl"), recheck = Some(idleOf("g")))
-      Swept((capped ++ idle).flatMap(readGrant(c, _)), deleted)
+      val purged = update(
+        c,
+        s"DELETE FROM qodstate_oauth_grant WHERE revoked_at <= NOW() - INTERVAL '$RevokedKeptDays days'"
+      )
+      Swept(readGrants(c, capped ++ idle), deleted + purged)
     }
 
   /** Grant `alias` unused for [[IdleDays]] days, measured from its creation when never used. */
@@ -656,6 +719,53 @@ object OAuthGrantStore:
   /** `oag-<32 hex>`: the width of a PAT id, so the kill broadcast's batches hold as many. */
   val GrantIdPrefix: String = "oag"
 
+  /** Days a revoked grant stays listed (and readable) before the sweep deletes it, its tokens and
+    * codes with it (PR 4; the PR 2 final review's M2).
+    */
+  val RevokedKeptDays: Int = 30
+
+  private val GrantIdShape = "^oag-[0-9a-f]{32}$".r
+
+  /** Whether `id` has a grant id's shape: anything else is answered as no grant, and never written
+    * to an audit row as a target (a pasted token would be one).
+    */
+  def isGrantId(id: String): Boolean = GrantIdShape.matches(id)
+
+  /** The tenant's opt-out written on `c` and, when it turns on, every grant of the tenant not
+    * revoked yet revoked as [[Reason.OptOut]]: the ids revoked, or None when no tenant has the id.
+    * The tenant row is updated first, which orders it against [[OAuthGrantStore.approve]]'s
+    * `FOR SHARE`. The one SQL of the opt-out: the REST route runs it in the grant store's
+    * transaction ([[OAuthGrantStore.setTenantOptOut]]), a manifest import in the import's
+    * (`PostgresControlPlaneStore.updateTenantMcpOAuthDisabled`).
+    */
+  private[state] def optOutIn(
+      c: Connection,
+      tenantId: String,
+      disabled: Boolean
+  ): Option[List[String]] =
+    val ps    = c.prepareStatement("UPDATE qodstate_tenant SET mcp_oauth_disabled = ? WHERE id = ?")
+    val found =
+      try
+        ps.setBoolean(1, disabled)
+        ps.setString(2, tenantId)
+        ps.executeUpdate() > 0
+      finally ps.close()
+    Option.when(found) {
+      if !disabled then Nil
+      else
+        val rv = c.prepareStatement(
+          "UPDATE qodstate_oauth_grant SET revoked_at = NOW(), revoked_reason = ? " +
+            "WHERE tenant = ? AND revoked_at IS NULL RETURNING id"
+        )
+        try
+          rv.setString(1, Reason.OptOut)
+          rv.setString(2, tenantId)
+          val rs = rv.executeQuery()
+          try Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList
+          finally rs.close()
+        finally rv.close()
+    }
+
   /** The values of `qodstate_oauth_grant.revoked_reason` (changeset 0071's check). */
   object Reason:
     val Client = "client"
@@ -742,7 +852,10 @@ object OAuthGrantStore:
     case AccessRevoked(grantId: String)
     case Unchanged
 
-  /** One sweep pass: the grants it revoked and how many code and token rows it deleted. */
+  /** One sweep pass: the grants it revoked, and `deletedRows`, the rows its own DELETEs removed:
+    * spent codes and tokens, plus one per grant revoked more than [[RevokedKeptDays]] days ago. The
+    * tokens and codes deleted with such a grant (the foreign keys cascade) are not counted.
+    */
   final case class Swept(revoked: List[Grant], deletedRows: Int)
 
   private final case class CodeRow(

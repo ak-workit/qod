@@ -378,6 +378,9 @@ object ManagerServerHarness:
       // OAuth on MCP (issue #496): the grant store behind the token and revocation routes, and the
       // authenticator MCP's view resolves an access token with. Both None by default.
       mcpOAuthStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] = None,
+      // The grant store of the grant routes and the opt-out (issue #496), served whatever the
+      // switch says; None falls back to `mcpOAuthStore`, and with neither the routes are unmounted.
+      oauthGrantStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] = None,
       mcpOAuthAuth: Option[ai.starlake.quack.mcp.oauth.McpOAuthAuthenticator] = None,
       // The client metadata documents the authorization routes read (issue #496), by client ID.
       // The harness fetches none: a spec that drives the flow hands its own.
@@ -751,6 +754,18 @@ object ManagerServerHarness:
       (_, _) => Right(None),
       audit
     )
+    // Mirror Main: the grant routes and the opt-out, their caller resolved without an OAuth view.
+    val oauthGrantHandlers = oauthGrantStore
+      .orElse(mcpOAuthStore)
+      .map(st =>
+        new ai.starlake.quack.ondemand.api.OAuthGrantHandlers(
+          st,
+          sup,
+          RestCaller(sessionOf = jwtSessionOf, patOf = t => livePatAuth.flatMap(_.resolve(t))),
+          new ai.starlake.quack.mcp.oauth.McpOAuthRevocations(_ => (), audit),
+          audit
+        )
+      )
     val previewHandlers = new CatalogPreviewHandlers(
       sup,
       store,
@@ -807,7 +822,8 @@ object ManagerServerHarness:
       supervisor = sup,
       managerVersion = "test-harness",
       hostname = "localhost",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
     // MCP endpoint over the SAME handler instances the REST surface uses, mirroring
@@ -996,6 +1012,8 @@ object ManagerServerHarness:
       tenantLocations = Some(tenantLocationHandlers),
       workloadIdentity = workloadIdentityOf.map(_(sup)),
       s3Credentials = Some(s3CredentialHandlers),
+      oauthGrants = oauthGrantHandlers,
+      mcpOAuthIssuer = mcpOAuth.map(_.issuer),
       staffPrincipal = sup.staffPrincipal,
       icebergCatalog = icebergSourcesOf.map { sourcesOf =>
         new IcebergCatalogHandlers(

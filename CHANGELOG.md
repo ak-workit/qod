@@ -32,6 +32,25 @@
   fails in transport is recorded against its own node, so when a write's outcome is unknown the
   history names the node it may have committed on.
 
+### Added
+
+- **Chat clients sign in to MCP with OAuth.** A tenant's users and admins add
+  `<QOD_MGMT_PUBLIC_BASE_URL>/mcp/t/<tenant id>` to a chat client, sign in to their tenant and
+  approve Read only or Read and write (no CREATE, DROP or ALTER): no token to copy. The client acts
+  as the user under their grants, row policies and masks, never with admin standing, and only on the
+  MCP URL it signed in for; superusers keep personal access tokens. Clients must identify with a
+  Client ID Metadata Document (QoD offers no dynamic client registration); PKCE S256 only, and a
+  spent code or refresh token presented again revokes the grant. A grant lapses after 30 days unused
+  (also while OAuth is off) and at its owner's personal access token maximum from its creation.
+  Users list and revoke their clients on Profile > Access tokens > Connected apps
+  (`qod profile apps`), admins a user's (`qod user apps`); a revoke ends the client's statements,
+  and statement history shows the client's host. A tenant admin or a superuser opts a tenant out
+  with the Chat clients card of Tenant > Authorization or
+  `qod tenant set-mcp-oauth <tenant> --disabled`, which revokes every grant and ends their
+  statements (`--enabled` brings none back); a superuser's manifest import setting
+  `tenants[].mcpOAuth` to false does the same over REST. Quick Connect leads with the tenant URL
+  unless the tenant opted out. Off by default (see Upgrading). See Chat clients (OAuth) in the docs.
+
 ### Upgrading
 
 - **A bearer token from an external identity provider no longer signs in as a superuser** (see
@@ -60,6 +79,32 @@
   a password it knows is right is not affected. Set `QOD_AUTH_THROTTLE_MAX_FAILURES=0` to turn it
   off. Boot warns on stderr when `QOD_AUTH_DB_JDBC_URL` names another database than the control
   plane, whose accounts it then does not throttle.
+- **OAuth sign-in for chat clients stays off until `QOD_MCP_OAUTH_ENABLED=true`** (see Added) and
+  needs no node restart. Liquibase `0071` adds the tables `qodstate_oauth_grant`,
+  `qodstate_oauth_token` and `qodstate_oauth_code` and the tenant column `mcp_oauth_disabled`; going
+  back to 0.17.3 needs no restore. A tenant can opt out before you turn it on. To turn it on, MCP
+  must be on (the default) and `QOD_MGMT_PUBLIC_BASE_URL` the manager's public origin: `https://`
+  (or `http://` on a loopback host, for local testing), a lowercase host, a port only when not the
+  scheme's default, no path and no trailing `/`; boot refuses a path, a query, user info, an
+  uppercase host or a default port, and prints the issuer. Setting or changing it also moves the
+  redirect URIs the manager gives identity providers: the console sign-in's
+  `/api/auth/oidc/callback`, `/ui/` after a logout, and, while a Keycloak, Google or Azure provider
+  is on for Flight SQL, the JDBC token page's `/api/auth/sql-token/callback`; each identity provider
+  must accept the new ones. The reverse proxy serving it over TLS must publish `/mcp`,
+  `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` and
+  `/oauth/`, each with every path under it (and `/api/auth/oidc/callback` for a tenant signing in
+  through its identity provider), and pass `Sec-Fetch-Site` and `Origin` through unchanged; the
+  manager needs outbound HTTPS to the hosts of the clients' metadata documents. A user who must
+  change a password first is pointed to the console, so the proxy publishes it too: `/ui/` and the
+  routes its sign-in calls (see Chat clients (OAuth) in the docs).
+  `QOD_MCP_OAUTH_ALLOWED_CLIENTS` restricts sign-in to the client IDs it lists (comma-separated
+  `https://` URLs of their metadata documents; empty: any client, behind consent). Use the same
+  settings on every replica, once each runs this release: an earlier replica serves none of it, so a
+  chat client's sign-in or call that reaches one fails (console, Flight SQL and personal access
+  token sign-ins are not affected).
+- **New user names may not start with `qod_pat_`, `qod_oat_`, `qod_ort_` or `qod_oac_`**: creating
+  one is refused (`400 invalid_user` on REST). Existing users keep their names, and a manifest
+  import still restores them.
 
 ### Security
 

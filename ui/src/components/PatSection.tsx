@@ -124,7 +124,7 @@ export function PatSection() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [minted, setMinted] = useState<{ name: string; token: string; scope: Pick<PatScope, 'pools' | 'databases'> } | null>(null);
-  const { tenant, superuser, staff, clientConfig, refreshTokenNotices } = useAuth();
+  const { tenant, superuser, staff, clientConfig, mcpOAuth, refreshTokenNotices } = useAuth();
   // The token a Replace copies, while its form is open; null for a plain create.
   const [replacing, setReplacing] = useState<PatEntry | null>(null);
   const [revokeOld, setRevokeOld] = useState(false);
@@ -296,7 +296,7 @@ export function PatSection() {
           </div>
           <ConnectTabs cred={{ kind: 'token', token: minted.token }} tenant={tenant ?? ''} origin={window.location.origin}
             pools={profilePools} scope={minted.scope} clientConfig={clientConfig}
-            who={{ superuser, staff }} />
+            who={{ superuser, staff }} mcpOAuth={mcpOAuth} />
         </div>
       )}
 

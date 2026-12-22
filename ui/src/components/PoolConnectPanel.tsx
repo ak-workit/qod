@@ -10,17 +10,20 @@ interface Props { tenant: string; tenantDb: string; pool: string }
 
 /** A pool page's Connections card, for the signed-in viewer. */
 export default function PoolConnectPanel(p: Props) {
-  const { superuser, clientConfig } = useAuth();
-  return <PoolConnectCard {...p} origin={window.location.origin} superuser={superuser} clientConfig={clientConfig} />;
+  const { superuser, clientConfig, mcpOAuth } = useAuth();
+  return <PoolConnectCard {...p} origin={window.location.origin} superuser={superuser} clientConfig={clientConfig}
+    mcpOAuth={mcpOAuth} />;
 }
 
 /** How to connect a tool to one pool: its setups, and nothing created on the page. A tenant admin's
  *  carry the token placeholder, to replace with one of their access tokens; a superuser's take a
  *  user name and password, as FlightSQL refuses a superuser's token. */
-export function PoolConnectCard({ tenant, tenantDb, pool, origin, superuser, clientConfig }: Props & {
+export function PoolConnectCard({ tenant, tenantDb, pool, origin, superuser, clientConfig, mcpOAuth }: Props & {
   origin: string;
   superuser: boolean;
   clientConfig: ConnectConfig | null;
+  /** Whether the viewer's tenant lets chat clients sign in with OAuth (whoami's `mcpOAuth`). */
+  mcpOAuth: boolean | null;
 }) {
   const cred: Credential = superuser
     ? { kind: 'password', superuser: true }
@@ -40,7 +43,7 @@ export function PoolConnectCard({ tenant, tenantDb, pool, origin, superuser, cli
       <div className="quick-connect-row">
         <ConnectTabs cred={cred} tenant={tenant} origin={origin}
           pools={[]} scope={{ databases: [tenantDb], pools: [pool] }} pool={pool}
-          clientConfig={clientConfig} who={{ superuser, staff: false }} />
+          clientConfig={clientConfig} who={{ superuser, staff: false }} mcpOAuth={mcpOAuth} />
       </div>
       {!superuser && (
         <p className="quick-connect-row"><Link to={profileSectionPath('tokens')}>Manage access tokens</Link></p>

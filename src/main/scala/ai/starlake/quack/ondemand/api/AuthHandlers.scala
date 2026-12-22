@@ -172,6 +172,10 @@ final class AuthHandlers(
       * tokens), for [[whoami]]. Display only, so it has a default.
       */
     patNoticesFor: (Option[String], String) => PatNotices = (_, _) => PatNotices.Empty,
+    /** Whether a tenant lets chat clients sign in to MCP with OAuth, for whoami's `mcpOAuth`; None
+      * when the manager does not offer it. Display only: the authorization endpoint decides.
+      */
+    tenantMcpOAuth: String => Option[Boolean] = _ => None,
     /** The step after an MCP OAuth sign-in (issue #496): the OIDC callback hands a login started
       * from `/oauth/authorize` to it. None when MCP OAuth is off: such a callback then answers the
       * OAuth error page, and no session is minted either way. That page (`/oauth/error`) is mounted
@@ -664,13 +668,15 @@ final class AuthHandlers(
     }
 
   /** The actor and the `username` detail of the audit row of a public auth route, for the user name
-    * the caller typed. An OAuth value of MCP (issue #496), by the rule FlightSQL and the front door
-    * apply ([[ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue]]), is recorded as `anonymous`
+    * the caller typed. A credential QoD mints (a PAT or an OAuth value of MCP, issue #496), by the
+    * rule FlightSQL and the front door apply
+    * ([[ai.starlake.quack.edge.auth.CredentialNames.isCredential]]), is recorded as `anonymous`
     * with no `username`, so no row keeps a token, a refresh token or a code typed as a user name.
     * The route's answer does not change.
     */
   private def typedName(username: String): (String, Map[String, String]) =
-    if ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue(username) then ("anonymous", Map.empty)
+    if ai.starlake.quack.edge.auth.CredentialNames.isCredential(username) then
+      ("anonymous", Map.empty)
     else (username, Map("username" -> username))
 
   /** Password login. The tenant is named by its id, in any letter case (not by its display name).
@@ -1296,7 +1302,8 @@ final class AuthHandlers(
             expiresInSec = expiresInSec,
             patMaxTtlSec = patMaxTtlSecOf(s),
             expiringTokens = notices.expiring.map(noticeEntry),
-            stoppedTokens = notices.stopped.map(noticeEntry)
+            stoppedTokens = notices.stopped.map(noticeEntry),
+            mcpOAuth = mcpOAuthOf(s)
           )
         )
       case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
@@ -1327,6 +1334,21 @@ final class AuthHandlers(
             s"(${e.getClass.getName}: ${e.getMessage}); answering without them"
         )
         PatNotices.Empty
+
+  /** Whether the caller's tenant lets chat clients use OAuth, for [[whoami]], best effort like
+    * [[patMaxTtlSecOf]]: display only (the authorization endpoint decides), so a failed read
+    * answers without it rather than failing the console's session probe. None for a session with no
+    * tenant.
+    */
+  private def mcpOAuthOf(s: SessionTokenStore.Session): Option[Boolean] =
+    try s.profile.tenant.flatMap(tenantMcpOAuth)
+    catch
+      case NonFatal(e) =>
+        logger.warn(
+          s"whoami: could not read whether the caller's tenant lets chat clients use OAuth " +
+            s"(${e.getClass.getName}: ${e.getMessage}); answering without it"
+        )
+        None
 
   private def noticeEntry(n: PatNotice): PatNoticeEntry =
     PatNoticeEntry(n.id, n.name, n.expiresAt, n.limitedBy.map(_.wire))

@@ -691,13 +691,32 @@ object ManifestImporter extends LazyLogging:
       /** QOD_PAT_MAX_TTL_SEC, for the report of values above it (which are kept). */
       patCeilingSec: Long = 0L
   ): ValidationResult =
+    importManifest(m, store, federatedStore, requireEncryption, tenantFilesRoot, patCeilingSec)
+      .map(_ => ())
+
+  /** What a committed import did that its caller must follow up: the OAuth grants of MCP it revoked
+    * (a tenant whose `mcpOAuth` it turned off), whose statements the caller ends and audits.
+    */
+  final case class Applied(revokedGrants: List[String])
+
+  /** [[apply]], answering what the caller must follow up. */
+  def importManifest(
+      m: ConfigManifest,
+      store: ControlPlaneStore,
+      federatedStore: Option[FederatedSourceStore] = None,
+      requireEncryption: Boolean,
+      tenantFilesRoot: Option[String] = None,
+      patCeilingSec: Long = 0L
+  ): Either[List[String], Applied] =
     validate(m, store, tenantFilesRoot).flatMap { _ =>
       // One transaction: an error found while applying, or a failed write, rolls back every row
       // written before it (the deletes of the replace passes included), so a refused import
       // changes nothing. Errors are thrown out of the transaction to roll it back.
+      val revoked = scala.collection.mutable.ListBuffer.empty[String]
       try
         val applied = store.atomically {
-          val result = applyValidated(m, store, federatedStore, requireEncryption, tenantFilesRoot)
+          val result =
+            applyValidated(m, store, federatedStore, requireEncryption, tenantFilesRoot, revoked)
           result.left.foreach(errs => throw ApplyRefused(errs))
           result
         }
@@ -705,7 +724,7 @@ object ManifestImporter extends LazyLogging:
         defaultDatabasesDropped(m).foreach(line => logger.error(line))
         reservedAliases(m).foreach(line => logger.error(line))
         patValuesAboveCeiling(m, patCeilingSec).foreach(line => logger.error(line))
-        applied
+        applied.map(_ => Applied(revoked.toList))
       catch case ApplyRefused(errs) => Left(errs)
     }
 
@@ -745,6 +764,8 @@ object ManifestImporter extends LazyLogging:
             federatedStore = None,
             requireEncryption = false,
             tenantFilesRoot = None,
+            // An RBAC import writes no tenant row, so it revokes no grant.
+            revokedGrants = scala.collection.mutable.ListBuffer.empty,
             keepGroupPoolGrants = true,
             rbacOnly = true
           )
@@ -833,6 +854,8 @@ object ManifestImporter extends LazyLogging:
       federatedStore: Option[FederatedSourceStore],
       requireEncryption: Boolean,
       tenantFilesRoot: Option[String],
+      /** Collects the ids of the OAuth grants of MCP the tenant step revokes. */
+      revokedGrants: scala.collection.mutable.ListBuffer[String],
       keepGroupPoolGrants: Boolean = false,
       rbacOnly: Boolean = false
   ): ValidationResult =
@@ -1018,6 +1041,12 @@ object ManifestImporter extends LazyLogging:
           if mt.acl.isDefined then store.updateTenantAcl(tenantId, resolvedAcl)
         // Absent keeps the stored value; 0 clears it (column-scoped, like the acl).
         mt.patMaxTtlSec.foreach(v => store.updateTenantPatMaxTtl(tenantId, Option.when(v > 0)(v)))
+        // Absent keeps the stored value. false turns OAuth off and revokes every grant of the
+        // tenant in this transaction (a refused import rolls the revocations back with it); the
+        // caller ends their statements once the import committed. true restores no grant (Q17).
+        mt.mcpOAuth.foreach(on =>
+          revokedGrants ++= store.updateTenantMcpOAuthDisabled(tenantId, !on)
+        )
 
         mt.locations.foreach(ls =>
           applyLocations(store, mt.name, tenantId, ls, tenantFilesRoot, errs)

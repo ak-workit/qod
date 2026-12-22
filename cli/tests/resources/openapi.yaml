@@ -7325,6 +7325,86 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/profile/apps/list:
+    post:
+      operationId: postApiProfileAppsList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProfileAppsListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthGrantListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/profile/apps/revoke:
+    post:
+      operationId: postApiProfileAppsRevoke
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthGrantRevokeRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthGrantEntry'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/profile/s3/add:
     post:
       description: 'Register S3 keys of your own for a scope. 400 scope_in_data_folder:
@@ -8265,6 +8345,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/setMcpOAuth:
+    post:
+      operationId: postApiTenantSetmcpoauth
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetTenantMcpOAuthRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantMcpOAuthResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/tenant/setPatMaxTtl:
     post:
       operationId: postApiTenantSetpatmaxttl
@@ -8612,6 +8732,86 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WorkloadMappingListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/user/apps/list:
+    post:
+      operationId: postApiUserAppsList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserAppsListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthGrantListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/user/apps/revoke:
+    post:
+      operationId: postApiUserAppsRevoke
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuthGrantRevokeRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthGrantEntry'
         '400':
           description: 'Invalid value for: body, Invalid value for: header X-API-Key,
             Invalid value for: cookie qod_session'
@@ -9643,6 +9843,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ConsoleLinkView'
+        mcpOAuthIssuer:
+          type: string
     ColumnPolicyDto:
       title: ColumnPolicyDto
       type: object
@@ -11251,6 +11453,68 @@ components:
           type: string
         effect:
           type: string
+    OAuthGrantEntry:
+      title: OAuthGrantEntry
+      type: object
+      required:
+      - id
+      - userId
+      - username
+      - tenant
+      - clientId
+      - clientHost
+      - access
+      - createdAt
+      - live
+      properties:
+        id:
+          type: string
+        userId:
+          type: string
+        username:
+          type: string
+        tenant:
+          type: string
+        clientId:
+          type: string
+        clientHost:
+          type: string
+        clientName:
+          type: string
+        access:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        lastUsedAt:
+          type: string
+          format: date-time
+        capAt:
+          type: string
+          format: date-time
+        live:
+          type: boolean
+        revokedAt:
+          type: string
+          format: date-time
+        revokedReason:
+          type: string
+    OAuthGrantListResponse:
+      title: OAuthGrantListResponse
+      type: object
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/OAuthGrantEntry'
+    OAuthGrantRevokeRequest:
+      title: OAuthGrantRevokeRequest
+      type: object
+      required:
+      - id
+      properties:
+        id:
+          type: string
     OpaTestRequest:
       title: OpaTestRequest
       type: object
@@ -11768,6 +12032,9 @@ components:
           format: int64
         truncated:
           type: boolean
+    ProfileAppsListRequest:
+      title: ProfileAppsListRequest
+      type: object
     ProfileDatabase:
       title: ProfileDatabase
       type: object
@@ -12510,6 +12777,17 @@ components:
           type: string
         disabled:
           type: boolean
+    SetTenantMcpOAuthRequest:
+      title: SetTenantMcpOAuthRequest
+      type: object
+      required:
+      - tenant
+      - enabled
+      properties:
+        tenant:
+          type: string
+        enabled:
+          type: boolean
     SetTenantPatMaxTtlRequest:
       title: SetTenantPatMaxTtlRequest
       type: object
@@ -12673,6 +12951,8 @@ components:
         computeMs:
           type: integer
           format: int64
+        client:
+          type: string
     StatementRunResponse:
       title: StatementRunResponse
       type: object
@@ -12969,6 +13249,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TenantLocationDto'
+    TenantMcpOAuthResponse:
+      title: TenantMcpOAuthResponse
+      type: object
+      required:
+      - tenant
+      - enabled
+      - revoked
+      properties:
+        tenant:
+          type: string
+        enabled:
+          type: boolean
+        revoked:
+          type: integer
+          format: int32
     TenantOpRequest:
       title: TenantOpRequest
       type: object
@@ -13024,6 +13319,7 @@ components:
       - clientSecretSet
       - policyVersion
       - deleteEnabled
+      - mcpOAuth
       properties:
         name:
           type: string
@@ -13061,6 +13357,8 @@ components:
         patMaxTtlSec:
           type: integer
           format: int64
+        mcpOAuth:
+          type: boolean
     TrendBucketEntry:
       title: TrendBucketEntry
       type: object
@@ -13298,6 +13596,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsageGroupEntry'
+    UserAppsListRequest:
+      title: UserAppsListRequest
+      type: object
+      required:
+      - userId
+      properties:
+        userId:
+          type: string
     UserCreateRequest:
       title: UserCreateRequest
       type: object
@@ -13503,6 +13809,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PatNoticeEntry'
+        mcpOAuth:
+          type: boolean
     WorkloadCheckRequest:
       title: WorkloadCheckRequest
       type: object

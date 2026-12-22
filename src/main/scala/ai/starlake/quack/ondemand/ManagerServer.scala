@@ -124,6 +124,12 @@ final class ManagerServer(
     // Users' own S3 credentials (profile/s3/*, self-scoped, on the profile allowlist; user/s3/*,
     // TenantScopeCheck inside the handler). None leaves the routes unmounted; Main always wires it.
     s3Credentials: Option[UserS3CredentialHandlers] = None,
+    // OAuth grants of MCP and the tenant opt-out (profile/apps/*, on the profile allowlist;
+    // user/apps/* and tenant/setMcpOAuth, TenantScopeCheck inside the handler). Main always wires
+    // it, whatever QOD_MCP_OAUTH_ENABLED says (issue #496).
+    oauthGrants: Option[OAuthGrantHandlers] = None,
+    // The OAuth issuer of MCP while OAuth is on, for GET /api/config/client.
+    mcpOAuthIssuer: Option[String] = None,
     // The live staff row of a name and its platform permissions (issue #274,
     // PoolSupervisor.staffPrincipal). The default answers nothing, so every staff session
     // resolves to no session at all: closed.
@@ -941,6 +947,17 @@ final class ManagerServer(
         )
       }
 
+    val oauthGrantEndpoints: List[ServerEndpoint[Any, IO]] =
+      oauthGrants.toList.flatMap { h =>
+        List[ServerEndpoint[Any, IO]](
+          OAuthGrantEndpoints.listMine.serverLogic { case (_, token) => h.listMine(token) },
+          OAuthGrantEndpoints.revokeMine.serverLogic(h.revokeMine(_, _)),
+          OAuthGrantEndpoints.listForUser.scoped(h.listForUser(_, _)),
+          OAuthGrantEndpoints.revokeForUser.scoped(h.revokeForUser(_, _)),
+          OAuthGrantEndpoints.setMcpOAuth.scoped(h.setMcpOAuth(_, _))
+        )
+      }
+
     // Branches (Epic 1). Session-gated per request via TenantScopeCheck inside the handler.
     val branchEndpoints: List[ServerEndpoint[Any, IO]] = branches.toList.flatMap { h =>
       List[ServerEndpoint[Any, IO]](
@@ -1232,7 +1249,8 @@ final class ManagerServer(
               starlakeUrl = Option.when(cfg.auth.management.slIntegrationOn)(
                 cfg.auth.management.slUrl
               ),
-              consoleLinks = consoleLinkViews
+              consoleLinks = consoleLinkViews,
+              mcpOAuthIssuer = mcpOAuthIssuer
             )
           )
         )
@@ -1247,7 +1265,7 @@ final class ManagerServer(
       },
       NodeEndpoints.activeStatements.scoped(activeStmts.list(_)),
       NodeEndpoints.killStatement.scoped(activeStmts.kill(_, _))
-    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ workloadIdentityEndpoints ++ s3CredentialEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
+    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ workloadIdentityEndpoints ++ s3CredentialEndpoints ++ oauthGrantEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
 
     val collisions = ai.starlake.quack.ondemand.module.RouteCollisions.check(endpoints)
     if collisions.nonEmpty then
@@ -1466,6 +1484,9 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     "/api/profile/s3/list",
     "/api/profile/s3/add",
     "/api/profile/s3/remove",
+    // A user's own OAuth grants of MCP (issue #496): the handlers act on the caller's own row.
+    "/api/profile/apps/list",
+    "/api/profile/apps/revoke",
     // Personal access tokens are self-service for every principal, admin or not: the handlers
     // scope every call to the session's own user id, so there is nothing here a regular user
     // could reach beyond its own tokens.

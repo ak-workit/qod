@@ -373,7 +373,8 @@ class ReservedCatalogAliasSpec extends AnyFlatSpec with Matchers with OptionValu
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
   "a manifest import" should "keep a stored reserved catalog alias, with one ERROR line" in {

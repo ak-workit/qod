@@ -24,12 +24,12 @@ object McpOAuthPages:
   val ErrorPath      = "/oauth/error"
   val ConsentPath    = "/oauth/consent"
 
-  val ExpiredText      = "This sign-in has expired. Start again from your client."
-  val InvalidText      = "This sign-in request cannot be read. Start again from your client."
+  val ExpiredText      = "This sign-in has expired. Start again from the application."
+  val InvalidText      = "This sign-in request cannot be read. Start again from the application."
   val NotServedText    = "Sign-in for MCP clients is not available on this server."
   val OtherBrowserText =
-    "This consent page belongs to the browser that signed in. Start again from your client " +
-      "in this browser."
+    "This consent page belongs to the browser that signed in. Start again from the " +
+      "application in this browser."
   val OtherBrowserSignInText =
     "This sign-in cannot be matched to this browser: it was started in another browser, or a " +
       "sign-in started since replaced it. Start again from the application."
@@ -44,7 +44,7 @@ object McpOAuthPages:
   val TooMany    = "Too many attempts. Wait a moment, then try again."
   val MustChange =
     "This account must change its password first. Sign in to the console to change it, then " +
-      "start again from your client."
+      "start again from the application."
   val NotFormText     = "The request is not a form this page sends."
   val NeedsLengthText = "The request must give its length."
   val TooLargeText    = "The request is too large."

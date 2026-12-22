@@ -395,7 +395,8 @@ object ManifestExporter extends LazyLogging:
               )
             }
           },
-          patMaxTtlSec = Some(t.patMaxTtlSec.getOrElse(0L))
+          patMaxTtlSec = Some(t.patMaxTtlSec.getOrElse(0L)),
+          mcpOAuth = Some(!t.mcpOAuthDisabled)
         ),
         manifestRoles,
         manifestGroups,

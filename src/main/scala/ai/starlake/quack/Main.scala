@@ -688,16 +688,17 @@ object Main extends IOApp with LazyLogging:
           .from(mgrCfg.mcp, mgrCfg.auth.management.publicBaseUrl)
           .toOption
           .flatten
-    // Its grants, tokens and codes live next to the user rows they reference, in a pool of their
-    // own, as the PATs do; built only while OAuth is on.
+    mcpOAuth.foreach(s => println(BootPreflight.mcpOAuthLine(s)))
+    // Grants, tokens and codes live next to the user rows they reference, in a pool of their own,
+    // as the PATs do. Always built: users and admins list and revoke grants, and admins set the
+    // tenant opt-out, whatever the switch says; the OAuth routes use it only while OAuth is on.
+    val oauthGrantStore = ai.starlake.quack.ondemand.state.OAuthGrantStore.fromDefaultMetastore(
+      mgrCfg.defaultMetastore.asMap,
+      maxTtlSec = mgrCfg.pat.maxTtlSec,
+      tls = pgTls
+    )
     val mcpOAuthStore: Option[ai.starlake.quack.ondemand.state.OAuthGrantStore] =
-      mcpOAuth.map(_ =>
-        ai.starlake.quack.ondemand.state.OAuthGrantStore.fromDefaultMetastore(
-          mgrCfg.defaultMetastore.asMap,
-          maxTtlSec = mgrCfg.pat.maxTtlSec,
-          tls = pgTls
-        )
-      )
+      mcpOAuth.map(_ => oauthGrantStore)
     // An access token's principal, its owner checked as a PAT's is. MCP's view only: wired into
     // MCP, CredentialScopes' MCP view, RestCaller and audit attribution, never the API's view,
     // the REST data edge or FlightSQL (Q13).
@@ -1407,6 +1408,8 @@ object Main extends IOApp with LazyLogging:
             ai.starlake.quack.ondemand.auth.PatNotices
               .of(patStore.list(u.id), java.time.Instant.now())
           ),
+      // Whoami's mcpOAuth (Quick Connect): None while the manager offers no OAuth sign-in.
+      tenantMcpOAuth = t => mcpOAuth.flatMap(_ => sup.getTenantById(t).map(!_.mcpOAuthDisabled)),
       mcpSignIn = mcpOAuthSignIn
     )
 
@@ -1475,10 +1478,16 @@ object Main extends IOApp with LazyLogging:
       },
       audit = auditRecorder
     )
-    val historyHandlers    = new StatementHistoryHandlers(stmtHistory, sup)
-    val auditHandlers      = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
-    val historyApiHandlers = new ai.starlake.quack.ondemand.api.HistoryHandlers(telemetryStore)
-    val usageHandlers      = new ai.starlake.quack.ondemand.api.UsageHandlers(telemetryStore)
+    val historyHandlers = new StatementHistoryHandlers(stmtHistory, sup)
+    val auditHandlers   = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
+    // A statement an OAuth grant of MCP ran names its chat client, read once per page whatever
+    // the switch says, as grants stay listed while it is off (issue #496).
+    val historyApiHandlers =
+      new ai.starlake.quack.ondemand.api.HistoryHandlers(
+        telemetryStore,
+        oauthGrantStore.clientHosts
+      )
+    val usageHandlers = new ai.starlake.quack.ondemand.api.UsageHandlers(telemetryStore)
     // One composed bearer lookup (session JWT first, then PAT) shared by every
     // handler that needs the caller's identity, not just its scope.
     val bearerSessionOf
@@ -2343,7 +2352,12 @@ object Main extends IOApp with LazyLogging:
         audit = auditRecorder,
         requireEncryption = mgrCfg.requireEncryption,
         tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
-        patCeilingSec = mgrCfg.pat.maxTtlSec
+        patCeilingSec = mgrCfg.pat.maxTtlSec,
+        // A manifest that turns a tenant's OAuth off revoked its grants in the import's
+        // transaction; their statements end here, before the grants are read back, and each is
+        // audited, as the endpoint's.
+        mcpOAuthRevoked = ids =>
+          mcpOAuthRevocations.revokedIds(ids, oauthGrantStore.grantsByIds, by = "opt-out")
       )
 
       // The routed executor (see boot.RoutedExecutor): restriction checks, EffectiveSet
@@ -2485,7 +2499,9 @@ object Main extends IOApp with LazyLogging:
         // A token reads the history of the tokens minted from it, at any depth.
         tokensMintedFrom = (userId, patId) => patStore.listSubtree(userId, patId).map(_.id),
         // The table counts the database list shows, for the databases a member may connect to.
-        tableCountOf = tenantDbs.tableCountFor
+        tableCountOf = tenantDbs.tableCountFor,
+        // A statement an OAuth grant of MCP ran names its chat client (issue #496).
+        clientsOf = oauthGrantStore.clientHosts
       )
       // Users' own S3 credentials (decision 23): self-service on the profile routes, an admin's
       // list and remove on the user routes. The data-folder check reads the live deny set.
@@ -2494,6 +2510,17 @@ object Main extends IOApp with LazyLogging:
         restCaller,
         mgrCfg.userS3.endpoints,
         locationRules.dataFolderOverlap,
+        auditRecorder
+      )
+      // OAuth grants of MCP and the tenant opt-out (issue #496). Sessions and PATs only.
+      val oauthGrantHandlers = new ai.starlake.quack.ondemand.api.OAuthGrantHandlers(
+        oauthGrantStore,
+        sup,
+        ai.starlake.quack.ondemand.api.RestCaller(
+          sessionOf = jwtSessionOf,
+          patOf = patAuthenticator.resolve
+        ),
+        mcpOAuthRevocations,
         auditRecorder
       )
       // The node-to-manager credentials fetch (POST /api/internal/authz/credentials), served by the
@@ -2876,6 +2903,8 @@ object Main extends IOApp with LazyLogging:
         tenantLocations = Some(tenantLocationHandlers),
         workloadIdentity = Some(workloadIdentityHandlers),
         s3Credentials = Some(s3CredentialHandlers),
+        oauthGrants = Some(oauthGrantHandlers),
+        mcpOAuthIssuer = mcpOAuth.map(_.issuer),
         staffPrincipal = sup.staffPrincipal
       )
       // Nodes' verdict and credential calls: a listener of their own, bound with REST.
@@ -3092,7 +3121,7 @@ object Main extends IOApp with LazyLogging:
                   store = store,
                   userStore = userStore,
                   patStore = patStore,
-                  oauthGrantStore = mcpOAuthStore,
+                  oauthGrantStore = Some(oauthGrantStore),
                   catalogReaders = catalogReaders,
                   tracker = tracker,
                   modules = modules,
@@ -3279,10 +3308,11 @@ object Main extends IOApp with LazyLogging:
                   mgrCfg.telemetry,
                   isLeader = () => coordinator.forall(_.isLeader)
                 )
-                // OAuth on MCP (issue #496): the leader deletes spent codes and tokens and revokes
-                // grants past their cap or unused for 30 days. Nothing while OAuth is off.
+                // OAuth on MCP (issue #496): the leader deletes spent codes and tokens and grants
+                // revoked more than 30 days ago, and revokes grants past their cap or unused for
+                // 30 days. It runs while OAuth is off too, as grants made before stay listed.
                 val mcpOAuthSweepFiber: IO[Option[cats.effect.FiberIO[Unit]]] =
-                  mcpOAuthStore.traverse(s =>
+                  Option(oauthGrantStore).traverse(s =>
                     ai.starlake.quack.mcp.oauth.McpOAuthSweep.loop(
                       isLeader = () => coordinator.forall(_.isLeader),
                       sweep = () => s.sweep(),

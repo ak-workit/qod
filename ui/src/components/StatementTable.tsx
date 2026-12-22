@@ -1,5 +1,6 @@
 import type { StatementHistoryRowEntry } from '../api/types';
 import { runPill } from '../history/runPill';
+import { viaClient } from '../history/viaClient';
 
 export function shortTs(iso: string): string {
   try {
@@ -57,6 +58,7 @@ export function StatementTable({
         ) : rows.map(h => {
           const selected = selectedId === h.id;
           const pill = runPill(h);
+          const via = viaClient(h);
           return (
             <tr
               key={h.id}
@@ -66,13 +68,15 @@ export function StatementTable({
               style={{ cursor: 'pointer' }}
             >
               <td className="subtle" style={{ whiteSpace: 'nowrap' }}><code title={h.ts}>{shortTs(h.ts)}</code></td>
-              {columns.user && <td>{h.username}</td>}
+              {columns.user && <td>{h.username}{via && <span className="subtle"> {via}</span>}</td>}
               {columns.tenant && <td>{h.tenant}</td>}
               <td>{h.pool}</td>
               {columns.node && <td><code>{h.nodeId}</code></td>}
               <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                 {h.durationMs} ms
                 {pill && <span className="run-pill">{pill}</span>}
+                {/* A user's own list has no user column: the client rides a pill beside the run's. */}
+                {!columns.user && via && <span className="run-pill">{via}</span>}
               </td>
               <td><StmtStatusBadge status={h.status} /></td>
               <td className="stmt-sql"><code title={h.sql}>{h.sql.trim().replace(/\s+/g, ' ')}</code></td>

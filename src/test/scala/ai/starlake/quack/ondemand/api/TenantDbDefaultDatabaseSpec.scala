@@ -234,7 +234,8 @@ class TenantDbDefaultDatabaseSpec extends AnyFlatSpec with Matchers with OptionV
       sup,
       managerVersion = "test",
       hostname = "host",
-      requireEncryption = false
+      requireEncryption = false,
+      mcpOAuthRevoked = _ => ()
     )
 
   "a manifest import" should "import the row without a mismatched defaultDatabase, logging it" in {

@@ -107,6 +107,10 @@ CASES = [
     (["profile", "s3", "remove", "0123abcd"], "POST", "/api/profile/s3/remove", {}, {"id": "0123abcd"}),
     (["user", "s3", "list", "u-1"], "POST", "/api/user/s3/list", {}, {"userId": "u-1"}),
     (["user", "s3", "remove", "u-1", "0123abcd"], "POST", "/api/user/s3/remove", {}, {"userId": "u-1", "id": "0123abcd"}),
+    (["profile", "apps", "list"], "POST", "/api/profile/apps/list", {}, {}),
+    (["profile", "apps", "revoke", "oag-1"], "POST", "/api/profile/apps/revoke", {}, {"id": "oag-1"}),
+    (["user", "apps", "list", "u-1"], "POST", "/api/user/apps/list", {}, {"userId": "u-1"}),
+    (["user", "apps", "revoke", "oag-1"], "POST", "/api/user/apps/revoke", {}, {"id": "oag-1"}),
     (
         ["tenant", "set-disabled", "acme", "--disabled"],
         "POST",
