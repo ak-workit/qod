@@ -649,17 +649,24 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     e.tenant.exists(_.startsWith("tttt")) shouldBe true
   }
 
-  // An OAuth value of MCP (issue #496) typed or posted as the user name, the rule FlightSQL and the
-  // front door apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with
-  // no `username`, so the tenant's admins never read a token, a refresh token or a code in it.
+  // A credential QoD mints (an OAuth value of MCP, issue #496, or a PAT) typed or posted as the user
+  // name, the rule FlightSQL and the front door apply (CredentialNames.isCredential): the row is
+  // still written, as `anonymous` with no `username`, so the tenant's admins never read a token, a
+  // refresh token or a code in it.
   private val OAuthSecret = "S3cr3tPart0fTheV4lue"
   private val OAuthNames  =
-    List(s"qod_oat_$OAuthSecret", s"qod_ort_$OAuthSecret", s"  qod_oac_$OAuthSecret ")
+    List(
+      s"qod_oat_$OAuthSecret",
+      s"qod_ort_$OAuthSecret",
+      s"  qod_oac_$OAuthSecret ",
+      s"qod_pat_$OAuthSecret"
+    )
 
   private def holdsNoPartOf(e: ai.starlake.quack.ondemand.telemetry.AuditEvent): Unit =
     (e.actor :: e.detail.values.toList).foreach { text =>
       text should not include OAuthSecret
       text should not include "qod_o"
+      text should not include "qod_pat_"
     }
 
   /** A REAL authentication service whose basic chain is one provider named as the database

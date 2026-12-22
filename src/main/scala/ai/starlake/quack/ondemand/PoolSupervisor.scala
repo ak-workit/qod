@@ -3,6 +3,7 @@ package ai.starlake.quack.ondemand
 import ai.starlake.quack.ondemand.initsql.InitSqlTrust
 import java.util.Locale
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
+import ai.starlake.quack.edge.auth.CredentialNames
 import ai.starlake.quack.model.{
   BranchStatus,
   DuckDbCatalogs,
@@ -5961,143 +5962,154 @@ final class PoolSupervisor(
               // only the lists the caller named: the built-in defaults are for a fresh user
               // and must never widen an existing user's access, so they are not even
               // resolved for an existing row (a tenant missing a built-in cannot refuse it).
-              val prior         = store.findUser(resolvedTenantId, username)
-              val existedBefore = !failIfExists && prior.isDefined
-              // An upsert over a staff row that moves it to another kind takes its platform
-              // roles away before the kind write; a row that becomes staff gets exactly the
-              // roles named (none included) after it, so edges left from an earlier stint never
-              // come back. An upsert over a staff row naming none leaves its roles.
-              val wasStaff = prior.exists(
-                _.kind.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
-              )
-              val clearBefore                        = existedBefore && wasStaff && !staff
-              val platformWrite: Option[Set[String]] =
-                platformIds.toOption.filter(ids => staff && (ids.nonEmpty || !wasStaff))
-              // An upsert never moves a superuser to another kind: that would demote it and
-              // replace its password past user/update's self and last-superuser guards. Refused
-              // before anything is written.
-              val keepsSuperuser: Either[SupervisorError, Unit] =
-                val demotes = existedBefore && resolvedTenantId.isEmpty &&
-                  prior.exists(_.isSuperuser) &&
-                  !ai.starlake.quack.ondemand.state.UserKind.isSuperuser(resolvedTenantId, kind)
-                if demotes then
-                  Left(
-                    SupervisorError.NameTaken(
-                      s"a superuser named '$username' already exists; demote it with user/update"
+              val prior = store.findUser(resolvedTenantId, username)
+              // A credential QoD mints is never a new user's name (issue #496): a new row so named
+              // is refused before anything is written. A row that exists keeps its name, and a
+              // manifest import and the boot seeding write through the store, unjudged, so a
+              // backup holding such a name still restores.
+              if prior.isEmpty && CredentialNames.isCredential(username) then
+                Left(SupervisorError.InvalidArgument(CredentialNames.ReservedNameRefusal))
+              else
+                val existedBefore = !failIfExists && prior.isDefined
+                // An upsert over a staff row that moves it to another kind takes its platform
+                // roles away before the kind write; a row that becomes staff gets exactly the
+                // roles named (none included) after it, so edges left from an earlier stint never
+                // come back. An upsert over a staff row naming none leaves its roles.
+                val wasStaff = prior.exists(
+                  _.kind.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
+                )
+                val clearBefore                        = existedBefore && wasStaff && !staff
+                val platformWrite: Option[Set[String]] =
+                  platformIds.toOption.filter(ids => staff && (ids.nonEmpty || !wasStaff))
+                // An upsert never moves a superuser to another kind: that would demote it and
+                // replace its password past user/update's self and last-superuser guards. Refused
+                // before anything is written.
+                val keepsSuperuser: Either[SupervisorError, Unit] =
+                  val demotes = existedBefore && resolvedTenantId.isEmpty &&
+                    prior.exists(_.isSuperuser) &&
+                    !ai.starlake.quack.ondemand.state.UserKind.isSuperuser(resolvedTenantId, kind)
+                  if demotes then
+                    Left(
+                      SupervisorError.NameTaken(
+                        s"a superuser named '$username' already exists; demote it with user/update"
+                      )
+                    )
+                  else Right(())
+                // Names are resolved before anything is written: a refused membership leaves
+                // no user row behind.
+                keepsSuperuser
+                  .flatMap(_ =>
+                    resolveMemberships(
+                      resolvedTenantId,
+                      memberships,
+                      applyDefaults = !existedBefore
                     )
                   )
-                else Right(())
-              // Names are resolved before anything is written: a refused membership leaves
-              // no user row behind.
-              keepsSuperuser
-                .flatMap(_ =>
-                  resolveMemberships(resolvedTenantId, memberships, applyDefaults = !existedBefore)
-                )
-                .flatMap { resolved =>
-                  prior
-                    .filter(_ => clearBefore)
-                    .foreach(p => store.setUserPlatformRoles(p.id, Set.empty))
-                  // Create always sets email, even to None (clearing is not meaningful on a
-                  // brand-new row, but a fresh insert with no email is the common case).
-                  val out = userStore.upsertUser(
-                    resolvedTenantId,
-                    username,
-                    password,
-                    kind,
-                    mustChangePassword = Some(mustChangePassword),
-                    email = Some(effEmail),
-                    enabled = Option.when(!enabled)(false),
-                    insertOnly = failIfExists
-                  )
-                  if failIfExists && !out.inserted then
-                    Left(SupervisorError.InvalidArgument(s"user already exists: $username"))
-                  else
-                    // Race guards: a row seen as existing but deleted meanwhile is a fresh
-                    // insert and gets its defaults now; a row seen as fresh but created
-                    // concurrently keeps only the explicit lists.
-                    val toAttach: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
-                      if out.inserted && existedBefore then
-                        resolveMemberships(resolvedTenantId, memberships, applyDefaults = true)
-                      else if out.inserted then Right(resolved)
-                      else
-                        memberships match
-                          case UserMemberships.Requested(r, g) =>
-                            Right(
-                              (
-                                if r.isDefined then resolved._1 else Nil,
-                                if g.isDefined then resolved._2 else Nil
-                              )
-                            )
-                          case UserMemberships.IdpManaged => Right((Nil, Nil))
-                    val attached: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
-                      toAttach.flatMap { case (attachRoles, attachGroups) =>
-                        if attachRoles.isEmpty && attachGroups.isEmpty then
-                          Right((attachRoles, attachGroups))
+                  .flatMap { resolved =>
+                    prior
+                      .filter(_ => clearBefore)
+                      .foreach(p => store.setUserPlatformRoles(p.id, Set.empty))
+                    // Create always sets email, even to None (clearing is not meaningful on a
+                    // brand-new row, but a fresh insert with no email is the common case).
+                    val out = userStore.upsertUser(
+                      resolvedTenantId,
+                      username,
+                      password,
+                      kind,
+                      mustChangePassword = Some(mustChangePassword),
+                      email = Some(effEmail),
+                      enabled = Option.when(!enabled)(false),
+                      insertOnly = failIfExists
+                    )
+                    if failIfExists && !out.inserted then
+                      Left(SupervisorError.InvalidArgument(s"user already exists: $username"))
+                    else
+                      // Race guards: a row seen as existing but deleted meanwhile is a fresh
+                      // insert and gets its defaults now; a row seen as fresh but created
+                      // concurrently keeps only the explicit lists.
+                      val toAttach: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
+                        if out.inserted && existedBefore then
+                          resolveMemberships(resolvedTenantId, memberships, applyDefaults = true)
+                        else if out.inserted then Right(resolved)
                         else
-                          Try(
-                            store.addUserMemberships(
-                              out.id,
-                              attachRoles.map(_.id),
-                              attachGroups.map(_.id)
-                            )
-                          ).toEither.left
-                            .map { t =>
-                              logger.error(
-                                s"createUser: could not attach memberships to user ${out.id}",
-                                t
+                          memberships match
+                            case UserMemberships.Requested(r, g) =>
+                              Right(
+                                (
+                                  if r.isDefined then resolved._1 else Nil,
+                                  if g.isDefined then resolved._2 else Nil
+                                )
                               )
-                              SupervisorError.Internal("could not attach memberships")
-                            }
-                            .map(_ => (attachRoles, attachGroups))
-                      }
-                    val withPlatform: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
-                      attached.flatMap { r =>
-                        platformWrite match
-                          case None      => Right(r)
-                          case Some(ids) =>
-                            Try(store.setUserPlatformRoles(out.id, ids)).toEither.left
+                            case UserMemberships.IdpManaged => Right((Nil, Nil))
+                      val attached: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
+                        toAttach.flatMap { case (attachRoles, attachGroups) =>
+                          if attachRoles.isEmpty && attachGroups.isEmpty then
+                            Right((attachRoles, attachGroups))
+                          else
+                            Try(
+                              store.addUserMemberships(
+                                out.id,
+                                attachRoles.map(_.id),
+                                attachGroups.map(_.id)
+                              )
+                            ).toEither.left
                               .map { t =>
                                 logger.error(
-                                  s"createUser: could not set the platform roles of user ${out.id}",
+                                  s"createUser: could not attach memberships to user ${out.id}",
                                   t
                                 )
-                                SupervisorError.Internal("could not set platform roles")
+                                SupervisorError.Internal("could not attach memberships")
                               }
-                              .map(_ => r)
-                      }
-                    withPlatform match
-                      case Left(err) =>
-                        // The row's kind or platform roles may have moved (an upsert over a
-                        // staff row, or one becoming staff): drop the staff cache too.
-                        if staff || wasStaff then invalidateEffectiveCache()
-                        // User rows and edges live in two connection pools, so they cannot
-                        // share a transaction: undo the user row we just inserted.
-                        if out.inserted then
-                          Try(store.deleteUser(out.id)).failed.foreach(e =>
-                            logger.error(
-                              s"createUser: could not remove user ${out.id} after a failed " +
-                                s"membership attach: ${e.getMessage}",
-                              e
+                              .map(_ => (attachRoles, attachGroups))
+                        }
+                      val withPlatform: Either[SupervisorError, (List[RbacRole], List[RbacGroup])] =
+                        attached.flatMap { r =>
+                          platformWrite match
+                            case None      => Right(r)
+                            case Some(ids) =>
+                              Try(store.setUserPlatformRoles(out.id, ids)).toEither.left
+                                .map { t =>
+                                  logger.error(
+                                    s"createUser: could not set the platform roles of user ${out.id}",
+                                    t
+                                  )
+                                  SupervisorError.Internal("could not set platform roles")
+                                }
+                                .map(_ => r)
+                        }
+                      withPlatform match
+                        case Left(err) =>
+                          // The row's kind or platform roles may have moved (an upsert over a
+                          // staff row, or one becoming staff): drop the staff cache too.
+                          if staff || wasStaff then invalidateEffectiveCache()
+                          // User rows and edges live in two connection pools, so they cannot
+                          // share a transaction: undo the user row we just inserted.
+                          if out.inserted then
+                            Try(store.deleteUser(out.id)).failed.foreach(e =>
+                              logger.error(
+                                s"createUser: could not remove user ${out.id} after a failed " +
+                                  s"membership attach: ${e.getMessage}",
+                                e
+                              )
                             )
+                          Left(err)
+                        case Right((attachRoles, attachGroups)) =>
+                          // A staff row, or one that was, also drops the staff cache: it may hold
+                          // a miss for this name, or the row's former permissions.
+                          if attachRoles.nonEmpty || attachGroups.nonEmpty || staff || wasStaff then
+                            invalidateEffectiveCache()
+                          val u = RbacUser(
+                            out.id,
+                            resolvedTenantId,
+                            username,
+                            kind,
+                            enabled = enabled,
+                            mustChangePassword = mustChangePassword,
+                            email = effEmail
                           )
-                        Left(err)
-                      case Right((attachRoles, attachGroups)) =>
-                        // A staff row, or one that was, also drops the staff cache: it may hold
-                        // a miss for this name, or the row's former permissions.
-                        if attachRoles.nonEmpty || attachGroups.nonEmpty || staff || wasStaff then
-                          invalidateEffectiveCache()
-                        val u = RbacUser(
-                          out.id,
-                          resolvedTenantId,
-                          username,
-                          kind,
-                          enabled = enabled,
-                          mustChangePassword = mustChangePassword,
-                          email = effEmail
-                        )
-                        store.upsertUserIdentity(u)
-                        Right(u)
-                }
+                          store.upsertUserIdentity(u)
+                          Right(u)
+                  }
   }
 
   /** Names -> rows for a user create, before anything is written. */

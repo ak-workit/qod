@@ -661,13 +661,15 @@ final class AuthHandlers(
     }
 
   /** The actor and the `username` detail of the audit row of a public auth route, for the user name
-    * the caller typed. An OAuth value of MCP (issue #496), by the rule FlightSQL and the front door
-    * apply ([[ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue]]), is recorded as `anonymous`
+    * the caller typed. A credential QoD mints (a PAT or an OAuth value of MCP, issue #496), by the
+    * rule FlightSQL and the front door apply
+    * ([[ai.starlake.quack.edge.auth.CredentialNames.isCredential]]), is recorded as `anonymous`
     * with no `username`, so no row keeps a token, a refresh token or a code typed as a user name.
     * The route's answer does not change.
     */
   private def typedName(username: String): (String, Map[String, String]) =
-    if ai.starlake.quack.edge.EdgeHandshake.namesOAuthValue(username) then ("anonymous", Map.empty)
+    if ai.starlake.quack.edge.auth.CredentialNames.isCredential(username) then
+      ("anonymous", Map.empty)
     else (username, Map("username" -> username))
 
   /** Password login. The tenant is named by its id, in any letter case (not by its display name).
