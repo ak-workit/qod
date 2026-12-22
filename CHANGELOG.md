@@ -31,6 +31,11 @@
   node's `transient`. History now holds a row per try, the retry's `ok` included, and a retry that
   fails in transport is recorded against its own node, so when a write's outcome is unknown the
   history names the node it may have committed on.
+- **An SSO sign-in comes back to the page it started on.** The console started every OIDC sign-in
+  with no return path, so it always landed on the console's first page: a deep link such as
+  `/ui/t/acme/pools`, or a page whose session had expired, lost its place after the identity
+  provider. It now comes back to that page and query, less any `error` parameter, so a retry from
+  the sign-in error page does not land on the same error.
 
 ### Added
 
@@ -153,6 +158,20 @@
   `JWT_PUBLIC_KEY_PATH` set and `JWT_ISSUER` or `JWT_AUDIENCE` empty, the provider accepts any token
   its key signed, whatever service it was minted for; boot names the missing setting on stderr. The
   Starflow pairing, whose sessions carry neither claim, is not warned.
+- **An SSO sign-in no longer sends the browser to another site.** The return path of an OIDC
+  sign-in (`returnTo`) was refused when it named an absolute URL, started with `//` or held a
+  backslash, but not when it held a tab or a line break, which a browser drops from a URL before
+  reading it: a link carrying `returnTo=/%09/evil.com` sent whoever signed in through it to
+  `//evil.com`, an open redirect from the manager's own sign-in page that a phishing link could use.
+  A path holding any control character, as written or once decoded, now falls back to `/ui/` like
+  the other refused paths. The session cookie, `HttpOnly` on the manager's host, never reached the
+  other site.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@danielzurawski](https://github.com/danielzurawski) (#504, #506)
 
 ## 0.17.3
 
