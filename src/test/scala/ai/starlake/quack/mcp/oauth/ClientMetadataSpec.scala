@@ -29,6 +29,22 @@ class ClientMetadataSpec extends AnyFlatSpec with Matchers with EitherValues:
     ClientMetadata.parse(Client, doc).value.clientName shouldBe None
   }
 
+  it should "take a client whose auth methods list names none, whatever method it declares" in {
+    // ChatGPT's document: private_key_jwt as its method, none among the methods it supports.
+    val doc =
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],""" +
+        """"token_endpoint_auth_method":"private_key_jwt",""" +
+        """"token_endpoint_auth_methods_supported":["none","private_key_jwt"]}"""
+    ClientMetadata.parse(Client, doc).value.redirectUris shouldBe List(Redirect)
+  }
+
+  it should "read the auth methods list before the declared method" in {
+    val doc =
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],""" +
+        """"token_endpoint_auth_method":"none","token_endpoint_auth_methods_supported":["private_key_jwt"]}"""
+    ClientMetadata.parse(Client, doc).left.value shouldBe ClientMetadata.BadAuthMethod
+  }
+
   it should "refuse each broken rule by its name, never quoting the document" in
     List(
       "[1]"                     -> "not a JSON object",
@@ -41,7 +57,15 @@ class ClientMetadataSpec extends AnyFlatSpec with Matchers with EitherValues:
       s"""{"client_id":"$Client","redirect_uris":["relative/path"]}""" -> "redirect_uris",
       s"""{"client_id":"$Client","redirect_uris":[42]}"""              -> "redirect_uris",
       s"""{"client_id":"$Client","redirect_uris":["$Redirect"],"token_endpoint_auth_method":"client_secret_basic"}""" ->
-        "token_endpoint_auth_method"
+        "token_endpoint_auth_method",
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],"token_endpoint_auth_methods_supported":["private_key_jwt"]}""" ->
+        "token_endpoint_auth_methods_supported",
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],"token_endpoint_auth_methods_supported":[]}""" ->
+        "token_endpoint_auth_methods_supported",
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],"token_endpoint_auth_methods_supported":"none"}""" ->
+        "token_endpoint_auth_methods_supported",
+      s"""{"client_id":"$Client","redirect_uris":["$Redirect"],"token_endpoint_auth_methods_supported":null}""" ->
+        "token_endpoint_auth_methods_supported"
     ).foreach { case (doc, rule) =>
       withClue(s"$doc: ") {
         val err = ClientMetadata.parse(Client, doc).left.value
