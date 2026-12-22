@@ -171,3 +171,21 @@ def s3_add(
 def s3_remove(ctx: typer.Context, credential_id: str = typer.Argument(..., metavar="ID", help="The credential id (from `qod profile s3 list`).")):
     """Remove one of your S3 credentials."""
     call(ctx, "POST", "/api/profile/s3/remove", body={"id": credential_id})
+
+
+apps_app = typer.Typer(help="Chat clients you signed in to MCP with OAuth: list them and revoke them.")
+app.add_typer(apps_app, name="apps")
+
+
+@apps_app.command("list")
+@covers("POST", "/api/profile/apps/list")
+def apps_list(ctx: typer.Context):
+    """Your OAuth grants of MCP: the client, the access level, when it was made and last used."""
+    call(ctx, "POST", "/api/profile/apps/list", body={})
+
+
+@apps_app.command("revoke")
+@covers("POST", "/api/profile/apps/revoke", {"id": "ID"})
+def apps_revoke(ctx: typer.Context, grant_id: str = typer.Argument(..., metavar="ID", help="The grant id (from `qod profile apps list`).")):
+    """Revoke one of your grants: its client is signed out and its running statements end."""
+    call(ctx, "POST", "/api/profile/apps/revoke", body={"id": grant_id})

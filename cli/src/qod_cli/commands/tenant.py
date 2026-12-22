@@ -213,6 +213,30 @@ def set_pat_max_ttl(
         typer.echo(f"{tenant}: tokens now live {limit}; {tokens} stopped{yours}.")
 
 
+@app.command("set-mcp-oauth")
+@covers("POST", "/api/tenant/setMcpOAuth", {"tenant": "TENANT", "enabled": "--enabled/--disabled"})
+def set_mcp_oauth(
+    ctx: typer.Context,
+    tenant: str = typer.Argument(..., metavar="TENANT"),
+    enabled: bool = typer.Option(..., "--enabled/--disabled", help="Whether the tenant's chat clients may sign in to MCP with OAuth."),
+):
+    """Let the tenant's chat clients sign in to MCP with OAuth, or stop them.
+
+    --disabled revokes every grant of the tenant at once and ends their running statements;
+    --enabled brings none of them back. Personal access tokens are not affected.
+    """
+    data = call(ctx, "POST", "/api/tenant/setMcpOAuth", body={"tenant": tenant, "enabled": enabled}, quiet=True)
+    if ctx.obj.json_output:
+        render(data, True)
+        return
+    if data.get("enabled"):
+        typer.echo(f"{tenant}: chat clients may sign in with OAuth; no revoked grant comes back.")
+    else:
+        n = data.get("revoked", 0)
+        grants = "1 grant" if n == 1 else f"{n} grants"
+        typer.echo(f"{tenant}: chat clients can no longer sign in with OAuth; {grants} revoked.")
+
+
 @app.command("opa-test")
 @covers(
     "POST",
