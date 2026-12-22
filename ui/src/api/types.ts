@@ -313,6 +313,9 @@ export interface ClientConfigResponse {
   starlakeUrl?: string | null;
   /** Sidebar links the manager's modules declare, each for its audience (absent before 0.15.4). */
   consoleLinks?: ConsoleLinkView[];
+  /** The MCP OAuth issuer when chat clients may sign in to MCP with OAuth (QOD_MCP_OAUTH_ENABLED);
+   *  absent when off and from an older manager. Chat clients add `<issuer>/mcp/t/<tenant id>`. */
+  mcpOAuthIssuer?: string | null;
 }
 
 /** A module's sidebar link to one of its own pages outside the console (an origin-relative path). */
@@ -408,6 +411,8 @@ export interface TenantResponse {
   clientSecretSet: boolean;
   // The tenant's maximum token lifetime in seconds; absent when none.
   patMaxTtlSec?: number | null;
+  /** False when the tenant turned OAuth sign-in for chat clients off; absent from an older manager. */
+  mcpOAuth?: boolean;
 }
 
 export interface SetTenantDisabledRequest {
@@ -575,6 +580,34 @@ export interface S3Credential {
 
 export interface S3CredentialListResponse {
   credentials: S3Credential[];
+}
+
+/** One OAuth grant of MCP: a chat client a user signed in to MCP with. Never a token. */
+export interface OAuthGrantEntry {
+  id: string;
+  userId: string;
+  username: string;
+  tenant: string;
+  clientId: string;
+  clientHost: string;
+  clientName?: string | null;
+  access: string;              // RO | RW
+  createdAt: string;
+  lastUsedAt?: string | null;
+  capAt?: string | null;       // when the grant ends whatever its use
+  live: boolean;
+  revokedAt?: string | null;
+  revokedReason?: string | null; // client | user | admin | opt_out | cap | idle | reuse
+}
+
+export interface OAuthGrantListResponse {
+  grants: OAuthGrantEntry[];
+}
+
+export interface TenantMcpOAuthResponse {
+  tenant: string;
+  enabled: boolean;
+  revoked: number;
 }
 
 export interface ProfileS3AddRequest {
@@ -1662,6 +1695,8 @@ export interface StatementHistoryRowEntry {
   status: string;
   error: string | null;
   patId?: string | null;
+  /** The client host of the OAuth grant that ran the statement, while the grant exists. */
+  client?: string | null;
   shape?: string | null;
   runMode?: string;
   fragments?: number | null;

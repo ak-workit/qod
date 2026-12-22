@@ -5,6 +5,7 @@ import BranchPanel from '../components/BranchPanel';
 import DatabaseSection from '../components/DatabaseSection';
 import DuckLakeDbSection from '../components/DuckLakeDbSection';
 import MaintenancePanel from '../components/MaintenancePanel';
+import { McpOAuthSection } from '../components/McpOAuthSection';
 import { PatMaxTtlSection } from '../components/PatMaxTtlSection';
 import PoolSection from '../components/PoolSection';
 import { WorkloadIdentitiesSection } from '../components/WorkloadIdentitiesSection';
@@ -109,6 +110,7 @@ export function AccessControlPage() {
           ? <div className="login-err">Error: {error}</div>
           : <div className="loading">Loading...</div>}
       {row && <PatMaxTtlSection key={`pat-max-${tenant}`} tenant={row} onSaved={() => { void reload(); }} />}
+      {row && <McpOAuthSection key={`mcp-oauth-${tenant}`} tenant={row} onSaved={() => { void reload(); }} />}
       {/* Keyed on the tenant: a half-typed folder must never survive a change of tenant. */}
       <AuthorizedLocationsSection key={tenant} tenant={tenant} />
     </>

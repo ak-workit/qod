@@ -12,6 +12,7 @@ import type { UsageDayEntry, StatementHistoryRowEntry } from '../api/types';
 import { StatementTable } from '../components/StatementTable';
 import { StatementDrawer } from '../components/StatementDrawer';
 import { PatSection } from '../components/PatSection';
+import ConnectedAppsCard from '../components/ConnectedAppsCard';
 import { S3CredentialsSection } from '../components/S3CredentialsSection';
 import { RecoverTablesSection } from '../components/RecoverTablesSection';
 
@@ -181,7 +182,9 @@ export default function Profile() {
       </div>
       )}
 
-      {section === 'tokens' && <PatSection />}
+      {/* Connected apps for tenant sessions only: staff are refused the route (admin_required), and
+          no superuser holds a grant (a chat client signs in through a tenant). */}
+      {section === 'tokens' && <><PatSection />{!staff && !superuser && <ConnectedAppsCard mode="mine" />}</>}
 
       {section === 's3' && <S3CredentialsSection />}
 

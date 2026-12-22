@@ -6,6 +6,7 @@ import type {
 } from '../api/types';
 import EffectivePermsCard from './EffectivePermsCard';
 import UserS3CredentialsCard from './UserS3CredentialsCard';
+import ConnectedAppsCard from './ConnectedAppsCard';
 import UserPoolGrantsCard from './UserPoolGrantsCard';
 import MultiSelectDropdown from './MultiSelectDropdown';
 import { DeleteIcon, EditIcon } from './Icons';
@@ -503,6 +504,8 @@ export default function UserSection({
                       <UserPoolGrantsCard userId={u.id} tenantId={tenantIdOfRow(u.tenant)!} pools={pools} onChange={reload} />
                     )}
                     <UserS3CredentialsCard userId={u.id} />
+                    {/* A superuser or staff row (no tenant) holds no grant. */}
+                    {u.tenant != null && <ConnectedAppsCard mode="user" userId={u.id} />}
                   </td>
                 </tr>
               )] : [];
