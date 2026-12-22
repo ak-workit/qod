@@ -93,9 +93,8 @@ final class ManagerServer(
     // unmounted; Main always wires it. SCIM clients authenticate with Authorization:
     // Bearer, which the guard accepts for /api/scim/ paths only.
     scim: Option[ScimHandlers] = None,
-    // Canonicalizes a URL-path tenant (id OR display name) to its id before the
-    // perimeter scope check: SCIM base URLs are routinely configured with the
-    // display name, and manageableTenants holds ids. None = unknown, compare raw.
+    // The id of the tenant a URL names, in any letter case, for the perimeter scope
+    // check: manageableTenants holds ids. None = unknown, compare raw.
     canonicalTenantIdOf: String => Option[String] = _ => None,
     // The MCP endpoints (POST /mcp and POST /mcp/t/<tenant>) and, while OAuth is on, the
     // discovery documents and POST /oauth/token and /oauth/revoke (issue #496), pre-built by Main

@@ -6,9 +6,9 @@ import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
 
-/** REST handlers for pool grants (`/api/pool/permission/...`). Resolves `tenant` (display name OR
-  * id) the same way the role/group handlers do. The grant principal is either `userId` or
-  * `groupId`; passing both is a 400.
+/** REST handlers for pool grants (`/api/pool/permission/...`). Resolves `tenant`, a tenant's id,
+  * the same way the role/group handlers do. The grant principal is either `userId` or `groupId`;
+  * passing both is a 400.
   */
 final class PoolPermissionHandlers(
     sup: PoolSupervisor,

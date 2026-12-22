@@ -228,11 +228,11 @@ class ManifestImporterApplySpec extends AnyFlatSpec with Matchers:
 
   it should "drop tenant-db registry rows under a tenant with tenantDbs: [] but never call dropDatabase" in {
     val s = new InMemoryControlPlaneStore()
-    s.upsertTenant(Tenant(id = "t-tpch", displayName = "tpch"))
+    s.upsertTenant(Tenant(id = "tpch", displayName = "TPC-H"))
     s.upsertTenantDb(
       TenantDb(
         id = "td-1",
-        tenantId = "t-tpch",
+        tenantId = "tpch",
         name = "tpch_tpch1",
         kind = TenantDbKind.DuckLake,
         metastore = Map.empty,
@@ -246,7 +246,7 @@ class ManifestImporterApplySpec extends AnyFlatSpec with Matchers:
     // Registry row gone. (We never call `dbAdmin.dropDatabase` -- the importer
     // has no DbAdmin handle at all, so there is nothing to assert beyond the
     // registry deletion.)
-    s.listTenantDbs("t-tpch") shouldBe empty
+    s.listTenantDbs("tpch") shouldBe empty
   }
 
   it should "reject a tenant-db carrying an injected pg connection param via TenantDb.validate" in {

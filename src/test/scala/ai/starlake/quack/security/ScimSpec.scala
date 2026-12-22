@@ -38,8 +38,7 @@ class ScimSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers with B
   override def beforeAll(): Unit =
     fix = freshStore()
     addTenantB(fix)
-    // A globex tenant admin, to prove a tenant-scoped credential works against a
-    // display-name base URL (globex's id is t-globex01, unlike acme where id = name).
+    // A globex tenant admin: globex's id is t-globex01, unlike acme, where id = display name.
     fix.store.upsertUserWithHash(
       Some(GlobexTenantId),
       "gina",
@@ -130,17 +129,15 @@ class ScimSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers with B
     val r = harness.httpClient.send(b.build(), HttpResponse.BodyHandlers.ofString())
     r.statusCode() shouldBe 200
 
-  it should "admit a tenant admin on a display-name base URL (id != name)" in:
-    // Login by tenant id (the login form's own id-or-name handling is not under
-    // test here); the display-name leg under test is the SCIM base URL below.
+  it should "admit a tenant admin on a base URL naming the tenant's id, never its display name" in:
     val ginaToken = harness.mintToken("gina", "ginapw", Some(GlobexTenantId))
-    val b         = HttpRequest
-      .newBuilder(URI.create(scimUrl("Users", tenant = GlobexTenantName)))
-      .header("X-API-Key", ginaToken)
-      .GET()
-      .timeout(RequestTimeout)
-    val r = harness.httpClient.send(b.build(), HttpResponse.BodyHandlers.ofString())
-    withClue(r.body())(r.statusCode() shouldBe 200)
+    def users(tenant: String, bearer: String) =
+      scim("GET", scimUrl("Users", tenant = tenant), bearer = Some(bearer))
+    val own = users(GlobexTenantId, ginaToken)
+    withClue(own.body())(own.statusCode() shouldBe 200)
+    users(GlobexTenantName, ginaToken).statusCode() shouldBe 403
+    // A superuser passes the scope check, so it reads that no tenant is so named.
+    users(GlobexTenantName, session).statusCode() shouldBe 404
 
   it should "admit a tenant admin session on its own tenant" in:
     val aliceToken = harness.mintToken(AliceUsername, AlicePassword, Some(TenantName))
@@ -189,7 +186,7 @@ class ScimSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers with B
       withClue(own.body())(own.statusCode() shouldBe 200)
       own.body() should include("urn:ietf:params:scim:api:messages:2.0:ListResponse")
       // Another tenant's base URL: the PAT carries its owner's tenant scope and nothing more.
-      val crossed = listUsers(GlobexTenantName)
+      val crossed = listUsers(GlobexTenantId)
       withClue(crossed.body())(crossed.statusCode() shouldBe 403)
       // An encoded slash after `scim` is one segment the router reads as `scim/x`: the bearer is
       // no credential there.
@@ -304,7 +301,7 @@ class ScimSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers with B
 
   it should "not expose another tenant's user by id" in:
     val id = fix.store.findUser(Some(TenantId), "carol@example.com").map(_.id).get
-    val r  = scim("GET", scimUrl(s"Users/$id", tenant = GlobexTenantName))
+    val r  = scim("GET", scimUrl(s"Users/$id", tenant = GlobexTenantId))
     r.statusCode() shouldBe 404
 
   it should "never list or match the superuser realm" in:

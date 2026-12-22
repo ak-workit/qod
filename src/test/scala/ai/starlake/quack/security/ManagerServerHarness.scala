@@ -617,7 +617,7 @@ object ManagerServerHarness:
     }
 
     val statementStore     = new StatementHistoryStore()
-    val historyHandlers    = new StatementHistoryHandlers(statementStore, sup)
+    val historyHandlers    = new StatementHistoryHandlers(statementStore)
     val auditHandlers      = new AuditHandlers(telemetryStore)
     val historyApiHandlers = new HistoryHandlers(telemetryStore)
     val usageHandlers      = new UsageHandlers(telemetryStore)
@@ -738,7 +738,6 @@ object ManagerServerHarness:
       // Mirror Main: session JWT first, then PAT, then an OAuth access token of MCP.
       t => bearerSessionOf(t).orElse(mcpOAuthAuth.flatMap(_.sessionOf(t))),
       telemetryStore,
-      id => sup.getTenantById(id),
       sup,
       restCaller,
       // Mirror Main: the tokens minted from a token, from the PAT store when wired.

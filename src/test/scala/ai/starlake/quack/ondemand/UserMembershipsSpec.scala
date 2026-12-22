@@ -198,7 +198,7 @@ class UserMembershipsSpec extends AnyFlatSpec with Matchers:
       one.groups shouldBe List(team.name)
       // The bulk path behind user/list answers the same.
       val listed = sup.effectiveSetsForUsers(List(sup.findUserById(u.id).get))(u.id)
-      handlers.toResponse(listed, Map.empty).directRoles shouldBe List(analyst.name)
+      handlers.toResponse(listed).directRoles shouldBe List(analyst.name)
     }
 
   "REST user/create" should "answer 500 with a generic message when attaching fails" in withSup(

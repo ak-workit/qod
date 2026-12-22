@@ -168,7 +168,6 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
     val handlers              = new ProfileHandlers(
       tokens.get,
       NoopTelemetryStore,
-      sup.getTenantById,
       sup,
       RestCaller(sessionOf = tokens.get, patOf = pats.get),
       tokensMintedFrom = (_, _) => Nil,

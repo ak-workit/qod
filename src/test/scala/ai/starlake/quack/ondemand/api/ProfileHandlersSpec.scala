@@ -2,7 +2,6 @@ package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
-import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
@@ -18,16 +17,14 @@ import java.time.Instant
 /** Unit-level pin on the self-scoping contract of `/api/profile/usage` and
   * `/api/profile/statements`: identity comes from the verified session ONLY, and the rows a caller
   * sees are exactly the rows recorded for that (tenant, username). No server boot, no Postgres --
-  * the telemetry store and the tenant lookup are stubs.
+  * the telemetry store is a stub.
   */
 class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
 
   private val Now = Instant.parse("2026-08-14T12:00:00Z")
 
-  // Records land in telemetry under the tenant id OR its display name depending
-  // on the shape the router carried at execution time, so the stub holds both.
-  private val T1 = Tenant(id = "t1", displayName = "acme")
-  private val T2 = Tenant(id = "t2", displayName = "globex")
+  // Rows are recorded under the tenant's id. The stubs hold some under a label too, which no tenant
+  // reads: only a superuser sees them.
 
   private def day(statements: Long): UsageDay =
     UsageDay(day = Now, statements = statements, errors = 0L, engineMs = statements * 10L)
@@ -66,9 +63,6 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       lastQuery = Some(q)
       UsageResult(groups, Some(Now.minusSeconds(86400L * 90)))
 
-  private def tenantById(id: String): Option[Tenant] =
-    List(T1, T2).find(_.id == id)
-
   private def record(user: String, tenant: String, sql: String): StatementEvent =
     StatementEvent(Now, user, tenant, "bi", "n1", sql, 5L, None, "ok", None)
 
@@ -82,7 +76,6 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     new ProfileHandlers(
       t => tokens.get(t).orElse(pats.get(t).map(patSession)),
       telemetry,
-      tenantById,
       new PoolSupervisor(
         StubQuackBackend.noop(),
         new NodeLoadTracker,
@@ -173,12 +166,13 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     resp.dataStart shouldBe Some(Now.minusSeconds(86400L * 90).toString)
   }
 
-  it should "match rollup rows recorded under the tenant display name" in {
+  it should "count no rows recorded under the tenant's display name" in {
+    // A label names nothing, and it can be another tenant's id.
     val tokens    = new SessionTokenStore()
     val telemetry = new StubTelemetry(
       List(
-        group("acme", "carol", 7L), // display-name shape
-        group("t1", "carol", 3L),   // id shape
+        group("acme", "carol", 7L), // the label of t1
+        group("t1", "carol", 3L),
         group("globex", "carol", 1000L)
       )
     )
@@ -188,8 +182,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .getOrElse(fail("expected a usage response"))
 
-    resp.groups.map(_.statements).sorted shouldBe List(3L, 7L)
-    resp.groups.map(_.tenant).toSet shouldBe Set("acme", "t1")
+    resp.groups.map(g => (g.tenant, g.statements)) shouldBe List(("t1", 3L))
   }
 
   it should "cap days at 365 and default to 30" in {
@@ -281,7 +274,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     val history = new RecordingTelemetryStore
     history.appendStatements(List(record("carol", "t1", "select 1")))
     history.appendStatements(List(record("bob", "t1", "select 2")))
-    history.appendStatements(List(record("carol", "acme", "select 3")))
+    history.appendStatements(List(record("carol", "t1", "select 3")))
 
     val token = sessionFor(tokens, "carol", Some("t1"))
     val resp  = handlers(tokens, telemetry = history)
@@ -297,7 +290,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
     val tokens  = new SessionTokenStore()
     val history = new RecordingTelemetryStore
     history.appendStatements(List(record("carol", "t2", "t2 secret")))
-    history.appendStatements(List(record("carol", "globex", "t2 secret by display name")))
+    history.appendStatements(List(record("carol", "acme", "under the label of t1")))
     history.appendStatements(List(record("carol", "t1", "mine")))
 
     val token = sessionFor(tokens, "carol", Some("t1"))
@@ -368,9 +361,8 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
   private def historyEverywhere(): RecordingTelemetryStore =
     val history = new RecordingTelemetryStore
     history.appendStatements(List(record("carol", "t2", "t2 secret")))
-    history.appendStatements(List(record("carol", "globex", "t2 secret by display name")))
-    history.appendStatements(List(record("carol", "t1", "mine by id")))
-    history.appendStatements(List(record("carol", "acme", "mine by display name")))
+    history.appendStatements(List(record("carol", "acme", "under the label of t1")))
+    history.appendStatements(List(record("carol", "t1", "mine")))
     history
 
   "a tenant-scoped session with no profile tenant" should "still see only its own tenant's usage" in {
@@ -387,10 +379,9 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .getOrElse(fail("expected a usage response"))
 
-    resp.groups.map(_.tenant).toSet shouldBe Set("t1", "acme")
-    resp.groups.map(_.statements).sorted shouldBe List(3L, 7L)
+    resp.groups.map(g => (g.tenant, g.statements)) shouldBe List(("t1", 3L))
     // the store-side hint is narrowed too, not just the in-memory filter
-    telemetry.lastQuery.flatMap(_.tenants) shouldBe Some(Set("t1", "acme"))
+    telemetry.lastQuery.flatMap(_.tenants) shouldBe Some(Set("t1"))
   }
 
   it should "still see only its own tenant's statements" in {
@@ -406,7 +397,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
 
-    resp.statements.map(_.sql).toSet shouldBe Set("mine by id", "mine by display name")
+    resp.statements.map(_.sql).toSet shouldBe Set("mine")
   }
 
   it should "see nothing at all when it has no resolvable tenant (fail closed)" in {
@@ -446,9 +437,8 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .getOrElse(fail("expected a statements response"))
     stmts.statements.map(_.sql).toSet shouldBe Set(
       "t2 secret",
-      "t2 secret by display name",
-      "mine by id",
-      "mine by display name"
+      "under the label of t1",
+      "mine"
     )
   }
 
@@ -468,13 +458,13 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       .usage(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a usage response"))
-    usage.groups.map(_.tenant).toSet shouldBe Set("t1", "acme")
+    usage.groups.map(_.tenant) shouldBe List("t1")
 
     val stmts = handlers(tokens, telemetry = historyEverywhere())
       .statements(None, Some(token))
       .unsafeRunSync()
       .getOrElse(fail("expected a statements response"))
-    stmts.statements.map(_.sql).toSet shouldBe Set("mine by id", "mine by display name")
+    stmts.statements.map(_.sql).toSet shouldBe Set("mine")
   }
 
   // ------------------------------------------------------------------

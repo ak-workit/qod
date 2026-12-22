@@ -66,28 +66,93 @@ object ManifestImporter extends LazyLogging:
           case _                                         => true)
 
   // ------------------------------------------------------------------
+  // tenant names
+  // ------------------------------------------------------------------
+
+  /** The tenant of `tenants` a manifest names by its id, in any letter case; None for anything
+    * else. A display name never resolves: it is a label, and it can equal another tenant's id.
+    */
+  private[ondemand] def tenantNamed(tenants: List[Tenant], name: String): Option[Tenant] =
+    tenants
+      .find(_.id == name)
+      .orElse(tenants.find(_.id == name.toLowerCase(Locale.ROOT)))
+
+  /** `written` with every tenant it names, entries and references alike, written as the tenant's
+    * id: the stored one, else the one this import creates for an entry, whose name it lowercases.
+    * What follows then compares ids alone. A reference to neither stays as written, for the error
+    * that refuses it, and so does an entry naming a stored display name ([[labelledEntries]]).
+    */
+  private def withTenantIds(written: ConfigManifest, stored: List[Tenant]): ConfigManifest =
+    val labelled = labelledEntries(written, stored).map(_._1).toSet
+    val entries  = written.tenants.map { t =>
+      if labelled(t.name) then t
+      else
+        t.copy(name =
+          tenantNamed(stored, t.name).map(_.id).getOrElse(t.name.toLowerCase(Locale.ROOT))
+        )
+    }
+    val listed                     = entries.map(_.name).toSet
+    def idOf(name: String): String =
+      tenantNamed(stored, name)
+        .map(_.id)
+        .orElse(List(name, name.toLowerCase(Locale.ROOT)).find(listed.contains))
+        .getOrElse(name)
+    def grants(gs: List[ManifestPoolGrant]) = gs.map(g => g.copy(tenant = g.tenant.map(idOf)))
+    written.copy(
+      tenants = entries,
+      roles = written.roles.map(r => r.copy(tenant = idOf(r.tenant))),
+      groups = written.groups
+        .map(g => g.copy(tenant = idOf(g.tenant), poolGrants = grants(g.poolGrants))),
+      users = written.users
+        .map(u => u.copy(tenant = u.tenant.map(idOf), poolGrants = grants(u.poolGrants)))
+    )
+
+  /** The tenant entries of `m` named by a stored tenant's display name, each with that tenant: an
+    * older manifest, which this import would otherwise turn into a second tenant. A new tenant may
+    * still take the display name of a tenant the manifest lists by its id.
+    */
+  private def labelledEntries(m: ConfigManifest, stored: List[Tenant]): List[(String, Tenant)] =
+    val listed = m.tenants.flatMap(t => tenantNamed(stored, t.name)).map(_.id).toSet
+    m.tenants
+      .map(_.name)
+      .distinct
+      .filter(tenantNamed(stored, _).isEmpty)
+      .flatMap(n => stored.find(t => t.displayName == n && !listed(t.id)).map(n -> _))
+
+  /** Why `name`, a stored tenant's display name, names no tenant. It gives the id to write: only a
+    * superuser imports a manifest.
+    */
+  private def displayNameError(name: String, tenant: Tenant): String =
+    s"tenant '$name' is a display name, and a manifest names a tenant by its id: write " +
+      s"'${tenant.id}'"
+
+  // ------------------------------------------------------------------
   // validate
   // ------------------------------------------------------------------
 
   def validate(
-      m: ConfigManifest,
+      written: ConfigManifest,
       store: ControlPlaneStore,
       tenantFilesRoot: Option[String] = None,
       rbacOnly: Boolean = false
   ): ValidationResult =
     val errs = scala.collection.mutable.ListBuffer.empty[String]
 
-    if m.apiVersion != ConfigManifest.ApiVersion then
-      errs += s"apiVersion '${m.apiVersion}' is not supported (expected '${ConfigManifest.ApiVersion}')"
+    if written.apiVersion != ConfigManifest.ApiVersion then
+      errs += s"apiVersion '${written.apiVersion}' is not supported (expected '${ConfigManifest.ApiVersion}')"
 
     // Tenants in YAML + tenants already in the DB form the set of valid tenants
     // a user/role/group may reference.
-    val tenantsInYaml = m.tenants.map(_.name).toSet
     val storedTenants = store.listTenants()
-    // Both forms, matching tenantIdFor: the exporter writes ids, older manifests may carry the
-    // display name.
-    val tenantsInDb  = storedTenants.flatMap(t => List(t.id, t.displayName)).toSet
-    val knownTenants = tenantsInYaml ++ tenantsInDb
+    // From here on every tenant is named by its id, as apply() names it.
+    val m            = withTenantIds(written, storedTenants)
+    val knownTenants = m.tenants.map(_.name).toSet ++ storedTenants.map(_.id)
+    labelledEntries(m, storedTenants).foreach((name, t) => errs += displayNameError(name, t))
+    def displayNameRefusal(name: String): Option[String] =
+      if knownTenants.contains(name) then None
+      else storedTenants.find(_.displayName == name).map(displayNameError(name, _))
+    def unknownTenant(name: String): String =
+      displayNameRefusal(name).getOrElse(s"tenant '$name' not in YAML or DB")
 
     // ACL: pure checks (mode / opaUrl / opaPolicyPath validity, and a redacted opaToken with
     // nothing on file to reuse) run here, before apply() writes a single row. Moving this out of
@@ -98,7 +163,7 @@ object ManifestImporter extends LazyLogging:
       t.acl.foreach { incoming =>
         val existingAcl =
           storedTenants
-            .find(x => x.id == t.name || x.displayName == t.name)
+            .find(_.id == t.name)
             .map(_.acl)
             .getOrElse(TenantAcl())
         importAcl(t.name, Some(incoming), existingAcl).left.foreach(err => errs += err)
@@ -110,7 +175,7 @@ object ManifestImporter extends LazyLogging:
     // stored value was not saved with, and an authConfig carrying a clientSecret key all fail the
     // import before apply() writes a single row.
     m.tenants.foreach { t =>
-      val existing = storedTenants.find(x => x.id == t.name || x.displayName == t.name)
+      val existing = storedTenants.find(_.id == t.name)
       clientSecretInConfigError(t).foreach(err => errs += err)
       importClientSecret(t, existing).left.foreach(err => errs += err)
     }
@@ -156,8 +221,7 @@ object ManifestImporter extends LazyLogging:
     // Cross-references
     m.users.foreach { u =>
       u.tenant.foreach { tn =>
-        if !knownTenants.contains(tn) then
-          errs += s"user '${u.username}': tenant '$tn' not in YAML or DB"
+        if !knownTenants.contains(tn) then errs += s"user '${u.username}': ${unknownTenant(tn)}"
       }
       // Every tenant carries the built-ins (seeded or healed by apply), so a tenant user may
       // reference them without the manifest declaring them. A superuser has no tenant and
@@ -200,29 +264,24 @@ object ManifestImporter extends LazyLogging:
               .foreach(reason => errs += s"role '${r.name}': invalid row policy on $table: $reason")
       }
       if !knownTenants.contains(r.tenant) then
-        errs += s"role '${r.name}': tenant '${r.tenant}' not in YAML or DB"
+        errs += s"role '${r.name}': ${unknownTenant(r.tenant)}"
     }
     errs ++= policyScopeCollisions(m)
-    // Rules 4 and 5 per tenant as apply resolves it (tenantIdFor): a stored tenant by its id,
-    // whichever of its id and display name a role names, since a hand-edited manifest may name one
-    // tenant both ways. A tenant not stored yet holds no policy outside the manifest.
+    // Rules 4 and 5 per tenant. A tenant not stored yet holds no policy outside the manifest.
     m.roles
-      .groupBy(r =>
-        storedTenants.find(t => t.id == r.tenant || t.displayName == r.tenant) match
-          case Some(t) => (t.id, true)
-          case None    => (r.tenant, false)
-      )
+      .groupBy(_.tenant)
       .toList
-      .sortBy(_._1._1)
-      .foreach { case ((tenant, stored), roles) =>
+      .sortBy(_._1)
+      .foreach { case (tenant, roles) =>
         val held =
-          if stored then heldOutside(store, tenant, roles.map(_.name).toSet, rbacOnly)
+          if storedTenants.exists(_.id == tenant) then
+            heldOutside(store, tenant, roles.map(_.name).toSet, rbacOnly)
           else Map.empty
         errs ++= rowPolicyNameErrors(tenant, roles, held)
       }
     m.groups.foreach { g =>
       if !knownTenants.contains(g.tenant) then
-        errs += s"group '${g.name}': tenant '${g.tenant}' not in YAML or DB"
+        errs += s"group '${g.name}': ${unknownTenant(g.tenant)}"
       val rolesInTenant =
         m.roles.filter(_.tenant == g.tenant).map(_.name).toSet ++ BuiltinRbac.RoleNames
       g.roles.foreach { rn =>
@@ -302,11 +361,7 @@ object ManifestImporter extends LazyLogging:
     // Authorized locations: the add rules, before apply() writes a single row.
     m.tenants.foreach { t =>
       t.locations.foreach { ls =>
-        val tenantId = storedTenants
-          .find(x => x.id == t.name || x.displayName == t.name)
-          .map(_.id)
-          .getOrElse(t.name.toLowerCase(java.util.Locale.ROOT))
-        val resolved = ls.map(l => resolveLocation(t.name, tenantId, l, tenantFilesRoot))
+        val resolved = ls.map(l => resolveLocation(t.name, t.name, l, tenantFilesRoot))
         resolved.foreach(_.left.foreach(errs += _))
         // On the stored spelling: /srv/a and /srv/a/ are one location.
         dup(
@@ -370,32 +425,26 @@ object ManifestImporter extends LazyLogging:
     // grant reaches only its owner's own tenant; a superuser's names its tenant. A tenant of the
     // manifest has exactly the manifest's pools after apply() (its replace pass deletes the rest);
     // any other tenant keeps the stored ones.
-    def tenantKey(name: String): String =
-      storedTenants
-        .find(x => x.id == name || x.displayName == name)
-        .map(_.id)
-        .getOrElse(name.toLowerCase(Locale.ROOT))
-    def poolsAfterApply(tenantName: String): Set[String] =
-      m.tenants.find(t => tenantKey(t.name) == tenantKey(tenantName)) match
+    def poolsAfterApply(tenant: String): Set[String] =
+      m.tenants.find(_.name == tenant) match
         case Some(t) => t.pools.map(_.name).toSet
         case None    =>
-          storedTenants
-            .find(x => x.id == tenantName || x.displayName == tenantName)
-            .toList
-            .flatMap(st => store.listTenantDbs(st.id))
+          store
+            .listTenantDbs(tenant)
             .flatMap(d => store.listPools(d.id))
             .map(_.name)
             .toSet
     def grantErrors(owner: String, home: Option[String], g: ManifestPoolGrant): List[String] =
       (home, g.tenant) match
-        case (Some(h), Some(q)) if tenantKey(h) != tenantKey(q) =>
+        case (Some(h), Some(q)) if h != q && displayNameRefusal(q).isEmpty =>
           List(s"$owner: pool grant into tenant '$q', outside its own tenant '$h'")
         case (None, None) =>
           List(s"$owner: a superuser's pool grant must name its tenant")
         case _ =>
           val target = g.tenant.orElse(home).get
           if !knownTenants.contains(target) then
-            List(s"$owner: pool grant into tenant '$target', which is not in YAML or DB")
+            val unknown = s"pool grant into tenant '$target', which is not in YAML or DB"
+            List(s"$owner: ${displayNameRefusal(target).getOrElse(unknown)}")
           else
             g.pool
               .filterNot(poolsAfterApply(target).contains)
@@ -417,14 +466,14 @@ object ManifestImporter extends LazyLogging:
     // issuer's tenant.
     m.tenants.foreach { t =>
       t.workloadIssuers.foreach { wis =>
-        val tenantId = tenantKey(t.name)
+        val tenantId = t.name
         val resolved = wis.map(wi => resolveWorkloadIssuer(t.name, wi))
         resolved.foreach(_.left.foreach(errs += _))
         val ok = resolved.collect { case Right(r) => r }
         dup(ok, _.name.toLowerCase(Locale.ROOT), s"workload issuer within ${t.name}")
         dup(ok, _.issuerKey, s"workload issuer key within ${t.name}")
         def manifestUser(name: String) =
-          m.users.exists(u => u.username == name && u.tenant.exists(n => tenantKey(n) == tenantId))
+          m.users.exists(u => u.username == name && u.tenant.contains(tenantId))
         def storedUser(name: String) =
           storedTenants.exists(_.id == tenantId) &&
             store.findUser(Some(tenantId), name).exists(_.tenant.contains(tenantId))
@@ -544,32 +593,14 @@ object ManifestImporter extends LazyLogging:
     }
     twice ++ taken
 
-  /** Takes, as the first statement of the import's transaction, the lock on row-policy names
-    * ([[ControlPlaneStore.lockRowPolicyNames]]) of every tenant the manifest's roles name, and
-    * answers their ids: a stored tenant by its id, one this import creates by the id the tenant
-    * pass gives it. No interactive writer reaches a tenant that does not exist, but one created
-    * meanwhile under that id (through REST) could receive a role and a named policy before this
-    * import commits; locked, that write waits. The role pass refuses a tenant it resolves to none
-    * of these ids rather than lock it after writing.
+  /** Takes, before any write of the import's transaction, the lock on row-policy names
+    * ([[ControlPlaneStore.lockRowPolicyNames]]) of every tenant the manifest's roles name (`m`,
+    * [[withTenantIds]]), one this import creates included. No interactive writer reaches a tenant
+    * that does not exist, but one created meanwhile under that id (through REST) could receive a
+    * role and a named policy before this import commits; locked, that write waits.
     */
-  private def lockRowPolicyTenants(m: ConfigManifest, store: ControlPlaneStore): Set[String] =
-    val stored = store.listTenants()
-    val ids    = m.roles
-      .map(_.tenant)
-      .distinct
-      .flatMap { name =>
-        stored
-          .find(t => t.id == name || t.displayName == name)
-          .map(_.id)
-          .orElse(
-            m.tenants
-              .find(_.name == name)
-              .flatMap(t => scala.util.Try(Names.normalize(t.name, "tenant id")).toOption)
-          )
-      }
-      .toSet
-    store.lockRowPolicyNames(ids.toList.sorted)
-    ids
+  private def lockRowPolicyTenants(m: ConfigManifest, store: ControlPlaneStore): Unit =
+    store.lockRowPolicyNames(m.roles.map(_.tenant).distinct.sorted)
 
   /** One error per manifest role holding two or more column policies whose names DuckDB reads as
     * one object (`PolicyScope`: ASCII letters folded only), naming the tenant, the role and the
@@ -849,7 +880,7 @@ object ManifestImporter extends LazyLogging:
     * inside the import's transaction, which it starts by taking the row-policy name locks.
     */
   private def applyValidated(
-      m: ConfigManifest,
+      written: ConfigManifest,
       store: ControlPlaneStore,
       federatedStore: Option[FederatedSourceStore],
       requireEncryption: Boolean,
@@ -862,33 +893,27 @@ object ManifestImporter extends LazyLogging:
     locally {
       val errs = scala.collection.mutable.ListBuffer.empty[String]
 
-      // First, before any write (lockRowPolicyTenants): the role pass checks rules 4 and 5 again
-      // and generates names under these locks.
-      val lockedTenants = lockRowPolicyTenants(m, store)
+      // Every tenant named by its id, as validate() read the manifest.
+      val m = withTenantIds(written, store.listTenants())
+
+      // Before any write (lockRowPolicyTenants): the role pass checks rules 4 and 5 again and
+      // generates names under these locks.
+      lockRowPolicyTenants(m, store)
 
       // 0. Snapshot the existing graph ONCE so the per-tenant loops below
       //    don't re-query the store on every iteration. The maps are
       //    mutated in lock-step with every upsert so the rest of apply()
       //    sees the live state.
       val snap = store.snapshot()
-      // The tenants' ids, read once, after the tenant pass (the first role needing them).
-      lazy val tenantIdByName: Map[String, Option[String]] =
-        m.roles.map(_.tenant).distinct.map(n => n -> tenantIdFor(store, n)).toMap
-      def tenantIdOf(name: String): Option[String] = tenantIdByName.getOrElse(name, None)
       // The row-policy names of a tenant, read under its name lock, once per tenant, by its first
-      // role holding row policies: rules 4 and 5 again, by the tenant id each role resolves to (a
-      // policy committed since validation, or one tenant named two ways, would otherwise give a
-      // table two policies of one name), then the keys a generated name must avoid.
+      // role holding row policies: rules 4 and 5 again (a policy committed since validation would
+      // otherwise give a table two policies of one name), then the keys a generated name must avoid.
       val takenByTenant =
         scala.collection.mutable.Map.empty[String, scala.collection.mutable.Set[List[String]]]
       def takenNames(tenantId: String): scala.collection.mutable.Set[List[String]] =
         takenByTenant.getOrElseUpdate(
           tenantId, {
-            if !lockedTenants.contains(tenantId) then
-              throw ApplyRefused(
-                List(s"tenant '$tenantId' changed after manifest validation: import again")
-              )
-            val tenantRoles = m.roles.filter(r => tenantIdOf(r.tenant).contains(tenantId))
+            val tenantRoles = m.roles.filter(_.tenant == tenantId)
             val held        = heldOutside(store, tenantId, tenantRoles.map(_.name).toSet, rbacOnly)
             val refused     = rowPolicyNameErrors(tenantId, tenantRoles, held)
             if refused.nonEmpty then throw ApplyRefused(refused)
@@ -958,16 +983,7 @@ object ManifestImporter extends LazyLogging:
       //    forward.
       val snapshot: Map[(Option[String], String), String] =
         m.users.flatMap { u =>
-          // The prior hash is stored under the tenant SURROGATE ID, so resolve
-          // the display name before the lookup -- but key the snapshot by the
-          // manifest's display name to match the apply-time read below. A
-          // tenant not yet known to the store has no prior credential.
-          val storedTenant: Option[Option[String]] = u.tenant match
-            case None       => Some(None)
-            case Some(name) => tenantIdFor(store, name).map(Some(_))
-          storedTenant
-            .flatMap(t => store.getPasswordHash(t, u.username))
-            .map(h => (u.tenant, u.username) -> h)
+          store.getPasswordHash(u.tenant, u.username).map(h => (u.tenant, u.username) -> h)
         }.toMap
 
       // 2. Tenants + their nested collections (tenant-dbs, pools).
@@ -979,7 +995,7 @@ object ManifestImporter extends LazyLogging:
         // unreusable acl before this loop runs at all, so the Left branch here is unreachable in
         // practice; existingAcl is the safe fallback rather than failing a second time.
         val existingTenant: Option[Tenant] =
-          snap.tenants.find(t => t.id == mt.name || t.displayName == mt.name)
+          snap.tenants.find(_.id == mt.name)
         val existingAcl: TenantAcl = existingTenant.map(_.acl).getOrElse(TenantAcl())
         val resolvedAcl: TenantAcl = importAcl(mt.name, mt.acl, existingAcl).getOrElse(existingAcl)
         // Same snapshot and same rules as validate(), which refused every unusable clientSecret
@@ -1001,8 +1017,8 @@ object ManifestImporter extends LazyLogging:
           )
 
         val tenantId = tenantIdFor(store, mt.name).getOrElse {
-          // The tenant id IS the slug name; no opaque surrogate. displayName
-          // falls back to the slug when the manifest leaves it blank.
+          // The manifest's name is the new tenant's id. displayName falls back
+          // to it when the manifest leaves it blank.
           val newId = Names.normalize(mt.name, "tenant id")
           store.createTenantWithBuiltins(
             Tenant(
@@ -1500,15 +1516,11 @@ object ManifestImporter extends LazyLogging:
         hashOpt match
           case None =>
             errs += s"users[]: '${mu.username}' has no password and no prior credential in the manager"
+          case Some(_) if mu.tenant.exists(tenantIdFor(store, _).isEmpty) =>
+            errs += s"users[]: '${mu.username}': tenant '${mu.tenant.mkString}' not found after tenant pass"
           case Some(hash) =>
-            // Resolve the manifest's tenant DISPLAY NAME to its surrogate id
-            // and persist THAT. `qodstate_user.tenant` holds the tenant id --
-            // matching createUser, the role/group upserts below, and what
-            // listUsers / findUserForLogin query against. Storing the display
-            // name here made `?tenant=acme` listings and tenant-scoped login
-            // silently come back empty. Superusers (tenant = None) stay None;
-            // the import-time validation guarantees a non-None tenant resolves.
-            val tenantId: Option[String] = mu.tenant.flatMap(t => tenantIdFor(store, t))
+            // The tenant's id, which is what `qodstate_user.tenant` holds; None for a superuser.
+            val tenantId: Option[String] = mu.tenant
             // An email-format username IS its own email: derive/verify it here so a
             // conflicting manifest email is refused instead of persisted (mirrors
             // PoolSupervisor.createUser / updateUserPassword).
@@ -1595,12 +1607,9 @@ object ManifestImporter extends LazyLogging:
       if errs.isEmpty then Right(()) else Left(errs.toList)
     }
 
-  /** Resolve a tenant identifier from its YAML-facing name. Matches on `displayName` first (the
-    * user-facing label persisted on `qodstate_tenant.display_name`), then falls back to
-    * `Tenant.name` for fixtures that only populate one of the two.
-    */
-  private def tenantIdFor(store: ControlPlaneStore, name: String): Option[String] =
-    store.listTenants().find(t => t.id == name || t.displayName == name).map(_.id)
+  /** `id`, the id of a tenant the manifest names ([[withTenantIds]]), once the store holds it. */
+  private def tenantIdFor(store: ControlPlaneStore, id: String): Option[String] =
+    store.listTenants().find(_.id == id).map(_.id)
 
   /** Where a manifest pool grant points once the tenant pass has run: the pool's tenant id and the
     * pool id, None only for a grant that names no pool (every pool of the tenant). A tenant or pool

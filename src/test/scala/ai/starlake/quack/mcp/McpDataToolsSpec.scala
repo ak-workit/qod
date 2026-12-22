@@ -183,7 +183,6 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     val profile = new ProfileHandlers(
       sessionOf,
       telemetry,
-      _ => None,
       sup,
       RestCaller(patOf = patOf),
       tokensMintedFrom = (_, _) => Nil
@@ -393,7 +392,6 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     val profile = new ProfileHandlers(
       _ => None,
       NoopTelemetryStore,
-      _ => None,
       sup,
       RestCaller(),
       tokensMintedFrom = (_, _) => Nil

@@ -11,6 +11,7 @@ import ai.starlake.quack.ondemand.api.{
   CatalogTableEntry,
   CatalogTagEntry,
   ExecCaller,
+  HandlerResolvers,
   TenantDbGate
 }
 import ai.starlake.quack.ondemand.auth.SessionScope
@@ -42,7 +43,7 @@ private[mcp] final class McpCatalogReach(sup: PoolSupervisor, scopeOf: SessionSc
   import McpCatalogReach.*
 
   private def tenantId(tenant: String): String =
-    TenantDbGate.resolveTenantId(sup, tenant).getOrElse(tenant)
+    HandlerResolvers.resolveTenantId(sup, tenant).getOrElse(tenant)
 
   /** Whether the caller reads `tenant` through the handlers' own admin gate. */
   def asAdmin(apiKey: Option[String], tenant: String): Boolean =

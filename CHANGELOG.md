@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.19.0
+
+### Changed
+
+- **Breaking: a tenant's display name no longer names it anywhere.** The tenant's id, in any letter
+  case, is the only name a request, a login, a connection, a SCIM base URL or a manifest may use;
+  the display name is a label for the console and the listings. Logins and connections already
+  worked so. The calls on users, roles, groups, pool grants and MCP OAuth, their `qod` commands and
+  MCP tools, SCIM base URLs and a manifest import took either one, and one tenant's display name can
+  be another tenant's id, so a name could reach the wrong tenant. Before upgrading, look for display
+  names in what calls QoD (`qod tenant list` shows both): scripts, SCIM connectors (their base URL)
+  and manifests you wrote by hand. A manifest QoD exported already uses ids. A call that names a
+  display name now finds no tenant; an import that does is refused and says which id to write.
+- **Breaking: the user list answers tenant ids.** `tenant` and `poolGrants` in `GET /api/user/list`,
+  `POST /api/user/create` and `POST /api/user/update` answers, and in what `qod user list` prints,
+  hold the tenant's id where they held its display name. The console still shows the display name.
+
+### Fixed
+
+- **A manifest import writes each entry on the tenant it names.** With one tenant's display name
+  equal to another tenant's id, an entry for the second could be written on the first: its sign-in,
+  its MCP OAuth switch, its roles, groups and users. The import is superuser-only.
+- **An import refuses a user whose tenant was deleted while it ran.** It stored the user with no
+  tenant, which made one of kind `admin` a superuser.
+- **Turning off MCP OAuth acts on the tenant it names.** A display name was looked up in lowercase,
+  so `Acme` could select the tenant whose display name is `acme`, and revoke its grants.
+
 ## 0.18.1
 
 ### Fixed

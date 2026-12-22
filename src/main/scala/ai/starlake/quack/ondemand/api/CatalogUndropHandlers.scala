@@ -192,7 +192,7 @@ final class CatalogUndropHandlers(
         case RestCaller.Principal.Session(s) => s.profile.tenant
         case RestCaller.Principal.Pat(p)     => p.user.tenant
       val restriction = RestCaller.callerOf("undrop-scope", principal).restriction
-      own.flatMap(TenantDbGate.resolveTenantId(sup, _)) match
+      own.flatMap(HandlerResolvers.resolveTenantId(sup, _)) match
         case None =>
           err(
             StatusCode.BadRequest,
@@ -366,7 +366,7 @@ final class CatalogUndropHandlers(
     eff match
       case None => IO.pure(Left(RouterFailure.AccessDenied("UNDROP TABLE needs a signed-in user")))
       case Some(e) =>
-        val tid = TenantDbGate.resolveTenantId(sup, poolKey.tenant).getOrElse(poolKey.tenant)
+        val tid = HandlerResolvers.resolveTenantId(sup, poolKey.tenant).getOrElse(poolKey.tenant)
         sup.findTenantDb(tid, poolKey.tenantDb) match
           case None =>
             IO.pure(Left(RouterFailure.NotFound(s"database '${poolKey.tenantDb}' not found")))

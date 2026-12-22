@@ -43,20 +43,17 @@ final class UserHandlers(
   // ---------- mappers ----------
 
   /** Build the wire response from a precomputed effective-set so the caller controls how many users
-    * to resolve. The tenant column is the human-readable display name when known.
+    * to resolve. The tenant is named by its id, in `tenant` and in each `<tenant>/<pool id>` of
+    * `poolGrants`: a display name can be another tenant's id.
     */
-  def toResponse(eff: EffectiveSet, tenantNameForId: Map[String, String]): UserResponse =
+  def toResponse(eff: EffectiveSet): UserResponse =
     val u      = eff.user
     val roles  = eff.roles.map(_.name)
     val groups = eff.groups.map(_.name)
-    val grants = eff.poolPerms.map { pp =>
-      val tn = tenantNameForId.getOrElse(pp.tenantId, pp.tenantId)
-      val pn = pp.poolId.getOrElse("*")
-      s"$tn/$pn"
-    }
+    val grants = eff.poolPerms.map(pp => s"${pp.tenantId}/${pp.poolId.getOrElse("*")}")
     UserResponse(
       id = u.id,
-      tenant = u.tenant.map(tid => tenantNameForId.getOrElse(tid, tid)),
+      tenant = u.tenant,
       username = u.username,
       kind = u.kind,
       enabled = u.enabled,
@@ -81,18 +78,14 @@ final class UserHandlers(
     * disappeared meanwhile is left out. Blocking: call it on `IO.blocking`.
     */
   def responsesFor(users: List[RbacUser]): List[UserResponse] =
-    val effs      = sup.effectiveSetsForUsers(users)
-    val tenantMap = tenantNameMap
-    users.flatMap(u => effs.get(u.id).map(eff => toResponse(eff, tenantMap)))
+    val effs = sup.effectiveSetsForUsers(users)
+    users.flatMap(u => effs.get(u.id).map(toResponse))
 
   /** Convenience: build the response for one user, doing the supervisor lookup inline. Returns
     * `None` if the user no longer exists.
     */
   def toResponseFor(userId: String): Option[UserResponse] =
-    sup.effectiveSetForUser(userId).map(eff => toResponse(eff, tenantNameMap))
-
-  private def tenantNameMap: Map[String, String] =
-    sup.listTenants().map(t => t.id -> t.displayName).toMap
+    sup.effectiveSetForUser(userId).map(toResponse)
 
   /** Why a user's maximum token lifetime cannot be stored: the tenant value's rules, and none on a
     * tenant-less row (a superuser or staff account), which only the global ceiling bounds.
@@ -115,16 +108,14 @@ final class UserHandlers(
   // ---------- /user/create ----------
 
   /** Tenant-scope semantics: `req.tenant = None` creates a superuser, which only a superuser (a
-    * session or a personal access token) may do. `Some(t)` requires the caller to manage `t`. The
-    * `req.tenant` value here is an id or a display name, resolved once to the id the scope is
-    * checked on and the user is created in (an id first: one tenant's display name can be another's
-    * id).
+    * session or a personal access token) may do. `Some(t)` requires the caller to manage `t`, an id
+    * resolved once to the stored one, which the scope is checked on and the user is created in.
     */
   def createUser(req: UserCreateRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[UserResponse] =
     // The tenant the scope is checked on and the user created in; an unknown name goes on as
-    // written, for the supervisor's `not_found`.
+    // written, for the supervisor to refuse.
     val known  = req.tenant.flatMap(HandlerResolvers.resolveTenantId(sup, _))
     val target = req.tenant.map(raw => known.getOrElse(raw))
     val scopeGate: Option[(StatusCode, ErrorResponse)] = target match
@@ -445,7 +436,7 @@ final class UserHandlers(
     /** Query the store for this tenant id (or all tenants when `None`); no further filtering. */
     case Query(tenantId: Option[String])
 
-    /** Query for all tenants, then filter rows down to `allowed` after the mapper runs. */
+    /** Query for all tenants, then keep the users of `allowed`. */
     case QueryAllFilterTo(allowed: Set[String])
 
     /** The caller asked for a tenant that does not exist or that it cannot manage: always empty, no
@@ -453,8 +444,8 @@ final class UserHandlers(
       */
     case Empty
 
-  /** A requested tenant (an id or a display name) resolves once, an id first, and the scope is
-    * checked on the id the listing then reads: one tenant's display name can be another's id.
+  /** A requested tenant resolves once, by its id, and the scope is checked on the id the listing
+    * then reads.
     */
   private def planListUsers(tenant: Option[String], scope: SessionScope): UserListPlan =
     tenant.map(HandlerResolvers.resolveTenantId(sup, _)) match
@@ -470,25 +461,12 @@ final class UserHandlers(
     // Superuser: honour the query param. Anyone else: the requested tenant if they manage the id
     // it resolves to, else nothing; with none requested, the union of manageable tenants (none for
     // a caller with no resolvable credential), collected after the listUsers call below.
-    val plan      = planListUsers(tenant, scopeOf(apiKey))
-    val tenantMap = tenantNameMap
-
-    def mappedRows(effectiveTenant: Option[String]): List[UserResponse] =
-      val users = sup.listUsers(effectiveTenant)
-      val effs  = sup.effectiveSetsForUsers(users)
-      users.flatMap(u => effs.get(u.id).map(eff => toResponse(eff, tenantMap)))
-
-    val rows = plan match
+    val users = planListUsers(tenant, scopeOf(apiKey)) match
       case UserListPlan.Empty                     => Nil
-      case UserListPlan.Query(effectiveTenant)    => mappedRows(effectiveTenant)
+      case UserListPlan.Query(effectiveTenant)    => sup.listUsers(effectiveTenant)
       case UserListPlan.QueryAllFilterTo(allowed) =>
-        mappedRows(None).filter { r =>
-          // r.tenant carries the display NAME; map back to id via tenantMap.
-          r.tenant.flatMap(name => tenantMap.find(_._2 == name).map(_._1)) match
-            case Some(id) => allowed.contains(id)
-            case None     => false
-        }
-    Right(UserListResponse(rows))
+        sup.listUsers(None).filter(_.tenant.exists(allowed.contains))
+    Right(UserListResponse(responsesFor(users)))
   }
 
   // ---------- /user/{id}/effective ----------
@@ -506,7 +484,7 @@ final class UserHandlers(
             case Some(eff) =>
               Right(
                 EffectivePermissionsResponse(
-                  user = toResponse(eff, tenantNameMap),
+                  user = toResponse(eff),
                   roles = eff.roles.map(toRoleResponse),
                   groups = eff.groups.map(toGroupResponse),
                   pools = eff.poolPerms.map(toPoolPermissionResponse),

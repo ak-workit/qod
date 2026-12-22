@@ -267,14 +267,14 @@ class ManifestBuiltinRbacSpec extends AnyFlatSpec with Matchers:
       }
     }
 
-  "a store-only tenant addressed by display name" should "be healed and resolve built-ins" in {
+  "a store-only tenant the manifest only refers to" should "be healed and resolve built-ins" in {
     val store = new InMemoryControlPlaneStore()
     store.upsertTenant(Tenant(id = "t1", displayName = "Acme"))
     val m = manifest(
       tenants = Nil,
       users = List(
         ManifestUser(
-          tenant = Some("Acme"),
+          tenant = Some("t1"),
           username = "bob",
           password = Some("pw"),
           roles = List(BuiltinRbac.AllTables),

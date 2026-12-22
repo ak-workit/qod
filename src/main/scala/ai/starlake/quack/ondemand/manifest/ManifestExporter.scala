@@ -331,9 +331,8 @@ object ManifestExporter extends LazyLogging:
               poolGrantFor(pp, ownerTenantAddr = Some(t.id), poolTenantAndNameByPoolId)
             )
           ManifestUser(
-            // Emit the tenant DISPLAY NAME -- manifests are human-facing and
-            // keyed by name (matching role/group emission above), not the
-            // stored surrogate id. Superusers (tenant = None) stay None.
+            // The tenant's id, as for roles and groups above. Superusers
+            // (tenant = None) stay None.
             tenant = u.tenant.map(_ => t.id),
             username = u.username,
             password = None,

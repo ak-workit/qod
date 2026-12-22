@@ -2,6 +2,7 @@
 package ai.starlake.quack.security
 
 import ai.starlake.quack.edge.StatementRecord
+import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.security.SecurityFixtures.GlobexTenantId
 import ai.starlake.quack.security.SecurityFixtures.GlobexTenantName as GlobexName
 import io.circe.parser._
@@ -18,15 +19,17 @@ import java.time.Instant
   *   - superuser sees all
   *   - tenant-A admin sees only A's rows
   *   - a keyless call is 401 (the former open mode is gone)
-  *   - records carrying either the id or the display-name form pass the filter (mirrors the
-  *     FlightSQL handshake convention; the router records the display name today but future changes
-  *     might switch)
+  *   - a record belongs to the tenant whose id it carries; a tenant's display name is a label and
+  *     matches nothing, as it can be another tenant's id
   */
 class StatementHistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
 
+  // The admin of globex.
+  private val DaveUser     = "dave"
+  private val DavePassword = "davepw"
+
   private def seed(h: ManagerServerHarness.Harness): Unit =
-    // Two records per tenant: one carrying the display-name form (today's
-    // router output) and one carrying the id form (future-proofing).
+    // Every statement is recorded under its tenant's id. One globex row carries its label instead.
     val now = Instant.parse("2026-06-12T10:00:00Z")
     List(
       StatementRecord(
@@ -81,9 +84,17 @@ class StatementHistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityH
       .getOrElse(Nil)
       .flatMap(_.hcursor.get[String]("tenant").toOption)
 
-  private def bootTwoTenants() =
+  /** Tenants acme and globex, the latter shown as `globexLabel`. */
+  private def bootTwoTenants(globexLabel: String = GlobexName) =
     val fix = SecurityFixtures.freshStore()
     SecurityFixtures.addGlobexTenant(fix.store)
+    fix.store.upsertTenant(Tenant(id = GlobexTenantId, displayName = globexLabel))
+    fix.store.upsertUserWithHash(
+      tenant = Some(GlobexTenantId),
+      username = DaveUser,
+      passwordHash = SecurityFixtures.bcryptHash(DavePassword),
+      kind = "admin"
+    )
     val h = ManagerServerHarness.boot(fix.store)
     seed(h)
     (h, fix)
@@ -117,12 +128,25 @@ class StatementHistoryScopeSpec extends AnyFlatSpec with Matchers with SecurityH
       withClue(s"alice body: ${resp.body()}") {
         resp.statusCode() shouldBe 200
         val ts = tenantsOf(resp.body()).toSet
-        // Post slug-id refactor the canonical fixture's display-name and id are
-        // the same slug ("acme"), so tenant-A has one form here; tenant-B keeps
-        // its two distinct forms below for the exclusion check.
         ts should contain(SecurityFixtures.TenantId)
         ts should not contain GlobexName
         ts should not contain GlobexTenantId
+      }
+    finally h.shutdown()
+  }
+
+  it should "show a tenant labelled with another tenant's id its own rows only" in {
+    val (h, _) = bootTwoTenants(globexLabel = SecurityFixtures.TenantId)
+    try
+      val token = h.mintToken(
+        DaveUser,
+        DavePassword,
+        Some(GlobexTenantId)
+      )
+      val resp = get(h.httpClient, s"${h.baseUrl}/api/node/statements", apiKey = Some(token))
+      withClue(s"globex admin body: ${resp.body()}") {
+        resp.statusCode() shouldBe 200
+        tenantsOf(resp.body()) shouldBe List(GlobexTenantId)
       }
     finally h.shutdown()
   }

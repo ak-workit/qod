@@ -2,7 +2,7 @@ package ai.starlake.quack.model
 
 import java.util.Locale
 
-/** Naming policy for human-supplied identifiers (tenant displayName, tenant-db suffix, pool name).
+/** Naming policy for human-supplied identifiers (tenant id, tenant-db suffix, pool name).
   *
   * Names follow **Postgres-identifier rules** so they can serve as Postgres object names without
   * quoting:

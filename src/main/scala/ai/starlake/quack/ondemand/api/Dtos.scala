@@ -849,7 +849,7 @@ final case class OAuthGrantRevokeRequest(id: String)
 
 final case class UserAppsListRequest(userId: String)
 
-/** `tenant`: the tenant's id or display name. */
+/** `tenant`: the tenant's id. */
 final case class SetTenantMcpOAuthRequest(tenant: String, enabled: Boolean)
 
 /** `revoked`: the grants turning OAuth off revoked (0 when it was off already, or turned on). */

@@ -376,12 +376,23 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
     rows(f, "tenant.mcp-oauth.set").map(r => (r.outcome, r.tenant)) shouldBe List(("denied", None))
   }
 
-  "setMcpOAuth by display name" should "answer and audit the tenant's id, its scope judged on the id" in
+  "setMcpOAuth" should "find no tenant by its display name" in withFixture { f =>
+    f.sup.createTenant(Tenant("initech", displayName = "initech-labs")).unsafeRunSync()
+    code(
+      f.h
+        .setMcpOAuth(SetTenantMcpOAuthRequest("initech-labs", enabled = false), Some("root-tok"))(
+          f.scopeOf
+        )
+        .unsafeRunSync()
+    ) shouldBe Left((StatusCode.NotFound, "not_found"))
+    f.sup.getTenantById("initech").map(_.mcpOAuthDisabled) shouldBe Some(false)
+  }
+
+  it should "take the id in any letter case, and answer and audit it as stored" in
     withFixture { f =>
       f.sup.createTenant(Tenant("initech", displayName = "initech-labs")).unsafeRunSync()
-      f.sup.getTenantById("initech").map(_.displayName) shouldBe Some("initech-labs")
       f.h
-        .setMcpOAuth(SetTenantMcpOAuthRequest("initech-labs", enabled = false), Some("ina-tok"))(
+        .setMcpOAuth(SetTenantMcpOAuthRequest("Initech", enabled = false), Some("ina-tok"))(
           f.scopeOf
         )
         .unsafeRunSync() shouldBe

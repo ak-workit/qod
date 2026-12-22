@@ -54,7 +54,7 @@ object RbacManifest:
       tenant: Tenant,
       store: ControlPlaneStore
   ): Option[Refusal] =
-    def foreign(name: String) = name != tenant.id && name != tenant.displayName
+    def foreign(name: String) = ManifestImporter.tenantNamed(List(tenant), name).isEmpty
     val idpGroups = store.listGroups(tenant.id).filter(_.externalId.isDefined).map(_.name).toSet
     bundle.roles
       .find(r => foreign(r.tenant))
@@ -91,12 +91,11 @@ object RbacManifest:
     * SCIM provisioned groups. The exporter already sorts every list, so equal RBAC prints equal.
     */
   def of(manifest: ConfigManifest, tenant: Tenant, store: ControlPlaneStore): RbacManifest =
-    def own(name: String) = name == tenant.id || name == tenant.displayName
     val idpGroups = store.listGroups(tenant.id).filter(_.externalId.isDefined).map(_.name).toSet
     RbacManifest(
-      roles = manifest.roles.filter(r => own(r.tenant)),
+      roles = manifest.roles.filter(_.tenant == tenant.id),
       groups = manifest.groups
-        .filter(g => own(g.tenant) && !idpGroups(g.name))
+        .filter(g => g.tenant == tenant.id && !idpGroups(g.name))
         .map(_.copy(poolGrants = Nil))
     )
 
