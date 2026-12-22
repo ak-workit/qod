@@ -474,8 +474,10 @@ a token minted with `--tool` must include `--tool rest` to use it. See "Reading 
 (REST data edge)" below.
 
 The MCP server lives at `POST /mcp` on the manager port (`QOD_MCP_ENABLED`, default
-true). Auth is `Authorization: Bearer <PAT>`, and nothing else: session JWTs are
-refused there. Point Claude Code at it with:
+true). Auth is `Authorization: Bearer <PAT>` or, when OAuth sign-in is on, an OAuth
+access token a chat client got by signing in (see "Connect a chat client with OAuth"
+below), and nothing else: session JWTs are refused there. Point Claude Code at it with
+a token:
 
 ```bash
 claude mcp add --transport http qod http://localhost:20900/mcp \
@@ -507,6 +509,62 @@ MCP troubleshooting:
   they cannot see took place, not where.
 - **"pool is resuming"**: the suspended pool is waking; retry in a few seconds.
 - Row caps: `run_sql` is truncated server-side at `QOD_MCP_MAX_ROWS` (default 500).
+
+### Connect a chat client with OAuth (no token)
+
+When the manager runs with `QOD_MCP_OAUTH_ENABLED=true` (MCP on, the default) and
+`QOD_MGMT_PUBLIC_BASE_URL` set to its public `https://` origin (no path), a tenant user or tenant
+admin adds the tenant's MCP URL to a chat client and signs in, with no token to copy:
+
+    <public base URL>/mcp/t/<tenant id>
+
+The bare `<public base URL>/mcp` works too: the sign-in then asks for the tenant id.
+
+- **Claude (web or desktop):** Settings, Connectors, Add custom connector, paste the URL, then sign
+  in to QoD and choose Read only or Read and write (no CREATE, DROP or ALTER) on the consent page,
+  and Approve.
+- **Claude Code:** `claude mcp add --transport http qod <URL>`, then `/mcp` in Claude Code and
+  choose `qod` to sign in.
+- The sign-in is the tenant's own (its password page, or its identity provider). Consent is asked
+  at every sign-in; the client acts as the user, within the user's own grants, at the level chosen,
+  never with admin standing.
+- The manager prints the issuer at boot (`MCP OAuth: on, issuer ...`); Quick Connect in the console
+  shows the URL with these steps.
+
+Manage what is connected:
+
+    qod profile apps list                    # your own grants (client, access, created, last used)
+    qod profile apps revoke <grant id>       # sign that client out; its running statements end
+    qod user apps list <user id>             # an admin: one user's grants
+    qod user apps revoke <grant id>          # an admin: revoke one
+    qod tenant set-mcp-oauth acme --disabled # stop OAuth for the tenant: every grant revoked
+    qod tenant set-mcp-oauth acme --enabled  # allow it again (no revoked grant comes back)
+
+A token with a read-only ceiling lists grants but cannot revoke them. Revoked grants stay listed
+for 30 days. A manifest carries the tenant's choice as `tenants[].mcpOAuth` (always exported;
+left out on import, the tenant keeps its current choice). These commands work while OAuth is off
+on the manager too; no client then uses its grant, so each grant lapses 30 days after its last
+use.
+
+Failure modes:
+- **The client says the server needs no authorization, or sign-in never starts:** OAuth is off on
+  the manager (`QOD_MCP_OAUTH_ENABLED`), or the client was given another address than the issuer
+  the boot line prints (a client compares the URL with what the manager announces, exactly).
+- **The sign-in stops with "the tenant does not accept this authorization":** the tenant is
+  disabled, or turned OAuth off (`qod tenant set-mcp-oauth <tenant> --enabled`).
+- **"This client cannot sign in here":** `QOD_MCP_OAUTH_ALLOWED_CLIENTS` is set and does not list
+  the client's ID.
+- **The page names a client the operator did not expect:** the consent page leads with the host of
+  the client's ID: read it first. An empty `QOD_MCP_OAUTH_ALLOWED_CLIENTS` admits any client behind
+  consent; to admit only the clients in use, list their client IDs (the `https://` URLs of their
+  metadata documents, compared exactly; `qod audit list --action auth.oauth.approve` shows each
+  approved one's `clientId`).
+- **Superusers:** they cannot sign in this way; they keep personal access tokens.
+- **"This request did not come from this sign-in's own pages":** the reverse proxy in front (it
+  serves the HTTPS) rewrites `Sec-Fetch-Site` or `Origin`; pass both through unchanged. The manager
+  also needs outbound HTTPS to the clients' hosts, to read their metadata documents.
+- **Local testing:** set `QOD_MGMT_PUBLIC_BASE_URL=http://127.0.0.1:20900` (loopback `http://` is
+  accepted); a chat client in the cloud cannot reach it, Claude Code on the same machine can.
 
 ### Administering over MCP
 
