@@ -22,6 +22,7 @@ const props = (over: Partial<ConnectCardProps> = {}): ConnectCardProps => ({
   token: null, error: null, busy: false,
   tenant: 'acme', origin: 'https://qod.example',
   clientConfig: { flightSqlHost: 'qod.example', flightSqlPort: 31338, flightSqlTls: true },
+  mcpOAuth: null,
   onDb: noop, onPool: noop, onToken: noop, onName: noop, onReadOnly: noop, onCreate: noop,
   ...over,
 });
@@ -145,6 +146,16 @@ describe('ConnectCard', () => {
     expect(html).toContain('pat store down');
     expect(html).toMatch(/<button[^>]*>Try again<\/button>/);
     expect(html).not.toContain('qod_pat');
+  });
+
+  it("passes the tenant's OAuth answer to the setups: no tenant URL once it turned sign-in off", () => {
+    const clientConfig = {
+      flightSqlHost: 'qod.example', flightSqlPort: 31338, flightSqlTls: true, mcpOAuthIssuer: 'https://qod.example',
+    };
+    for (const over of [{ tokenId: 'pat-ci' }, { token: 'qod_pat_NEW' }]) {
+      expect(render({ ...over, clientConfig, mcpOAuth: true })).toContain('/mcp/t/acme');
+      expect(render({ ...over, clientConfig, mcpOAuth: false })).not.toContain('/mcp/t/acme');
+    }
   });
 
   it('links to the Access tokens page', () => {

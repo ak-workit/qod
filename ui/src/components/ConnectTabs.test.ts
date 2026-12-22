@@ -9,7 +9,7 @@ const render = (who: { superuser: boolean; staff: boolean }, extra: Record<strin
   renderToStaticMarkup(createElement(ConnectTabs, {
     cred: { kind: 'token', token: 'qod_pat_TEST' }, tenant: 'acme', origin: 'https://qod.example',
     pools: [{ tenant: 'acme', tenantDb: 'acme_db', pool: 'default', status: 'ok' }],
-    scope: {}, clientConfig: cfg, who, ...extra,
+    scope: {}, clientConfig: cfg, who, mcpOAuth: null, ...extra,
   }));
 const tenantUser = { superuser: false, staff: false };
 
@@ -84,6 +84,22 @@ describe('ConnectTabs', () => {
     });
     expect(html).toContain(
       'Clients that sign in with OAuth need no token: add https://qod.example/mcp/t/acme instead.');
+  });
+  it('carries the OAuth note on every MCP tab that signs in with OAuth while the tenant allows it', () => {
+    for (const initialTool of ['claude-code', 'claude-desktop', 'mcp']) {
+      expect(render(tenantUser, {
+        clientConfig: { ...cfg, mcpOAuthIssuer: 'https://qod.example' }, initialTool, mcpOAuth: true,
+      })).toContain('add https://qod.example/mcp/t/acme instead.');
+    }
+  });
+  it('names no tenant URL on any MCP tab once the tenant turned OAuth sign-in off', () => {
+    for (const initialTool of ['claude-code', 'claude-desktop', 'mcp']) {
+      const html = render(tenantUser, {
+        clientConfig: { ...cfg, mcpOAuthIssuer: 'https://qod.example' }, initialTool, mcpOAuth: false,
+      });
+      expect(html).not.toContain('sign in with OAuth');
+      expect(html).not.toContain('/mcp/t/acme');
+    }
   });
   it('carries no OAuth note without an issuer, nor for a superuser', () => {
     expect(render(tenantUser, { initialTool: 'claude-code' })).not.toContain('sign in with OAuth');

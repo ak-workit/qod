@@ -8,10 +8,12 @@ const cfg = {
   flightSqlHost: 'qod.example', flightSqlPort: 31338, flightSqlTls: true,
   quackEnabled: true, quackHost: 'qod.example', quackPort: 9494, quackTls: false,
 };
-const render = (superuser: boolean) => renderToStaticMarkup(createElement(MemoryRouter, null,
-  createElement(PoolConnectCard, {
-    tenant: 'acme', tenantDb: 'tpch', pool: 'bi', origin: 'https://qod.example', superuser, clientConfig: cfg,
-  })));
+const render = (superuser: boolean, extra: Record<string, unknown> = {}) =>
+  renderToStaticMarkup(createElement(MemoryRouter, null,
+    createElement(PoolConnectCard, {
+      tenant: 'acme', tenantDb: 'tpch', pool: 'bi', origin: 'https://qod.example', superuser, clientConfig: cfg,
+      mcpOAuth: null, ...extra,
+    })));
 
 describe('PoolConnectCard', () => {
   it('shows the pool database and pool read only', () => {
@@ -39,5 +41,10 @@ describe('PoolConnectCard', () => {
     expect(html).toContain('&lt;password&gt;');
     expect(html).not.toContain('YOUR_TOKEN');
     expect(html).not.toContain('Manage access tokens');
+  });
+  it("names the tenant URL on the MCP setups only while the tenant allows OAuth sign-in", () => {
+    const clientConfig = { ...cfg, mcpOAuthIssuer: 'https://qod.example' };
+    expect(render(false, { clientConfig, mcpOAuth: true })).toContain('/mcp/t/acme');
+    expect(render(false, { clientConfig, mcpOAuth: false })).not.toContain('/mcp/t/acme');
   });
 });

@@ -37,8 +37,13 @@ export function chatConnectorSteps(url: string): ConnectorSteps[] {
 const OAUTH_TOOLS: ReadonlySet<ToolId> = new Set(['claude-code', 'claude-desktop', 'mcp']);
 
 /** The note a token-based MCP setup carries when the tenant URL needs no token. None for a
-  * superuser, who has no tenant URL (superusers keep personal access tokens, Q2). */
-export function oauthMcpNote(tool: ToolId, issuer: string | null | undefined, tenant: string, superuser: boolean): string | null {
-  if (!issuer || !tenant || superuser || !OAUTH_TOOLS.has(tool)) return null;
+  * superuser, who has no tenant URL (superusers keep personal access tokens, Q2), and none when
+  * the tenant turned OAuth sign-in off (`allowed` false, whoami's `mcpOAuth`): that URL would
+  * refuse them. `allowed` null or undefined (whoami named no answer) keeps the note. */
+export function oauthMcpNote(
+  tool: ToolId, issuer: string | null | undefined, tenant: string, superuser: boolean,
+  allowed: boolean | null | undefined,
+): string | null {
+  if (!issuer || !tenant || superuser || allowed === false || !OAUTH_TOOLS.has(tool)) return null;
   return `Clients that sign in with OAuth need no token: add ${connectorUrl(issuer, tenant)} instead.`;
 }

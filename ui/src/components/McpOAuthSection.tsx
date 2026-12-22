@@ -3,6 +3,7 @@ import { api, errorMessage } from '../api/client';
 import { optOutConfirmText } from '../api/connectedApps';
 import type { TenantResponse } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
+import { connectorUrl } from '../connect/chatConnector';
 
 /** The tenant's state, without controls (the tests render it). */
 export function McpOAuthSummary({ tenant, issuer }: { tenant: TenantResponse; issuer: string | null | undefined }) {
@@ -21,7 +22,7 @@ export function McpOAuthSummary({ tenant, issuer }: { tenant: TenantResponse; is
         {issuer && allowed && (
           <tr>
             <th style={{ textAlign: 'left' }}>Connector URL</th>
-            <td><code>{`${issuer}/mcp/t/${tenant.id}`}</code></td>
+            <td><code>{connectorUrl(issuer, tenant.id)}</code></td>
           </tr>
         )}
       </tbody>
@@ -34,7 +35,7 @@ export function McpOAuthSummary({ tenant, issuer }: { tenant: TenantResponse; is
   * turning it back on restores none. Personal access tokens are not affected. Shown whatever the
   * manager's switch says, so a tenant can opt out before the manager offers it. */
 export function McpOAuthSection({ tenant, onSaved }: { tenant: TenantResponse; onSaved: () => void }) {
-  const { clientConfig } = useAuth();
+  const { clientConfig, refreshMcpOAuth } = useAuth();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const issuer = clientConfig?.mcpOAuthIssuer;
@@ -47,6 +48,8 @@ export function McpOAuthSection({ tenant, onSaved }: { tenant: TenantResponse; o
     try {
       await api.setTenantMcpOAuth(tenant.id, !allowed);
       onSaved();
+      // The caller's own tenant may have changed: the MCP setups' note follows it.
+      void refreshMcpOAuth();
     } catch (e) {
       setError(errorMessage(e));
     } finally {

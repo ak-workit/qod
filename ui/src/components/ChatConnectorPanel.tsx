@@ -6,7 +6,9 @@ import CopyButton from './CopyButton';
 export default function ChatConnectorPanel({ issuer, tenant, tenantAllows }: {
   issuer: string;
   tenant: string;
-  /** False when the tenant turned OAuth sign-in off; null when unknown (an older manager). */
+  /** Whoami's `mcpOAuth`: false when the tenant turned OAuth sign-in off; null when whoami named no
+   *  answer (an older manager, or one that could not read the tenant's choice), which shows the URL:
+   *  the authorization endpoint decides. */
   tenantAllows: boolean | null;
 }) {
   if (tenantAllows === false) {

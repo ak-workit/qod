@@ -31,6 +31,9 @@ export interface ConnectCardProps {
   tenant: string;
   origin: string;
   clientConfig: ConnectConfig | null;
+  /** Whether the caller's tenant lets chat clients sign in with OAuth (whoami's `mcpOAuth`), for the
+   *  MCP setups' note; null when whoami named no answer. */
+  mcpOAuth: boolean | null;
   onDb: (db: string) => void;
   onPool: (pool: string) => void;
   onToken: (id: string) => void;
@@ -80,7 +83,7 @@ export default function ConnectCard(p: ConnectCardProps) {
               <ConnectTabs key={existing.id} cred={{ kind: 'token', token: TOKEN_PLACEHOLDER }} tenant={p.tenant} origin={p.origin}
                 pools={[]} scope={{ databases: [p.db], pools: [p.pool] }} pool={p.pool}
                 readOnly={tokenReadOnly(existing)} clientConfig={p.clientConfig}
-                who={{ superuser: false, staff: false }} />
+                who={{ superuser: false, staff: false }} mcpOAuth={p.mcpOAuth} />
             </div>
           ) : (
             <>
@@ -127,7 +130,7 @@ export default function ConnectCard(p: ConnectCardProps) {
                   <ConnectTabs cred={{ kind: 'token', token: p.token }} tenant={p.tenant} origin={p.origin}
                     pools={[]} scope={{ databases: [p.db], pools: [p.pool] }} pool={p.pool}
                     readOnly={p.readOnly} clientConfig={p.clientConfig}
-                    who={{ superuser: false, staff: false }} />
+                    who={{ superuser: false, staff: false }} mcpOAuth={p.mcpOAuth} />
                 </div>
               )}
             </>

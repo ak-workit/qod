@@ -42,6 +42,12 @@ interface AuthState {
   // Reads the two lists again (whoami), after the caller created, revoked or deleted a token;
   // keeps them as they are when whoami fails.
   refreshTokenNotices: () => Promise<void>;
+  // Whether the caller's tenant lets chat clients sign in to MCP with OAuth (whoami's mcpOAuth):
+  // false when it turned it off; null while signed out and when whoami named no answer (no tenant,
+  // a manager that does not offer it, or one that could not read it). Display only.
+  mcpOAuth: boolean | null;
+  // Reads it again (whoami); keeps it as it is when whoami fails.
+  refreshMcpOAuth: () => Promise<void>;
   login: (username: string, password: string, tenant?: string) => Promise<void>;
   logout: () => Promise<void>;
   // Redirect the browser to the OIDC start endpoint (oidc mode only).
@@ -83,6 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [sessionEnded, setSessionEnded] = useState(false);
   const [expiringTokens, setExpiringTokens] = useState<PatNoticeEntry[]>([]);
   const [stoppedTokens, setStoppedTokens] = useState<PatNoticeEntry[]>([]);
+  const [mcpOAuth, setMcpOAuth] = useState<boolean | null>(null);
   // localStorage, not sessionStorage (owner, Q5): a dismissal holds in every tab until the next
   // sign-in, which clears it, as does a sign-out.
   const [tokenNoticeDismissed, setTokenNoticeDismissed] = useState(() => readTokenNoticeDismissed());
@@ -110,6 +117,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  async function refreshMcpOAuth() {
+    try {
+      setMcpOAuth((await api.whoami()).mcpOAuth ?? null);
+    } catch {
+      /* best effort: Quick Connect keeps what it showed */
+    }
+  }
+
   function clearIdentity() {
     setUsername(null);
     setRole(null);
@@ -121,6 +136,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setExpiresInSec(null);
     setExpiringTokens([]);
     setStoppedTokens([]);
+    setMcpOAuth(null);
     clearTokenNoticeDismissal();
   }
 
@@ -204,6 +220,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setStaff(w.staff ?? false);
         setPermissions(w.permissions ?? []);
         setExpiresInSec(w.expiresInSec ?? null);
+        setMcpOAuth(w.mcpOAuth ?? null);
         applyTokenNotices(w);
       } catch {
         // No live session; render login. The next session is a new sign-in, so a dismissal of
@@ -241,6 +258,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStaff(w.staff ?? false);
       setPermissions(w.permissions ?? []);
       setExpiresInSec(w.expiresInSec ?? null);
+      setMcpOAuth(w.mcpOAuth ?? null);
       applyTokenNotices(w);
     } catch {
       setRole(r.admin === false ? 'user' : 'admin');
@@ -274,7 +292,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, sessionEnded, expiringTokens, stoppedTokens, tokenNoticeDismissed, dismissTokenNotice, refreshTokenNotices, login, logout, ssoLogin }}>
+    <AuthContext.Provider value={{ username, role, tenant, superuser, manageableTenants, staff, permissions, loading, identitySource, ssoProviderName, telemetryEnabled, starlakeUrl, fleetEnabled, consoleLinks, clientConfig, sessionEnded, expiringTokens, stoppedTokens, tokenNoticeDismissed, dismissTokenNotice, refreshTokenNotices, mcpOAuth, refreshMcpOAuth, login, logout, ssoLogin }}>
       {children}
     </AuthContext.Provider>
   );

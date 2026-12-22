@@ -9,7 +9,7 @@ import {
 } from './quickConnect';
 
 /** The props of `ConnectCard` the hook fills; the page adds where it is. */
-export type QuickConnectCard = Omit<ConnectCardProps, 'tenant' | 'origin' | 'clientConfig'>;
+export type QuickConnectCard = Omit<ConnectCardProps, 'tenant' | 'origin' | 'clientConfig' | 'mcpOAuth'>;
 
 export interface QuickConnectOptions {
   tenant: string;

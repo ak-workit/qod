@@ -32,16 +32,24 @@ describe('oauthMcpNote', () => {
   const issuer = 'https://qod.example.com';
   it('points the MCP setups that sign in with OAuth at the tenant URL', () => {
     for (const tool of ['claude-code', 'claude-desktop', 'mcp'] as const) {
-      expect(oauthMcpNote(tool, issuer, 'acme', false)).toBe(
-        'Clients that sign in with OAuth need no token: add https://qod.example.com/mcp/t/acme instead.'
-      );
+      // The tenant allows it, or whoami named no answer (an older manager): the note stands.
+      for (const allowed of [true, null, undefined]) {
+        expect(oauthMcpNote(tool, issuer, 'acme', false, allowed)).toBe(
+          'Clients that sign in with OAuth need no token: add https://qod.example.com/mcp/t/acme instead.'
+        );
+      }
     }
   });
   it('says nothing for other tools, a superuser, or a manager without OAuth', () => {
-    expect(oauthMcpNote('cursor', issuer, 'acme', false)).toBeNull();
-    expect(oauthMcpNote('python', issuer, 'acme', false)).toBeNull();
-    expect(oauthMcpNote('claude-code', issuer, 'acme', true)).toBeNull();
-    expect(oauthMcpNote('claude-code', null, 'acme', false)).toBeNull();
-    expect(oauthMcpNote('claude-code', issuer, '', false)).toBeNull();
+    expect(oauthMcpNote('cursor', issuer, 'acme', false, true)).toBeNull();
+    expect(oauthMcpNote('python', issuer, 'acme', false, true)).toBeNull();
+    expect(oauthMcpNote('claude-code', issuer, 'acme', true, true)).toBeNull();
+    expect(oauthMcpNote('claude-code', null, 'acme', false, true)).toBeNull();
+    expect(oauthMcpNote('claude-code', issuer, '', false, true)).toBeNull();
+  });
+  it('says nothing to a user whose tenant turned OAuth sign-in off', () => {
+    for (const tool of ['claude-code', 'claude-desktop', 'mcp'] as const) {
+      expect(oauthMcpNote(tool, issuer, 'acme', false, false)).toBeNull();
+    }
   });
 });

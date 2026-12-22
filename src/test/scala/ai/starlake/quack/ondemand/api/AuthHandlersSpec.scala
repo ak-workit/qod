@@ -1795,22 +1795,21 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DbAuthMethod, Some("acme"))
     // A database-authenticator profile is its own grant (the profile-only sessions above), so the
     // login needs no directory.
+    // Each answer with the tenants whoami asked about: only the session's own, once.
     def whoFor(answer: Option[Boolean]) =
-      val h = makeHandlers(
+      val asked = scala.collection.mutable.Buffer.empty[String]
+      val h     = makeHandlers(
         Right(profile),
         noCalls(),
         tokens = tokens,
-        tenantMcpOAuth = {
-          case "acme" => answer
-          case _      => fail("asked another tenant")
-        }
+        tenantMcpOAuth = t => { asked += t; answer }
       )
       val token =
         sessionOf(h.login(LoginRequest("alice", "pw", tenant = Some("acme"))).unsafeRunSync()).token
-      h.whoami(Some(token), None).unsafeRunSync().toOption.get.mcpOAuth
-    whoFor(Some(true)) shouldBe Some(true)
-    whoFor(Some(false)) shouldBe Some(false)
-    whoFor(None) shouldBe None
+      (h.whoami(Some(token), None).unsafeRunSync().toOption.get.mcpOAuth, asked.toList)
+    whoFor(Some(true)) shouldBe (Some(true), List("acme"))
+    whoFor(Some(false)) shouldBe (Some(false), List("acme"))
+    whoFor(None) shouldBe (None, List("acme"))
   }
 
   it should "answer whoami without mcpOAuth for a tenant-less session and when reading it fails" in {
