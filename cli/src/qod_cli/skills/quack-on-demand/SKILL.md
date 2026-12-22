@@ -487,7 +487,9 @@ claude mcp add --transport http qod http://localhost:20900/mcp \
 MCP troubleshooting:
 - **401 on every call**: the bearer is a session JWT (refused by design), a former
   static API key (removed), or a dead PAT (revoked, expired, owner disabled). Mint a
-  fresh PAT.
+  fresh PAT. For a chat client signed in with OAuth, a 401 means its grant was revoked or
+  lapsed, its user or tenant was disabled, the tenant turned OAuth off, or the client calls
+  another URL than the one it signed in for: see "Connect a chat client with OAuth" below.
 - **Tool missing from tools/list**: wrong tier - admin tools need an admin-owned PAT.
 - **run_sql denied**: the ACL message names the table and missing verb; fix the grant.
 - **A plain user's discovery tools** (`list_databases`, `list_tables`, `describe_table`,
@@ -531,6 +533,14 @@ The bare `<public base URL>/mcp` works too: the sign-in then asks for the tenant
 - The manager prints the issuer at boot (`MCP OAuth: on, issuer ...`); Quick Connect in the console
   shows the URL with these steps.
 
+The reverse proxy in front (it serves the HTTPS) publishes at the issuer `/mcp` and every path
+under it, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp`
+and every path under it, and `/oauth/` and every path under it: the chat client calls `/mcp`, the
+two discovery documents, `/oauth/token` and `/oauth/revoke`, and the user's browser opens the other
+`/oauth/` pages, the password sign-in among them. For a tenant that signs in through its identity
+provider, it also publishes `/api/auth/oidc/callback`, where the provider sends the browser back.
+A user who must change their password first is sent to the console to do it.
+
 Manage what is connected:
 
     qod profile apps list                    # your own grants (client, access, created, last used)
@@ -548,12 +558,17 @@ use.
 
 Failure modes:
 - **The client says the server needs no authorization, or sign-in never starts:** OAuth is off on
-  the manager (`QOD_MCP_OAUTH_ENABLED`), or the client was given another address than the issuer
-  the boot line prints (a client compares the URL with what the manager announces, exactly).
+  the manager (`QOD_MCP_OAUTH_ENABLED`), or the client was given a URL that does not start with the
+  issuer the boot line prints (another scheme, host or port; a client compares the URL with what the
+  manager announces, exactly).
+- **The client cannot reach the server, or the browser shows the proxy's own error page during
+  sign-in:** the reverse proxy does not publish one of the paths above (the discovery documents and
+  `/oauth/` are easy to miss when only `/mcp` was routed).
 - **The sign-in stops with "the tenant does not accept this authorization":** the tenant is
   disabled, or turned OAuth off (`qod tenant set-mcp-oauth <tenant> --enabled`).
-- **"This client cannot sign in here":** `QOD_MCP_OAUTH_ALLOWED_CLIENTS` is set and does not list
-  the client's ID.
+- **"This client cannot sign in here":** the client's ID is not the `https://` URL of a metadata
+  document (refused whatever the list holds), or `QOD_MCP_OAUTH_ALLOWED_CLIENTS` is set and does
+  not list it.
 - **The page names a client the operator did not expect:** the consent page leads with the host of
   the client's ID: read it first. An empty `QOD_MCP_OAUTH_ALLOWED_CLIENTS` admits any client behind
   consent; to admit only the clients in use, list their client IDs (the `https://` URLs of their
@@ -3161,8 +3176,10 @@ Things to know:
   that wait answers 504. Every 503 carries `Retry-After`.
 - **Expose only `/data/`, through a reverse proxy that rate-limits per client and per
   `Authorization` value.** The edge shares the manager port with the admin API (`/api`),
-  the console (`/ui`), `/mcp`, `/health`, `/ready` and `/metrics`, which stay internal: the
-  proxy routes the `/data/` prefix alone (nginx, ALB `path-pattern /data/*`, GCP URL map
+  the console (`/ui`), `/mcp`, `/health`, `/ready` and `/metrics`, which stay internal, except
+  that when MCP OAuth serves chat clients the proxy also publishes the paths "Connect a chat
+  client with OAuth" lists, `/mcp` among them: for the edge, the proxy routes the `/data/`
+  prefix alone (nginx, ALB `path-pattern /data/*`, GCP URL map
   prefix `/data/`, Azure path rule `/data/*` or Gateway API `PathPrefix: /data/`, Ingress
   `path: /data/` with `pathType: Prefix`; the README's "Exposing the data edge" has an
   nginx example). Callers inside the network bypass the proxy, and a NetworkPolicy cannot
