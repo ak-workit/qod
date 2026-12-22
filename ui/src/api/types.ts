@@ -1083,6 +1083,9 @@ export interface WhoamiResponse {
   // console's banner). Empty for a token's whoami, and when the server could not read them.
   expiringTokens?: PatNoticeEntry[];
   stoppedTokens?: PatNoticeEntry[];
+  // For a session of a tenant, on a manager that offers OAuth sign-in to chat clients: whether the
+  // tenant allows it (false: it turned it off). Absent otherwise. Display only (Quick Connect).
+  mcpOAuth?: boolean | null;
 }
 
 /** POST /api/auth/refresh: seconds until the renewed console session expires. */

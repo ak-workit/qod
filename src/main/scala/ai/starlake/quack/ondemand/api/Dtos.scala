@@ -1132,7 +1132,12 @@ final case class WhoamiResponse(
     /** The caller's own tokens worth a warning that are expiring (the console's banner). */
     expiringTokens: List[PatNoticeEntry] = Nil,
     /** The caller's tokens a maximum stopped, used in the last 7 days. */
-    stoppedTokens: List[PatNoticeEntry] = Nil
+    stoppedTokens: List[PatNoticeEntry] = Nil,
+    /** For a session of a tenant, on a manager that offers OAuth sign-in to chat clients (issue
+      * #496): whether the tenant allows it (false: it turned it off). None for any other session
+      * and when the manager does not offer it. Quick Connect reads it.
+      */
+    mcpOAuth: Option[Boolean] = None
 )
 
 /** `POST /api/auth/refresh`'s answer: seconds until the renewed browser session expires. */

@@ -119,6 +119,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       ] = (_, _) => None,
       patNoticesFor: (Option[String], String) => ai.starlake.quack.ondemand.auth.PatNotices =
         (_, _) => ai.starlake.quack.ondemand.auth.PatNotices.Empty,
+      tenantMcpOAuth: String => Option[Boolean] = _ => None,
       // A service of the test's own in place of the fake (which then answers nothing).
       service: Option[AuthenticationService] = None
   ): AuthHandlers =
@@ -147,7 +148,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       publicDenialAudit = publicDenialAudit,
       enrichSession = enrichSession,
       patMaximumFor = patMaximumFor,
-      patNoticesFor = patNoticesFor
+      patNoticesFor = patNoticesFor,
+      tenantMcpOAuth = tenantMcpOAuth
     )
 
   "login" should "forward tenant scope to the auth service and surface manageableTenants" in {
@@ -1785,6 +1787,56 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     (resp.username, resp.expiringTokens, resp.stoppedTokens) shouldBe ("alice", Nil, Nil)
     // The read was attempted for the session's caller, and its failure did not fail whoami.
     asked.toList shouldBe List((Some("t-abc123"), "alice"))
+  }
+
+  it should "answer whoami with whether the session's tenant lets chat clients use OAuth" in {
+    val tokens  = new SessionTokenStore
+    val profile =
+      AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DbAuthMethod, Some("acme"))
+    // A database-authenticator profile is its own grant (the profile-only sessions above), so the
+    // login needs no directory.
+    def whoFor(answer: Option[Boolean]) =
+      val h = makeHandlers(
+        Right(profile),
+        noCalls(),
+        tokens = tokens,
+        tenantMcpOAuth = {
+          case "acme" => answer
+          case _      => fail("asked another tenant")
+        }
+      )
+      val token =
+        sessionOf(h.login(LoginRequest("alice", "pw", tenant = Some("acme"))).unsafeRunSync()).token
+      h.whoami(Some(token), None).unsafeRunSync().toOption.get.mcpOAuth
+    whoFor(Some(true)) shouldBe Some(true)
+    whoFor(Some(false)) shouldBe Some(false)
+    whoFor(None) shouldBe None
+  }
+
+  it should "answer whoami without mcpOAuth for a tenant-less session and when reading it fails" in {
+    val tenantUser =
+      AuthenticatedProfile("alice", "user", Set.empty, Map.empty, DbAuthMethod, Some("acme"))
+    val root    = AuthenticatedProfile("root", "admin", Set.empty, Map.empty, DbAuthMethod, None)
+    val store   = new SessionTokenStore
+    val asked   = scala.collection.mutable.Buffer.empty[String]
+    val failing = makeHandlers(
+      Right(tenantUser),
+      noCalls(),
+      store,
+      tenantMcpOAuth = t => {
+        asked += t
+        throw new java.sql.SQLException("control plane unreachable")
+      }
+    )
+    val userToken = store.mintWithScope(tenantUser, SessionScope(superuser = false, Set.empty))
+    val result    = failing.whoami(Some(userToken), None).unsafeRunSync()
+    withClue(result)(result shouldBe a[Right[?, ?]])
+    (result.toOption.get.username, result.toOption.get.mcpOAuth) shouldBe ("alice", None)
+    asked.toList shouldBe List("acme")
+    // A session with no tenant (a superuser) is never asked about.
+    val rootToken = store.mintWithScope(root, SessionScope(superuser = true, Set.empty))
+    failing.whoami(Some(rootToken), None).unsafeRunSync().toOption.get.mcpOAuth shouldBe None
+    asked.toList shouldBe List("acme")
   }
 
   // ----- cookie Secure auto-derive from request scheme -----

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { PatScope, ProfilePool } from '../api/types';
 import { flightSqlUrlFor, poolChoices, quackFor, setupToolsFor, type ConnectConfig } from '../connect/access';
+import { oauthMcpNote } from '../connect/chatConnector';
 import { dbtNote, duckdbNote } from '../connect/quickConnect';
 import { setupFor, type Credential } from '../connect/setups';
 import { isMcp, labelOf, type ToolId } from '../connect/tools';
@@ -42,7 +43,8 @@ export default function ConnectTabs({
   const tls = clientConfig?.flightSqlTls === true;
   const current = tools.includes(selected) ? selected : tools[0];
   const sql = !isMcp(current);
-  const note = dbtNote(current, readOnly) ?? duckdbNote(current, cred.kind);
+  const note = dbtNote(current, readOnly) ?? duckdbNote(current, cred.kind)
+    ?? oauthMcpNote(current, clientConfig?.mcpOAuthIssuer, tenant, who.superuser);
   const flightSqlUrl = clientConfig ? flightSqlUrlFor(clientConfig, pageHost) : 'grpc://localhost:31338';
   const snips = sql && !pool ? [] : setupFor(current, {
     origin, flightSqlUrl, tenant, pool, cred, tlsVerify: !(tls && skipVerify), quack,

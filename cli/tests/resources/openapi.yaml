@@ -13809,6 +13809,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PatNoticeEntry'
+        mcpOAuth:
+          type: boolean
     WorkloadCheckRequest:
       title: WorkloadCheckRequest
       type: object

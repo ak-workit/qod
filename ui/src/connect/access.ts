@@ -2,10 +2,12 @@ import type { ClientConfigResponse, PatScope, ProfilePool } from '../api/types';
 import type { Credential, QuackEndpoint } from './setups';
 import { isMcp, TOOLS, type ToolId } from './tools';
 
-/** The client settings the setups read: the FlightSQL edge and the DuckDB front door. */
+/** The client settings the setups read: the FlightSQL edge, the DuckDB front door and the MCP
+ *  OAuth issuer (the MCP setups' note). */
 export type ConnectConfig = Pick<
   ClientConfigResponse,
   'flightSqlHost' | 'flightSqlPort' | 'flightSqlTls' | 'quackEnabled' | 'quackHost' | 'quackPort' | 'quackTls'
+  | 'mcpOAuthIssuer'
 >;
 
 /** The setups a password signs: the FlightSQL ones and DuckDB. */

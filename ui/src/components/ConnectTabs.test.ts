@@ -78,4 +78,17 @@ describe('ConnectTabs', () => {
     expect(render(tenantUser, { readOnly: true, initialTool: 'cursor' })).not.toContain(note);
     expect(render(tenantUser, { readOnly: true })).not.toContain(note);
   });
+  it('notes on Claude Code the tenant URL that needs no token, while the manager offers OAuth', () => {
+    const html = render(tenantUser, {
+      clientConfig: { ...cfg, mcpOAuthIssuer: 'https://qod.example' }, initialTool: 'claude-code',
+    });
+    expect(html).toContain(
+      'Clients that sign in with OAuth need no token: add https://qod.example/mcp/t/acme instead.');
+  });
+  it('carries no OAuth note without an issuer, nor for a superuser', () => {
+    expect(render(tenantUser, { initialTool: 'claude-code' })).not.toContain('sign in with OAuth');
+    expect(render({ superuser: true, staff: false }, {
+      clientConfig: { ...cfg, mcpOAuthIssuer: 'https://qod.example' }, initialTool: 'claude-code',
+    })).not.toContain('sign in with OAuth');
+  });
 });

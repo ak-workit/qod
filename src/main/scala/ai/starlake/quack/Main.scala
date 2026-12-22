@@ -1408,6 +1408,8 @@ object Main extends IOApp with LazyLogging:
             ai.starlake.quack.ondemand.auth.PatNotices
               .of(patStore.list(u.id), java.time.Instant.now())
           ),
+      // Whoami's mcpOAuth (Quick Connect): None while the manager offers no OAuth sign-in.
+      tenantMcpOAuth = t => mcpOAuth.flatMap(_ => sup.getTenantById(t).map(!_.mcpOAuthDisabled)),
       mcpSignIn = mcpOAuthSignIn
     )
 
