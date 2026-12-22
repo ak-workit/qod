@@ -342,8 +342,9 @@ final class AuthHandlers(
           case Left(err) =>
             // A failed login started for an MCP client goes where `mcpFailedLocation` says: back to
             // the client only after the identity provider's own failure (`IdpError`) and only for
-            // a client the allow-list lists, else the OAuth error page. One started for a JDBC driver goes to the driver. In both the
-            // browser's console session is left as it is.
+            // a client the allow-list lists, else the OAuth error page. One started for a JDBC
+            // driver goes to the driver. Either way the browser's console session is left as it
+            // is.
             state.flatMap(svc.mcpRequestOf(_, now)) match
               case Some(blob) =>
                 (

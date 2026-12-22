@@ -10,6 +10,9 @@ import ai.starlake.quack.mcp.oauth.McpOAuthRequestCodec.BlobError
 import ai.starlake.quack.ondemand.auth.ManagementAuthMode
 import ai.starlake.quack.ondemand.state.RbacUser
 
+import scala.util.control.NonFatal
+import scala.util.{Failure, Success, Try}
+
 /** The step after a sign-in (spec steps 5 and 6, issue #496), shared by the OIDC callback and the
   * password page: the tenant read again (it may have been closed or changed its sign-in since the
   * request), the row bound, and either the consent page's location with the fresh nonce the
@@ -57,14 +60,19 @@ final class McpOAuthSignIn(
     * lookups of the row by name, and [[afterPassword]] binds a row the database verified only when
     * both name the same row. Names are unique within a tenant and ids are never reused, so the row
     * that holds the name before and after the check held it throughout, and the password the check
-    * verified is its own. A row deleted and created again under the name during the check binds
-    * nothing. A failed check answers its failure.
+    * verified is its own. That holds while the database authenticator's tenant query matches
+    * `(tenant, username)` exactly, as the shipped one and the lookups do; an operator's query that
+    * folds case could verify another row. A row deleted and created again under the name during the
+    * check binds nothing. A failed check answers its failure, and a lookup that fails answers
+    * [[AuthFailure.Unavailable]], as the check's own store failure does.
     */
   def withPassword(p: PendingRequest, tenant: String, username: String)(
       check: => Either[AuthFailure, AuthenticatedProfile]
   ): Either[AuthFailure, Next] =
-    val before = users.idOf(tenant, username)
-    check.map(afterPassword(p, tenant, _, before))
+    Try(users.idOf(tenant, username)) match
+      case Failure(NonFatal(_)) => Left(AuthFailure.Unavailable)
+      case Failure(e)           => throw e
+      case Success(before)      => check.map(afterPassword(p, tenant, _, before))
 
   /** After the password page: the row the password matched, by its user name. A profile the
     * database verified binds only the row `idBefore` names, the one that held the name before the
@@ -73,7 +81,7 @@ final class McpOAuthSignIn(
     * whichever backend answered. A request of another tenant than `tenant` answers an error page,
     * as in [[afterIdp]].
     */
-  def afterPassword(
+  private[oauth] def afterPassword(
       p: PendingRequest,
       tenant: String,
       profile: AuthenticatedProfile,

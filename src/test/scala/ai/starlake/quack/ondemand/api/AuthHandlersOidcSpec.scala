@@ -1431,6 +1431,16 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     (session, oauth) shouldBe (None, None)
   }
 
+  it should "go to the consent page with qod_oauth for an unlisted client too" in {
+    // The consent page is the first step that needs the user's click: it answers every client.
+    val (status, location, session, _, oauth) =
+      mcpCallback(Some(mcpSignIn(trusted = false)), "mcp-13")
+    status shouldBe StatusCode.Found
+    location should startWith("/oauth/consent?request=")
+    session shouldBe None
+    oauth.map(_.value) should not be empty
+  }
+
   it should "land on the OAuth error page, never an unlisted client, when the IdP's answer fails" in {
     // The provider can answer with no click (a session there): only a listed client gets the user.
     val (status, location, session, _, oauth) =

@@ -221,6 +221,22 @@ class McpOAuthSignInSpec extends AnyFlatSpec with Matchers:
       viaPassword(signIn, requestFor("sso"), "sso", db("dave")),
       AuthorizeError.SignInChanged
     )
+    deniedWith(viaPassword(signIn, requestFor(), "acme", db(LongName)), AuthorizeError.TooLarge)
+  }
+
+  it should "answer unavailable, checking no password, when the row cannot be looked up" in {
+    val failing = new McpOAuthSignIn(
+      Settings,
+      codec,
+      World().tenants,
+      new McpOAuthUsers((_, _) => throw new IllegalStateException("pool exhausted"), _ => None)
+    )
+    var checked = false
+    failing.withPassword(requestFor(), "acme", "alice") {
+      checked = true
+      Right(db("alice"))
+    } shouldBe Left(AuthFailure.Unavailable)
+    checked shouldBe false
   }
 
   "afterIdp" should "bind by user name, then by a verified email only" in {
