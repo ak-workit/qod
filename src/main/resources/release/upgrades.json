@@ -287,6 +287,15 @@
       "rollback_blocked_by": [],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.18.0/CHANGELOG.md",
       "steps": []
+    },
+    {
+      "version": "0.18.1",
+      "changesets": [],
+      "min_from_version": "0.10.0",
+      "rollback_without_restore": true,
+      "rollback_blocked_by": [],
+      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.18.1/CHANGELOG.md",
+      "steps": []
     }
   ]
 }
