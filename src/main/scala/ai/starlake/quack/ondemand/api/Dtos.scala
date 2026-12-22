@@ -1341,7 +1341,11 @@ final case class StatementHistoryRowEntry(
     bytesRead: Option[Long] = None,
     splitReason: Option[String] = None,
     tasks: List[StatementTaskEntry] = Nil,
-    computeMs: Option[Long] = None
+    computeMs: Option[Long] = None,
+    /** The client host of the OAuth grant of MCP that ran the statement (issue #496), while the
+      * grant exists; None for any other statement.
+      */
+    client: Option[String] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],

@@ -12951,6 +12951,8 @@ components:
         computeMs:
           type: integer
           format: int64
+        client:
+          type: string
     StatementRunResponse:
       title: StatementRunResponse
       type: object

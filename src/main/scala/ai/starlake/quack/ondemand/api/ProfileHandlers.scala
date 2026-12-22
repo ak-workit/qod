@@ -54,7 +54,11 @@ final class ProfileHandlers(
     now: () => Instant = () => Instant.now(),
     // The table count the database list shows for a row (`TenantDbHandlers.tableCountFor` in
     // production), keyed by tenant id; None when it cannot be read.
-    tableCountOf: (String, TenantDb) => Option[Int] = (_, _) => None
+    tableCountOf: (String, TenantDb) => Option[Int] = (_, _) => None,
+    // The client host of each OAuth grant of a set that still exists (`OAuthGrantStore.clientHosts`
+    // in production), read once per page so that a statement a grant of MCP ran names its chat
+    // client (issue #496): display only, none by default.
+    clientsOf: Set[String] => Map[String, String] = _ => Map.empty
 ):
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
 
@@ -127,10 +131,9 @@ final class ProfileHandlers(
             patIds = tokens
           )
         )
-        StatementSearchResponse(
-          rows.filter(r => ranBy(tokens, r.event.patId)).map(HistoryHandlers.rowEntry),
-          nextBefore = None
-        )
+        val kept    = rows.filter(r => ranBy(tokens, r.event.patId))
+        val clients = HistoryHandlers.clientsFor(kept, clientsOf)
+        StatementSearchResponse(kept.map(HistoryHandlers.rowEntry(_, clients)), nextBefore = None)
     }
 
   /** `GET /api/profile/statements/{id}/run`: how one of the caller's own distributed statements

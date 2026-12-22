@@ -1476,10 +1476,16 @@ object Main extends IOApp with LazyLogging:
       },
       audit = auditRecorder
     )
-    val historyHandlers    = new StatementHistoryHandlers(stmtHistory, sup)
-    val auditHandlers      = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
-    val historyApiHandlers = new ai.starlake.quack.ondemand.api.HistoryHandlers(telemetryStore)
-    val usageHandlers      = new ai.starlake.quack.ondemand.api.UsageHandlers(telemetryStore)
+    val historyHandlers = new StatementHistoryHandlers(stmtHistory, sup)
+    val auditHandlers   = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
+    // A statement an OAuth grant of MCP ran names its chat client, read once per page whatever
+    // the switch says, as grants stay listed while it is off (issue #496).
+    val historyApiHandlers =
+      new ai.starlake.quack.ondemand.api.HistoryHandlers(
+        telemetryStore,
+        oauthGrantStore.clientHosts
+      )
+    val usageHandlers = new ai.starlake.quack.ondemand.api.UsageHandlers(telemetryStore)
     // One composed bearer lookup (session JWT first, then PAT) shared by every
     // handler that needs the caller's identity, not just its scope.
     val bearerSessionOf
@@ -2490,7 +2496,9 @@ object Main extends IOApp with LazyLogging:
         // A token reads the history of the tokens minted from it, at any depth.
         tokensMintedFrom = (userId, patId) => patStore.listSubtree(userId, patId).map(_.id),
         // The table counts the database list shows, for the databases a member may connect to.
-        tableCountOf = tenantDbs.tableCountFor
+        tableCountOf = tenantDbs.tableCountFor,
+        // A statement an OAuth grant of MCP ran names its chat client (issue #496).
+        clientsOf = oauthGrantStore.clientHosts
       )
       // Users' own S3 credentials (decision 23): self-service on the profile routes, an admin's
       // list and remove on the user routes. The data-folder check reads the live deny set.
