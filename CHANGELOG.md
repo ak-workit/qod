@@ -19,18 +19,6 @@
 
 ### Fixed
 
-- **A manifest import writes each entry on the tenant it names.** With one tenant's display name
-  equal to another tenant's id, an entry for the second could be written on the first: its sign-in,
-  its MCP OAuth switch, its roles, groups and users. The import is superuser-only.
-- **An import refuses a user whose tenant was deleted while it ran.** It stored the user with no
-  tenant, which made one of kind `admin` a superuser.
-- **Turning off MCP OAuth acts on the tenant it names.** A display name was looked up in lowercase,
-  so `Acme` could select the tenant whose display name is `acme`, and revoke its grants.
-
-## 0.18.1
-
-### Fixed
-
 - **A large FlightSQL result no longer fills the manager's memory when its client reads slowly.**
   The manager read a node's answer as fast as the node gave it and queued every batch for the
   client, whatever the client had read, so a large result could use up the manager's direct memory
@@ -39,6 +27,13 @@
   reading therefore keeps its statement running, with its slot on the node and one of the
   `PROXY_FLIGHT_THREADS` threads, until it reads on, leaves, or the statement is killed or reaches
   its time limit (`QOD_STATEMENT_TIMEOUT_SEC`, an hour by default).
+- **A manifest import writes each entry on the tenant it names.** With one tenant's display name
+  equal to another tenant's id, an entry for the second could be written on the first: its sign-in,
+  its MCP OAuth switch, its roles, groups and users. The import is superuser-only.
+- **An import refuses a user whose tenant was deleted while it ran.** It stored the user with no
+  tenant, which made one of kind `admin` a superuser.
+- **Turning off MCP OAuth acts on the tenant it names.** A display name was looked up in lowercase,
+  so `Acme` could select the tenant whose display name is `acme`, and revoke its grants.
 
 ## 0.18.0
 
