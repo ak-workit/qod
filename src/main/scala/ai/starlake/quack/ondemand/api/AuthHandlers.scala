@@ -341,8 +341,8 @@ final class AuthHandlers(
         ) match
           case Left(err) =>
             // A failed login started for an MCP client goes where `mcpFailedLocation` says: back to
-            // the client only after the identity provider's own failure (`IdpError`), else the
-            // OAuth error page. One started for a JDBC driver goes to the driver. In both the
+            // the client only after the identity provider's own failure (`IdpError`) and only for
+            // a client the allow-list lists, else the OAuth error page. One started for a JDBC driver goes to the driver. In both the
             // browser's console session is left as it is.
             state.flatMap(svc.mcpRequestOf(_, now)) match
               case Some(blob) =>
@@ -444,11 +444,13 @@ final class AuthHandlers(
   /** Where a failed callback of an MCP sign-in goes. Back to the client (`access_denied`) only
     * after [[OidcSsoError.IdpError]], which `completeAuth` answers once the state verified and its
     * cookie matched: the browser that started the sign-in came back from the identity provider (a
-    * cancel there, its error, a failed exchange). Any other failure, a missing or another state
-    * cookie among them ([[OidcSsoError.InvalidState]]), is anyone's link to a state copied from a
-    * sign-in they started, so it lands on the OAuth error page and never on the client's redirect
-    * URI (RFC 9700 4.11.2): expired or unreadable as the pending request reads, else unmatched to
-    * this browser (started in another one, or replaced by a sign-in started since in this one, as
+    * cancel there, its error, a failed exchange); and then only for a client the allow-list lists,
+    * else the OAuth error page ([[McpOAuthSignIn.beforeConsent]]), since the provider can answer
+    * with no click from the user. Any other failure, a missing or another state cookie among them
+    * ([[OidcSsoError.InvalidState]]), is anyone's link to a state copied from a sign-in they
+    * started, so it lands on the OAuth error page and never on the client's redirect URI (RFC 9700
+    * 4.11.2): expired or unreadable as the pending request reads, else unmatched to this browser
+    * (started in another one, or replaced by a sign-in started since in this one, as
     * `qod_oidc_state` is one cookie).
     */
   private def mcpFailedLocation(err: OidcSsoError, blob: String): String =
