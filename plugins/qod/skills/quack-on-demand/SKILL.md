@@ -515,8 +515,9 @@ MCP troubleshooting:
 ### Connect a chat client with OAuth (no token)
 
 When the manager runs with `QOD_MCP_OAUTH_ENABLED=true` (MCP on, the default) and
-`QOD_MGMT_PUBLIC_BASE_URL` set to its public `https://` origin (no path), a tenant user or tenant
-admin adds the tenant's MCP URL to a chat client and signs in, with no token to copy:
+`QOD_MGMT_PUBLIC_BASE_URL` set to its public `https://` origin (no path and no trailing `/`), a
+tenant user or tenant admin adds the tenant's MCP URL to a chat client and signs in, with no token
+to copy:
 
     <public base URL>/mcp/t/<tenant id>
 
@@ -539,7 +540,9 @@ and every path under it, and `/oauth/` and every path under it: the chat client 
 two discovery documents, `/oauth/token` and `/oauth/revoke`, and the user's browser opens the other
 `/oauth/` pages, the password sign-in among them. For a tenant that signs in through its identity
 provider, it also publishes `/api/auth/oidc/callback`, where the provider sends the browser back.
-A user who must change their password first is sent to the console to do it.
+A user who must change their password first is pointed to the console to do it, so for such a user
+it also publishes `/ui/` and every path under it, and the routes the console's sign-in calls:
+`/api/config/client`, `/api/auth/mode`, `/api/auth/login` and `/api/auth/change-password`.
 
 Manage what is connected:
 
@@ -3174,8 +3177,8 @@ Things to know:
   than the hold, or the manager refuses to boot; a request to a cold pool that the edge's
   own wait cuts short still answers 503 `pool_resuming`. On a warm pool a statement past
   that wait answers 504. Every 503 carries `Retry-After`.
-- **Expose only `/data/`, through a reverse proxy that rate-limits per client and per
-  `Authorization` value.** The edge shares the manager port with the admin API (`/api`),
+- **Expose only `/data/` for the data edge, through a reverse proxy that rate-limits per client
+  and per `Authorization` value.** The edge shares the manager port with the admin API (`/api`),
   the console (`/ui`), `/mcp`, `/health`, `/ready` and `/metrics`, which stay internal, except
   that when MCP OAuth serves chat clients the proxy also publishes the paths "Connect a chat
   client with OAuth" lists, `/mcp` among them: for the edge, the proxy routes the `/data/`

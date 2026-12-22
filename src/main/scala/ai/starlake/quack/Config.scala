@@ -172,13 +172,13 @@ final case class ManagementAuthConfig(
     sessionCookiePath: String,
     @field @ConfigField(
       envVar = "QOD_MGMT_PUBLIC_BASE_URL",
-      description = "Externally visible manager base URL (e.g. https://qod.example.com). " +
-        "Used to build OIDC redirect_uri and post_logout_redirect_uri for admin-UI SSO, and, " +
-        "with QOD_MCP_OAUTH_ENABLED on, the OAuth issuer for chat clients on MCP: it must then " +
-        "be the manager's origin with no path, https:// or http:// on a loopback host, and the " +
-        "manager refuses to start when it is empty. With OAuth off, an empty value falls back " +
-        "to http://localhost on the manager's REST port (http://localhost:20900 by default); " +
-        "set it for any non-localhost deploy."
+      description = "Externally visible manager base URL (e.g. https://qod.example.com), " +
+        "with no trailing /. Used to build OIDC redirect_uri and post_logout_redirect_uri for " +
+        "admin-UI SSO, and, with QOD_MCP_OAUTH_ENABLED on, the OAuth issuer for chat clients on " +
+        "MCP: it must then be the manager's origin with no path, https:// or http:// on a " +
+        "loopback host, and the manager refuses to start when it is empty. With OAuth off, an " +
+        "empty value falls back to http://localhost on the manager's REST port " +
+        "(http://localhost:20900 by default); set it for any non-localhost deploy."
     )
     publicBaseUrl: String = "",
     oidc: ManagementOidcConfig = ManagementOidcConfig(),
@@ -509,7 +509,8 @@ final case class McpOAuthConfig(
       description = "Serve OAuth sign-in on the MCP endpoint for chat clients. Needs " +
         "QOD_MCP_ENABLED, and QOD_MGMT_PUBLIC_BASE_URL set to the manager's origin with no " +
         "path: https://, or http:// on a loopback host (localhost, 127.x.x.x or [::1]) for " +
-        "local testing. The manager refuses to start otherwise."
+        "local testing; the manager refuses to start otherwise. Write that origin with no " +
+        "trailing / either."
     )
     enabled: Boolean = false,
     @field @ConfigField(

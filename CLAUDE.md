@@ -2131,9 +2131,11 @@ OAuth and no token to copy (design: docs/superpowers/specs/2026-12-20-mcp-oauth-
 default: `QOD_MCP_OAUTH_ENABLED` (`quack-on-demand.mcp.oauth.enabled`) needs MCP on
 (`QOD_MCP_ENABLED`) and `QOD_MGMT_PUBLIC_BASE_URL` (`quack-on-demand.auth.management.publicBaseUrl`)
 set to an origin (`https://`, or `http://` on a loopback host; no path, user info, query or
-fragment; a lowercase host, a port only when it is not the scheme's default; one trailing `/`
-dropped), which is the issuer, written identically everywhere (`McpOAuthSettings`); boot refuses
-otherwise, and prints the issuer, the tenant URL's form and whether the client allow-list is empty
+fragment; a lowercase host, a port only when it is not the scheme's default), which is the
+issuer, written identically everywhere (`McpOAuthSettings`); boot refuses otherwise. Write it with
+no path and no trailing `/`: boot accepts a trailing `/`, but `ManagementAuthWiring.publicBaseUrlOf`
+only trims, so the OIDC redirect URI (the console's sign-in, MCP's included) would then read
+`https://<host>//api/auth/oidc/callback`. Boot prints the issuer, the tenant URL's form and whether the client allow-list is empty
 or how many client IDs it holds, on one line (`BootPreflight.mcpOAuthLine`,
 `MCP OAuth: on, issuer ...`, by `println`). QoD is its own authorization server: clients identify by
 a Client ID Metadata Document (an `https://` URL with a path, `ClientIdUrl`, fetched through
@@ -2224,8 +2226,10 @@ path under it, and `/oauth/` and every path under it (a chat client calls `/mcp`
 documents, `/oauth/token` and `/oauth/revoke`; the user's browser opens the other `/oauth/` pages,
 the password sign-in `/oauth/login` among them), and, for a tenant that signs in through its
 identity provider, `/api/auth/oidc/callback`, where the provider sends the browser back
-(`OidcSsoService.CALLBACK_PATH`); a user who must change a password first is sent to the console
-(`/ui/?tenant=<id>`, `McpOAuthPages.MustChange`).
+(`OidcSsoService.CALLBACK_PATH`); a user who must change a password first is pointed to the
+console (a link to `/ui/?tenant=<id>`, `McpOAuthPages.MustChange`), so for such a user the proxy
+also publishes `/ui/` and every path under it and the routes the console's sign-in calls,
+`/api/config/client`, `/api/auth/mode`, `/api/auth/login` and `/api/auth/change-password`.
 
 ### SCIM 2.0 provisioning (`/api/scim/v2/{tenant}`)
 

@@ -41,12 +41,13 @@
   MCP URL it signed in for; superusers keep personal access tokens. Clients must identify with a
   Client ID Metadata Document (QoD offers no dynamic client registration); PKCE S256 only, and a
   spent code or refresh token presented again revokes the grant. A grant lapses after 30 days unused
-  (also while OAuth is off) and at its owner's personal access token maximum. Users list and revoke
-  their clients on Profile > Access tokens > Connected apps (`qod profile apps`), admins a user's
-  (`qod user apps`); a revoke ends the client's statements, and statement history shows the client's
-  host. A tenant admin or a superuser opts a tenant out with the Chat clients card of Tenant >
-  Authorization or `qod tenant set-mcp-oauth <tenant> --disabled`, which revokes every grant and
-  ends their statements (`--enabled` brings none back); a superuser's manifest import setting
+  (also while OAuth is off) and at its owner's personal access token maximum from its creation.
+  Users list and revoke their clients on Profile > Access tokens > Connected apps
+  (`qod profile apps`), admins a user's (`qod user apps`); a revoke ends the client's statements,
+  and statement history shows the client's host. A tenant admin or a superuser opts a tenant out
+  with the Chat clients card of Tenant > Authorization or
+  `qod tenant set-mcp-oauth <tenant> --disabled`, which revokes every grant and ends their
+  statements (`--enabled` brings none back); a superuser's manifest import setting
   `tenants[].mcpOAuth` to false does the same over REST. Quick Connect leads with the tenant URL
   unless the tenant opted out. Off by default (see Upgrading). See Chat clients (OAuth) in the docs.
 
