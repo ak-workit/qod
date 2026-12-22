@@ -29,7 +29,7 @@ def test_enable_says_no_grant_comes_back(runner):
     )
     result = runner.invoke(app, ["tenant", "set-mcp-oauth", "acme", "--enabled"])
     assert result.exit_code == 0, result.output
-    assert "acme: chat clients may sign in with OAuth; no revoked grant comes back." in result.output
+    assert "acme: the tenant allows chat clients to sign in with OAuth; no revoked grant comes back." in result.output
 
 
 def test_the_switch_is_required(runner):

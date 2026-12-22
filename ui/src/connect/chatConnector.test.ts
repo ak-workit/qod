@@ -5,6 +5,13 @@ describe('connectorUrl', () => {
   it('is the issuer, then /mcp/t/ and the tenant id', () => {
     expect(connectorUrl('https://qod.example.com', 'acme')).toBe('https://qod.example.com/mcp/t/acme');
     expect(connectorUrl('https://qod.example.com/', 'acme')).toBe('https://qod.example.com/mcp/t/acme');
+    expect(connectorUrl('https://qod.example.com', 'old_id-2')).toBe('https://qod.example.com/mcp/t/old_id-2');
+  });
+  it('is null for a tenant id the manager serves no tenant URL for', () => {
+    for (const id of ['Acme', '_acme', '-acme', 'ac me', 'acm%65', 'a'.repeat(129), '']) {
+      expect(connectorUrl('https://qod.example.com', id)).toBeNull();
+    }
+    expect(connectorUrl('https://qod.example.com', 'a'.repeat(128))).toBe(`https://qod.example.com/mcp/t/${'a'.repeat(128)}`);
   });
 });
 
@@ -46,6 +53,11 @@ describe('oauthMcpNote', () => {
     expect(oauthMcpNote('claude-code', issuer, 'acme', true, true)).toBeNull();
     expect(oauthMcpNote('claude-code', null, 'acme', false, true)).toBeNull();
     expect(oauthMcpNote('claude-code', issuer, '', false, true)).toBeNull();
+  });
+  it('says nothing for a tenant whose id has no tenant URL', () => {
+    for (const tool of ['claude-code', 'claude-desktop', 'mcp'] as const) {
+      expect(oauthMcpNote(tool, issuer, 'Acme', false, true)).toBeNull();
+    }
   });
   it('says nothing to a user whose tenant turned OAuth sign-in off', () => {
     for (const tool of ['claude-code', 'claude-desktop', 'mcp'] as const) {

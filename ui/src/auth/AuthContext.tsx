@@ -39,14 +39,14 @@ interface AuthState {
   // The expiry banner was dismissed in this sign-in.
   tokenNoticeDismissed: boolean;
   dismissTokenNotice: () => void;
-  // Reads the two lists again (whoami), after the caller created, revoked or deleted a token;
-  // keeps them as they are when whoami fails.
+  // Reads the two lists again (whoami), mcpOAuth with them, after the caller created, revoked or
+  // deleted a token; keeps them as they are when whoami fails.
   refreshTokenNotices: () => Promise<void>;
   // Whether the caller's tenant lets chat clients sign in to MCP with OAuth (whoami's mcpOAuth):
   // false when it turned it off; null while signed out and when whoami named no answer (no tenant,
   // a manager that does not offer it, or one that could not read it). Display only.
   mcpOAuth: boolean | null;
-  // Reads it again (whoami); keeps it as it is when whoami fails.
+  // Reads it again (whoami), the token lists with it; keeps it as it is when whoami fails.
   refreshMcpOAuth: () => Promise<void>;
   login: (username: string, password: string, tenant?: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -94,9 +94,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // sign-in, which clears it, as does a sign-out.
   const [tokenNoticeDismissed, setTokenNoticeDismissed] = useState(() => readTokenNoticeDismissed());
 
-  function applyTokenNotices(w: WhoamiResponse) {
+  // One whoami answer feeds both: the token notices and the tenant's choice on chat clients'
+  // OAuth sign-in (whoami's `mcpOAuth`).
+  function applyWhoamiNotices(w: WhoamiResponse) {
     setExpiringTokens(w.expiringTokens ?? []);
     setStoppedTokens(w.stoppedTokens ?? []);
+    setMcpOAuth(w.mcpOAuth ?? null);
   }
 
   function clearTokenNoticeDismissal() {
@@ -111,19 +114,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   async function refreshTokenNotices() {
     try {
-      applyTokenNotices(await api.whoami());
+      applyWhoamiNotices(await api.whoami());
     } catch {
-      /* best effort: the banner keeps what it showed */
+      /* best effort: the notices and the tenant's choice are kept as they were */
     }
   }
 
-  async function refreshMcpOAuth() {
-    try {
-      setMcpOAuth((await api.whoami()).mcpOAuth ?? null);
-    } catch {
-      /* best effort: Quick Connect keeps what it showed */
-    }
-  }
+  // The same answer: whoami is read again whichever of the two changed.
+  const refreshMcpOAuth = refreshTokenNotices;
 
   function clearIdentity() {
     setUsername(null);
@@ -220,8 +218,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setStaff(w.staff ?? false);
         setPermissions(w.permissions ?? []);
         setExpiresInSec(w.expiresInSec ?? null);
-        setMcpOAuth(w.mcpOAuth ?? null);
-        applyTokenNotices(w);
+        applyWhoamiNotices(w);
       } catch {
         // No live session; render login. The next session is a new sign-in, so a dismissal of
         // the expiry banner ends here: an SSO sign-in comes back through this probe, not login().
@@ -258,8 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStaff(w.staff ?? false);
       setPermissions(w.permissions ?? []);
       setExpiresInSec(w.expiresInSec ?? null);
-      setMcpOAuth(w.mcpOAuth ?? null);
-      applyTokenNotices(w);
+      applyWhoamiNotices(w);
     } catch {
       setRole(r.admin === false ? 'user' : 'admin');
     }

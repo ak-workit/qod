@@ -33,4 +33,6 @@ class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers with EitherVal
     BootPreflight.mcpOAuthLine(listed) should endWith(
       "; 2 allowed client IDs (QOD_MCP_OAUTH_ALLOWED_CLIENTS)"
     )
+    BootPreflight.mcpOAuthLine(open.copy(allowedClients = List("https://claude.ai/a"))) should
+      endWith("; 1 allowed client ID (QOD_MCP_OAUTH_ALLOWED_CLIENTS)")
   }

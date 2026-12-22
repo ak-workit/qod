@@ -3848,13 +3848,14 @@ final class PoolSupervisor(
       }
     }
 
-  /** The tenant's MCP OAuth opt-out was written (by `tenant/setMcpOAuth`): the cached row takes it
-    * and the other replicas reload theirs. Moves no policy version: the opt-out changes no node
-    * verdict, and every token check reads the column in SQL.
+  /** The tenant's MCP OAuth opt-out was written (by `tenant/setMcpOAuth`): the cached row takes it,
+    * in one atomic update so a concurrent write of another field of the row is not lost, and the
+    * other replicas reload theirs. Moves no policy version: the opt-out changes no node verdict,
+    * and every token check reads the column in SQL.
     */
   def mcpOAuthOptOutChanged(tenantId: String, disabled: Boolean): Unit =
     withCacheRecovery("mcpOAuthOptOutChanged") {
-      tenants.get(tenantId).foreach(t => tenants.put(t.id, t.copy(mcpOAuthDisabled = disabled)))
+      val _ = tenants.updateWith(tenantId)(_.map(_.copy(mcpOAuthDisabled = disabled)))
       publish.topologyChanged()
     }
 

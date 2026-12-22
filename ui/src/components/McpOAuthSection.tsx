@@ -8,6 +8,7 @@ import { connectorUrl } from '../connect/chatConnector';
 /** The tenant's state, without controls (the tests render it). */
 export function McpOAuthSummary({ tenant, issuer }: { tenant: TenantResponse; issuer: string | null | undefined }) {
   const allowed = tenant.mcpOAuth !== false;
+  const url = issuer ? connectorUrl(issuer, tenant.id) : null;
   return (
     <table>
       <tbody>
@@ -22,7 +23,11 @@ export function McpOAuthSummary({ tenant, issuer }: { tenant: TenantResponse; is
         {issuer && allowed && (
           <tr>
             <th style={{ textAlign: 'left' }}>Connector URL</th>
-            <td><code>{connectorUrl(issuer, tenant.id)}</code></td>
+            <td>
+              {url != null
+                ? <code>{url}</code>
+                : <span className="subtle">None: this tenant's id cannot appear in an MCP URL, so its users connect with a personal access token</span>}
+            </td>
           </tr>
         )}
       </tbody>

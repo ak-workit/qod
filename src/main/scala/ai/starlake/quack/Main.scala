@@ -2354,9 +2354,10 @@ object Main extends IOApp with LazyLogging:
         tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
         patCeilingSec = mgrCfg.pat.maxTtlSec,
         // A manifest that turns a tenant's OAuth off revoked its grants in the import's
-        // transaction; their statements end here and each is audited, as the endpoint's.
+        // transaction; their statements end here, before the grants are read back, and each is
+        // audited, as the endpoint's.
         mcpOAuthRevoked = ids =>
-          mcpOAuthRevocations.revoked(oauthGrantStore.grantsByIds(ids), by = "opt-out", kill = true)
+          mcpOAuthRevocations.revokedIds(ids, oauthGrantStore.grantsByIds, by = "opt-out")
       )
 
       // The routed executor (see boot.RoutedExecutor): restriction checks, EffectiveSet

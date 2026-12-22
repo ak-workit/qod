@@ -15,6 +15,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.sql.DriverManager
+import java.time.Instant
 import scala.collection.mutable.ListBuffer
 import scala.util.Try
 
@@ -89,4 +90,45 @@ class McpOAuthOptOutSpec extends AnyFlatSpec with Matchers:
         recorded.events.size shouldBe 2
       finally oauth.close()
     finally Try(TestPostgres.dropDatabase(dbName))
+  }
+
+  "grants revoked by id" should "end their statements before they are read back" in {
+    val kills    = ListBuffer.empty[Set[String]]
+    val recorded = new RecordingTelemetryStore
+    val revs = new McpOAuthRevocations(ids => kills += ids, new AuditRecorder(recorded, _ => None))
+    val ids  = List("oag-" + "a" * 32, "oag-" + "b" * 32)
+    // The read fails after the commit: the statements were ended already, nothing is audited, and
+    // the failure reaches the caller, which logs it.
+    val failed =
+      Try(revs.revokedIds(ids, _ => throw new RuntimeException("read failed"), "opt-out"))
+    failed.failed.map(_.getMessage).toOption shouldBe Some("read failed")
+    kills.toList shouldBe List(ids.toSet)
+    recorded.events shouldBe empty
+    // The read answers: each grant is audited as the opt-out's, and its statements end once.
+    def grant(id: String) = OAuthGrantStore.Grant(
+      id,
+      "u-1",
+      "alice",
+      "acme",
+      "https://claude.ai/m",
+      "claude.ai",
+      None,
+      "https://claude.ai/cb",
+      "https://qod.example.com/mcp/t/acme",
+      "RO",
+      Instant.EPOCH,
+      None,
+      None,
+      Some(Instant.EPOCH),
+      Some("opt_out"),
+      live = false
+    )
+    revs.revokedIds(ids, read => read.map(grant), "opt-out")
+    kills.toList shouldBe List(ids.toSet, ids.toSet)
+    recorded.events.map(_.target).toSet shouldBe ids.map(Some(_)).toSet
+    recorded.events.map(e => (e.action, e.detail.get("by"))).distinct shouldBe
+      List(("auth.oauth.revoke", Some("opt-out")))
+    // No id, no kill and no read.
+    revs.revokedIds(Nil, _ => fail("read"), "opt-out")
+    kills.size shouldBe 2
   }

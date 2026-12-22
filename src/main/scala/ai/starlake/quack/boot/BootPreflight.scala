@@ -588,7 +588,9 @@ object BootPreflight extends LazyLogging:
     val clients =
       if s.allowedClients.isEmpty then
         "any client may ask, behind consent (QOD_MCP_OAUTH_ALLOWED_CLIENTS is empty)"
-      else s"${s.allowedClients.size} allowed client IDs (QOD_MCP_OAUTH_ALLOWED_CLIENTS)"
+      else
+        val n = s.allowedClients.size
+        s"$n allowed client ${if n == 1 then "ID" else "IDs"} (QOD_MCP_OAUTH_ALLOWED_CLIENTS)"
     s"MCP OAuth: on, issuer ${s.issuer}; chat clients add ${s.issuer}/mcp/t/<tenant id>; $clients"
 
   private val PatExpiryCronName = "QOD_PAT_EXPIRY_MAIL_CRON (quack-on-demand.pat.expiryMailCron)"

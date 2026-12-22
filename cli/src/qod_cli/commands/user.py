@@ -232,14 +232,14 @@ def s3_remove(
     call(ctx, "POST", "/api/user/s3/remove", body={"userId": user_id, "id": credential_id})
 
 
-apps_app = typer.Typer(help="A user's OAuth grants of MCP, as an admin sees them: list and revoke.")
+apps_app = typer.Typer(help="Chat clients a user signed in to MCP with OAuth, as an admin sees them: list and revoke.")
 app.add_typer(apps_app, name="apps")
 
 
 @apps_app.command("list")
 @covers("POST", "/api/user/apps/list", {"userId": "USER_ID"})
 def apps_list(ctx: typer.Context, user_id: str = typer.Argument(..., metavar="USER_ID")):
-    """The user's OAuth grants of MCP (never a token)."""
+    """The chat clients the user signed in to MCP with OAuth, one grant each (never a token)."""
     call(ctx, "POST", "/api/user/apps/list", body={"userId": user_id})
 
 

@@ -230,7 +230,7 @@ def set_mcp_oauth(
         render(data, True)
         return
     if data.get("enabled"):
-        typer.echo(f"{tenant}: chat clients may sign in with OAuth; no revoked grant comes back.")
+        typer.echo(f"{tenant}: the tenant allows chat clients to sign in with OAuth; no revoked grant comes back.")
     else:
         n = data.get("revoked", 0)
         grants = "1 grant" if n == 1 else f"{n} grants"

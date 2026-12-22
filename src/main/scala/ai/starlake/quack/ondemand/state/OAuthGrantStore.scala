@@ -545,7 +545,7 @@ final class OAuthGrantStore(
     * `cap`. A used code stays until it expires, so its second presentation still revokes its grant.
     * Grants revoked more than [[RevokedKeptDays]] days ago are deleted, their tokens and codes with
     * them; a code or refresh token of such a grant is then refused without a reuse. The grants it
-    * revoked, and how many rows it deleted.
+    * revoked, and how many rows it deleted ([[Swept]]).
     */
   def sweep(): Swept =
     inTx { c =>
@@ -852,7 +852,10 @@ object OAuthGrantStore:
     case AccessRevoked(grantId: String)
     case Unchanged
 
-  /** One sweep pass: the grants it revoked and how many code and token rows it deleted. */
+  /** One sweep pass: the grants it revoked, and `deletedRows`, the rows its own DELETEs removed:
+    * spent codes and tokens, plus one per grant revoked more than [[RevokedKeptDays]] days ago. The
+    * tokens and codes deleted with such a grant (the foreign keys cascade) are not counted.
+    */
   final case class Swept(revoked: List[Grant], deletedRows: Int)
 
   private final case class CodeRow(

@@ -55,6 +55,42 @@ export function ConnectedAppsTable({ grants, who, onRevoke }: {
   );
 }
 
+/** The card's body: the error, if any, then the list, or "Loading..." while the first read is out
+  * (none once it failed: the error says why there is no list). */
+export function ConnectedAppsBody({ rows, error, who, onRevoke }: {
+  rows: OAuthGrantEntry[] | null;
+  error: string | null;
+  who: 'mine' | 'user';
+  onRevoke: (g: OAuthGrantEntry) => void;
+}) {
+  return (
+    <>
+      {error && <div className="login-err">Error: {error}</div>}
+      {rows === null
+        ? (!error && <div className="loading">Loading...</div>)
+        : <ConnectedAppsTable grants={rows} who={who} onRevoke={onRevoke} />}
+    </>
+  );
+}
+
+/** A revoke, then the list read again whether it worked or not, so a grant revoked elsewhere (whose
+  * revoke answers 404) no longer reads active. A failed revoke's error is set after that read
+  * (which clears the error when it succeeds), so it stays shown. */
+export async function revokeAndReload(
+  revoke: () => Promise<unknown>,
+  reload: () => Promise<void>,
+  setError: (e: string | null) => void,
+): Promise<void> {
+  try {
+    await revoke();
+    await reload();
+  } catch (e) {
+    const why = errorMessage(e);
+    await reload();
+    setError(why);
+  }
+}
+
 /** Chat clients connected to MCP with OAuth (issue #496): the caller's own (Profile > Access
   * tokens) or one user's as an admin sees them (the Users table). Revoking signs the client out at
   * once and ends its running statements. Shown while the manager offers OAuth sign-in, and while any
@@ -80,13 +116,11 @@ export default function ConnectedAppsCard(props: { mode: 'mine' } | { mode: 'use
   async function revoke(g: OAuthGrantEntry) {
     const whose = userId === null ? 'your' : "this user's";
     if (!window.confirm(`Revoke ${whose} grant to ${appLabel(g)}? It is signed out at once and its running statements end.`)) return;
-    try {
-      if (userId === null) await api.revokeMyApp(g.id);
-      else await api.revokeUserApp(g.id);
-      await reload();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
+    await revokeAndReload(
+      () => (userId === null ? api.revokeMyApp(g.id) : api.revokeUserApp(g.id)),
+      reload,
+      setError,
+    );
   }
 
   if (!error && !showConnectedApps(clientConfig?.mcpOAuthIssuer, rows ?? [])) return null;
@@ -96,10 +130,7 @@ export default function ConnectedAppsCard(props: { mode: 'mine' } | { mode: 'use
       {userId === null && (
         <p className="subtle">Chat clients you signed in to MCP with. They act as you, at the access you gave them.</p>
       )}
-      {error && <div className="login-err">Error: {error}</div>}
-      {rows === null
-        ? <div className="loading">Loading...</div>
-        : <ConnectedAppsTable grants={rows} who={userId === null ? 'mine' : 'user'} onRevoke={g => { void revoke(g); }} />}
+      <ConnectedAppsBody rows={rows} error={error} who={userId === null ? 'mine' : 'user'} onRevoke={g => { void revoke(g); }} />
     </div>
   );
 }

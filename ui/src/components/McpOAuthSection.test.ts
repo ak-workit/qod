@@ -14,6 +14,13 @@ describe('McpOAuthSummary', () => {
     expect(html).toContain('Allowed');
     expect(html).toContain('https://qod.example/mcp/t/acme');
   });
+  it('shows no URL for a tenant whose id has no tenant URL', () => {
+    const html = render({ id: 'Old_Tenant', mcpOAuth: true }, 'https://qod.example');
+    expect(html).toContain('Allowed');
+    expect(html).not.toContain('/mcp/t/');
+    expect(html).not.toContain('<code>');
+    expect(html).toContain('cannot appear in an MCP URL, so its users connect with a personal access token');
+  });
   it('says the tenant turned it off', () => {
     expect(render({ mcpOAuth: false }, 'https://qod.example')).toContain('Off for this tenant');
   });

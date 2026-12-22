@@ -20,6 +20,17 @@ export default function ChatConnectorPanel({ issuer, tenant, tenantAllows }: {
     );
   }
   const url = connectorUrl(issuer, tenant);
+  if (url == null) {
+    return (
+      <div className="card quick-connect">
+        <div className="card-title">Connect a chat client</div>
+        <p className="subtle">
+          Your tenant has no MCP URL of its own, so chat clients cannot sign in with OAuth. Use a token
+          below: personal access tokens work on /mcp.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="card quick-connect">
       <div className="card-title">Connect a chat client</div>

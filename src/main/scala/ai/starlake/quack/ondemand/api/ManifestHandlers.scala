@@ -168,16 +168,16 @@ final class ManifestHandlers(
             )
           // The import committed. The grants it revoked are ended and audited first, so a cache
           // reload or broadcast that fails in importDone cannot leave their statements running;
-          // a failure ending them is logged and never fails the answer.
+          // a failure ending or auditing them is logged at ERROR and never fails the answer.
           case Right(applied) =>
             if applied.revokedGrants.nonEmpty then
               scala.util
                 .Try(mcpOAuthRevoked(applied.revokedGrants))
                 .failed
                 .foreach(e =>
-                  logger.warn(
-                    s"manifest import: ending ${applied.revokedGrants.size} revoked OAuth grant(s) " +
-                      s"failed: ${e.getMessage}"
+                  logger.error(
+                    s"manifest import: ending or auditing ${applied.revokedGrants.size} revoked " +
+                      s"OAuth grant(s) failed: ${e.getMessage}"
                   )
                 )
             Right(importDone(m, apiKey))

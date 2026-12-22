@@ -40,7 +40,19 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
       new OAuthGrantStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
     val auditRows = new RecordingTelemetryStore
     val kills     = scala.collection.mutable.ListBuffer.empty[Set[String]]
-    val sup       = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, store)
+
+    /** Set to make the supervisor's broadcast throw, so a cache update fails after a commit. */
+    @volatile var publishFails = false
+    private val publisher      = new ai.starlake.quack.ondemand.ha.StateChangePublisher:
+      def topologyChanged(): Unit =
+        if publishFails then throw new IllegalStateException("broadcast failed")
+      def rbacChanged(): Unit = ()
+    val sup = new PoolSupervisor(
+      StubQuackBackend.noop(),
+      new NodeLoadTracker,
+      store,
+      publish = publisher
+    )
     sup.restore()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup.createTenant(Tenant("globex")).unsafeRunSync()
@@ -313,6 +325,25 @@ class OAuthGrantHandlersSpec extends AnyFlatSpec with Matchers:
       f.sup.getTenantById("acme").map(_.mcpOAuthDisabled) shouldBe Some(false)
       rows(f, "tenant.mcp-oauth.set").last.detail shouldBe
         Map("old" -> "off", "new" -> "on", "revoked" -> "0")
+    }
+
+  it should "write its row and answer the committed result when the cache update fails" in
+    withFixture { f =>
+      val a = f.grantOf(f.alice)
+      f.publishFails = true
+      f.h
+        .setMcpOAuth(SetTenantMcpOAuthRequest("acme", enabled = false), Some("adam-tok"))(f.scopeOf)
+        .unsafeRunSync() shouldBe Right(
+        TenantMcpOAuthResponse("acme", enabled = false, revoked = 1)
+      )
+      f.publishFails = false
+      f.kills.toList shouldBe List(Set(a.id))
+      f.grants.grant(a.id).flatMap(_.revokedReason) shouldBe Some("opt_out")
+      rows(f, "tenant.mcp-oauth.set").map(r => (r.outcome, r.actor, r.detail)) shouldBe List(
+        ("ok", "adam", Map("old" -> "on", "new" -> "off", "revoked" -> "1"))
+      )
+      // The failed update rebuilt the caches from the store, which holds the committed opt-out.
+      f.sup.getTenantById("acme").map(_.mcpOAuthDisabled) shouldBe Some(true)
     }
 
   it should "refuse another tenant with 403 and an unknown one with 404" in withFixture { f =>

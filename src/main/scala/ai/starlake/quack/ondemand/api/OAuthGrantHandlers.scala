@@ -6,7 +6,10 @@ import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.state.{OAuthGrantStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
+import com.typesafe.scalalogging.LazyLogging
 import sttp.model.StatusCode
+
+import scala.util.Try
 
 /** Grants of MCP's OAuth sign-in and the tenant's opt-out (issue #496, spec "Managing grants").
   * Users list and revoke their own grants; tenant admins those of their tenant's users; superusers
@@ -22,7 +25,7 @@ final class OAuthGrantHandlers(
     callers: RestCaller,
     revocations: McpOAuthRevocations,
     audit: AuditRecorder
-):
+) extends LazyLogging:
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
 
   def listMine(token: Option[String]): Out[OAuthGrantListResponse] =
@@ -84,7 +87,10 @@ final class OAuthGrantHandlers(
             revocations.setTenantOptOut(grants, t.id, disabled = !req.enabled) match
               case None          => Left(OAuthGrantHandlers.NoTenant(raw))
               case Some(revoked) =>
-                sup.mcpOAuthOptOutChanged(t.id, disabled = !req.enabled)
+                // The write committed: its row comes first, and a cache update that fails is
+                // logged at ERROR and skips neither the row nor the answer (the supervisor then
+                // rebuilds its caches from the store; other replicas catch up at their snapshot
+                // refresh).
                 audit.restAs(
                   actor,
                   realm,
@@ -99,6 +105,12 @@ final class OAuthGrantHandlers(
                     "revoked" -> revoked.size.toString
                   ),
                   patId = acting
+                )
+                Try(sup.mcpOAuthOptOutChanged(t.id, disabled = !req.enabled)).failed.foreach(e =>
+                  logger.error(
+                    s"tenant/setMcpOAuth: updating the cached row of tenant '${t.id}' failed: " +
+                      e.getMessage
+                  )
                 )
                 Right(TenantMcpOAuthResponse(t.id, req.enabled, revoked.size))
   }
