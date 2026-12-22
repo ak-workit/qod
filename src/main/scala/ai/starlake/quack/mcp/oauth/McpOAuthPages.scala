@@ -10,13 +10,16 @@ import scala.io.{Codec, Source}
 import scala.util.Using
 
 /** The server-rendered pages of OAuth on MCP (issue #496, Q15): no JavaScript, the console's CSS
-  * tokens from [[StylesheetPath]], and on every page `Cache-Control: no-store`, `Referrer-Policy:
-  * no-referrer`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a CSP whose
-  * `form-action` names this server and, once it is trusted, a redirect URI on an app's own scheme
-  * (browsers apply `form-action` to the redirects that follow a form POST; an http(s) redirect URI
-  * is reached through [[returnTo]] instead). Every value a page shows is escaped; no page shows a
-  * client ID, a token or a blob but as the form field that carries it, save the return page, whose
-  * refresh and link carry the code or the error to the client's redirect URI.
+  * tokens from [[StylesheetPath]], and on every page `Cache-Control: no-store, no-transform`,
+  * `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a
+  * CSP whose `form-action` names this server and, once it is trusted, a redirect URI on an app's
+  * own scheme (browsers apply `form-action` to the redirects that follow a form POST; an http(s)
+  * redirect URI is reached through [[returnTo]] instead). Every value a page shows is escaped; no
+  * page shows a client ID, a token or a blob but as the form field that carries it, save the return
+  * page, whose refresh and link carry the code or the error to the client's redirect URI.
+  * `no-transform` keeps a proxy from rewriting a page: Cloudflare's Email Address Obfuscation, on
+  * by default, replaced the consent page's user name with "[email protected]", whose decoding
+  * script the CSP refuses, so the user could not see which account they approved for.
   */
 object McpOAuthPages:
 
@@ -95,7 +98,7 @@ object McpOAuthPages:
       .withEntity(html)
       .withContentType(`Content-Type`(MediaType.text.html, Charset.`UTF-8`))
       .putHeaders(
-        Header.Raw(CIString("Cache-Control"), "no-store"),
+        Header.Raw(CIString("Cache-Control"), "no-store, no-transform"),
         Header.Raw(CIString("Pragma"), "no-cache"),
         Header.Raw(CIString("Referrer-Policy"), "no-referrer"),
         Header.Raw(CIString("X-Frame-Options"), "DENY"),
