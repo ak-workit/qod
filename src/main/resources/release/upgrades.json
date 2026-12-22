@@ -280,12 +280,12 @@
       ]
     },
     {
-      "version": "0.17.4",
+      "version": "0.18.0",
       "changesets": ["0071-mcp-oauth"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
-      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.17.4/CHANGELOG.md",
+      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.18.0/CHANGELOG.md",
       "steps": []
     }
   ]
