@@ -173,9 +173,12 @@ final case class ManagementAuthConfig(
     @field @ConfigField(
       envVar = "QOD_MGMT_PUBLIC_BASE_URL",
       description = "Externally visible manager base URL (e.g. https://qod.example.com). " +
-        "Used to build OIDC redirect_uri and post_logout_redirect_uri for admin-UI SSO. " +
-        "When empty, falls back to http://localhost on the manager's REST port " +
-        "(http://localhost:20900 by default); set it for any non-localhost deploy."
+        "Used to build OIDC redirect_uri and post_logout_redirect_uri for admin-UI SSO, and, " +
+        "with QOD_MCP_OAUTH_ENABLED on, the OAuth issuer for chat clients on MCP: it must then " +
+        "be the manager's origin with no path, https:// or http:// on a loopback host, and the " +
+        "manager refuses to start when it is empty. With OAuth off, an empty value falls back " +
+        "to http://localhost on the manager's REST port (http://localhost:20900 by default); " +
+        "set it for any non-localhost deploy."
     )
     publicBaseUrl: String = "",
     oidc: ManagementOidcConfig = ManagementOidcConfig(),
@@ -504,7 +507,9 @@ final case class McpOAuthConfig(
     @field @ConfigField(
       envVar = "QOD_MCP_OAUTH_ENABLED",
       description = "Serve OAuth sign-in on the MCP endpoint for chat clients. Needs " +
-        "QOD_MCP_ENABLED and QOD_MGMT_PUBLIC_BASE_URL set to the manager's https:// origin."
+        "QOD_MCP_ENABLED, and QOD_MGMT_PUBLIC_BASE_URL set to the manager's origin with no " +
+        "path: https://, or http:// on a loopback host (localhost, 127.x.x.x or [::1]) for " +
+        "local testing. The manager refuses to start otherwise."
     )
     enabled: Boolean = false,
     @field @ConfigField(
@@ -515,7 +520,8 @@ final case class McpOAuthConfig(
     allowedClients: String = ""
 )
 
-/** MCP server for AI agents at POST /mcp. Auth: a personal access token as Bearer; session JWTs and
+/** MCP server for AI agents at POST /mcp and POST /mcp/t/<tenant id>. Auth: a personal access token
+  * as Bearer, or, with `oauth` on, an OAuth access token issued to a chat client; session JWTs and
   * passwords are never accepted there.
   */
 final case class McpConfig(

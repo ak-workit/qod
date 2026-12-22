@@ -18,7 +18,9 @@ enum McpResource:
 object McpResource:
 
   /** A tenant id in a URL: what new tenant ids are (lowercase letters and digits) plus `_` and `-`,
-    * which older ids may hold. A tenant whose id falls outside it keeps bare `/mcp`.
+    * which older ids may hold. A tenant whose id falls outside it has no tenant URL: its users
+    * reach bare `/mcp` with a personal access token only, since the bare URL's tenant page refuses
+    * such an id too ("No tenant has this id."), so they cannot sign in with OAuth.
     */
   private val TenantSegment = "[a-z0-9][a-z0-9_-]{0,127}".r
 
