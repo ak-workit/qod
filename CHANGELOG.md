@@ -38,30 +38,16 @@
   `<QOD_MGMT_PUBLIC_BASE_URL>/mcp/t/<tenant id>` to a chat client, sign in to their tenant and
   approve Read only or Read and write (no CREATE, DROP or ALTER) on a consent page: no token to
   copy. The client acts as the user under their grants, row policies and masks, never with admin
-  standing, and only on the MCP URL it signed in for; superusers keep personal access tokens. QoD
-  is the authorization server: clients identify with a Client ID Metadata Document, PKCE S256 only,
-  single-use codes and rotating refresh tokens, a used one presented again revoking the grant. Off
-  by default: set `QOD_MCP_OAUTH_ENABLED=true` (with MCP on, the default) and
-  `QOD_MGMT_PUBLIC_BASE_URL` to the manager's public `https://` origin in its one form (a lowercase
-  host, a port only when not the scheme's default, no path; `http://` on a loopback host for local
-  testing): boot refuses any other value and prints the issuer. The reverse proxy that serves it
-  over TLS must publish `/mcp`, `/.well-known/oauth-authorization-server`,
-  `/.well-known/oauth-protected-resource/mcp` and `/oauth/`, each with every path under it (and
-  `/api/auth/oidc/callback` for a tenant that signs in through its identity provider), and pass
-  `Sec-Fetch-Site` and `Origin` through unchanged. `QOD_MCP_OAUTH_ALLOWED_CLIENTS` lists the client
-  IDs that may sign in (comma-separated: the `https://` URLs of their metadata documents; empty:
-  any client, behind consent). Users see and revoke their clients on Profile > Access tokens >
-  Connected apps (`qod profile apps`), admins a user's (`qod user apps`); a revoke ends the
-  client's statements, and a read-only personal access token lists grants but cannot revoke them.
-  Statement history shows the client's host. A grant lapses after 30 days unused, also while OAuth
-  is off, and never outlives its owner's personal access token maximum, counted from its creation.
-  A tenant admin turns OAuth sign-in off for the tenant with
-  `qod tenant set-mcp-oauth <tenant> --disabled` (Tenant > Authorization, manifest
-  `tenants[].mcpOAuth`), which revokes every grant and ends their statements (`--enabled` brings
-  none back), as a manifest import over REST (`qod manifest import`) does; the jar's offline
-  `manifest import` subcommand revokes them without ending their statements or auditing. While
-  OAuth is on, Quick Connect leads with the tenant URL unless the tenant turned it off. See Chat
-  clients (OAuth) in the docs.
+  standing, and only on the MCP URL it signed in for; superusers keep personal access tokens. QoD is
+  the authorization server: PKCE S256 only, and a spent code or refresh token presented again
+  revokes the grant. A grant lapses after 30 days unused. Users see and revoke their clients on
+  Profile > Access tokens > Connected apps (`qod profile apps`), admins a user's (`qod user apps`);
+  a revoke ends the client's statements, and statement history shows the client's host. A tenant
+  admin or a superuser turns OAuth sign-in off for a tenant with the Chat clients card of Tenant >
+  Authorization or `qod tenant set-mcp-oauth <tenant> --disabled`, which revokes every grant and
+  ends their statements (`--enabled` brings none back); a superuser's manifest import setting
+  `tenants[].mcpOAuth` to false does the same over REST. Quick Connect leads with the tenant URL
+  while OAuth is on, unless the tenant opted out. See Chat clients (OAuth) in the docs.
 
 ### Upgrading
 
@@ -91,14 +77,25 @@
   a password it knows is right is not affected. Set `QOD_AUTH_THROTTLE_MAX_FAILURES=0` to turn it
   off. Boot warns on stderr when `QOD_AUTH_DB_JDBC_URL` names another database than the control
   plane, whose accounts it then does not throttle.
-- **OAuth sign-in for chat clients needs no node restart and stays off until
-  `QOD_MCP_OAUTH_ENABLED=true`** (see Added). Liquibase `0071` adds the tables
-  `qodstate_oauth_grant`, `qodstate_oauth_token` and `qodstate_oauth_code` and the tenant column
-  `mcp_oauth_disabled`; going back to 0.17.3 needs no restore. Turn it on with the same settings on
-  every replica, once each runs this release: an earlier replica serves none of it, so a chat
-  client's sign-in or call that reaches one fails (console, Flight SQL and personal access token
-  sign-ins are not affected). With it on, the manager fetches each client's metadata document over
-  HTTPS from the client's host, so allow outbound HTTPS from the manager to the clients you use.
+- **OAuth sign-in for chat clients stays off until `QOD_MCP_OAUTH_ENABLED=true`** (see Added) and
+  needs no node restart. Liquibase `0071` adds the tables `qodstate_oauth_grant`,
+  `qodstate_oauth_token` and `qodstate_oauth_code` and the tenant column `mcp_oauth_disabled`;
+  going back to 0.17.3 needs no restore. A tenant can opt out before you turn it on. To turn it on,
+  MCP must be on (the default) and `QOD_MGMT_PUBLIC_BASE_URL` the manager's public origin in its
+  one form: `https://` (or `http://` on a loopback host, for local testing), a lowercase host, a
+  port only when not the scheme's default, no path; boot drops one trailing `/`, refuses a value in
+  any other form and prints the issuer. Where it was unset, setting it also moves the console's SSO
+  redirect URI to `<QOD_MGMT_PUBLIC_BASE_URL>/api/auth/oidc/callback`, which its identity providers
+  must then accept. The reverse proxy serving it over TLS must publish `/mcp`,
+  `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` and
+  `/oauth/`, each with every path under it (and `/api/auth/oidc/callback` for a tenant signing in
+  through its identity provider), and pass `Sec-Fetch-Site` and `Origin` through unchanged; the
+  manager needs outbound HTTPS to the hosts of the clients' metadata documents.
+  `QOD_MCP_OAUTH_ALLOWED_CLIENTS` restricts sign-in to the client IDs it lists (comma-separated
+  `https://` URLs of their metadata documents; empty: any client, behind consent). Use the same
+  settings on every replica, once each runs this release: an earlier replica serves none of it, so
+  a chat client's sign-in or call that reaches one fails (console, Flight SQL and personal access
+  token sign-ins are not affected).
 - **New user names may not start with `qod_pat_`, `qod_oat_`, `qod_ort_` or `qod_oac_`**: creating
   one is refused (`400 invalid_user` on REST). Existing users keep their names, and a manifest
   import still restores them.
