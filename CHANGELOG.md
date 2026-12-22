@@ -94,7 +94,9 @@
   `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` and
   `/oauth/`, each with every path under it (and `/api/auth/oidc/callback` for a tenant signing in
   through its identity provider), and pass `Sec-Fetch-Site` and `Origin` through unchanged; the
-  manager needs outbound HTTPS to the hosts of the clients' metadata documents.
+  manager needs outbound HTTPS to the hosts of the clients' metadata documents. A user who must
+  change a password first is pointed to the console, so the proxy publishes it too: `/ui/` and the
+  routes its sign-in calls (see Chat clients (OAuth) in the docs).
   `QOD_MCP_OAUTH_ALLOWED_CLIENTS` restricts sign-in to the client IDs it lists (comma-separated
   `https://` URLs of their metadata documents; empty: any client, behind consent). Use the same
   settings on every replica, once each runs this release: an earlier replica serves none of it, so a
