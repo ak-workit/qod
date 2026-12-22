@@ -1,0 +1,91 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0071-mcp-oauth
+      author: qod
+      changes:
+        # OAuth sign-in on MCP (issue #496). A grant is what a user approved for one chat client on
+        # one MCP URL (resource) at one access level (verb_ceiling: RO or RW, never DDL); its access
+        # and refresh tokens and the authorization codes that start it are stored as their SHA-256,
+        # like PATs. A grant goes with its user, a token and a code with their grant. These are
+        # credentials, not grants of access: none is attached to the policy-version trigger, as a
+        # revoke makes a token stop resolving. There is no cap_at column: a grant's cap is computed
+        # at every read from its owner's PAT maximum, as a PAT's effective expiry is
+        # (OAuthGrantStore). No rollback block, so Liquibase cannot roll this changeset back: it
+        # inverts createTable, createIndex and addColumn, but not the raw sql changes (the CHECK
+        # constraints). A rollback block would have to write the drops, which the release check
+        # reads as one way. Going back a release needs none: an earlier release reads neither these
+        # tables nor the column (rollback_without_restore true in release/upgrades.json).
+        - createTable:
+            tableName: qodstate_oauth_grant
+            columns:
+              - column: { name: id,             type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: user_id,        type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_oauth_grant_user, references: 'qodstate_user(id)', deleteCascade: true } }
+              - column: { name: tenant,         type: TEXT, constraints: { nullable: false } }
+              - column: { name: client_id,      type: TEXT, constraints: { nullable: false } }
+              - column: { name: client_host,    type: TEXT, constraints: { nullable: false } }
+              - column: { name: client_name,    type: TEXT }
+              - column: { name: redirect_uri,   type: TEXT, constraints: { nullable: false } }
+              - column: { name: resource,       type: TEXT, constraints: { nullable: false } }
+              - column: { name: verb_ceiling,   type: TEXT, constraints: { nullable: false } }
+              - column: { name: created_at,     type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: last_used_at,   type: TIMESTAMP WITH TIME ZONE }
+              - column: { name: revoked_at,     type: TIMESTAMP WITH TIME ZONE }
+              - column: { name: revoked_reason, type: TEXT }
+        - sql:
+            sql: "ALTER TABLE qodstate_oauth_grant ADD CONSTRAINT qodstate_oauth_grant_id_check CHECK (id ~ '^oag-[0-9a-f]{32}$')"
+        - sql:
+            sql: "ALTER TABLE qodstate_oauth_grant ADD CONSTRAINT qodstate_oauth_grant_ceiling_check CHECK (verb_ceiling IN ('RO', 'RW'))"
+        # A revoked grant names its reason. The IS NOT NULL is needed: NULL IN (...) is NULL, which
+        # a CHECK accepts, so without it a revocation with no reason would pass.
+        - sql:
+            sql: "ALTER TABLE qodstate_oauth_grant ADD CONSTRAINT qodstate_oauth_grant_revoked_check CHECK ((revoked_at IS NULL AND revoked_reason IS NULL) OR (revoked_at IS NOT NULL AND revoked_reason IS NOT NULL AND revoked_reason IN ('client', 'user', 'admin', 'opt_out', 'cap', 'idle', 'reuse')))"
+        - createIndex:
+            tableName: qodstate_oauth_grant
+            indexName: qodstate_oauth_grant_user_idx
+            columns:
+              - column: { name: user_id }
+        - createIndex:
+            tableName: qodstate_oauth_grant
+            indexName: qodstate_oauth_grant_tenant_idx
+            columns:
+              - column: { name: tenant }
+        - createTable:
+            tableName: qodstate_oauth_token
+            columns:
+              - column: { name: token_hash, type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: grant_id,   type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_oauth_token_grant, references: 'qodstate_oauth_grant(id)', deleteCascade: true } }
+              - column: { name: kind,       type: TEXT, constraints: { nullable: false } }
+              - column: { name: issued_at,  type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: expires_at, type: TIMESTAMP WITH TIME ZONE, constraints: { nullable: false } }
+              - column: { name: used_at,    type: TIMESTAMP WITH TIME ZONE }
+        - sql:
+            sql: "ALTER TABLE qodstate_oauth_token ADD CONSTRAINT qodstate_oauth_token_kind_check CHECK (kind IN ('access', 'refresh') AND (kind = 'refresh' OR used_at IS NULL))"
+        - createIndex:
+            tableName: qodstate_oauth_token
+            indexName: qodstate_oauth_token_grant_idx
+            columns:
+              - column: { name: grant_id }
+        - createTable:
+            tableName: qodstate_oauth_code
+            columns:
+              - column: { name: code_hash,      type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: grant_id,       type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_oauth_code_grant, references: 'qodstate_oauth_grant(id)', deleteCascade: true } }
+              - column: { name: code_challenge, type: TEXT, constraints: { nullable: false } }
+              - column: { name: redirect_uri,   type: TEXT, constraints: { nullable: false } }
+              - column: { name: client_id,      type: TEXT, constraints: { nullable: false } }
+              - column: { name: resource,       type: TEXT, constraints: { nullable: false } }
+              - column: { name: expires_at,     type: TIMESTAMP WITH TIME ZONE, constraints: { nullable: false } }
+              - column: { name: used_at,        type: TIMESTAMP WITH TIME ZONE }
+        - createIndex:
+            tableName: qodstate_oauth_code
+            indexName: qodstate_oauth_code_grant_idx
+            columns:
+              - column: { name: grant_id }
+        # The tenant's opt-out (docs/superpowers/specs/2026-12-20-mcp-oauth-design.md, decisions Q7
+        # and Q17 and its Storage section: a tenant admin turns OAuth off for the tenant). Not on
+        # the tenant trigger's column list (qod_policy_version_acl names acl_mode, the opa columns
+        # and disabled), so writing it moves no policy version.
+        - addColumn:
+            tableName: qodstate_tenant
+            columns:
+              - column: { name: mcp_oauth_disabled, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }

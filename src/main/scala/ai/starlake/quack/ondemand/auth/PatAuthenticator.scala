@@ -2,7 +2,7 @@ package ai.starlake.quack.ondemand.auth
 
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.api.SessionTokenStore
-import ai.starlake.quack.ondemand.state.{PatStore, RbacUser, UserGrant, UserKind}
+import ai.starlake.quack.ondemand.state.{PatRecord, PatStore, RbacUser, UserGrant, UserKind}
 
 import java.time.Instant
 
@@ -60,8 +60,10 @@ final case class PatPrincipal(
   * too ([[TokenRestriction.dropsAdminOnApi]]), as no route of `/api` is a tool. [[sessionOf]],
   * [[scopeOf]] and [[isAdmin]] are the API's view; [[mcpSessionOf]] is the other one.
   *
-  * Every entry point resolves from scratch (one store hit each, restamping `last_used_at`); a
-  * caller needing more than one facet should call [[resolve]] once and read the principal.
+  * Every entry point resolves from scratch (one store hit each, restamping `last_used_at`, but for
+  * [[resolveUnstamped]], whose caller stamps with [[markUsed]] and admits the token only on its
+  * true answer); a caller needing more than one facet should call [[resolve]] once and read the
+  * principal.
   *
   * @param grantsFor
   *   MUST be wired row-only: `u => List(UserGrant(u.tenant, u.kind))`, the grant list
@@ -97,22 +99,37 @@ final class PatAuthenticator(
     * an API key) is rejected before any store call, so the shared bearer path can try PATs first
     * without paying a query per request.
     */
-  def resolve(token: String): Option[PatPrincipal] = principalOf(token, _.dropsAdmin)
+  def resolve(token: String): Option[PatPrincipal] = principalOf(token, _.dropsAdmin, pats.verify)
 
   /** The principal behind `token` on the management API (`/api`): [[resolve]]'s, except that a
     * token restricted on `tools` holds no admin or platform standing either, since no route of the
     * API is a tool (GHSA-vg6c-5r7v-wqr8).
     */
-  def resolveOnApi(token: String): Option[PatPrincipal] = principalOf(token, _.dropsAdminOnApi)
+  def resolveOnApi(token: String): Option[PatPrincipal] =
+    principalOf(token, _.dropsAdminOnApi, pats.verify)
+
+  /** [[resolve]] without recording a use of the token: for a caller that may still refuse what it
+    * resolves (`McpRoutes`: a tenant URL admits only that tenant's tokens), which records the use
+    * with [[markUsed]] once it would admit it, and admits the token only when [[markUsed]] answers
+    * true: false means the token is no longer live and must not be admitted.
+    */
+  def resolveUnstamped(token: String): Option[PatPrincipal] =
+    principalOf(token, _.dropsAdmin, pats.lookup)
+
+  /** Record a use of the token `patId` (its `last_used_at`), after [[resolveUnstamped]], and answer
+    * whether it did. False means the token is no longer live (revoked or expired since it was read,
+    * or revoked while the stamp waited on its row), and the caller must not admit it.
+    */
+  def markUsed(patId: String): Boolean = pats.touch(patId)
 
   private def principalOf(
       token: String,
-      demoted: TokenRestriction => Boolean
+      demoted: TokenRestriction => Boolean,
+      read: String => Option[PatRecord]
   ): Option[PatPrincipal] =
     if !token.startsWith(PatStore.TokenPrefix) then None
     else
-      pats
-        .verify(token)
+      read(token)
         .flatMap(rec =>
           userById(rec.userId)
             .filter(u => u.enabled && !u.tenant.exists(tenantDisabled))

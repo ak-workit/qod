@@ -335,6 +335,52 @@ final class PatStore(
         finally ps.close()
       }
 
+  /** [[verify]] without the stamp: the live token behind `token`, its `last_used_at` left as it is.
+    * For a caller that may still refuse it (`PatAuthenticator.resolveUnstamped`, read by
+    * `McpRoutes`, whose tenant URL admits only that tenant's tokens), which records the use with
+    * [[touch]] once it would admit it, and admits it only when that touch answers true: a refused
+    * request is no use of the token, and a token revoked or expired since this read is no longer
+    * admitted.
+    */
+  def lookup(token: String): Option[PatRecord] =
+    if !token.startsWith(PatStore.TokenPrefix) then None
+    else
+      withConn { c =>
+        val ps = c.prepareStatement(
+          s"SELECT ${PatStore.ReadCols} FROM ($Effective) pe " +
+            s"WHERE pe.token_hash = ? AND ${PatStore.LivePe}"
+        )
+        try
+          ps.setString(1, PatStore.sha256Hex(token))
+          val rs = ps.executeQuery()
+          try if rs.next() then Some(rowOf(rs)) else None
+          finally rs.close()
+        finally ps.close()
+      }
+
+  /** Stamp `last_used_at` on the token `patId` when it is still live, as [[verify]] judges it (not
+    * revoked and before its effective expiry), and answer whether it did. False means the token is
+    * no longer live: a revocation or an expiry since its [[lookup]], or a revocation that committed
+    * while this statement waited on the row's lock (PostgreSQL then judges `revoked_at` again on
+    * the row as committed). A caller must then not admit the token.
+    */
+  def touch(patId: String): Boolean =
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"""WITH live AS (
+           |  SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND ${PatStore.LivePe})
+           |UPDATE qodstate_pat p SET last_used_at = NOW() FROM live
+           |WHERE p.id = live.id AND p.revoked_at IS NULL
+           |RETURNING p.id""".stripMargin
+      )
+      try
+        ps.setString(1, patId)
+        val rs = ps.executeQuery()
+        try rs.next()
+        finally rs.close()
+      finally ps.close()
+    }
+
   /** All PATs (live and revoked/expired) owned by `userId`, newest first. */
   def list(userId: String): List[PatRecord] =
     withConn { c =>

@@ -99,7 +99,7 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
   private val routes =
     new McpRoutes(
       cfg = McpConfig(),
-      resolvePat = resolvePat,
+      credentials = McpCredentials.pats(resolvePat),
       tools = List(echoTool, failTool, adminTool) ++ namingTools,
       serverVersion = "test",
       limits = RestLimitsConfig(),
@@ -297,7 +297,7 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
   ): HttpApp[IO] =
     new McpRoutes(
       cfg = McpConfig(),
-      resolvePat = resolve,
+      credentials = McpCredentials.pats(resolve),
       tools = List(echoTool),
       serverVersion = "test",
       limits = limits,
@@ -390,7 +390,7 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
     val thrown   = intercept[IllegalArgumentException] {
       new McpRoutes(
         McpConfig(),
-        resolvePat,
+        McpCredentials.pats(resolvePat),
         List(echoTool, restTool),
         "test",
         RestLimitsConfig(),
@@ -479,7 +479,7 @@ class McpProtocolSpec extends AnyFlatSpec with Matchers:
   private def locationText(tool: String, token: String, args: Json = Json.obj()): Option[String] =
     val app = new McpRoutes(
       cfg = McpConfig(),
-      resolvePat = resolvePat,
+      credentials = McpCredentials.pats(resolvePat),
       tools = guessTool :: locationTools,
       serverVersion = "test",
       limits = RestLimitsConfig(),

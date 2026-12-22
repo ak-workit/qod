@@ -64,8 +64,7 @@ class AuthenticationService(
       username: String,
       password: String
   ): Either[AuthFailure, AuthenticatedProfile] =
-    if basicProviders.isEmpty then
-      Left(AuthFailure.InvalidCredentials("No basic auth providers configured"))
+    if basicProviders.isEmpty then Left(AuthenticationService.NoBasicProviders)
     else
       val scopeLabel = scope match
         case AuthScope.System    => "system"
@@ -106,13 +105,24 @@ class AuthenticationService(
           else if tooManyAttempts.nonEmpty then Left(tooManyAttempts.get)
           else if passwordChangeRequired then Left(AuthFailure.PasswordChangeRequired)
           else if unavailable then Left(AuthFailure.Unavailable)
-          else
-            Left(
-              AuthFailure.InvalidCredentials(
-                s"Authentication failed: ${errors.result().mkString("; ")}"
-              )
-            )
+          else Left(AuthenticationService.chainRefused(errors.result()))
         )
+
+  /** What [[authenticateBasic]] answers a password every provider of the chain refuses as the
+    * database authenticator refuses a wrong one, built without asking any provider: the REST
+    * login's answer to an OAuth value of MCP typed as the password or the user name (issue #496),
+    * which reaches no provider. Each provider is named as [[authenticateBasic]] names it, with
+    * [[DatabaseAuthenticator.WrongPassword]], so for a chain of the database authenticator alone it
+    * is a wrong password's answer byte for byte. A manager-wide Keycloak or Azure password grant
+    * refuses a wrong password with a text of its own, carrying its identity provider's HTTP status,
+    * which only asking it would tell.
+    */
+  def refusedPassword: AuthFailure =
+    if basicProviders.isEmpty then AuthenticationService.NoBasicProviders
+    else
+      AuthenticationService.chainRefused(
+        basicProviders.map(p => s"${p.name}: ${DatabaseAuthenticator.WrongPassword}")
+      )
 
   /** System-scope bearer validation against the global chain. Used for management-plane logins (no
     * tenant context) and FlightSQL handshakes with `?superuser=true`.
@@ -236,6 +246,14 @@ class AuthenticationService(
     providers.result()
 
 object AuthenticationService:
+
+  /** The refusal of a password with no basic provider to check it. */
+  private val NoBasicProviders: AuthFailure =
+    AuthFailure.InvalidCredentials("No basic auth providers configured")
+
+  /** The refusal of a password every provider refused, `errors` naming each provider's. */
+  private def chainRefused(errors: List[String]): AuthFailure =
+    AuthFailure.InvalidCredentials(s"Authentication failed: ${errors.mkString("; ")}")
 
   /** Whether `config` turns on at least one provider, of either chain: exactly when
     * `buildBasicChain` or `buildBearerChain` would build one, so a service built from it has

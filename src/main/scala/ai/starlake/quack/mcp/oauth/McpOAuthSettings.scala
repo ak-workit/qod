@@ -8,7 +8,30 @@ import scala.util.Try
   * document and header names it (clients compare it as a string), and the operator's allow-list of
   * client IDs (empty: any client, behind the consent page).
   */
-final case class McpOAuthSettings(issuer: String, allowedClients: List[String])
+final case class McpOAuthSettings(issuer: String, allowedClients: List[String]):
+
+  /** The absolute URL of MCP URL `r` (RFC 8707's resource): what a grant names and the protected
+    * resource document announces.
+    */
+  def resourceOf(r: McpResource): String = issuer + r.path
+
+  /** Whether `clientId` may sign in: a client ID URL ([[ClientIdUrl.valid]]), on the allow-list
+    * when one is set. The one rule of the authorization and token endpoints.
+    */
+  def admitsClient(clientId: String): Boolean =
+    ClientIdUrl.valid(clientId) && (allowedClients.isEmpty || trusts(clientId))
+
+  /** Whether the operator vouches for `clientId`: only when an allow-list is set and lists it, by
+    * the comparison [[admitsClient]] makes. With no list any client ID is admitted, and its
+    * redirect URI is only what a metadata document anyone can host lists, so before the user has
+    * signed in an error goes to the client only when this holds (RFC 9700 4.11.2).
+    */
+  def trusts(clientId: String): Boolean = allowedClients.contains(clientId)
+
+  /** Whether the `qod_oauth` cookie carries `Secure`: always but on an `http://` issuer, which the
+    * boot admits on a loopback host only (Q18), where a browser would drop a `Secure` cookie.
+    */
+  def secureCookies: Boolean = issuer.startsWith("https://")
 
 object McpOAuthSettings:
 
@@ -48,20 +71,19 @@ object McpOAuthSettings:
         "origin with no path, such as https://qod.example.com, or http:// on a loopback host " +
         "for local testing, written in its one form (a lowercase host not ending in '.', a " +
         "port only when it is not the scheme's default, in 1..65535 with no leading zero); " +
-        s"it is '${withUserInfoMasked(raw.trim)}'"
+        s"it is ${quoted(raw.trim)}"
     )
 
   /** A loopback host as written (lowercase, never resolved): `localhost`, `127.x.x.x`, `[::1]`. */
   private[oauth] def isLoopbackHost(host: String): Boolean =
     host == "localhost" || host == "[::1]" || host.matches("127(\\.[0-9]{1,3}){3}")
 
-  /** `text` with the user info of its authority shown as `***`. The authority starts after the
-    * text's first `/` when a second `/` follows it and ends at the next `/`, `?` or `#`; whatever
-    * it holds before its last `@` is replaced. Read from the raw text with a regex, so a value
-    * java.net.URI cannot parse is masked too.
+  /** `text` as a refusal may quote it: quoted, unless it holds `@`. User info can hide in more
+    * forms than one rule reads (`u:p@h`, `https://u:p/ss@h`, `https://u@h`), so such a value is
+    * never printed, not even masked.
     */
-  private def withUserInfoMasked(text: String): String =
-    text.replaceFirst("^([^/]*//)[^/?#]*@", "$1***@")
+  private def quoted(text: String): String =
+    if text.contains('@') then "a value holding '@' (not shown)" else s"'$text'"
 
   private def clientsOf(raw: String): Either[String, List[String]] =
     val entries = raw.split(",").toList.map(_.trim).filter(_.nonEmpty)
@@ -69,7 +91,7 @@ object McpOAuthSettings:
       case Some(bad) =>
         Left(
           "QOD_MCP_OAUTH_ALLOWED_CLIENTS (quack-on-demand.mcp.oauth.allowedClients) holds " +
-            s"'${withUserInfoMasked(bad)}', which is not a client ID: each entry is the " +
+            s"${quoted(bad)}, which is not a client ID: each entry is the " +
             "https:// URL of a client's metadata document, such as " +
             "https://claude.ai/oauth/mcp-oauth-client-metadata"
         )

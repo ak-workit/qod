@@ -36,7 +36,7 @@ object McpOAuthDiscovery:
 
   def protectedResource(s: McpOAuthSettings, r: McpResource): Json =
     Json.obj(
-      "resource"                 -> Json.fromString(s.issuer + r.path),
+      "resource"                 -> Json.fromString(s.resourceOf(r)),
       "authorization_servers"    -> Json.arr(Json.fromString(s.issuer)),
       "bearer_methods_supported" -> Json.arr(Json.fromString("header"))
     )
@@ -55,15 +55,23 @@ object McpOAuthDiscovery:
       json(authorizationServer(s))
     case GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" =>
       json(protectedResource(s, McpResource.Bare))
-    case GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" / "t" / segment =>
+    case req @ GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" / "t" / _ =>
       McpResource
-        .tenant(segment)
+        .tenantIn(req.uri.path)
         .fold(IO.pure(Response[IO](Status.NotFound)))(r => json(protectedResource(s, r)))
   }
 
-  /** `mcp` with the documents beside it while OAuth is on, `mcp` alone otherwise. */
-  def mount(mcp: HttpRoutes[IO], oauth: Option[McpOAuthSettings]): HttpRoutes[IO] =
-    oauth.fold(mcp)(s => mcp <+> routes(s))
+  /** `mcp` with the discovery documents and `tokens` beside it while OAuth is on, `mcp` alone
+    * otherwise. `tokens` is every `/oauth` route: the token and revocation endpoints and the
+    * authorization flow (`/oauth/authorize`, its pages and the stylesheet), all outside the API
+    * guard.
+    */
+  def mount(
+      mcp: HttpRoutes[IO],
+      oauth: Option[McpOAuthSettings],
+      tokens: HttpRoutes[IO]
+  ): HttpRoutes[IO] =
+    oauth.fold(mcp)(s => mcp <+> routes(s) <+> tokens)
 
   private def json(body: Json): IO[Response[IO]] =
     IO.pure(

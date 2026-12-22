@@ -24,6 +24,8 @@ import ai.starlake.quack.ondemand.auth.{
 }
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PostgresControlPlaneStore, UserStore}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import ai.starlake.quack.ondemand.telemetry.{AuditEvent, AuditRecorder}
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -109,7 +111,10 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
   /** AuthHandlers wired exactly as `AuthHandlersSpec` does, plus the change-password store.
     * `changePasswordStore = None` reproduces a manager booted without the database backend.
     */
-  private def handlers(users: Option[UserStore]): AuthHandlers =
+  private def handlers(
+      users: Option[UserStore],
+      audit: AuditRecorder = AuditRecorder.noop
+  ): AuthHandlers =
     val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
       override def authenticateBasic(
@@ -131,6 +136,7 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
       ),
       resolveTenant = _ => None,
       changePasswordStore = users,
+      audit = audit,
       patSessionOf = _ => None,
       enrichSession = s => Some(s)
     )
@@ -304,6 +310,62 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
           err.error shouldBe "invalid_credentials"
         case Right(_) => fail("expected 401")
       store.findUser(None, "alice").get.mustChangePassword shouldBe true
+    }
+
+  // An OAuth value of MCP (issue #496) typed as the user name, the rule FlightSQL and the front door
+  // apply (EdgeHandshake.namesOAuthValue): the row is still written, as `anonymous` with no
+  // `username`, and the answer is the one a plain user name gets.
+  private val OAuthSecret = "S3cr3tPart0fTheV4lue"
+
+  private def holdsNoPartOf(e: AuditEvent): Unit =
+    (e.actor :: e.detail.values.toList).foreach { text =>
+      text should not include OAuthSecret
+      text should not include "qod_o"
+    }
+
+  it should "write a denied change whose user name is an OAuth value as anonymous, with no username" in
+    withFreshDb { (_, userStore, _) =>
+      userStore.upsertUser(None, "alice", "temp", "admin", mustChangePassword = Some(true))
+      List(s"qod_ort_$OAuthSecret", s" qod_oat_$OAuthSecret ").foreach { name =>
+        withClue(s"[$name]") {
+          val telemetry = new RecordingTelemetryStore
+          val out       = handlers(Some(userStore), new AuditRecorder(telemetry, _ => None))
+            .changePassword(ChangePasswordRequest(None, name, "temp", "real"))
+            .unsafeRunSync()
+          val plain = handlers(userStore)
+            .changePassword(ChangePasswordRequest(None, "bob", "temp", "real"))
+            .unsafeRunSync()
+
+          out shouldBe plain
+          out.left.toOption.map(_._2.error) shouldBe Some("invalid_credentials")
+          telemetry.events should have size 1
+          val e = telemetry.events.head
+          e.action shouldBe "auth.password.change"
+          e.outcome shouldBe "denied"
+          e.actor shouldBe "anonymous"
+          e.detail.keySet should not contain "username"
+          holdsNoPartOf(e)
+        }
+      }
+    }
+
+  it should "write a change whose user name is an OAuth value as anonymous, with no username" in
+    withFreshDb { (_, userStore, _) =>
+      val name = s"qod_ort_$OAuthSecret"
+      userStore.upsertUser(None, name, "temp", "admin", mustChangePassword = Some(true))
+      val telemetry = new RecordingTelemetryStore
+      val out       = handlers(Some(userStore), new AuditRecorder(telemetry, _ => None))
+        .changePassword(ChangePasswordRequest(None, name, "temp", "real"))
+        .unsafeRunSync()
+
+      out shouldBe Right(())
+      telemetry.events should have size 1
+      val e = telemetry.events.head
+      e.action shouldBe "auth.password.change"
+      e.outcome shouldBe "ok"
+      e.actor shouldBe "anonymous"
+      e.detail.keySet should not contain "username"
+      holdsNoPartOf(e)
     }
 
   it should "503 auth_disabled when no UserStore is wired" in {

@@ -109,3 +109,16 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
     c.restriction shouldBe r
     c.preferredNode shouldBe None
   }
+
+  "an OAuth access token of MCP" should "be refused before any lookup (issue #496)" in {
+    lookups.clear()
+    auth("Bearer qod_oat_abc") shouldBe Left(RestError.Unauthorized)
+    lookups shouldBe empty
+  }
+
+  "an OAuth refresh token or code of MCP" should "be refused before any lookup too" in
+    List("qod_ort_abc", "qod_oac_abc").foreach { v =>
+      lookups.clear()
+      withClue(v)(auth(s"Bearer $v") shouldBe Left(RestError.Unauthorized))
+      lookups shouldBe empty
+    }

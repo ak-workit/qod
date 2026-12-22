@@ -8,6 +8,7 @@ import ai.starlake.quack.edge.auth.{
   IdentityNaming
 }
 import ai.starlake.quack.edge.workload.{WorkloadRefusal, WorkloadSignIn}
+import ai.starlake.quack.mcp.oauth.OAuthTokens
 import ai.starlake.quack.model.{PoolKey, Tenant}
 import ai.starlake.quack.ondemand.api.SessionTokenStore
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, AuthzRequest, HandshakeDenial}
@@ -123,10 +124,12 @@ final class EdgeHandshake(
       case Left(EdgeHandshake.Refused(f: HandshakeFailure.Unavailable, _, _)) => Left(f)
       case Left(EdgeHandshake.Refused(failure, reason, who))                  =>
         // A token's Basic user name is whatever the client typed ('token' or anything else):
-        // only the owner the token resolved to (decidePat's Who) names the user.
-        val named =
+        // only the owner the token resolved to (decidePat's Who) names the user. A user name that
+        // is an OAuth value is never recorded.
+        val sent =
           if EdgeHandshake.patTokenOf(bearer, basicPair).isDefined then who.user
           else who.user.orElse(basicPair.map(_._1))
+        val named = sent.filterNot(EdgeHandshake.namesOAuthValue)
         audit.refused(
           edge,
           HandshakeRefusal(
@@ -140,8 +143,9 @@ final class EdgeHandshake(
         )
         Left(failure)
 
-  /** A workload proof and a personal access token each take their own path; any other credential
-    * the existing one.
+  /** An OAuth value of MCP is refused first ([[EdgeHandshake.carriesOAuthValue]]); then a workload
+    * proof and a personal access token each take their own path, and any other credential the
+    * existing one.
     */
   private def decide(
       bearer: Option[String],
@@ -151,12 +155,27 @@ final class EdgeHandshake(
       superuser: Boolean,
       client: Option[String]
   ): Either[EdgeHandshake.Refused, HandshakeBound] =
-    EdgeHandshake.workloadProofOf(bearer) match
-      case Some(proof) => decideWorkload(proof, poolHdr, tenantHdr, superuser, client)
-      case None        =>
-        EdgeHandshake.patTokenOf(bearer, basicPair) match
-          case Some(token) => decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
-          case None        => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
+    if EdgeHandshake.carriesOAuthValue(bearer, basicPair) then
+      import EdgeHandshake.{Refused, Who}
+      Left(
+        Refused(
+          HandshakeFailure.Unauthenticated(EdgeHandshake.OAuthValueRefused),
+          HandshakeAudit.InvalidCredentials,
+          Who(
+            None,
+            tenantHdr.map(_.trim).filter(_.nonEmpty),
+            poolHdr.map(_.trim).filter(_.nonEmpty)
+          )
+        )
+      )
+    else
+      EdgeHandshake.workloadProofOf(bearer) match
+        case Some(proof) => decideWorkload(proof, poolHdr, tenantHdr, superuser, client)
+        case None        =>
+          EdgeHandshake.patTokenOf(bearer, basicPair) match
+            case Some(token) =>
+              decidePat(token, basicPair.map(_._1), poolHdr, tenantHdr, superuser)
+            case None => decideCredential(bearer, basicPair, poolHdr, tenantHdr, superuser)
 
   /** A tenant user's token: its owner, in its owner's tenant, on the named pool, attenuated by the
     * token's restriction (which reaches the node's decide step through the AuthzRequest).
@@ -652,6 +671,30 @@ object EdgeHandshake:
   /** The bearer when it is a workload identity proof (`qod_wi_v1_...`). */
   def workloadProofOf(bearer: Option[String]): Option[String] =
     bearer.filter(_.startsWith(WorkloadSignIn.ProofPrefix))
+
+  /** Whether the bearer, the Basic password or the Basic user name is a value of OAuth on MCP
+    * (issue #496): an access or refresh token or a code, good on MCP only (Q13). Refused before the
+    * PAT path, the workload path and every provider, so one never reaches the database
+    * authenticator or an identity provider's password grant. The user name counts too, as clients
+    * that send a token GitHub's way put it there (`<token>:` or `<token>:x-oauth-basic`). Each is
+    * judged with whitespace around it ignored, as `FlightEdgeServer` strips `Bearer ` alone and a
+    * header with two spaces after `Bearer` leaves one before the value; the trim is the judgement's
+    * alone, and a credential that passes goes on as it was sent.
+    */
+  def carriesOAuthValue(bearer: Option[String], basicPair: Option[(String, String)]): Boolean =
+    bearer.exists(namesOAuthValue) ||
+      basicPair.exists((user, password) => namesOAuthValue(user) || namesOAuthValue(password))
+
+  /** Whether a credential (a bearer, a Basic password or user name) is an OAuth value, whitespace
+    * around it ignored: such a value is refused, and as a user name never written to an audit row.
+    * The REST login refuses one typed as the password or the user name, through
+    * [[carriesOAuthValue]]; the REST login and password change also keep a typed user name that is
+    * one out of their audit rows.
+    */
+  def namesOAuthValue(value: String): Boolean = OAuthTokens.isOAuthValue(value.trim)
+
+  /** The refusal of an OAuth value, which names none of it. */
+  val OAuthValueRefused: String = "an OAuth token of MCP is accepted on MCP only"
 
   val WorkloadAuthMethod: String      = "workload"
   val WorkloadUnavailableHere: String =

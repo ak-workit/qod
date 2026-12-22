@@ -1,7 +1,7 @@
 package ai.starlake.quack.security
 
 import ai.starlake.quack.{McpConfig, RestLimitsConfig}
-import ai.starlake.quack.mcp.McpRoutes
+import ai.starlake.quack.mcp.{McpCredentials, McpRoutes}
 import ai.starlake.quack.module.TestModule
 import ai.starlake.quack.ondemand.ManagerServer
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
@@ -480,7 +480,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
 
   private val mcp = new McpRoutes(
     cfg = McpConfig(),
-    resolvePat = {
+    credentials = McpCredentials.pats {
       case "qod_pat_staff" => Some(StaffPat)
       case "qod_pat_loose" => Some(TenantlessUserPat)
       case "qod_pat_bob"   => Some(TenantUserPat)

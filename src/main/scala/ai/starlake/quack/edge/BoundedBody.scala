@@ -144,9 +144,10 @@ object BoundedBody:
   /** Whether the UTF-8 `text` opens more than [[MaxNesting]] arrays or objects at once. It reads
     * JSON's strings as a parser does, so on any text a parser accepts the two agree, and where they
     * could disagree the parser has already refused it. A UTF-8 multi-byte sequence holds no ASCII
-    * byte, so the bytes can be read directly. A closer with nothing open banks nothing.
+    * byte, so the bytes can be read directly. A closer with nothing open banks nothing. Also read
+    * by the MCP OAuth client metadata parser, before circe sees a document.
     */
-  private def nestsTooDeep(text: Array[Byte]): Boolean =
+  private[quack] def nestsTooDeep(text: Array[Byte]): Boolean =
     @tailrec def scan(i: Int, depth: Int, inString: Boolean): Boolean =
       if i >= text.length then false
       else

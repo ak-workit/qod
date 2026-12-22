@@ -52,6 +52,41 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
       rs.getInt(1)
     finally c.close()
 
+  /** Run one write against the fresh test db over a direct JDBC connection; its row count. */
+  private def exec(dbName: String, sql: String): Int =
+    val c = DriverManager.getConnection(
+      TestPostgres.dbUrl(dbName),
+      TestPostgres.pgUser,
+      TestPostgres.pgPass
+    )
+    try
+      val st = c.createStatement()
+      try st.executeUpdate(sql)
+      finally st.close()
+    finally c.close()
+
+  /** Whether the token row `patId` has no `last_used_at`, read whatever the row's liveness. */
+  private def lastUsedAtIsNull(dbName: String, patId: String): Boolean =
+    countWhere(dbName, s"id = '$patId' AND last_used_at IS NULL") == 1
+
+  /** How many sessions of the test db wait on a lock now. */
+  private def lockWaits(dbName: String): Int =
+    val c = DriverManager.getConnection(
+      TestPostgres.dbUrl(dbName),
+      TestPostgres.pgUser,
+      TestPostgres.pgPass
+    )
+    try
+      val rs = c
+        .createStatement()
+        .executeQuery(
+          "SELECT count(*) FROM pg_stat_activity " +
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )
+      rs.next()
+      rs.getInt(1)
+    finally c.close()
+
   "mint + verify" should "round-trip and never store the raw token" in withFreshDb {
     (users, pats) =>
       val uid             = seedUser(users)
@@ -280,3 +315,72 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
           ) shouldBe 0
         }
     }
+
+  "lookup" should "find a live token without stamping it, and touch stamp it" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.lookup(token).map(_.id) shouldBe Some(record.id)
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe None
+      pats.touch(record.id) shouldBe true
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) should not be empty
+  }
+
+  it should "find no revoked token, and touch leave a revoked token alone" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.revoke(uid, record.id)
+      pats.lookup(token) shouldBe None
+      pats.touch(record.id) shouldBe false
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe None
+  }
+
+  "touch" should "refuse, and stamp nothing on, a token that expired after its lookup" in
+    withFreshDb { (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.lookup(token).map(_.id) shouldBe Some(record.id)
+      exec(
+        users.dbName,
+        s"UPDATE qodstate_pat SET expires_at = NOW() - INTERVAL '1 minute' " +
+          s"WHERE id = '${record.id}'"
+      ) shouldBe 1
+      pats.touch(record.id) shouldBe false
+      lastUsedAtIsNull(users.dbName, record.id) shouldBe true
+    }
+
+  it should "refuse, and stamp nothing on, a token past a revocation it waited on" in withFreshDb {
+    (users, pats) =>
+      import scala.concurrent.{Await, ExecutionContext, Future}
+      import scala.concurrent.duration._
+
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.lookup(token).map(_.id) shouldBe Some(record.id)
+      val revoker = DriverManager.getConnection(
+        TestPostgres.dbUrl(users.dbName),
+        TestPostgres.pgUser,
+        TestPostgres.pgPass
+      )
+      try
+        revoker.setAutoCommit(false)
+        val ps = revoker.prepareStatement("UPDATE qodstate_pat SET revoked_at = NOW() WHERE id = ?")
+        try
+          ps.setString(1, record.id)
+          ps.executeUpdate() shouldBe 1
+        finally ps.close()
+        val touched  = Future(pats.touch(record.id))(using ExecutionContext.global)
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        while lockWaits(users.dbName) == 0 && System.nanoTime() < deadline do Thread.sleep(20)
+        withClue("touch never waited on the revocation's row lock: ") {
+          lockWaits(users.dbName) should be > 0
+        }
+        revoker.commit()
+        Await.result(touched, 10.seconds) shouldBe false
+      finally
+        Try(revoker.rollback())
+        revoker.close()
+      lastUsedAtIsNull(users.dbName, record.id) shouldBe true
+      countWhere(users.dbName, s"id = '${record.id}' AND revoked_at IS NOT NULL") shouldBe 1
+  }
