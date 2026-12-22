@@ -40,8 +40,9 @@ class HistoryClientSpec extends AnyFlatSpec with Matchers:
     asked.toList shouldBe List(Set(Grant))
   }
 
-  it should "ask nothing for a page without grants, and answer nothing when the lookup fails" in {
-    HistoryHandlers.clientsFor(List(row(1, Some("pat-1"))), _ => fail("asked")) shouldBe Map.empty
+  // A page without grants asks nothing: the counter case below pins it, as a `fail` inside the
+  // lookup would be swallowed by its `Try`.
+  it should "answer nothing when the lookup fails" in {
     HistoryHandlers.clientsFor(
       List(row(1, Some(Grant))),
       _ => throw new RuntimeException("down")

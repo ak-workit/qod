@@ -20,6 +20,8 @@ def test_disable_sends_the_switch_and_counts_the_revoked_grants(runner):
     assert result.exit_code == 0, result.output
     assert json.loads(route.calls.last.request.content) == {"tenant": "acme", "enabled": False}
     assert "acme: chat clients can no longer sign in with OAuth; 2 grants revoked." in result.output
+    # One line (decision 21); stdout only, as qod writes its profile line on stderr.
+    assert result.stdout.splitlines() == ["acme: chat clients can no longer sign in with OAuth; 2 grants revoked."]
 
 
 @respx.mock
@@ -34,7 +36,8 @@ def test_enable_says_no_grant_comes_back(runner):
 
 def test_the_switch_is_required(runner):
     result = runner.invoke(app, ["tenant", "set-mcp-oauth", "acme"])
-    assert result.exit_code != 0
+    assert result.exit_code == 2, result.output
+    assert "Missing option" in result.output
 
 
 @respx.mock
