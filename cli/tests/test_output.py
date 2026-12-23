@@ -38,3 +38,18 @@ def test_plain_dict_prints_key_value(capsys):
 def test_nested_values_json_encoded(capsys):
     render([{"id": "x", "cfg": {"k": "v"}}], as_json=False)
     assert '{"k": "v"}' in capsys.readouterr().out
+
+
+def test_brackets_in_a_table_value_print_as_text(capsys):
+    # Rich reads [...] in a cell as markup, and a token's name is its owner's choice.
+    render({"tokens": [{"name": "laptop [prod]"}, {"name": "ci [/x]"}]}, as_json=False)
+    out = capsys.readouterr().out
+    assert "laptop [prod]" in out and "ci [/x]" in out
+    render({"name": "ci [/x]", "tags": ["[bold]"]}, as_json=False)
+    out = capsys.readouterr().out
+    assert "ci [/x]" in out and '["[bold]"]' in out
+
+
+def test_brackets_in_a_plain_list_print_unchanged(capsys):
+    render(["laptop [prod]", "ci [/x]"], as_json=False)
+    assert capsys.readouterr().out == "laptop [prod]\nci [/x]\n"

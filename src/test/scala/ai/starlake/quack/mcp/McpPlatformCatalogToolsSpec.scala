@@ -225,7 +225,12 @@ class McpPlatformCatalogToolsSpec extends AnyFlatSpec with Matchers:
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
-      val patsH = new PatHandlers(pats, new SessionTokenStore(), userOf = (_, _) => None)
+      val patsH = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        userById = _ => None
+      )
 
       val (sup, store) = supervisor()
 

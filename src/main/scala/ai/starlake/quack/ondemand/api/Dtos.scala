@@ -1274,11 +1274,17 @@ final case class PatToolsResponse(tools: List[PatToolEntry] = Nil)
 
 final case class PatRevokeRequest(id: String)
 
-/** Outcome of a revoke: `killedStatements` counts the live statements killed synchronously on the
-  * replica that served the call; kills on other replicas are best-effort via qod_pat_kill and land
-  * in statement history as `killed`.
+/** Outcome of a revoke: `killedStatements` counts the live statements stopped on the replica that
+  * served the call; kills on other replicas are best-effort via qod_pat_kill and land in statement
+  * history as `killed`.
   */
 final case class PatRevokeResponse(status: String = "ok", killedStatements: Int = 0)
+
+/** An admin's list of one user's tokens. */
+final case class UserPatListRequest(userId: String)
+
+/** An admin's revoke of one of a user's tokens. */
+final case class UserPatRevokeRequest(userId: String, id: String)
 
 /** Discard a dead (revoked or expired) token row from the listing; a live id is refused. */
 final case class PatDeleteRequest(id: String)
@@ -2440,6 +2446,9 @@ object Dtos:
   given Codec[PatRevokeRequest]  = ConfiguredCodec.derived
   given Codec[PatRevokeResponse] = ConfiguredCodec.derived
   given Codec[PatDeleteRequest]  = ConfiguredCodec.derived
+
+  given Codec[UserPatListRequest]   = ConfiguredCodec.derived
+  given Codec[UserPatRevokeRequest] = ConfiguredCodec.derived
 
   given Codec[StatementHistoryEntry]    = deriveCodec
   given Codec[StatementHistoryResponse] = deriveCodec

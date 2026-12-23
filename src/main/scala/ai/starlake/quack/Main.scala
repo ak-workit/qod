@@ -1453,9 +1453,10 @@ object Main extends IOApp with LazyLogging:
       // The whole row, not just its id: a disabled owner must be refused at MINT
       // time too, not only when the resulting token is used.
       userOf = (tenant, username) => store.findUser(tenant, username),
+      userById = store.getUserById,
       audit = auditRecorder,
       maxDepth = mgrCfg.pat.maxDepth,
-      // Revocation also kills: this replica synchronously, the others via qod_pat_kill.
+      // Revocation also kills: this replica at once, the others via qod_pat_kill.
       killStatements = ids => activeStmtHandlers.killByPats(ids),
       broadcastKill = broadcastPatKill
     )

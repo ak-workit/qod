@@ -111,6 +111,8 @@ CASES = [
     (["profile", "apps", "revoke", "oag-1"], "POST", "/api/profile/apps/revoke", {}, {"id": "oag-1"}),
     (["user", "apps", "list", "u-1"], "POST", "/api/user/apps/list", {}, {"userId": "u-1"}),
     (["user", "apps", "revoke", "oag-1"], "POST", "/api/user/apps/revoke", {}, {"id": "oag-1"}),
+    (["user", "pat", "list", "u-1"], "POST", "/api/user/pat/list", {}, {"userId": "u-1"}),
+    (["user", "pat", "revoke", "u-1", "pat-1"], "POST", "/api/user/pat/revoke", {}, {"userId": "u-1", "id": "pat-1"}),
     (
         ["tenant", "set-disabled", "acme", "--disabled"],
         "POST",

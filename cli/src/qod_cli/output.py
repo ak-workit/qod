@@ -8,6 +8,7 @@ from typing import Any
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 _console = Console(soft_wrap=True)
 
@@ -20,6 +21,11 @@ def _cell(value: Any) -> str:
     return str(value)
 
 
+def _table_cell(value: Any) -> Text:
+    """The value as plain text: Rich would read `[...]` in a string cell as markup."""
+    return Text(_cell(value))
+
+
 def _render_rows(rows: list[dict]) -> None:
     columns: list[str] = []
     for row in rows:
@@ -30,7 +36,7 @@ def _render_rows(rows: list[dict]) -> None:
     for col in columns:
         table.add_column(col)
     for row in rows:
-        table.add_row(*(_cell(row.get(col)) for col in columns))
+        table.add_row(*(_table_cell(row.get(col)) for col in columns))
     _console.print(table)
 
 
@@ -60,7 +66,7 @@ def render(data: Any, as_json: bool) -> None:
         table.add_column("key", style="bold")
         table.add_column("value")
         for key, value in data.items():
-            table.add_row(key, _cell(value))
+            table.add_row(key, _table_cell(value))
         _console.print(table)
         return
     print(_cell(data))

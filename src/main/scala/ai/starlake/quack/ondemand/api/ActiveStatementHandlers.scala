@@ -154,25 +154,24 @@ final class ActiveStatementHandlers(
         if allowed then killAndRecord(kb.id, ActiveStatementHandlers.stopApart)
 
   /** Revocation: kill the tokens' running statements and drop their FlightSQL sessions. Runs on the
-    * replica that revoked and, through qod_pat_kill, on every other.
+    * replica that revoked and, through qod_pat_kill, on every other. Each stop runs apart
+    * ([[ActiveStatementHandlers.stopApart]]): a node that does not answer its interrupt delays
+    * neither the other statements nor what the caller does next. The replica that revoked receives
+    * its own broadcast too, and one stop after the other would leave that broadcast statements to
+    * take, which the count returned here would then miss.
     */
-  def killByPats(
-      patIds: Set[String],
-      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
-  ): Int =
+  def killByPats(patIds: Set[String]): Int =
     ai.starlake.quack.edge.ConnectionContext.dropByPats(patIds)
-    val killed = registry.killByPats(patIds, runStop)
+    val killed = registry.killByPats(patIds, ActiveStatementHandlers.stopApart)
     killed.foreach(recordKilled)
     killed.size
 
-  /** qod_pat_kill channel receiver, wired into the HaCoordinator handler map by Main. Its stops run
-    * apart, as [[onKillBroadcast]]'s does.
-    */
+  /** qod_pat_kill channel receiver, wired into the HaCoordinator handler map by Main. */
   def onPatKillBroadcast(payload: String): Unit =
     io.circe.parser.decode[PatKillBroadcast](payload) match
       case Left(_)  => ()
       case Right(b) =>
-        killByPats(b.patIds.toSet, ActiveStatementHandlers.stopApart)
+        killByPats(b.patIds.toSet)
         ()
 
   private def killAndRecord(

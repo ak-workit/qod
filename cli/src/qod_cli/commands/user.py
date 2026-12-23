@@ -248,3 +248,25 @@ def apps_list(ctx: typer.Context, user_id: str = typer.Argument(..., metavar="US
 def apps_revoke(ctx: typer.Context, grant_id: str = typer.Argument(..., metavar="ID", help="The grant id (from `qod user apps list`).")):
     """Revoke one of the user's grants: its client is signed out and its running statements end."""
     call(ctx, "POST", "/api/user/apps/revoke", body={"id": grant_id})
+
+
+pat_app = typer.Typer(help="A user's personal access tokens, as an admin sees them: list and revoke.")
+app.add_typer(pat_app, name="pat")
+
+
+@pat_app.command("list")
+@covers("POST", "/api/user/pat/list", {"userId": "USER_ID"})
+def pat_list(ctx: typer.Context, user_id: str = typer.Argument(..., metavar="USER_ID")):
+    """The user's personal access tokens (never a token value)."""
+    call(ctx, "POST", "/api/user/pat/list", body={"userId": user_id})
+
+
+@pat_app.command("revoke")
+@covers("POST", "/api/user/pat/revoke", {"userId": "USER_ID", "id": "ID"})
+def pat_revoke(
+    ctx: typer.Context,
+    user_id: str = typer.Argument(..., metavar="USER_ID"),
+    pat_id: str = typer.Argument(..., metavar="ID", help="The token id (from `qod user pat list`)."),
+):
+    """Revoke one of the user's tokens, and the tokens made from it; their running statements end."""
+    call(ctx, "POST", "/api/user/pat/revoke", body={"userId": user_id, "id": pat_id})

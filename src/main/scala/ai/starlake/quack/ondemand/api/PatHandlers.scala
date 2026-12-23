@@ -4,15 +4,16 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ai.starlake.quack.mcp.McpToolCatalog
-import ai.starlake.quack.ondemand.auth.{PatLifetime, PatMaximum, TokenRestriction}
+import ai.starlake.quack.ondemand.auth.{PatLifetime, PatMaximum, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{PatRecord, PatStore, RbacUser}
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
 import sttp.model.StatusCode
 
-/** Self-service personal-access-token management (`/api/auth/pat/create|list|revoke|delete`), and
-  * the catalog of names valid on the `tools` axis (`/api/auth/pat/tools`).
+/** Self-service personal-access-token management (`/api/auth/pat/create|list|revoke|delete`), the
+  * catalog of names valid on the `tools` axis (`/api/auth/pat/tools`), and an admin's list and
+  * revoke of one user's tokens (`/api/user/pat/list|revoke`).
   *
   * Two credentials reach this class: a session JWT, and -- since this design's whole point is
   * letting an agent hold a credential it cannot exceed -- a PAT itself. That reverses what this
@@ -42,9 +43,10 @@ import sttp.model.StatusCode
   * | `list`              | all of the caller's own tokens | the presenting token's own subtree only |
   * | `revoke` / `delete` | any of the caller's own tokens | own subtree only, never itself/upward   |
   *
-  *   - **Self-scoped.** The owning user id always comes from the credential, never from a request
-  *     field (there is none), and every store call is scoped by it. So `list` shows only the
-  *     caller's own tokens (or subtree) and `revoke` can only ever retire one of them.
+  *   - **Self-scoped.** On the `/api/auth/pat` routes the owning user id always comes from the
+  *     credential, never from a request field (there is none), and every store call is scoped by
+  *     it. So `list` shows only the caller's own tokens (or subtree) and `revoke` can only ever
+  *     retire one of them.
   *
   * A resolved but DISABLED owner is refused `403 account_disabled` before any store call -- for a
   * SESSION caller. Disabling a user already locks their existing tokens out at use time
@@ -58,6 +60,11 @@ import sttp.model.StatusCode
   * presenting PAT's subtree" and "already revoked" into one `404 not_found`: distinguishing any of
   * them would turn the endpoint into an oracle for which token ids exist, under this account or
   * another.
+  *
+  * The `/api/user/pat` routes take the user from the request and are gated by
+  * `TenantScopeCheck.rejectForUser`. A disabled user's tokens can still be listed and revoked. An
+  * admin who presents a PAT and names its own owner keeps the PAT rule above: only the presenting
+  * token's subtree.
   *
   * @param userOf
   *   resolves the session's `(tenant, username)` to the `qodstate_user` ROW that owns the tokens --
@@ -73,6 +80,8 @@ final class PatHandlers(
     pats: PatStore,
     sessions: SessionTokenStore,
     userOf: (Option[String], String) => Option[RbacUser],
+    /** The user row an admin route names by id. */
+    userById: String => Option[RbacUser],
     audit: AuditRecorder = AuditRecorder.noop,
     maxDepth: Int = 8,
     /** Kills this replica's live statements for the given (just-revoked) pat ids, returning the
@@ -113,6 +122,9 @@ final class PatHandlers(
 
   private val notFound =
     (StatusCode.NotFound, ErrorResponse("not_found", "no such personal access token"))
+
+  private val noUser =
+    (StatusCode.NotFound, ErrorResponse("not_found", "user not found"))
 
   private val depthExceeded =
     (
@@ -378,48 +390,118 @@ final class PatHandlers(
         Left(notFound)
       else
         val revokedIds = pats.revoke(uid, id)
-        if revokedIds.nonEmpty then
-          val ids = revokedIds.toSet
-          // Order is load-bearing: the cascade above has committed, so no NEW statement can
-          // start with any of these ids anywhere; killing after revoking means a statement can
-          // never be killed while its token is still live. The cascade has already committed, so
-          // a failing kill or broadcast must not turn a successful revoke into an error -- the
-          // tokens are already dead and any still-running statement stays bounded by its own
-          // timeout (see the design spec's error handling). A failure is WARN-logged and flagged
-          // in the audit detail instead.
-          val killAttempt = scala.util.Try(killStatements(ids))
-          killAttempt.failed.foreach(e =>
-            logger.warn(
-              s"pat revoke $id: local statement kill failed for ${ids.size} revoked ids",
-              e
-            )
-          )
-          val castAttempt = scala.util.Try(broadcastKill(ids))
-          castAttempt.failed.foreach(e =>
-            logger.warn(s"pat revoke $id: kill broadcast failed for ${ids.size} revoked ids", e)
-          )
-          val killed = killAttempt.getOrElse(0)
-          audit.rest(
-            token,
-            "auth",
-            AuditActions.AuthPatRevoke,
-            "ok",
-            target = Some(id),
-            detail = Map(
-              // NOT "revokedTokens": AuditEvent.forbiddenKey rejects any detail key containing
-              // "token" (secret-leak guard) and would silently drop this audit event.
-              "revokedCount"     -> revokedIds.size.toString,
-              "killedStatements" -> killed.toString,
-              "killFailed"       -> killAttempt.isFailure.toString,
-              "broadcastFailed"  -> castAttempt.isFailure.toString
-            )
-          )
-          Right(PatRevokeResponse("ok", killed))
+        if revokedIds.nonEmpty then Right(afterRevoke(token, id, revokedIds))
         else
           audit.rest(token, "auth", AuditActions.AuthPatRevoke, "denied", target = Some(id))
           Left(notFound)
     }
   }
+
+  /** What follows a committed revoke of `id`, its owner's or an admin's: the statements of every
+    * revoked token are killed here and on the other replicas, and the revoke is audited.
+    */
+  private def afterRevoke(
+      token: Option[String],
+      id: String,
+      revokedIds: List[String],
+      tenant: Option[String] = None,
+      who: Map[String, String] = Map.empty
+  ): PatRevokeResponse =
+    val ids = revokedIds.toSet
+    // Order is load-bearing: the cascade has committed, so no new statement can start with any
+    // of these ids, and nothing is killed while its token is still live. The local kill comes
+    // first: it waits on no node, while the broadcast waits on the control plane. A failure of
+    // either must not turn a successful revoke into an error: it is logged and flagged in the
+    // audit row, and a statement left running stays bounded by its own timeout.
+    val killAttempt = scala.util.Try(killStatements(ids))
+    killAttempt.failed.foreach(e =>
+      logger.warn(s"pat revoke $id: local statement kill failed for ${ids.size} revoked ids", e)
+    )
+    val castAttempt = scala.util.Try(broadcastKill(ids))
+    castAttempt.failed.foreach(e =>
+      logger.warn(s"pat revoke $id: kill broadcast failed for ${ids.size} revoked ids", e)
+    )
+    val killed = killAttempt.getOrElse(0)
+    audit.rest(
+      token,
+      "auth",
+      AuditActions.AuthPatRevoke,
+      "ok",
+      tenant = tenant,
+      target = Some(id),
+      detail = Map(
+        // NOT "revokedTokens": AuditEvent.forbiddenKey rejects any detail key containing
+        // "token" (secret-leak guard) and would silently drop this audit event.
+        "revokedCount"     -> revokedIds.size.toString,
+        "killedStatements" -> killed.toString,
+        "killFailed"       -> killAttempt.isFailure.toString,
+        "broadcastFailed"  -> castAttempt.isFailure.toString
+      ) ++ who
+    )
+    PatRevokeResponse("ok", killed)
+
+  def listForUser(req: UserPatListRequest, token: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PatListResponse] = IO.blocking {
+    for
+      user <- administered(token, userById(req.userId))(scopeOf)
+      own  <- ownPatId(token, user.id)
+    yield
+      val now  = Instant.now()
+      val rows = own.fold(pats.list(user.id))(pats.listSubtree(user.id, _))
+      PatListResponse(rows.map(entryOf(_, now)))
+  }
+
+  def revokeForUser(req: UserPatRevokeRequest, token: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PatRevokeResponse] = IO.blocking {
+    val id    = req.id.trim
+    val found = userById(req.userId)
+    val who   = Map("by" -> "admin") ++ found.map("user" -> _.username)
+    val out   =
+      for
+        user <- administered(token, found)(scopeOf)
+        own  <- ownPatId(token, user.id)
+        revokedIds =
+          if own.forall(pats.isInSubtree(user.id, _, id)) then pats.revoke(user.id, id) else Nil
+        _ <- Either.cond(revokedIds.nonEmpty, (), notFound)
+      yield afterRevoke(token, id, revokedIds, user.tenant, who)
+    // The target only when it has a token id's shape: a pasted token would be one otherwise.
+    if out.isLeft then
+      audit.rest(
+        token,
+        "auth",
+        AuditActions.AuthPatRevoke,
+        "denied",
+        tenant = found.flatMap(_.tenant),
+        target = Option.when(PatHandlers.isPatId(id))(id),
+        detail = who
+      )
+    out
+  }
+
+  /** The user an admin route names, once the caller's scope admits it: `403` for another tenant's
+    * user or a superuser, `404` for an unknown id.
+    */
+  private def administered(token: Option[String], found: Option[RbacUser])(
+      scopeOf: SessionScope.Resolver
+  ): Either[(StatusCode, ErrorResponse), RbacUser] =
+    TenantScopeCheck
+      .rejectForUser(token, found.map(_.tenant))(scopeOf)
+      .toLeft(())
+      .flatMap(_ => found.toRight(noUser))
+
+  /** The id of the presented PAT when `userId` owns it, else None. */
+  private def ownPatId(
+      token: Option[String],
+      userId: String
+  ): Either[(StatusCode, ErrorResponse), Option[String]] =
+    if !token.exists(_.startsWith(PatStore.TokenPrefix)) then Right(None)
+    else
+      callerOf(token).map {
+        case Caller.Pat(uid, patId) if uid == userId => Some(patId)
+        case _                                       => None
+      }
 
   def delete(token: Option[String], req: PatDeleteRequest): Out[Unit] = IO.blocking {
     callerOf(token).flatMap { caller =>
@@ -477,6 +559,11 @@ final class PatHandlers(
     )
 
 object PatHandlers:
+
+  private val PatIdShape = "^pat-[0-9a-f]{32}$".r
+
+  /** Whether `id` has a token id's shape. */
+  def isPatId(id: String): Boolean = PatIdShape.matches(id)
 
   /** How many unknown names a `400 unknown_tool` names before it says how many more. */
   val MaxUnknownShown: Int = 5

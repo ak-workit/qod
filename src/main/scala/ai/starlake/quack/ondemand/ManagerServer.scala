@@ -1093,7 +1093,9 @@ final class ManagerServer(
         PatEndpoints.list.serverLogic(h.list),
         PatEndpoints.revoke.serverLogic(h.revoke(_, _)),
         PatEndpoints.delete.serverLogic(h.delete(_, _)),
-        PatEndpoints.tools.serverLogic(h.tools)
+        PatEndpoints.tools.serverLogic(h.tools),
+        PatEndpoints.listForUser.scoped(h.listForUser(_, _)),
+        PatEndpoints.revokeForUser.scoped(h.revokeForUser(_, _))
       )
     }
 

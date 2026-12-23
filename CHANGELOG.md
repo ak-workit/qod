@@ -2,8 +2,22 @@
 
 ## 0.19.1
 
+### Added
+
+- **Admins can list and revoke a user's personal access tokens.** A tenant admin does so for their
+  own tenant's users, a superuser for anyone, on `POST /api/user/pat/list` and `revoke`, with
+  `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the
+  tokens made from that one and their running statements, and is audited as the admin's. A token
+  value is never shown.
+
 ### Fixed
 
+- **A node that does not answer no longer delays a revocation.** Revoking a personal access token,
+  or a chat client's MCP OAuth grant, stopped its statements one after another, about 2 s for each
+  one on such a node, before it answered and, under HA, before the other replicas were told. Each
+  statement is now stopped on its own.
+- **The `qod` CLI prints square brackets as they are in its tables.** A name such as `ci [/x]` made
+  the command fail, and `laptop [prod]` lost its `[prod]`. `--json` was not affected.
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
   others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
   message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left

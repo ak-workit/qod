@@ -1,20 +1,25 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.ondemand.auth.TokenRestriction
+import ai.starlake.quack.ondemand.auth.{SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, UserStore}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.unsafe.implicits.global
+import org.scalatest.LoneElement.*
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import sttp.model.StatusCode
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.concurrent.Await
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** Revocation-that-also-kills contract on [[PatHandlers.revoke]]: a successful revoke passes the
   * FULL cascaded id set to the injected kill and broadcast functions, reports the local kill count,
-  * and audits once with both counts; a failed revoke touches neither function.
+  * and audits once with both counts; a failed revoke touches neither function. An admin's revoke
+  * ([[PatHandlers.revokeForUser]]) does the same and its audit rows say so.
   */
 class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
 
@@ -52,6 +57,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
         pats,
         new SessionTokenStore(),
         userOf = (_, _) => None,
+        userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
         killStatements = ids => {
           // The kill runs only after the cascade has committed -- see the load-bearing ordering
@@ -84,6 +90,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
         pats,
         new SessionTokenStore(),
         userOf = (_, _) => None,
+        userById = _ => None,
         killStatements = _ => { killCalls += 1; 0 },
         broadcastKill = _ => castCalls += 1
       )
@@ -103,6 +110,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
         pats,
         new SessionTokenStore(),
         userOf = (_, _) => None,
+        userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
         killStatements = _ => throw new RuntimeException("kill boom"),
         broadcastKill = _ => throw new RuntimeException("cast boom")
@@ -130,6 +138,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
         pats,
         new SessionTokenStore(),
         userOf = (_, _) => None,
+        userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
         killStatements = _ => { killCalls += 1; 0 },
         broadcastKill = _ => castCalls += 1
@@ -146,4 +155,101 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       auditStore.events
         .filter(_.action == AuditActions.AuthPatRevoke)
         .map(_.outcome) shouldBe List("ok", "denied")
+    }
+
+  it should "kill here before a broadcast that the control plane does not answer" in
+    withFreshDb { (users, pats) =>
+      val uid         = seedUser(users)
+      val (root, raw) = pats.mint(uid, "root", TokenRestriction.Unrestricted, None, 0)
+      val (child, _)  = pats.mint(uid, "child", TokenRestriction.Unrestricted, Some(root.id), 1)
+      val killed      = new CountDownLatch(1)
+      val release     = new CountDownLatch(1)
+      val h           = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        userById = _ => None,
+        killStatements = _ => { killed.countDown(); 0 },
+        broadcastKill = _ => { release.await(30, TimeUnit.SECONDS); () }
+      )
+      val running = h.revoke(Some(raw), PatRevokeRequest(child.id)).unsafeToFuture()
+      try killed.await(10, TimeUnit.SECONDS) shouldBe true
+      finally release.countDown()
+      Await.result(running, 30.seconds).isRight shouldBe true
+    }
+
+  private val superuser: SessionScope.Resolver = _ => SessionScope.Superuser
+
+  private def seedTenantUser(users: UserStore): String =
+    users.upsertUser(Some("t-acme"), "bob", "pw", "user")
+    users.userIdOf(Some("t-acme"), "bob").get
+
+  it should "kill, broadcast and audit an admin's revoke as the admin's, in the user's tenant" in
+    withFreshDb { (users, pats) =>
+      val uid           = seedTenantUser(users)
+      val (root, _)     = pats.mint(uid, "root", TokenRestriction.Unrestricted, None, 0)
+      val (child, _)    = pats.mint(uid, "child", TokenRestriction.Unrestricted, Some(root.id), 1)
+      val killedSets    = scala.collection.mutable.ListBuffer.empty[Set[String]]
+      val broadcastSets = scala.collection.mutable.ListBuffer.empty[Set[String]]
+      val auditStore    = new RecordingTelemetryStore
+      val h             = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        audit = new AuditRecorder(auditStore, _ => None),
+        killStatements = ids => { killedSets += ids; 2 },
+        broadcastKill = ids => { broadcastSets += ids; () },
+        userById = users.userById
+      )
+      val out = h.revokeForUser(UserPatRevokeRequest(uid, root.id), None)(superuser).unsafeRunSync()
+      out shouldBe Right(PatRevokeResponse("ok", 2))
+      killedSets.toList shouldBe List(Set(root.id, child.id))
+      broadcastSets.toList shouldBe List(Set(root.id, child.id))
+      val row = auditStore.events.filter(_.action == AuditActions.AuthPatRevoke).loneElement
+      row.outcome shouldBe "ok"
+      row.tenant shouldBe Some("t-acme")
+      row.target shouldBe Some(root.id)
+      row.detail should contain allOf (
+        "by"           -> "admin",
+        "user"         -> "bob",
+        "revokedCount" -> "2"
+      )
+    }
+
+  it should "answer one 404 to an admin for an unknown, another user's and a revoked id, and " +
+    "record no pasted token" in withFreshDb { (users, pats) =>
+      val uid        = seedTenantUser(users)
+      val other      = seedUser(users)
+      val (mine, _)  = pats.mint(uid, "mine", TokenRestriction.Unrestricted, None, 0)
+      val (their, _) = pats.mint(other, "theirs", TokenRestriction.Unrestricted, None, 0)
+      val auditStore = new RecordingTelemetryStore
+      var killCalls  = 0
+      val h          = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        audit = new AuditRecorder(auditStore, _ => None),
+        killStatements = _ => { killCalls += 1; 0 },
+        userById = users.userById
+      )
+      def revoke(userId: String, id: String) =
+        h.revokeForUser(UserPatRevokeRequest(userId, id), None)(superuser).unsafeRunSync()
+      revoke(uid, mine.id).isRight shouldBe true
+      val pasted  = PatStore.TokenPrefix + "pasted-secret"
+      val refused = List(s"pat-${"0" * 32}", their.id, mine.id, pasted).map(revoke(uid, _))
+      refused.distinct.loneElement.left.map((code, e) => (code, e.error)) shouldBe
+        Left((StatusCode.NotFound, "not_found"))
+      revoke("u-nobody", mine.id).left.map(_._2.message) shouldBe Left("user not found")
+      killCalls shouldBe 1
+      pats.findById(other, their.id).get.revokedAt shouldBe empty
+      val denied = auditStore.events.filter(_.outcome == "denied")
+      denied.map(_.target) shouldBe List(
+        Some(s"pat-${"0" * 32}"),
+        Some(their.id),
+        Some(mine.id),
+        None,
+        Some(mine.id)
+      )
+      denied.foreach(_.detail.get("by") shouldBe Some("admin"))
+      auditStore.events.mkString should not include "pasted-secret"
     }

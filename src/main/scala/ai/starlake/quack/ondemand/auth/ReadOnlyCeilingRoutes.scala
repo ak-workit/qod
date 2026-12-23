@@ -18,6 +18,7 @@ object ReadOnlyCeilingRoutes:
     List("api", "tenant", "workload", "issuer", "list"),
     List("api", "tenant", "workload", "mapping", "list"),
     List("api", "user", "apps", "list"),
+    List("api", "user", "pat", "list"),
     List("api", "user", "s3", "list")
   )
 
