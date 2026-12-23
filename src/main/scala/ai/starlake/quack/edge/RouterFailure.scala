@@ -20,6 +20,8 @@ package ai.starlake.quack.edge
   *     admin CREATE statement targets a name that already exists (role, user, group).
   *   - [[ai.starlake.quack.edge.RouterFailure.TimedOut TimedOut]] -> `TIMED_OUT`: the statement ran
   *     past its time limit and was stopped on its node (GHSA-5px6-7m8w-p99q). Not retryable as is.
+  *   - [[ai.starlake.quack.edge.RouterFailure.Cancelled Cancelled]] -> `CANCELLED`: the client
+  *     asked for the statement to be stopped ([[FlightProducerImpl.cancelFlightInfo]]).
   *
   * The connector team asked for distinct status codes per failure shape (R12). Adding a kind label
   * rather than encoding it in the message prefix keeps the wire status code authoritative and
@@ -33,3 +35,4 @@ enum RouterFailure(val reason: String):
   case Internal(override val reason: String)      extends RouterFailure(reason)
   case AlreadyExists(override val reason: String) extends RouterFailure(reason)
   case TimedOut(override val reason: String)      extends RouterFailure(reason)
+  case Cancelled(override val reason: String)     extends RouterFailure(reason)

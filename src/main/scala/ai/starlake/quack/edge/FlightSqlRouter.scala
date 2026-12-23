@@ -41,13 +41,14 @@ import scala.concurrent.duration.*
 
 /** Streaming result; the caller MUST invoke `close()` once all batches are consumed. `nodeId` lets
   * the Flight producer soft-pin a prepared Execute to the Prepare node; `durationMs` is the
-  * node-call latency (becomes prepareDurationMs on the Execute record).
+  * node-call latency (becomes prepareDurationMs on the Execute record). `left`: see [[Routed]].
   */
 final case class QueryResult(
     rows: org.apache.arrow.vector.ipc.ArrowReader,
     close: () => Unit,
     nodeId: String,
-    durationMs: Long
+    durationMs: Long,
+    left: () => Unit = () => ()
 )
 
 object QueryResults:
@@ -75,14 +76,17 @@ object QueryResults:
   */
 /** A routed statement's answer. `close` releases it and ends its registration; `retire` ends only
   * the registration (its kill handle and deadline), for an answer its front door has served in full
-  * but keeps open a while (the native front door's drain grace).
+  * but keeps open a while (the native front door's drain grace). `left` ends the registration for a
+  * client that went away before the answer's end and records it `cancelled`; nothing when a kill or
+  * the deadline ended it first, which has its own row.
   */
 final case class Routed[A](
     value: A,
     close: () => Unit,
     nodeId: String,
     durationMs: Long,
-    retire: () => Unit = () => ()
+    retire: () => Unit = () => (),
+    left: () => Unit = () => ()
 )
 
 /** Routing core extracted from the Arrow Flight surface so it can be unit-tested. The Flight
@@ -186,6 +190,27 @@ final class FlightSqlRouter(
   private def stopFailure(id: String, limit: Option[FiniteDuration]): RouterFailure =
     if registry.timedOut(id) then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
     else RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
+
+  /** [[Routed.left]] of the statement registered as `id`. Its `ok` row stands, as for a kill of an
+    * answer being read: this adds one, with the time from its start.
+    */
+  private def clientLeft(id: String): () => Unit = () =>
+    registry.leave(id).filter(_.listed).foreach { s =>
+      val now = java.time.Instant.now()
+      history.record(
+        StatementRecord(
+          ts = now,
+          user = s.user,
+          tenant = s.tenant,
+          pool = s.pool,
+          nodeId = s.nodeId,
+          sql = s.sql,
+          durationMs = math.max(0L, java.time.Duration.between(s.startedAt, now).toMillis),
+          status = FlightSqlRouter.CancelledStatus,
+          error = None
+        )
+      )
+    }
 
   /** The registry cancel of `answer`, the node's answer to the statement registered as `id`, once
     * it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped in
@@ -660,7 +685,7 @@ final class FlightSqlRouter(
               commitMessage = commitMessage,
               timeout = timeout,
               arrivedAt = arrivedAt
-            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs)))
+            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs, r.left)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
             // closed it. No transaction outlives a request here.
@@ -1690,7 +1715,8 @@ final class FlightSqlRouter(
                     closeAndDeregister,
                     coordinator.nodeId,
                     ms,
-                    () => registry.deregister(stmtId)
+                    () => registry.deregister(stmtId),
+                    clientLeft(stmtId)
                   )
                 )
               )
@@ -2223,7 +2249,8 @@ final class FlightSqlRouter(
                                               closeAndDeregister,
                                               nodeId,
                                               latency,
-                                              () => registry.deregister(stmtId)
+                                              () => registry.deregister(stmtId),
+                                              clientLeft(stmtId)
                                             )
                                           )
                                         )
@@ -2698,7 +2725,8 @@ final class FlightSqlRouter(
                             closeAndDeregister,
                             nodeId,
                             latency,
-                            () => registry.deregister(stmtId)
+                            () => registry.deregister(stmtId),
+                            clientLeft(stmtId)
                           )
                         )
                     case Right(NodeOutcome.Transient(m, latency, notSent)) =>
@@ -3106,6 +3134,7 @@ object FlightSqlRouter:
         case RouterFailure.Internal(_)      => RouterFailure.Internal(reason)
         case RouterFailure.AlreadyExists(_) => RouterFailure.AlreadyExists(reason)
         case RouterFailure.TimedOut(_)      => RouterFailure.TimedOut(reason)
+        case RouterFailure.Cancelled(_)     => RouterFailure.Cancelled(reason)
 
   /** The history status of a failure answered before any node ran the statement. */
   def failureStatus(failure: RouterFailure): String = failure match
