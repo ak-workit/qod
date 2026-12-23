@@ -10,6 +10,20 @@
   tokens made from that one and their running statements, and is audited as the admin's. A token
   value is never shown.
 
+### Changed
+
+- **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
+  the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
+  is `lake`, after its folder. A database served from a glob without `--name` under the old name is
+  still there, but the same command now creates a second one: pass `--name <old name>` to keep
+  using the first.
+- **`qod serve` on a directory serves its csv subdirectories.** Each becomes a view, as parquet
+  ones do. A subdirectory holding both csv and parquet, or a csv one that also has csv files under
+  a name starting with `.` or `_`, is refused with the file to move. So is a csv subdirectory with
+  the same name as a file beside it, such as `orders/` and `orders.parquet`: rename one. If you
+  already serve a directory whose views change, running the same command again is refused
+  (`initSql differs`): serve it under another `--name`.
+
 ### Fixed
 
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
@@ -40,6 +54,14 @@
   succeeds.
 - **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
   then fail without a word. A stop now lets the running one finish.
+- **`qod serve` no longer skips `.PARQUET` and `.pq` files in a subdirectory.** Only `.parquet` in
+  lowercase was read, and the rest was left out without a word.
+- **`qod serve` takes a path with `[`, `]`, `*` or `?` in its name.** `data[1].parquet` was treated
+  as a pattern. Such a file inside a served directory was worse: its view could read another file
+  (`data1.parquet`).
+- **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
+  answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
+  and `qod start --with-starflow` told you to stop a manager that was not there.
 
 ## 0.19.0
 

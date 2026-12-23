@@ -54,6 +54,20 @@ pins a different release; extra arguments are passed through to the jar's
 demo subcommand. To serve your own data instead (persistent, secure defaults,
 no external Postgres), use `qod serve <target>`.
 
+## Serve your own data
+
+`qod serve <target>` takes a `.duckdb` file, a parquet or csv file, a directory
+of them, a quoted glob or a remote prefix. In a directory, each file and each
+subdirectory becomes a view. A subdirectory's view reads its parquet or its csv
+files at any depth. One holding both is refused.
+
+Without `--name`, a glob is named after its pattern: `'lake/sales_*.parquet'` is
+`sales`, `'lake/*.parquet'` is `lake`. A path that exists is always taken as a
+path, even with `[` or `*` in its name.
+
+If a manager already runs on the port, `qod serve` adds your data to it. If
+another program answers there, it stops with an error.
+
 ## Run a manager
 
 `qod start` boots a real manager against your own Postgres (pointed at by
