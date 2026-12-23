@@ -93,9 +93,20 @@ def composed_db_name(tenant: str, suffix: str) -> str:
     """Mirror of Names.normalizeTenantDbName: the server stores <tenant>_<suffix>
     unless the suffix already carries the prefix. Needed so `qod serve` can match
     an existing row from `database/list` (which returns the COMPOSED name) against
-    the suffix `database/create` takes."""
+    the suffix `database/create` takes. Raises TargetError where the server refuses."""
     t, s = tenant.lower(), suffix.lower()
-    return s if s.startswith(t + "_") else f"{t}_{s}"
+    if s == t:
+        raise TargetError(
+            f"the database name {suffix!r} would equal the tenant name, which DuckDB "
+            "refuses (a catalog cannot shadow an existing one). Pass --name."
+        )
+    full = s if s.startswith(t + "_") else f"{t}_{s}"
+    if len(full) > _NAME_MAX:
+        raise TargetError(
+            f"the database would be named {full!r}, {len(full)} characters with its tenant "
+            f"prefix, and the server allows {_NAME_MAX}. Pass a shorter --name."
+        )
+    return full
 
 
 # Mirror of ai.starlake.quack.model.TenantDb.DataPathForbiddenChars. After

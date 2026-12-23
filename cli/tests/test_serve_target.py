@@ -303,6 +303,21 @@ def test_composed_db_name_mirrors_the_server():
     assert composed_db_name("ACME", "Sales") == "acme_sales"
 
 
+@pytest.mark.parametrize("tenant, suffix", [("acme", "acme"), ("ACME", "Acme")])
+def test_a_db_name_equal_to_the_tenant_is_refused_like_the_server_does(tenant, suffix):
+    with pytest.raises(TargetError, match="equal the tenant name"):
+        composed_db_name(tenant, suffix)
+
+
+def test_a_composed_db_name_over_63_chars_is_refused_like_the_server_does():
+    # acme_ is 5 characters, so 58 more is the limit.
+    assert len(composed_db_name("acme", "a" * 58)) == 63
+    with pytest.raises(TargetError, match="63"):
+        composed_db_name("acme", "a" * 59)
+    # The prefix is not added twice.
+    assert composed_db_name("acme", "acme_" + "a" * 58) == "acme_" + "a" * 58
+
+
 def test_relative_glob_is_absolutized_in_the_view(tmp_path, monkeypatch):
     # The node process runs in a different cwd than the CLI, so a relative glob
     # must be absolutized before it lands in the emitted SQL, not interpolated

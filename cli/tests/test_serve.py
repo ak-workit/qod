@@ -448,6 +448,16 @@ def test_serve_fails_before_launching_when_the_name_equals_the_tenant(runner, wi
     assert "cmd" not in wired
 
 
+def test_serve_fails_before_launching_when_the_composed_name_is_too_long(runner, wired, tmp_path):
+    # 60 characters is fine as a --name, but too long once the tenant is added.
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f), "--name", "a" * 60)
+    assert result.exit_code == 1
+    assert "shorter --name" in result.output
+    assert "cmd" not in wired
+
+
 def test_serve_collects_s3_credentials_from_flags(runner, wired):
     _invoke(
         runner, wired, "s3://bucket/sales/",

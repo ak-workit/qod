@@ -12,6 +12,10 @@
   reading therefore keeps its statement running, with its slot on the node and one of the
   `PROXY_FLIGHT_THREADS` threads, until it reads on, leaves, or the statement is killed or reaches
   its time limit (`QOD_STATEMENT_TIMEOUT_SEC`, an hour by default).
+- **`qod serve` refuses a too-long database name before it starts anything.** The server stores a
+  database as `<tenant>_<name>` and allows 63 characters in total. A name that was too long only
+  with the tenant added was refused after the manager had started. `qod serve` now stops first,
+  shows the full name and its length, and asks for a shorter `--name`.
 
 ## 0.18.0
 
