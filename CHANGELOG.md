@@ -33,6 +33,13 @@
   unicode detected in value construction`. It now runs, and such a character in a node's error
   message reads as it was written. A few of them, U+1F400 to U+1F411 among others, were also changed
   in a statement the manager rewrites, for native Quack clients too. They are now kept.
+- **A failing rotation of the audit file no longer deletes a rotated file per line**
+  (`QOD_AUDIT_SINK=file`). While one of the renames kept failing, every line deleted the oldest file
+  again, so the older files were soon gone. A retry now fills the free number the failed rotation
+  left and deletes nothing more. Lines that do not fit are still dropped and counted until it
+  succeeds.
+- **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
+  then fail without a word. A stop now waits up to 2 s for the running one.
 
 ## 0.19.0
 

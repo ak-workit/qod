@@ -5,12 +5,14 @@ import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{Files, Path}
 import java.time.Instant
 import java.util.Comparator
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -93,6 +95,67 @@ class FileAuditWriterSpec extends AnyFlatSpec with Matchers:
       .map(f => read(root.resolve(f)))
       .mkString shouldBe
       (7 to 15).map(line(_) + "\n").mkString
+  }
+
+  it should "delete one file at most while a rotation keeps failing, and rotate once it can" in withDir {
+    root =>
+      val path    = root.resolve("audit.ndjson")
+      val deleted = new AtomicInteger
+      val stuck   = new AtomicReference(Option.empty[String])
+      val w       = new FileAuditWriter(
+        path,
+        100,
+        4,
+        1.hour,
+        move = (from, to) =>
+          if stuck.get.contains(from.getFileName.toString) then throw new IOException("stuck")
+          else { Files.move(from, to); () }
+      )
+      w.onDeleted { () => deleted.incrementAndGet(); () }
+      def files(names: String*) = names.map(n => read(root.resolve(n))).mkString
+      (1 to 15).foreach(i => w.append(line(i))) // five full files, .4 the oldest
+      stuck.set(Some("audit.ndjson.2"))
+      (16 to 20).foreach(i => an[IOException] should be thrownBy w.append(line(i)))
+      deleted.get shouldBe 1
+      files("audit.ndjson.4", "audit.ndjson.2", "audit.ndjson.1", "audit.ndjson") shouldBe
+        (4 to 15).map(line(_) + "\n").mkString
+      stuck.set(None)
+      w.append(line(21))
+      w.close()
+      deleted.get shouldBe 1
+      files("audit.ndjson.4", "audit.ndjson.3", "audit.ndjson.2", "audit.ndjson.1") shouldBe
+        (4 to 15).map(line(_) + "\n").mkString
+      read(path) shouldBe line(21) + "\n"
+  }
+
+  it should "let a running flush finish when it closes, then flush once more" in withDir { root =>
+    val path        = root.resolve("audit.ndjson")
+    val started     = new CountDownLatch(1)
+    val interrupted = new AtomicBoolean
+    val flushed     = new AtomicInteger
+    val w           = new FileAuditWriter(
+      path,
+      1 << 20,
+      10,
+      10.millis,
+      force = ch =>
+        if started.getCount > 0 then
+          started.countDown()
+          try Thread.sleep(300)
+          catch
+            case e: InterruptedException =>
+              interrupted.set(true)
+              throw e
+        ch.force(false)
+        flushed.incrementAndGet()
+        ()
+    )
+    w.append("one")
+    started.await(5, TimeUnit.SECONDS) shouldBe true
+    w.close()
+    interrupted.get shouldBe false
+    flushed.get shouldBe 2
+    read(path) shouldBe "one\n"
   }
 
   it should "resume a file found at boot, finishing a torn last line and counting its size" in withDir {

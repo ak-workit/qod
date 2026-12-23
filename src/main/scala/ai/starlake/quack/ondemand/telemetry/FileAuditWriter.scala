@@ -20,9 +20,10 @@ import scala.util.control.NonFatal
   *
   * Rotation is by size and by rename, as a shipper's file source expects: when the next line would
   * pass `maxFileBytes`, `<path>.N-1` becomes `<path>.N`, ..., `<path>` becomes `<path>.1`, and a
-  * fresh `<path>` starts. At the cap the oldest, `<path>.<maxFiles>`, is deleted, logged at ERROR
-  * and counted (`onDeleted`, `qod_audit_file_deleted_total`), as it may not have been shipped; its
-  * events are still in `qodstate_audit` / `qodstate_stmt_history` within their retention.
+  * fresh `<path>` starts. Only the files below the first free number move. At the cap the oldest,
+  * `<path>.<maxFiles>`, is deleted, logged at ERROR and counted (`onDeleted`,
+  * `qod_audit_file_deleted_total`), as it may not have been shipped; its events are still in
+  * `qodstate_audit` / `qodstate_stmt_history` within their retention.
   *
   * A write that fails (a full or read-only disk) throws, so the sink drops and counts that line,
   * and the next line starts on a line of its own, so a torn line never swallows it (the same check
@@ -36,8 +37,11 @@ final class FileAuditWriter(
     maxFileBytes: Long,
     maxFiles: Int,
     fsyncInterval: FiniteDuration,
-    groupReadable: Boolean = false
+    groupReadable: Boolean = false,
+    move: (Path, Path) => Unit = (from, to) => { Files.move(from, to); () },
+    force: FileChannel => Unit = _.force(false)
 ) extends LazyLogging:
+  import FileAuditWriter.FlushWait
   require(maxFiles >= 1, "maxFiles must be at least 1")
 
   private val posix     = path.getFileSystem.supportedFileAttributeViews.contains("posix")
@@ -82,23 +86,27 @@ final class FileAuditWriter(
       torn = false
     val target = if size > 0 && size + bytes.length > maxFileBytes then rotate(ch) else ch
     write(target, bytes)
-    if fsyncInterval == Duration.Zero then target.force(false)
+    if fsyncInterval == Duration.Zero then force(target)
   }
 
   /** Forces what was written to disk (the timer does it every `fsyncInterval`). */
   def sync(): Unit = synchronized {
     if dirty then
-      try { channel.foreach(_.force(false)); dirty = false }
+      try { channel.foreach(force); dirty = false }
       catch case NonFatal(_) => () // a failing disk fails the next write, which is counted
   }
 
   def close(): Unit =
-    syncer.foreach(_.shutdownNow())
+    // Interrupting a flush closes the channel, and the last flush below would then fail.
+    syncer.foreach { s =>
+      s.shutdown()
+      if !s.awaitTermination(FlushWait.toMillis, TimeUnit.MILLISECONDS) then s.shutdownNow()
+    }
     synchronized {
       if !closed then
         closed = true
         channel.foreach(c =>
-          try c.force(false)
+          try force(c)
           finally c.close()
         )
         channel = None
@@ -121,8 +129,11 @@ final class FileAuditWriter(
     // A file someone else removed is not shifted: rotating anyway would delete a rotated file per
     // line while the move kept failing.
     if Files.exists(path) then
+      // A free slot left by a rotation that failed half way is filled first, so retrying one on
+      // every line does not delete a file each time.
+      val free   = (1 to maxFiles).find(i => !Files.exists(rotated(i)))
       val oldest = rotated(maxFiles)
-      if Files.exists(oldest) then
+      if free.isEmpty then
         val bytes = Files.size(oldest)
         Files.delete(oldest)
         logger.error(
@@ -132,11 +143,9 @@ final class FileAuditWriter(
         )
         try deletedHook()
         catch case NonFatal(_) => ()
-      (maxFiles - 1 to 1 by -1).foreach { i =>
-        if Files.exists(rotated(i)) then Files.move(rotated(i), rotated(i + 1))
-      }
-      ch.force(false)
-      Files.move(path, rotated(1))
+      (free.getOrElse(maxFiles) - 1 to 1 by -1).foreach(i => move(rotated(i), rotated(i + 1)))
+      force(ch)
+      move(path, rotated(1))
     channel = None
     ch.close()
     val fresh = open()
@@ -176,6 +185,9 @@ final class FileAuditWriter(
     else FileChannel.open(path, CREATE, WRITE, APPEND)
 
 object FileAuditWriter:
+  /** How long `close` waits for a flush that is running, on a disk that may not answer. */
+  private val FlushWait = 2.seconds
+
   def apply(cfg: AuditFileConfig): FileAuditWriter =
     new FileAuditWriter(
       Path.of(cfg.path),
