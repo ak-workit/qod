@@ -87,7 +87,7 @@ private[mcp] object McpToolArgs:
         p.user.tenant match
           case Some(own) =>
             explicit match
-              case Some(t) if t != own =>
+              case Some(t) if t.toLowerCase(java.util.Locale.ROOT) != own =>
                 Left(
                   s"your token is scoped to tenant '$own'; omit the 'tenant' argument or pass '$own'"
                 )

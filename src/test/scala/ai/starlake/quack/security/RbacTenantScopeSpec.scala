@@ -1150,11 +1150,11 @@ class RbacTenantScopeSpec extends AnyFlatSpec with Matchers with SecurityHttpHel
       withClue(s"tenant-A admin (cookie) -> /api/user/list: ${resp.body()}") {
         resp.statusCode() shouldBe 200
         // carol (globex user) is seeded by addTenantB; UserResponse serializes her
-        // username verbatim (the tenant field is the display name, not the id, so
-        // GlobexTenantId would never appear and cannot detect the leak).
+        // username and her tenant's id.
         // Pre-fix: apiKey=None -> None arm -> no filter -> carol leaks in the body.
         // Post-fix: cookie resolves to acme scope; handler filters to acme users only.
         resp.body() should not include CarolUser
+        resp.body() should not include GlobexTenantId
         // alice is in acme -- verify a real scoped result is returned, not an empty list.
         resp.body() should include(SecurityFixtures.AliceUsername)
       }

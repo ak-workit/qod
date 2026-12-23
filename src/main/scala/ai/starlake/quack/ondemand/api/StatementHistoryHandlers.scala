@@ -1,7 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
 import ai.starlake.quack.edge.StatementHistoryStore
-import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
 import cats.effect.IO
 import sttp.model.StatusCode
@@ -9,11 +8,8 @@ import sttp.model.StatusCode
 /** Reads the router's in-memory ring buffer of recent statement executions. Newest-first, capped at
   * the configured `defaultLimit` when the client doesn't pass one.
   *
-  * Tenant scope: each [[ai.starlake.quack.edge.StatementRecord]] carries `PoolKey.tenant`, which is
-  * the display name today but could be the surrogate id in future router changes. A session's
-  * `manageableTenants` carries tenant IDs. To stay agnostic to the on-record shape (mirroring the
-  * FlightSQL handshake's "accept either form" convention), the filter builds an allow-set that
-  * contains BOTH the id and the display name of every manageable tenant. A superuser sees the
+  * Tenant scope: each [[ai.starlake.quack.edge.StatementRecord]] carries `PoolKey.tenant`, the
+  * tenant's id, matched against the ids in the session's `manageableTenants`. A superuser sees the
   * unfiltered window; a caller with no resolvable credential sees nothing.
   *
   * Caveat: the filter runs AFTER the ring snapshot is taken, so an admin who happens to share the
@@ -22,7 +18,6 @@ import sttp.model.StatusCode
   */
 final class StatementHistoryHandlers(
     store: StatementHistoryStore,
-    supervisor: PoolSupervisor,
     defaultLimit: Int = 50,
     maxLimit: Int = 500
 ):
@@ -39,17 +34,7 @@ final class StatementHistoryHandlers(
     val filtered =
       // Superuser: unrestricted.
       if scope.superuser then snap
-      else
-        // Anyone else: a single allow-set carrying both the id and display-name for each
-        // manageable tenant (none for a caller with no resolvable credential). Records whose
-        // `tenant` resolves to neither (e.g. a tenant deleted after recording) are dropped to
-        // avoid silently leaking through the gap.
-        val allowed: Set[String] = scope.manageableTenants.flatMap { id =>
-          supervisor.getTenantById(id) match
-            case Some(t) => Set(t.id, t.displayName)
-            case None    => Set(id)
-        }
-        snap.filter(r => allowed.contains(r.tenant))
+      else snap.filter(r => scope.manageableTenants.contains(r.tenant))
 
     Right(StatementHistoryResponse(filtered.map(StatementHistoryHandlers.toDto)))
   }

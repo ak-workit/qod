@@ -33,7 +33,7 @@ final class HandshakeAudit(
     offer: AuditEvent => Unit,
     limiter: AuditRateLimiter = new AuditRateLimiter()
 ):
-  import AuditRecorder.{clean, MaxNameChars}
+  import AuditRecorder.{clean, cleanTenant, MaxNameChars}
 
   /** `edge` is the front door: `flightsql` or `quack`, the row's origin. */
   def refused(edge: String, r: HandshakeRefusal): Unit =
@@ -46,7 +46,7 @@ final class HandshakeAudit(
           "auth",
           user.getOrElse("anonymous"),
           if r.superuser then "system" else "tenant",
-          r.tenant.map(clean(_, MaxNameChars)).filter(_.nonEmpty),
+          r.tenant.map(cleanTenant).filter(_.nonEmpty),
           AuditActions.AuthLoginFailure,
           None,
           "denied",

@@ -100,8 +100,7 @@ export function issuerConfigText(issuer: WorkloadIssuer): string {
 
 /** The users a mapping may name, from the `?tenant=<id>`-scoped `/api/user/list`. What holds a
   * mapping to the tenant's own user is the server: `createWorkloadMapping` accepts only a user of
-  * the tenant. Each row's `tenant` is the tenant's display name, not its id, so it is never compared
-  * with the scope; a row with none (a superuser or staff) is never offered. */
+  * the tenant. A row with no tenant (a superuser or staff) is never offered. */
 export function mappableUsers(users: UserResponse[]): UserResponse[] {
   return users.filter(u => u.tenant != null);
 }

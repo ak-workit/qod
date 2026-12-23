@@ -91,7 +91,7 @@ export default function UserSection({
     () => new Map(pools.map(p => [p.id, p])),
     [pools],
   );
-  // Fallback index by (tenant displayName, pool name) -- some installs
+  // Fallback index by (tenant id, pool name) -- some installs
   // may emit "tenant/poolName" rather than "tenant/poolId"; we accept
   // either form so the column stays useful through any backend change.
   const poolByTenantAndName = useMemo(() => {
@@ -194,7 +194,7 @@ export default function UserSection({
   const [editTenantRoles,  setEditTenantRoles]  = useState<RoleResponse[]>([]);
   const [editTenantGroups, setEditTenantGroups] = useState<GroupResponse[]>([]);
   const editingUser = rows.find(r => r.id === editingId) ?? null;
-  const editingTenant = editingUser ? tenantIdOfRow(editingUser.tenant) : null;
+  const editingTenant = editingUser?.tenant ?? null;
 
   useEffect(() => {
     setEditTenantRoles([]);
@@ -252,7 +252,7 @@ export default function UserSection({
     * stays. Superusers are all listed whenever one is (every view that shows them lists them
     * all), so the count below is the server's. */
   function protectedReason(u: UserResponse): string | null {
-    if (myUsername != null && u.username === myUsername && tenantIdOfRow(u.tenant) === (myTenant ?? null)) {
+    if (myUsername != null && u.username === myUsername && u.tenant === (myTenant ?? null)) {
       return 'This is your own account';
     }
     const isEnabledSuperuser = (x: UserResponse) => x.tenant == null && x.kind === 'admin' && x.enabled;
@@ -267,18 +267,11 @@ export default function UserSection({
   const newTenantRow = tenants.find(t => t.name === newTenant);
   const newTenantIsDb = newTenant === SUPERUSER || newTenantRow?.authProvider === 'db';
 
-  // A user row names its tenant by display name (UserHandlers.toResponse), which may differ from
-  // the id every other call and the session take (e.g. "Acme Corporation" for `acme`).
-  function tenantOfRow(shown: string | null): TenantResponse | undefined {
-    return shown == null ? undefined : (tenants.find(t => t.id === shown) ?? tenants.find(t => t.displayName === shown));
-  }
-  function tenantIdOfRow(shown: string | null): string | null {
-    return shown == null ? null : (tenantOfRow(shown)?.id ?? shown);
-  }
-
-  // Same lookup but for the rows currently displayed.
-  const tenantProviderOf = (tenantName: string | null): string =>
-    tenantName ? (tenantOfRow(tenantName)?.authProvider ?? 'db') : 'db';
+  // A user row names its tenant by id. The label is for reading only: one tenant's label can be
+  // another tenant's id.
+  const tenantById = (id: string | null): TenantResponse | undefined => tenants.find(t => t.id === id);
+  const tenantLabel = (id: string): string => tenantById(id)?.displayName || id;
+  const tenantProviderOf = (id: string | null): string => tenantById(id)?.authProvider ?? 'db';
 
   // When the page filter is pinned to a single tenant backed by an
   // external IdP, surface a banner so the operator knows accounts are
@@ -437,7 +430,7 @@ export default function UserSection({
                       <code>{u.username}</code>
                     </button>
                   </td>
-                  <td>{u.tenant ? <code>{u.tenant}</code> : <em>(superuser)</em>}</td>
+                  <td>{u.tenant ? <span title={u.tenant}>{tenantLabel(u.tenant)}</span> : <em>(superuser)</em>}</td>
                   <td>
                     <input
                       type="checkbox"
@@ -501,7 +494,7 @@ export default function UserSection({
                   <td colSpan={8}>
                     <EffectivePermsCard key={rowsVersion} userId={u.id} tenants={tenants} pools={pools} />
                     {u.tenant != null && (
-                      <UserPoolGrantsCard userId={u.id} tenantId={tenantIdOfRow(u.tenant)!} pools={pools} onChange={reload} />
+                      <UserPoolGrantsCard userId={u.id} tenantId={u.tenant} pools={pools} onChange={reload} />
                     )}
                     <UserS3CredentialsCard userId={u.id} />
                     {/* A superuser or staff row (no tenant) holds no grant. */}

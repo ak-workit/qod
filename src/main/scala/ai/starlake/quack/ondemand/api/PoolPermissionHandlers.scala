@@ -6,9 +6,9 @@ import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
 
-/** REST handlers for pool grants (`/api/pool/permission/...`). Resolves `tenant` (display name OR
-  * id) the same way the role/group handlers do. The grant principal is either `userId` or
-  * `groupId`; passing both is a 400.
+/** REST handlers for pool grants (`/api/pool/permission/...`). Resolves `tenant`, a tenant's id,
+  * the same way the role/group handlers do. The grant principal is either `userId` or `groupId`;
+  * passing both is a 400.
   */
 final class PoolPermissionHandlers(
     sup: PoolSupervisor,
@@ -102,8 +102,9 @@ final class PoolPermissionHandlers(
             )
         }
 
-  /** Tenant-scope semantics: if `tenant` is supplied, check against that. If not, clamp the
-    * response to permissions whose `tenantId` is in `manageableTenants` (superusers see all).
+  /** Tenant-scope semantics: if `tenant` is supplied, check against that, and answer nothing when
+    * no tenant has that id. If not, clamp the response to permissions whose `tenantId` is in
+    * `manageableTenants` (superusers see all).
     */
   def list(
       tenant: Option[String],
@@ -113,14 +114,15 @@ final class PoolPermissionHandlers(
   )(
       scopeOf: SessionScope.Resolver
   ): Out[PoolPermissionListResponse] = IO.blocking {
-    val tenantId = tenant.flatMap(resolveTenantId)
-    val scope    = scopeOf(apiKey)
-    tenantId.flatMap(TenantScopeCheck.forScope(scope, _)) match
-      case Some(err) => Left(err)
-      case None      =>
-        val perms    = sup.listPoolPermissions(tenantId, userId, groupId)
-        val filtered =
-          if scope.superuser then perms
-          else perms.filter(p => scope.manageableTenants.contains(p.tenantId))
-        Right(PoolPermissionListResponse(filtered.map(mappers.toPoolPermissionResponse)))
+    val scope                            = scopeOf(apiKey)
+    def listed(tenantId: Option[String]) =
+      val perms = sup.listPoolPermissions(tenantId, userId, groupId)
+      if scope.superuser then perms
+      else perms.filter(p => scope.manageableTenants.contains(p.tenantId))
+    // An unknown tenant is not an absent one, which lists every tenant.
+    val perms = tenant.map(resolveTenantId) match
+      case None           => Right(listed(None))
+      case Some(None)     => Right(Nil)
+      case Some(Some(id)) => TenantScopeCheck.forScope(scope, id).toLeft(listed(Some(id)))
+    perms.map(ps => PoolPermissionListResponse(ps.map(mappers.toPoolPermissionResponse)))
   }

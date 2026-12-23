@@ -41,6 +41,12 @@ class TenantScopeCheckSpec extends AnyFlatSpec, Matchers:
     TenantScopeCheck.reject(Some(tok), "t-a")(scopeOf) shouldBe None
   }
 
+  it should "read the tenant a request names in any letter case" in {
+    val tok = store.mintWithScope(profile, SessionScope(false, Set("acme")))
+    TenantScopeCheck.reject(Some(tok), "ACME")(scopeOf) shouldBe None
+    codes(TenantScopeCheck.reject(Some(tok), "ACME2")(scopeOf)) shouldBe Forbidden
+  }
+
   it should "reject a multi-tenant admin for a non-managed tenant" in {
     val tok = store.mintWithScope(profile, SessionScope(false, Set("t-a")))
     codes(TenantScopeCheck.reject(Some(tok), "t-c")(scopeOf)) shouldBe Forbidden

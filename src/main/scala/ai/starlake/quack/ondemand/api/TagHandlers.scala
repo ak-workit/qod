@@ -201,7 +201,7 @@ final class TagHandlers(
       asOf: Option[Long],
       asOfTag: Option[String]
   ): Either[(StatusCode, String), Option[Long]] =
-    val tid        = TenantDbGate.resolveTenantId(sup, rawTenant).getOrElse(rawTenant)
+    val tid        = HandlerResolvers.resolveTenantId(sup, rawTenant).getOrElse(rawTenant)
     lazy val tdOpt = sup.findTenantDb(tid, tenantDb)
     SnapshotSelector.resolve(
       asOf,

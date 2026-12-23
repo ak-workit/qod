@@ -90,7 +90,7 @@ final class ManifestHandlers(
         tenant match
           case None       => refuse("rbac_tenant_required", "mode=rbac needs a tenant")
           case Some(name) =>
-            store.listTenants().find(t => t.id == name || t.displayName == name) match
+            ManifestImporter.tenantNamed(store.listTenants(), name) match
               case Some(t) => Right(Some(t))
               case None    => refuse("unknown_tenant", s"no tenant '$name'")
       case Some(other) => refuse("invalid_mode", s"unknown mode '$other'")

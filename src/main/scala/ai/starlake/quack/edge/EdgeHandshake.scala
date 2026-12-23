@@ -451,7 +451,7 @@ final class EdgeHandshake(
           case (None, Some((_, p))) =>
             preResolved match
               case Right(r) =>
-                // qodstate_user.tenant stores the surrogate id, not the display name.
+                // qodstate_user.tenant stores the tenant's id.
                 val scope: AuthScope =
                   if superuser then AuthScope.System
                   else

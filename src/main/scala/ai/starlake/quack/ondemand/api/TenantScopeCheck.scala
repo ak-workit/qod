@@ -9,7 +9,9 @@ import sttp.model.StatusCode
   *
   * Admission rules, over the caller's resolved scope (`scopeOf(apiKey)`, total):
   *   - superuser => admit any tenant;
-  *   - `tenant in manageableTenants` => admit;
+  *   - `tenant in manageableTenants` => admit, `tenant` read in any letter case: tenant ids are
+  *     lowercase, and what follows the check lowercases the name too (`PoolSupervisor.getTenant`,
+  *     `PoolKey`);
   *   - anything else, a caller with no credential or an unresolvable one
   *     ([[SessionScope.NoAccess]]) included => reject `tenant_forbidden`.
   */
@@ -20,7 +22,7 @@ object TenantScopeCheck:
     * REST or MCP credential first.
     */
   def forScope(scope: SessionScope, tenant: String): Option[(StatusCode, ErrorResponse)] =
-    if scope.superuser || scope.manageableTenants.contains(tenant) then None
+    if scope.superuser || scope.manages(tenant) then None
     else Some(forbidden(tenant))
 
   /** The refusal itself, for a gate with a rule of its own. */

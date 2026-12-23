@@ -106,11 +106,11 @@ final class AuthHandlers(
     cookiePath: String = "/api",
     authModeResolver: ManagementAuthModeResolver =
       new ManagementAuthModeResolver(_ => None, ManagementAuthMode.Db),
-    /** Resolves a login form's tenant -- entered as either the surrogate id (`t-…`) or the
-      * human-readable display name -- to the surrogate id stored in `qodstate_user.tenant`, which
-      * is what the authenticator's tenant-scoped query matches on. Returns `None` for an unknown
-      * value so the caller can pass it through verbatim and let auth fail cleanly. Defaults to a
-      * no-op (id-only) for callers that don't wire a registry (e.g. unit tests).
+    /** Resolves a login form's tenant, its id in any letter case, to the id stored in
+      * `qodstate_user.tenant`, which is what the authenticator's tenant-scoped query matches on.
+      * Returns `None` for an unknown value so the caller can pass it through verbatim and let auth
+      * fail cleanly. Defaults to a no-op (the exact id) for callers that don't wire a registry
+      * (e.g. unit tests).
       */
     resolveTenant: String => Option[String] = _ => None,
     /** OIDC SSO service behind `oidcStart` / `oidcCallback` / `oidcLogout`. Main always wires one

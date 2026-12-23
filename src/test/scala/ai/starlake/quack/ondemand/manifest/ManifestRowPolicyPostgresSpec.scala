@@ -165,7 +165,7 @@ class ManifestRowPolicyPostgresSpec extends AnyFlatSpec with Matchers:
       policiesOnDocs(store) shouldBe List((analyst, "x"))
     }
 
-  "Rules 4 and 5" should "group a tenant named by its id and by its display name as one" in
+  "Rules 4 and 5" should "group a tenant named in two letter cases as one" in
     withStore { store =>
       seedOther(store)
       val m = manifest(Nil).copy(
@@ -177,7 +177,7 @@ class ManifestRowPolicyPostgresSpec extends AnyFlatSpec with Matchers:
             rowPolicies = List(docs.copy(name = Some("x")))
           ),
           ManifestRole(
-            tenant = "Acme Corp",
+            tenant = "Acme",
             name = "b",
             rowPolicies = List(docs.copy(name = Some("X")))
           )

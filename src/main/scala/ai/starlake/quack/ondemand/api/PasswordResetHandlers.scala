@@ -24,9 +24,9 @@ import java.nio.charset.StandardCharsets
   * link stops working the instant the password changes -- including via the reset itself.
   *
   * @param resolveTenant
-  *   maps a login-form tenant (id OR display name) to the surrogate id stored in `qodstate_user`,
-  *   exactly as [[AuthHandlers]] does; unknown values pass through verbatim so lookups miss
-  *   cleanly.
+  *   maps the tenant a login form names, its id in any letter case, to the id stored in
+  *   `qodstate_user`, exactly as [[AuthHandlers]] does; unknown values pass through verbatim so
+  *   lookups miss cleanly.
   * @param publicBaseUrl
   *   externally visible manager base URL. When empty the reset link is host-relative
   *   (`/ui/reset-password?token=...`); Main logs a boot warning in that case.

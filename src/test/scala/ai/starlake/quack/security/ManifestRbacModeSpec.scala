@@ -154,6 +154,7 @@ class ManifestRbacModeSpec extends AnyFlatSpec with Matchers with SecurityHttpHe
 
   refused("a missing tenant", "rbac_tenant_required", query = "mode=rbac")
   refused("an unknown tenant", "unknown_tenant", query = "mode=rbac&tenant=nope")
+  refused("a tenant named by its display name", "unknown_tenant", query = "mode=rbac&tenant=globex")
   refused("an unknown mode", "invalid_mode", query = s"mode=everything&tenant=$Acme")
   refused("a tenants section", "rbac_section_refused", body = "tenants:\n  - name: x\n")
   refused(
@@ -176,6 +177,21 @@ class ManifestRbacModeSpec extends AnyFlatSpec with Matchers with SecurityHttpHe
     "rbac_pool_grants_refused",
     body = s"groups:\n  - {tenant: $Acme, name: x, poolGrants: [{pool: sales}]}\n"
   )
+
+  it should "refuse a file naming the tenant by its display name" in withServer { (h, fix, token) =>
+    val globex = SecurityFixtures.GlobexTenantId
+    val resp   = importRbac(
+      h,
+      token,
+      s"roles:\n  - {tenant: ${SecurityFixtures.GlobexTenantName}, name: x}\n",
+      s"mode=rbac&tenant=$globex"
+    )
+    withClue(resp.body()) {
+      resp.statusCode() shouldBe 400
+      errorCode(resp.body()) shouldBe Some("rbac_tenant_mismatch")
+    }
+    customRoles(fix.store, globex) shouldBe empty
+  }
 
   it should "refuse a file naming a SCIM provisioned group" in withServer { (h, fix, token) =>
     fix.store.upsertGroup(RbacGroup("g-scim", Acme, "bi"))

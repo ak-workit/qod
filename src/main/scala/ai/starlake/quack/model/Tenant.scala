@@ -8,10 +8,11 @@ package ai.starlake.quack.model
   * honest); `authConfig` carries the provider-specific knobs (issuer URL, realm name, hd domain,
   * ...) as a free-form map serialized into the `auth_config` JSONB column.
   *
-  *   - `id` : app-generated surrogate, stable across renames.
-  *   - `name` : the natural addressing key used by [[PoolKey.tenant]]. Always lowercased; equal to
-  *     `displayName` after normalization.
-  *   - `displayName` : human-facing label persisted on `qodstate_tenant`.
+  *   - `id` : the tenant's name, a lowercase slug chosen at creation and never changed. The only
+  *     key: every request, connection and manifest names a tenant by it, and [[PoolKey.tenant]]
+  *     holds it.
+  *   - `displayName` : a label for people, shown in the console and in listings. Never looked up:
+  *     one tenant's label can be another tenant's id.
   *   - `disabled` : soft-delete marker.
   *   - `authProvider` : one of {db, keycloak, google, azure, aws}. Defaults to `db` -- the username
   *     on `qodstate_user` IS the identity, no extra configuration needed.

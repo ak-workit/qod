@@ -116,7 +116,7 @@ final class ScimHandlers(
 
   // ---------------- shared plumbing ----------------
 
-  /** Resolve the path tenant (id or display name) and apply the session/PAT scope gate. */
+  /** Resolve the path's tenant, named by its id, and apply the session/PAT scope gate. */
   private def admit(
       tenantRaw: String,
       apiKey: Option[String]

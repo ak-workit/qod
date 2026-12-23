@@ -33,12 +33,10 @@ final class FlightEdgeServer(
     // tenant/pool disabled kill switches. Runs BEFORE authentication so
     // we can hand TenantSelector a fully-qualified target.
     lookupPool: (String, String) => Either[String, String],
-    // Accept either form of the FlightSQL `tenant` connection param --
-    // the surrogate id (`t-<8 hex>`) or the display name -- and return the
-    // matching tenant. Used to normalize the wire value to a display name
-    // for the downstream lookup/authorize callbacks (which work in
-    // display-name space) AND to recover the id for the Basic auth chain
-    // (which queries `qodstate_user.tenant`, which stores the id).
+    // The tenant the FlightSQL `tenant` connection param names, by its id in
+    // any letter case (never by its display name). Its id is what the
+    // downstream lookup/authorize callbacks take and what the Basic auth
+    // chain queries `qodstate_user.tenant` with.
     resolveTenant: String => Option[Tenant],
     // Post-authentication authorize callback. Runs at the handshake, after
     // the auth chain validated the credentials, and again on a session's

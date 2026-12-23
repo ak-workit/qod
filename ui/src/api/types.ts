@@ -726,13 +726,13 @@ export interface UpdateTenantDbResponse {
 // ----- RBAC: users -----
 export interface UserResponse {
   id: string;
-  tenant: string | null;            // null = superuser (manager UI + every FlightSQL tenant)
+  tenant: string | null;            // tenant id; null = superuser (manager UI + every FlightSQL tenant)
   username: string;
   kind: string;                     // account kind: admin | user | staff (management rights), NOT an RBAC role
   enabled: boolean;
   roles:  string[];                 // effective role NAMES (direct and via groups)
   groups: string[];                 // group NAMES (a user's groups are all direct)
-  poolGrants: string[];             // human "tenant/pool" or "tenant/*" labels
+  poolGrants: string[];             // "<tenant id>/<pool id>", or "<tenant id>/*" for every pool
   email?: string | null;
   directRoles?: string[];           // role NAMES granted to the user itself, not via a group
   platformRoles?: string[];         // platform role NAMES of a staff row

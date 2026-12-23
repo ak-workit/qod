@@ -76,7 +76,7 @@ final class BranchHandlers(
   ): Either[Err, Admitted] =
     callerOf.resolve(apiKey).flatMap { principal =>
       val scope = scopeOf(apiKey)
-      TenantDbGate.resolveTenantId(sup, rawTenant) match
+      HandlerResolvers.resolveTenantId(sup, rawTenant) match
         case Some(tid) if BranchHandlers.adminOf(scope, tid) =>
           admittedAsAdmin(tid, tenantDb, apiKey, scope, principal)(scopeOf)
         case Some(tid) if ownTenant(principal).contains(tid) =>

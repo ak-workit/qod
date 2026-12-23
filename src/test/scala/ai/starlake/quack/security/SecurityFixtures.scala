@@ -61,7 +61,7 @@ object SecurityFixtures:
       bobUserId: String
   )
 
-  private def bcryptHash(plaintext: String): String =
+  def bcryptHash(plaintext: String): String =
     BCrypt.withDefaults().hashToString(10, plaintext.toCharArray)
 
   /** Augment a [[Fixture]] with a second tenant `globex` and one InMemory tenant-db so cross-tenant

@@ -11,7 +11,7 @@ import cats.syntax.all.*
   * same query-string parameters a FlightSQL JDBC URL takes after `?`, percent-encoded:
   * `tenant=acme&pool=bi&user=alice&password=s3cret`, or `tenant=...&pool=...&token=<OIDC JWT>` for
   * an external bearer, plus `superuser=true` to pick the system realm exactly as the Flight header
-  * does. `tenant` accepts the display name or the `t-<8 hex>` id.
+  * does. `tenant` is the tenant's id, in any letter case.
   *
   * Personal access tokens are refused on this wire (the same decision as for FlightSQL); the `pat`
   * key is reserved so a future acceptance does not change the grammar.
