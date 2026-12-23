@@ -2348,7 +2348,9 @@ returns a token value. A revoke cascades, kills and broadcasts as the owner's ow
 (`PatHandlers.afterRevoke`), audits `by=admin` with the user's tenant, and answers one
 `404 not_found` for an unknown, another user's or an already revoked id (an unknown user is
 `404 not_found` too). A PAT whose owner is the named user sees and revokes only its own subtree, as
-on `/api/auth/pat`; one with an `RO` ceiling lists only (`ReadOnlyCeilingRoutes.ReadsByPost`).
+on `/api/auth/pat`; one with an `RO` ceiling lists only (`ReadOnlyCeilingRoutes.ReadsByPost`). A
+refused revoke or delete, the owner's or an admin's, is audited with the id it was sent only when
+that has a token id's shape (`PatHandlers.isPatId`), as a pasted token would be stored otherwise.
 
 **What a scoped token keeps of its owner's standing** (GHSA-vg6c-5r7v-wqr8). No admin route and no
 admin MCP tool holds a token to its `roles`, `databases`, `pools` or `branchOnly` axis or to a verb
