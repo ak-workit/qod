@@ -142,7 +142,7 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
                   .onCancel(cancelStarted.complete(()).void *> finishCancel.get)
             replica(
               pg,
-              handlers = Map(TickChannel -> (_ => ticked.countDown())),
+              handlers = Map(TickChannel -> HaCoordinator.Handler.Latest(_ => ticked.countDown())),
               reconcileLoop = Some(passInFlight)
             ).use { leader =>
               (for
@@ -213,7 +213,7 @@ class HaRuntimeWiringSpec extends AnyFlatSpec with Matchers:
       holdPrerequisites: Boolean = false,
       holdInitialization: Boolean = false,
       refreshPeriod: FiniteDuration = 1.hour,
-      handlers: Map[String, String => Unit] = Map.empty,
+      handlers: Map[String, HaCoordinator.Handler] = Map.empty,
       reconcileLoop: Option[(() => Boolean) => IO[Unit]] = None
   ): Resource[IO, Replica] =
     Resource

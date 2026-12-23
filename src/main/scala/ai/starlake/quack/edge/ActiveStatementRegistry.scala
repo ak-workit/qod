@@ -93,11 +93,15 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     entries.values.map(_.info).filter(_.listed).toList.sortBy(_.startedAt).reverse
 
   /** Best-effort kill: invoke the cancel handle, drop the entry, return it. Handle exceptions are
-    * swallowed; teardown may race natural completion.
+    * swallowed; teardown may race natural completion. `runStop` runs the handle, which can wait for
+    * the node: by default here, before this returns.
     */
-  def kill(id: String): Option[ActiveStatement] =
+  def kill(
+      id: String,
+      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
+  ): Option[ActiveStatement] =
     entries.remove(id).map { e =>
-      ActiveStatementRegistry.quietly(e.cancel.get())
+      runStop(e.cancel.get())
       e.info
     }
 
@@ -105,10 +109,13 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     * semantics as [[kill]], applied to the whole match set. Statements with no patId (session
     * callers) never match. Returns the killed entries so the caller can record them.
     */
-  def killByPats(patIds: Set[String]): List[ActiveStatement] =
+  def killByPats(
+      patIds: Set[String],
+      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
+  ): List[ActiveStatement] =
     entries.values.toList
       .filter(_.info.patId.exists(patIds.contains))
-      .flatMap(e => kill(e.info.id))
+      .flatMap(e => kill(e.info.id, runStop))
 
   /** Kill every entry whose deadline is at or before `now`, as [[kill]] does, recording each as
     * timed out ([[timedOut]]); returns them. Every entry is recorded and removed before any handle

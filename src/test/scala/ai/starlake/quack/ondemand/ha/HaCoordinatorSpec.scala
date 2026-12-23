@@ -1,6 +1,9 @@
 package ai.starlake.quack.ondemand.ha
 
 import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner, LeaderDuty, LeaderWake}
+import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
+import ai.starlake.quack.ondemand.api.{ActiveStatementHandlers, KillBroadcast, PatKillBroadcast}
+import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.ondemand.state.testkit.{StallProxy, TestPostgres}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -12,11 +15,12 @@ import scala.concurrent.duration.*
 
 class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
 
+  import HaCoordinator.Handler
   import TestPostgres.{pgHost, pgPass, pgPort, pgUser}
   private val url = s"jdbc:postgresql://$pgHost:$pgPort/postgres"
 
   private def coordinator(
-      handlers: Map[String, String => Unit] = Map.empty,
+      handlers: Map[String, HaCoordinator.Handler] = Map.empty,
       onAcquired: () => Unit = () => ()
   ) =
     new HaCoordinator(url, pgUser, pgPass, LockSession(1), handlers, onAcquired)
@@ -52,21 +56,153 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       c.tickNow(); Thread.sleep(100)
     c.isLeader shouldBe true
 
-  it should "dispatch notifications to the registered handler once per channel per tick" in {
+  /** Sends each (channel, payload) in order, each in its own transaction. */
+  private def send(notes: (String, String)*): Unit =
+    val sender = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
+    try
+      val st = sender.prepareStatement("SELECT pg_notify(?, ?)")
+      notes.foreach { (channel, payload) =>
+        st.setString(1, channel)
+        st.setString(2, payload)
+        st.execute()
+      }
+    finally sender.close()
+
+  it should "give a Latest handler only the last payload of a tick" in {
     requirePg()
     val seen = scala.collection.mutable.ListBuffer.empty[String]
-    val c    = coordinator(Map("qod_test_chan" -> (p => seen += p)))
+    val c    = coordinator(Map("qod_test_chan" -> Handler.Latest(p => seen += p)))
     try
       c.tickNow() // connects + LISTENs
-      val sender = java.sql.DriverManager.getConnection(url, pgUser, pgPass)
-      try
-        sender.createStatement().execute("NOTIFY qod_test_chan, 'p1'")
-        sender.createStatement().execute("NOTIFY qod_test_chan, 'p2'")
-      finally sender.close()
+      send("qod_test_chan" -> "p1", "qod_test_chan" -> "p2")
       c.tickNow()
-      // coalesced: one dispatch per channel per tick, latest payload wins
       seen.toList shouldBe List("p2")
     finally c.close()
+  }
+
+  it should "give an Every handler all the payloads of a tick in order (#493)" in {
+    requirePg()
+    val every  = scala.collection.mutable.ListBuffer.empty[String]
+    val latest = scala.collection.mutable.ListBuffer.empty[String]
+    val c      = coordinator(
+      Map(
+        "qod_test_every"  -> Handler.Every(p => every += p),
+        "qod_test_latest" -> Handler.Latest(p => latest += p)
+      )
+    )
+    try
+      c.tickNow()
+      send(
+        "qod_test_every"  -> "p1",
+        "qod_test_latest" -> "l1",
+        "qod_test_every"  -> "p2",
+        "qod_test_latest" -> "l2",
+        "qod_test_every"  -> "p3"
+      )
+      c.tickNow()
+      every.toList shouldBe List("p1", "p2", "p3")
+      latest.toList shouldBe List("l2")
+      c.tickNow()
+      every should have size 3
+    finally c.close()
+  }
+
+  it should "still dispatch the payloads after one its handler fails on (#493)" in {
+    requirePg()
+    val seen = scala.collection.mutable.ListBuffer.empty[String]
+    val c    = coordinator(Map("qod_test_fail" -> Handler.Every { p =>
+      if p == "bad" then sys.error("a payload this handler cannot read")
+      seen += p
+    }))
+    try
+      c.tickNow()
+      send("qod_test_fail" -> "p1", "qod_test_fail" -> "bad", "qod_test_fail" -> "p2")
+      c.tickNow()
+      seen.toList shouldBe List("p1", "p2")
+      c.connection should not be empty
+    finally c.close()
+  }
+
+  it should "kill on this replica all that another one revoked or killed in one tick (#493)" in {
+    requirePg()
+    val registry = new ActiveStatementRegistry()
+    val kills    = new ActiveStatementHandlers(
+      registry,
+      new StatementHistoryStore(),
+      new InMemoryControlPlaneStore(),
+      haEnabled = true
+    )
+    val c = coordinator(
+      Map(
+        KillBroadcast.Channel    -> Handler.Every(kills.onKillBroadcast),
+        PatKillBroadcast.Channel -> Handler.Every(kills.onPatKillBroadcast)
+      )
+    )
+    def run(patId: Option[String]): String =
+      registry.register("alice", "acme", "bi", "n1", "SELECT 1", patId = patId)
+    try
+      c.tickNow()
+      // One more than a payload holds, so the revocation goes out as two.
+      val tokens  = (1 to 101).map(i => f"pat-$i%032x").toSet
+      val batches = PatKillBroadcast.encodeBatches(tokens)
+      batches should have size 2
+      tokens.foreach(t => run(Some(t)))
+      val killed = List(run(None), run(None))
+      val kept   = run(None)
+      send(
+        batches.map(PatKillBroadcast.Channel -> _) ++
+          killed.map(id => KillBroadcast.Channel -> KillBroadcast.encode(id, None))*
+      )
+      c.tickNow()
+      registry.list().map(_.id) shouldBe List(kept)
+    finally c.close()
+  }
+
+  it should "not wait on its tick for the statements it stops (#493)" in {
+    requirePg()
+    val registry = new ActiveStatementRegistry()
+    val kills    = new ActiveStatementHandlers(
+      registry,
+      new StatementHistoryStore(),
+      new InMemoryControlPlaneStore(),
+      haEnabled = true
+    )
+    val c = coordinator(
+      Map(
+        KillBroadcast.Channel    -> Handler.Every(kills.onKillBroadcast),
+        PatKillBroadcast.Channel -> Handler.Every(kills.onPatKillBroadcast)
+      )
+    )
+    val started = new java.util.concurrent.CountDownLatch(4)
+    val release = new java.util.concurrent.CountDownLatch(1)
+    // A stop whose node does not answer.
+    def run(patId: Option[String]): String =
+      val id = registry.register("alice", "acme", "bi", "n1", "SELECT 1", patId = patId)
+      registry.attachCancel(
+        id,
+        () =>
+          started.countDown()
+          release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+          ()
+      )
+      id
+    try
+      c.tickNow()
+      val killed = List(run(None), run(None))
+      val token  = s"pat-${"0" * 32}"
+      List(1, 2).foreach(_ => run(Some(token)))
+      send(
+        killed.map(id => KillBroadcast.Channel -> KillBroadcast.encode(id, None)) :+
+          (PatKillBroadcast.Channel -> PatKillBroadcast.encode(Set(token)))*
+      )
+      val before = System.nanoTime()
+      c.tickNow()
+      (System.nanoTime() - before).nanos should be < 4.seconds
+      registry.list() shouldBe empty
+      started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    finally
+      release.countDown()
+      c.close()
   }
 
   it should "demote and recover after its connection is killed server-side" in {
@@ -247,7 +383,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     requirePg()
     val inHandler = new java.util.concurrent.CountDownLatch(1)
     val release   = new java.util.concurrent.CountDownLatch(1)
-    val c         = coordinator(handlers = Map("qod_test_lease" -> { _ =>
+    val c         = coordinator(handlers = Map("qod_test_lease" -> Handler.Latest { _ =>
       inHandler.countDown()
       release.await(30, java.util.concurrent.TimeUnit.SECONDS)
       ()
@@ -336,7 +472,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     requirePg()
     val inHandler = new java.util.concurrent.CountDownLatch(1)
     val release   = new java.util.concurrent.CountDownLatch(1)
-    val leader    = coordinator(handlers = Map("qod_test_held" -> { _ =>
+    val leader    = coordinator(handlers = Map("qod_test_held" -> Handler.Latest { _ =>
       inHandler.countDown()
       release.await(60, java.util.concurrent.TimeUnit.SECONDS)
       ()

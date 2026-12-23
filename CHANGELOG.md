@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.1
+
+### Fixed
+
+- **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
+  others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
+  message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left
+  some of their running statements going on the other replicas. A statement kill could be lost the
+  same way, and a logout could take until the next refresh. A replica now acts on every one of these
+  messages, in order, and a node that does not answer a kill no longer holds up its tick.
+
 ## 0.19.0
 
 ### Changed

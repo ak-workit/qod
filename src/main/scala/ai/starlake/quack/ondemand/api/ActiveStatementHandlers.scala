@@ -141,34 +141,45 @@ final class ActiveStatementHandlers(
           Right(KillStatementResponse("already-completed"))
     }
 
-  /** qod_kill channel receiver, wired into the HaCoordinator handler map by Main. */
+  /** qod_kill channel receiver, wired into the HaCoordinator handler map by Main. It runs on the HA
+    * tick, so the stop runs apart: a node that does not answer must not hold the leader lock's
+    * tick.
+    */
   def onKillBroadcast(payload: String): Unit =
     io.circe.parser.decode[KillBroadcast](payload) match
       case Left(_)   => ()
       case Right(kb) =>
         val owned   = registry.list().find(_.id == kb.id)
         val allowed = owned.exists(s => kb.tenants.forall(_.contains(s.tenant)))
-        if allowed then killAndRecord(kb.id)
+        if allowed then killAndRecord(kb.id, ActiveStatementHandlers.stopApart)
 
   /** Revocation: kill the tokens' running statements and drop their FlightSQL sessions. Runs on the
     * replica that revoked and, through qod_pat_kill, on every other.
     */
-  def killByPats(patIds: Set[String]): Int =
+  def killByPats(
+      patIds: Set[String],
+      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
+  ): Int =
     ai.starlake.quack.edge.ConnectionContext.dropByPats(patIds)
-    val killed = registry.killByPats(patIds)
+    val killed = registry.killByPats(patIds, runStop)
     killed.foreach(recordKilled)
     killed.size
 
-  /** qod_pat_kill channel receiver, wired into the HaCoordinator handler map by Main. */
+  /** qod_pat_kill channel receiver, wired into the HaCoordinator handler map by Main. Its stops run
+    * apart, as [[onKillBroadcast]]'s does.
+    */
   def onPatKillBroadcast(payload: String): Unit =
     io.circe.parser.decode[PatKillBroadcast](payload) match
       case Left(_)  => ()
       case Right(b) =>
-        killByPats(b.patIds.toSet)
+        killByPats(b.patIds.toSet, ActiveStatementHandlers.stopApart)
         ()
 
-  private def killAndRecord(id: String): Unit =
-    registry.kill(id).foreach(recordKilled)
+  private def killAndRecord(
+      id: String,
+      runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
+  ): Unit =
+    registry.kill(id, runStop).foreach(recordKilled)
 
   /** The statement time limit's sweep (GHSA-5px6-7m8w-p99q), run every second by `Main`: stops
     * every statement past its deadline as a kill does (the node interrupts it) and records each

@@ -18,9 +18,9 @@ import scala.concurrent.duration.DurationInt
   * [[LockSession.heartbeatDeadlineSec]] (eight ticks): a leader whose host or network is lost,
   * whose connection a proxy holds open without forwarding, or whose tick its handlers hold, is
   * replaced within a tick of that deadline. The bounds of both ends of the connection are
-  * [[LockSession]]'s. Handlers receive at most one dispatch per channel per tick (notifications
-  * coalesce; payload = latest), on the tick, so a tick its handlers hold past the deadline hands
-  * the lead over. Every failure path demotes first, then drops the connection; the next tick
+  * [[LockSession]]'s. Each channel's [[HaCoordinator.Handler]] says whether it gets every payload
+  * of a tick or only the last. Handlers run on the tick, so a tick they hold past the deadline
+  * hands the lead over. Every failure path demotes first, then drops the connection; the next tick
   * reconnects, so a tick whose answer does not come within the socket timeout demotes. Never pool
   * this connection: HikariCP would recycle it and silently drop both the lock and the
   * subscriptions. `onAcquired` runs on the tick that wins the lock, once per term: it wakes the
@@ -31,7 +31,7 @@ final class HaCoordinator(
     user: String,
     password: String,
     session: LockSession,
-    handlers: Map[String, String => Unit],
+    handlers: Map[String, HaCoordinator.Handler],
     onAcquired: () => Unit
 ) extends LazyLogging:
 
@@ -146,13 +146,14 @@ final class HaCoordinator(
     val notes = Option(c.unwrap(classOf[PGConnection]).getNotifications())
       .getOrElse(Array.empty[org.postgresql.PGNotification])
     if notes.nonEmpty then
-      val latestPerChannel = notes.groupBy(_.getName).view.mapValues(_.last.getParameter)
-      latestPerChannel.foreach { case (channel, payload) =>
+      notes.groupBy(_.getName).foreach { case (channel, sent) =>
         handlers.get(channel).foreach { h =>
-          try h(payload)
-          catch
-            case t: Throwable =>
-              logger.warn(s"ha: handler for $channel failed: ${t.getMessage}")
+          h.dispatched(sent.toList.map(_.getParameter)).foreach { payload =>
+            try h.run(payload)
+            catch
+              case t: Throwable =>
+                logger.warn(s"ha: handler for $channel failed: ${t.getMessage}")
+          }
         }
       }
 
@@ -162,3 +163,18 @@ final class HaCoordinator(
       catch case _: Throwable => ()
     )
     conn = None
+
+object HaCoordinator:
+
+  /** How a channel's notifications reach its handler. A new channel has to pick one. */
+  enum Handler(val run: String => Unit):
+
+    /** Only the last payload of a tick, for a handler that reloads from the store. */
+    case Latest(handle: String => Unit) extends Handler(handle)
+
+    /** Every payload, in the order sent, for a handler that needs what the payload says. */
+    case Every(handle: String => Unit) extends Handler(handle)
+
+    private[ha] def dispatched(payloads: List[String]): List[String] = this match
+      case Latest(_) => payloads.takeRight(1)
+      case Every(_)  => payloads
