@@ -354,7 +354,7 @@ final class IcebergCatalogHandlers(
             val message =
               Option(other.getMessage).filter(_.nonEmpty).getOrElse("preview query failed")
             denied(err(StatusCode.BadGateway, "preview_failed", message))
-          case Right(Left(RouterFailure.AccessDenied(reason))) =>
+          case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
             denied(err(StatusCode.Forbidden, "acl_denied", reason))
           case Right(Left(failure)) =>
             denied(err(StatusCode.BadGateway, "preview_failed", failure.reason))

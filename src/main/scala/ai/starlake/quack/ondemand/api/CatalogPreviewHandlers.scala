@@ -417,7 +417,7 @@ final class CatalogPreviewHandlers(
             target = Some(s"$db/$schema/$table")
           )
           err(StatusCode.BadGateway, "preview_failed", "preview query timed out")
-        case Right(Left(RouterFailure.AccessDenied(reason))) =>
+        case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
           audit.rest(
             apiKey,
             "control-plane",
@@ -702,7 +702,7 @@ final class CatalogPreviewHandlers(
       outcome match
         case Left(_) =>
           Some(denied(StatusCode.BadGateway, "diff_failed", "diff query timed out"))
-        case Right(Left(RouterFailure.AccessDenied(reason))) =>
+        case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
           Some(denied(StatusCode.Forbidden, "acl_denied", reason))
         case Right(Left(failure)) =>
           Some(denied(StatusCode.BadGateway, "diff_failed", failure.reason))

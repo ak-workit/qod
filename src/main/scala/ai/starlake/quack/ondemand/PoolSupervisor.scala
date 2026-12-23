@@ -3848,6 +3848,32 @@ final class PoolSupervisor(
       }
     }
 
+  /** Whether `tenantId`'s statements keep their access record: its own setting, else the manager's
+    * `default`. Read from the cached row on every statement.
+    */
+  def recordsAccessDecisions(tenantId: String, default: Boolean): Boolean =
+    getTenantById(tenantId).flatMap(_.accessDecisions).getOrElse(default)
+
+  /** Set whether a tenant's statements keep their access record (None: the manager's default).
+    * Moves no policy version: it changes no verdict. The other replicas reload the row.
+    */
+  def setTenantAccessDecisions(
+      name: String,
+      on: Option[Boolean]
+  ): IO[Either[SupervisorError, Tenant]] =
+    IO.blocking {
+      withCacheRecovery("setTenantAccessDecisions") {
+        getTenant(name) match
+          case None    => Left(SupervisorError.NotFound(s"tenant not found: $name"))
+          case Some(t) =>
+            store.updateTenantAccessDecisions(t.id, on)
+            // Atomic, so a concurrent write of another field of the row is not lost.
+            val updated = tenants.updateWith(t.id)(_.map(_.copy(accessDecisions = on)))
+            publish.topologyChanged()
+            Right(updated.getOrElse(t.copy(accessDecisions = on)))
+      }
+    }
+
   /** The tenant's MCP OAuth opt-out was written (by `tenant/setMcpOAuth`): the cached row takes it,
     * in one atomic update so a concurrent write of another field of the row is not lost, and the
     * other replicas reload theirs. Moves no policy version: the opt-out changes no node verdict,
@@ -7492,8 +7518,8 @@ final class PoolSupervisor(
         u.tenant.toSet.flatMap(t => graph.groupsByNamesInTenant(t, jwtGroups))
       val directRoleIds  = directRoleIdsLocal ++ jwtRoleIds
       val groupIds       = groupIdsLocal ++ jwtGroupIds
-      val viaGroups      = groupIds.flatMap(graph.rolesForGroup)
-      val allRoleIds     = directRoleIds ++ viaGroups
+      val groupRoles     = groupIds.map(g => g -> graph.rolesForGroup(g)).toMap
+      val allRoleIds     = directRoleIds ++ groupRoles.values.flatten
       val effRoles       = allRoleIds.flatMap(graph.role).toList.sortBy(_.name)
       val effGroups      = groupIds.flatMap(graph.group).toList.sortBy(_.name)
       val effPerms       = graph.permissionsForRoles(allRoleIds)
@@ -7509,7 +7535,9 @@ final class PoolSupervisor(
         directPools ++ viaGroupPools,
         columnPolicies,
         rowPolicies,
-        directRoles = directRoleIdsLocal.toList.flatMap(graph.role).sortBy(_.name)
+        directRoles = directRoleIdsLocal.toList.flatMap(graph.role).sortBy(_.name),
+        groupRoles = groupRoles,
+        claimGroups = jwtGroupIds -- groupIdsLocal
       )
     }
 

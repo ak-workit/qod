@@ -1049,10 +1049,21 @@ final class ManagerServer(
       TelemetryEndpoints.auditActions.serverLogic(auditHandlers.actions),
       TelemetryEndpoints.historyTrends.scoped(history.trends(_, _, _, _, _, _)),
       TelemetryEndpoints.historyStatements.serverLogic {
-        case (from, to, tenant, pool, user, status, q, limit, before, after, token) =>
-          history.statements(from, to, tenant, pool, user, status, q, limit, before, token, after)(
-            scopeOfToken
-          )
+        case (from, to, tenant, pool, user, status, q, limit, before, after, access, token) =>
+          history.statements(
+            from,
+            to,
+            tenant,
+            pool,
+            user,
+            status,
+            q,
+            limit,
+            before,
+            token,
+            after,
+            access
+          )(scopeOfToken)
       },
       TelemetryEndpoints.historyStatementRun.serverLogic { case (id, token) =>
         history.statementRun(id, token)(scopeOfToken)
@@ -1216,6 +1227,7 @@ final class ManagerServer(
       TenantEndpoints.setTenantAuth.scoped(tenants.setTenantAuth(_, _)),
       TenantEndpoints.setTenantAcl.scoped(tenants.setTenantAcl(_, _)),
       TenantEndpoints.setPatMaxTtl.scoped(tenants.setPatMaxTtl(_, _)),
+      TenantEndpoints.setAccessDecisions.scoped(tenants.setAccessDecisions(_, _)),
       TenantEndpoints.opaTest.scoped(tenants.opaTest(_, _)),
       TenantEndpoints.createTenantDb.scoped(tenantDbs.createTenantDb(_, _)),
       TenantEndpoints.listTenantDbs.scoped(tenantDbs.listTenantDbs(_, _)),

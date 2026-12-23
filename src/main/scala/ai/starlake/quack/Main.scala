@@ -862,6 +862,9 @@ object Main extends IOApp with LazyLogging:
     if telemetryStore.enabled then
       logger.info(s"telemetry: postgres (qodstate_audit), auditSink=${mgrCfg.telemetry.auditSink}")
     else logger.info("telemetry: none (audit log disabled; nothing is recorded)")
+    BootPreflight
+      .accessDecisionsWarning(mgrCfg.telemetry.accessDecisions, telemetryStore.enabled)
+      .foreach(System.err.println)
     val haOn = mgrCfg.ha.enabled
     // The bounds of the HA lock sessions (the coordinator's and the pool locks'), all multiples of
     // the HA tick: built only under HA, where HaPreconditions checked the tick.
@@ -2053,7 +2056,10 @@ object Main extends IOApp with LazyLogging:
         adminExecutor = adminExecutor,
         splitDecisions = splitDecider,
         splitRunner = splitRunner,
-        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec)
+        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec),
+        recordAccess = tenant =>
+          telemetryStore.enabled &&
+            sup.recordsAccessDecisions(tenant, mgrCfg.telemetry.accessDecisions)
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -2065,7 +2071,8 @@ object Main extends IOApp with LazyLogging:
         audit = auditRecorder,
         opa = Some(opaAuthorizer),
         opaCfg = opaCfg,
-        nodeRun = Some(OpaDryRun.nodeRun(fsRouter, dryRunResults))
+        nodeRun = Some(OpaDryRun.nodeRun(fsRouter, dryRunResults)),
+        historyStored = telemetryStore.enabled
       )
 
       // The try/catch downgrades JVM Errors (e.g. Arrow/Netty LinkageError) into a
@@ -2464,7 +2471,8 @@ object Main extends IOApp with LazyLogging:
                 None,
                 failure,
                 source = caller.source,
-                patId = caller.patId
+                patId = caller.patId,
+                door = Some(ai.starlake.quack.edge.authz.AccessLog.Rule.PoolAccess)
               ),
             pageBudget = pageBudget
           )

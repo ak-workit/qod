@@ -18,7 +18,7 @@ import ai.starlake.quack.model.{PoolKey, Tenant, TenantAcl, TenantDb, TenantDbKi
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.rbac.{Attenuation, EffectiveSet}
-import ai.starlake.quack.ondemand.state.{RoleColumnPolicy, RoleRowPolicy}
+import ai.starlake.quack.ondemand.state.{RoleColumnPolicy, RolePermission, RoleRowPolicy}
 
 import ai.starlake.sql.IdentifierFold
 import com.typesafe.scalalogging.LazyLogging
@@ -73,6 +73,7 @@ final class AuthzDecider(
     functionClass: (String, String, String, String) => Option[FunctionClass] = FunctionClasses.of,
     settingClass: String => Option[SettingClass] = SettingClasses.of
 ) extends LazyLogging:
+  import AccessLog.{Refusal, RefusedObject, Rule}
   import AuthzDecider.*
 
   /** A function's class. `FunctionClasses.of` (Task 2) reads catalog "" and schema "" (a COPY
@@ -81,9 +82,27 @@ final class AuthzDecider(
   private def classOf(f: DescribedFunction): Option[FunctionClass] =
     functionClass(f.catalog, f.schema, f.name, f.tpe)
 
-  private type Step = Either[Decision, Unit]
-  private val Pass: Step                   = Right(())
-  private def refuse(reason: String): Step = Left(Decision.Refuse(reason))
+  /** Why the rules stopped: the answer, and for a refusal the rule behind it. */
+  private final case class Stop(decision: Decision, refusal: Option[Refusal] = None)
+
+  private type Step = Either[Stop, Unit]
+  private val Pass: Step = Right(())
+
+  private def refuse(rule: Rule, reason: String, objects: List[RefusedObject] = Nil): Step =
+    Left(Stop(Decision.Refuse(reason), Some(Refusal(rule, objects))))
+
+  private def unavailable(reason: String): Stop = Stop(Decision.Unavailable(reason))
+
+  private def refused(o: DescribedObject): RefusedObject =
+    RefusedObject(
+      o.catalog,
+      o.schema,
+      o.name,
+      o.kind,
+      o.access,
+      OpaInput.verbName(verbOf(o.access)),
+      o.via
+    )
 
   private def all[A](xs: List[A])(f: A => Step): Step =
     xs.foldLeft(Pass)((acc, x) => acc.flatMap(_ => f(x)))
@@ -162,7 +181,15 @@ final class AuthzDecider(
     else
       p.context match
         case None      => Decision.Unavailable(ContextExpired)
-        case Some(ctx) => rules(ctx).fold(identity, _ => Decision.Allow)
+        case Some(ctx) =>
+          rules(ctx) match
+            case Right(_)   => Decision.Allow
+            case Left(stop) =>
+              for
+                log     <- ctx.access
+                refusal <- stop.refusal
+              do log.refused(refusal)
+              stop.decision
 
   private def narrowed(ctx: DecideContext): EffectiveSet =
     Attenuation.attenuatedBy(
@@ -177,50 +204,75 @@ final class AuthzDecider(
     * decision 23), read at most once per decision.
     */
   private final class Rules(p: DecidePrincipal, ctx: DecideContext):
-    lazy val value: Either[Decision, LocationRules] =
+    lazy val value: Either[Stop, LocationRules] =
       if !p.principal.tenant.contains(ctx.poolKey.tenant) then
         Left(
-          Decision.Refuse(
-            s"a principal of another tenant names locations on a pool of tenant " +
-              s"'${ctx.poolKey.tenant}'"
+          Stop(
+            Decision.Refuse(
+              s"a principal of another tenant names locations on a pool of tenant " +
+                s"'${ctx.poolKey.tenant}'"
+            ),
+            Some(Refusal(Rule.OtherTenant))
           )
         )
       else
         // A store failure, as a Left or thrown, makes the decision unavailable: never a verdict.
-        try locations.rulesFor(ctx.poolKey.tenant, p.principal.id).left.map(Decision.Unavailable(_))
+        try locations.rulesFor(ctx.poolKey.tenant, p.principal.id).left.map(unavailable)
         catch
           case NonFatal(e) =>
             logger.warn(
               s"authz decide: location rules of ${p.principal.name} unreadable " +
                 s"(${e.getClass.getSimpleName})"
             )
-            Left(Decision.Unavailable(RulesUnavailable))
+            Left(unavailable(RulesUnavailable))
 
     def check(location: String): Step =
-      value.flatMap(r => LocationChecker.check(location, r).left.map(Decision.Refuse(_)))
+      value.flatMap(r =>
+        LocationChecker
+          .check(location, r)
+          .left
+          .map(why =>
+            Stop(Decision.Refuse(why), Some(Refusal(Rule.FileLocation, location = Some(location))))
+          )
+      )
 
   // ---- rule 2 ----
 
   private def alwaysOnObject(o: DescribedObject): Step =
     if !ObjectKinds.contains(o.kind) then
-      refuse(s"the description names an unknown object kind '${o.kind}'")
+      refuse(Rule.InvalidPlan, s"the description names an unknown object kind '${o.kind}'")
     else if !Accesses.contains(o.access) then
-      refuse(s"the description names an unknown access '${o.access}'")
+      refuse(Rule.InvalidPlan, s"the description names an unknown access '${o.access}'")
     else if IdentifierFold.fold(o.catalog).startsWith(DuckLakeMetadataPrefix) then
-      refuse(s"${o.qualified} is DuckLake catalog metadata, which only superusers reach")
+      refuse(
+        Rule.SuperuserOnly,
+        s"${o.qualified} is DuckLake catalog metadata, which only superusers reach",
+        List(refused(o))
+      )
     else if o.virtualColumns.nonEmpty then
       // `filename` is each row's data file, a full URL: for a managed database the operator's
       // bucket, which only a superuser reads (CHANGELOG, managed storage).
       refuse(
+        Rule.SuperuserOnly,
         s"reading the ${o.virtualColumns.mkString(", ")} column of ${o.qualified} names where " +
-          "its data files are stored, which only superusers read"
+          "its data files are stored, which only superusers read",
+        List(refused(o))
       )
     else if ProtectedKinds.contains(o.kind) && DdlAccesses.contains(o.access) then
-      refuse(s"${o.access} ${o.kind.replace('_', ' ')} ${o.qualified} is superuser-only")
+      refuse(
+        Rule.SuperuserOnly,
+        s"${o.access} ${o.kind.replace('_', ' ')} ${o.qualified} is superuser-only",
+        List(refused(o))
+      )
     else if IdentifierFold.same(o.catalog, "system") && o.access != "read" then
-      refuse(s"${o.access} in the system catalog is superuser-only")
+      refuse(
+        Rule.SuperuserOnly,
+        s"${o.access} in the system catalog is superuser-only",
+        List(refused(o))
+      )
     else if o.via.isDefined && o.access != "read" then
       refuse(
+        Rule.InvalidPlan,
         s"${o.qualified} is reached through secure view ${o.via.getOrElse("")} by a ${o.access}"
       )
     else Pass
@@ -245,8 +297,10 @@ final class AuthzDecider(
     why.filter(_ => policies) match
       case Some(reason) =>
         refuse(
+          Rule.PolicyHolder,
           s"$reason, and column and row policies match the names a statement writes; not " +
-            "available to principals with column or row policies"
+            "available to principals with column or row policies",
+          List(refused(o))
         )
       case None => Pass
 
@@ -269,7 +323,8 @@ final class AuthzDecider(
     val renames = d.objects.flatMap(o => o.rename.map(o -> _))
     val changes = d.objects.flatMap(o => o.change.map(o -> _))
     changes.find((_, c) => !ChangeKinds.contains(c.kind)) match
-      case Some((_, c)) => refuse(s"the description names an unknown change '${c.kind}'")
+      case Some((_, c)) =>
+        refuse(Rule.InvalidPlan, s"the description names an unknown change '${c.kind}'")
       case None if renames.isEmpty && changes.isEmpty => Pass
       case None                                       =>
         readPolicies(ctx.poolKey.tenant).flatMap { tp =>
@@ -286,12 +341,16 @@ final class AuthzDecider(
               tp.rowPolicies.exists(p => covers(p.catalogName, p.schemaName, p.tableName, o))
             if masked then
               refuse(
-                s"column ${o.qualified}.$column is named by a policy; a superuser must $act it"
+                Rule.PolicyTarget,
+                s"column ${o.qualified}.$column is named by a policy; a superuser must $act it",
+                List(refused(o))
               )
             else if filtered then
               refuse(
+                Rule.PolicyTarget,
                 s"column ${o.qualified}.$column of a table a row policy covers cannot be $past; " +
-                  "a superuser must do it"
+                  "a superuser must do it",
+                List(refused(o))
               )
             else Pass
           val renamed = all(renames) { (o, r) =>
@@ -305,7 +364,11 @@ final class AuthzDecider(
                   )
                 val what = if o.kind.contains("view") then "view" else "table"
                 if named then
-                  refuse(s"$what ${o.qualified} is named by a policy; a superuser must rename it")
+                  refuse(
+                    Rule.PolicyTarget,
+                    s"$what ${o.qualified} is named by a policy; a superuser must rename it",
+                    List(refused(o))
+                  )
                 else Pass
               case Some(c) => column(o, c, "rename", "renamed")
           }
@@ -318,14 +381,14 @@ final class AuthzDecider(
         }
 
   /** The pool tenant's policies; a store failure, as thrown, makes the decision unavailable. */
-  private def readPolicies(tenantId: String): Either[Decision, TenantPolicies] =
+  private def readPolicies(tenantId: String): Either[Stop, TenantPolicies] =
     try Right(tenantPolicies(tenantId))
     catch
       case NonFatal(e) =>
         logger.warn(
           s"authz decide: policies of tenant $tenantId unreadable (${e.getClass.getSimpleName})"
         )
-        Left(Decision.Unavailable(PoliciesUnavailable))
+        Left(unavailable(PoliciesUnavailable))
 
   /** The functions that show the statement text the node runs (owner ruling D30): the gateway
     * rewrites a policy holder's statement with the policies' mask expressions and row predicates,
@@ -350,6 +413,7 @@ final class AuthzDecider(
       named.headOption match
         case Some((what, name)) =>
           refuse(
+            Rule.PolicyHolder,
             s"$what ${IdentifierFold.fold(name)} is not available to principals with column or " +
               "row policies"
           )
@@ -357,24 +421,27 @@ final class AuthzDecider(
 
   private def alwaysOnFunction(f: DescribedFunction): Step =
     if !FunctionTypes.contains(f.tpe) then
-      refuse(s"the description names an unknown function type '${f.tpe}'")
+      refuse(Rule.InvalidPlan, s"the description names an unknown function type '${f.tpe}'")
     else
       classOf(f) match
-        case None => refuse(s"function ${f.name} is not classified")
+        case None => refuse(Rule.Unclassified, s"function ${f.name} is not classified")
         case Some(FunctionClass.Superuser) if f.via.isEmpty =>
-          refuse(s"function ${f.name} is superuser-only")
+          refuse(Rule.SuperuserOnly, s"function ${f.name} is superuser-only")
         case _ => Pass
 
   private def alwaysOnSetting(s: DescribedSetting): Step =
     if s.scope == "variable" then Pass
     else
       settingClass(s.name) match
-        case None                         => refuse(s"setting ${s.name} is not classified")
-        case Some(SettingClass.Superuser) => refuse(s"setting ${s.name} is superuser-only")
-        case Some(SettingClass.Session)   =>
-          if s.scope == "global" then refuse(s"setting ${s.name} at global scope is superuser-only")
+        case None => refuse(Rule.Unclassified, s"setting ${s.name} is not classified")
+        case Some(SettingClass.Superuser) =>
+          refuse(Rule.SuperuserOnly, s"setting ${s.name} is superuser-only")
+        case Some(SettingClass.Session) =>
+          if s.scope == "global" then
+            refuse(Rule.SuperuserOnly, s"setting ${s.name} at global scope is superuser-only")
           else if s.scope == "session" || s.scope == "local" then Pass
-          else refuse(s"the description names an unknown setting scope '${s.scope}'")
+          else
+            refuse(Rule.InvalidPlan, s"the description names an unknown setting scope '${s.scope}'")
 
   /** Defense in depth behind the describer: every `via`, of an object or a function, must lead to a
     * secure view the description itself reads (its boundary object, kind `secure_view`, access
@@ -389,41 +456,43 @@ final class AuthzDecider(
         .map(o => low(o.qualified))
     val vias = d.objects.flatMap(_.via) ++ d.functions.flatMap(_.via)
     vias.find(v => !read.contains(low(outermostView(v, d)))) match
-      case Some(v) => refuse(s"the description reads through secure view $v without reading it")
-      case None    => Pass
+      case Some(v) =>
+        refuse(Rule.InvalidPlan, s"the description reads through secure view $v without reading it")
+      case None => Pass
 
   private def alwaysOnControl(c: DescribedControl): Step =
     if UserControl.contains(c.op) then Pass
     else if SuperuserControl.contains(c.op) then
-      refuse(s"statement uses ${c.op}, which only superusers may run")
-    else refuse(s"the description names an unknown control op '${c.op}'")
+      refuse(Rule.SuperuserOnly, s"statement uses ${c.op}, which only superusers may run")
+    else refuse(Rule.InvalidPlan, s"the description names an unknown control op '${c.op}'")
 
   // ---- rule 4 ----
 
   private def fileFunction(f: DescribedFunction, rules: Rules): Step =
     if f.via.isDefined || !classOf(f).contains(FunctionClass.File) then Pass
-    else if f.args.isEmpty then refuse(s"function ${f.name} names no location")
+    else if f.args.isEmpty then refuse(Rule.FileLocation, s"function ${f.name} names no location")
     else
       all(f.args) {
-        case None      => refuse(s"function ${f.name} names a location that is not a literal")
+        case None =>
+          refuse(Rule.FileLocation, s"function ${f.name} names a location that is not a literal")
         case Some(loc) => rules.check(loc)
       }
 
   private def copyTarget(c: DescribedControl, rules: Rules): Step =
     if c.op != "copy_to" then Pass
-    else c.target.fold(refuse("COPY TO names no location"))(rules.check)
+    else c.target.fold(refuse(Rule.FileLocation, "COPY TO names no location"))(rules.check)
 
   private def screenLocation(l: DescribedLocation, rules: Rules): Step =
     if l.access != "read" && l.access != "write" then
-      refuse(s"the description names an unknown location access '${l.access}'")
+      refuse(Rule.InvalidPlan, s"the description names an unknown location access '${l.access}'")
     else if SuperuserVias.contains(l.via) then
-      refuse(s"statement uses ${l.via}, which only superusers may run")
+      refuse(Rule.SuperuserOnly, s"statement uses ${l.via}, which only superusers may run")
     else if l.via == "copy_from" || l.via == "copy_to" then rules.check(l.resolved)
     else
       functionClass(BuiltinCatalog, BuiltinSchema, l.via, "table") match
         case Some(FunctionClass.File) => rules.check(l.resolved)
-        case None                     => refuse(s"function ${l.via} is not classified")
-        case Some(_)                  => refuse(s"function ${l.via} is not a file function")
+        case None    => refuse(Rule.Unclassified, s"function ${l.via} is not classified")
+        case Some(_) => refuse(Rule.FileLocation, s"function ${l.via} is not a file function")
 
   // ---- rule 5 ----
 
@@ -433,7 +502,7 @@ final class AuthzDecider(
   private def branchOnly(ctx: DecideContext, writes: Boolean): Step =
     if writes && ctx.restriction.exists(_.branchOnly) &&
       !BranchNames.isBranchPool(ctx.poolKey.pool)
-    then refuse(WriteRequiresBranch)
+    then refuse(Rule.TokenBranchOnly, WriteRequiresBranch)
     else Pass
 
   /** A token's verb ceiling on file writes (a COPY TO, a write location). Attenuation clips the
@@ -444,7 +513,10 @@ final class AuthzDecider(
   private def fileWriteCeiling(ctx: DecideContext, writesFile: Boolean): Step =
     val eff = narrowed(ctx)
     if writesFile && eff.verbCeiling.exists(c => !c.contains(Verb.Write)) then
-      refuse(s"user:${eff.user.username} denied by token verb ceiling on file writes")
+      refuse(
+        Rule.TokenVerbCeiling,
+        s"user:${eff.user.username} denied by token verb ceiling on file writes"
+      )
     else Pass
 
   // ---- rule 3 ----
@@ -459,9 +531,26 @@ final class AuthzDecider(
     val gated = d.objects.filterNot(admittedWithoutGrant)
     if isOpa(ctx.poolKey.tenant) then policy(ctx, eff, d, gated, rules, dryRun)
     else
-      val missing = gated.filterNot(granted(eff, sessionCatalogs(eff, ctx.poolKey), d, _))
-      if missing.isEmpty then Pass
-      else refuse(s"user:${eff.user.username} lacks grants on ${names(missing)}")
+      val catalogs = sessionCatalogs(eff, ctx.poolKey)
+      val missing  = gated.filterNot(granted(eff, catalogs, d, _))
+      if missing.isEmpty then
+        ctx.access.foreach(
+          _.byGrants(
+            eff,
+            gated.map(o => o -> grants(eff, catalogs, d, o)),
+            planLocations(d, rules)
+          )
+        )
+        Pass
+      else
+        // A token's verb ceiling has already clipped the permissions read here.
+        val overCeiling =
+          eff.verbCeiling.exists(c => missing.forall(o => !c.contains(verbOf(o.access))))
+        refuse(
+          if overCeiling then Rule.TokenVerbCeiling else Rule.MissingGrant,
+          s"user:${eff.user.username} lacks grants on ${names(missing)}",
+          missing.map(o => refused(o).copy(via = o.via.map(outermostView(_, d))))
+        )
 
   /** The catalogs a wildcard catalog grant covers on this statement: the tenant-db names of the
     * user's tenant, plus the catalog the pool's node attaches its database as (`memory` for kind
@@ -512,6 +601,36 @@ final class AuthzDecider(
           verbOf(o.access)
         )
 
+  /** The permissions [[granted]] accepts `o` on, for the access record. */
+  private def grants(
+      eff: EffectiveSet,
+      sessionCatalogs: Set[String],
+      d: Description,
+      o: DescribedObject
+  ): List[RolePermission] =
+    o.via match
+      case Some(view) =>
+        viewParts(outermostView(view, d)).toList.flatMap((c, s, n) =>
+          GrantMatch.matching(eff.permissions, sessionCatalogs, c, s, n, Verb.Read)
+        )
+      case None if o.kind == "schema" =>
+        GrantMatch.matchingSchema(
+          eff.permissions,
+          sessionCatalogs,
+          o.catalog,
+          o.schema,
+          verbOf(o.access)
+        )
+      case None =>
+        GrantMatch.matching(
+          eff.permissions,
+          sessionCatalogs,
+          o.catalog,
+          o.schema,
+          o.name,
+          verbOf(o.access)
+        )
+
   /** The outermost secure view of `via`'s chain: a nested view's boundary object (kind
     * `secure_view`) carries the next view out as its own `via`. A cycle stops the walk.
     */
@@ -539,7 +658,7 @@ final class AuthzDecider(
       dryRun: Option[DryRunOutcome => Unit]
   ): Step =
     tenantOf(ctx.poolKey.tenant) match
-      case None    => refuse(s"tenant '${ctx.poolKey.tenant}' not found; deny")
+      case None    => refuse(Rule.OtherTenant, s"tenant '${ctx.poolKey.tenant}' not found; deny")
       case Some(t) =>
         val outside = eff.verbCeiling.fold(List.empty[DescribedObject])(c =>
           gated.filterNot(o => c.contains(verbOf(o.access)))
@@ -549,9 +668,17 @@ final class AuthzDecider(
         val badVia =
           gated.filter(o => o.via.exists(v => viewParts(outermostView(v, d)).isEmpty))
         if outside.nonEmpty then
-          refuse(s"user:${eff.user.username} denied by token verb ceiling on ${names(outside)}")
+          refuse(
+            Rule.TokenVerbCeiling,
+            s"user:${eff.user.username} denied by token verb ceiling on ${names(outside)}",
+            outside.map(refused)
+          )
         else if badVia.nonEmpty then
-          refuse(s"user:${eff.user.username} lacks grants on ${names(badVia)}")
+          refuse(
+            Rule.MissingGrant,
+            s"user:${eff.user.username} lacks grants on ${names(badVia)}",
+            badVia.map(refused)
+          )
         else
           // Names folded as DuckDB folds them (ASCII letters only, IdentifierFold); `via` the
           // outermost view of its chain, the one whose grant QoD itself checks.
@@ -571,7 +698,9 @@ final class AuthzDecider(
             )
           }
           val located = planLocations(d, rules)
-          if accesses.isEmpty && located.isEmpty then Pass
+          if accesses.isEmpty && located.isEmpty then
+            ctx.access.foreach(_.noGrantNeeded())
+            Pass
           else
             val key  = ctx.poolKey
             val user =
@@ -585,15 +714,27 @@ final class AuthzDecider(
                 record(DryRunOutcome.of("statement", input, decision))
                 decision
             answer match
-              case PolicyDecision.Allow(_)                => Pass
+              case PolicyDecision.Allow(_) =>
+                ctx.access.foreach(_.byOpa())
+                Pass
               case PolicyDecision.Deny(reason, denied, _) =>
                 val on = denied.toList
                   .map(a => s"${a.table.canonical}:${OpaInput.verbName(a.verb)}")
                   .sorted
                   .mkString(", ")
-                refuse(s"user:${eff.user.username} denied by policy on $on: $reason")
+                refuse(
+                  Rule.OpaPolicy,
+                  s"user:${eff.user.username} denied by policy on $on: $reason",
+                  denied.toList
+                    .map(a =>
+                      val verb = OpaInput.verbName(a.verb)
+                      val t    = a.table
+                      RefusedObject(t.database, t.schema, t.table, "table", verb, verb, None)
+                    )
+                    .sortBy(o => (o.catalog, o.schema, o.name, o.verb))
+                )
               case PolicyDecision.Error(_) =>
-                Left(Decision.Unavailable(OpaAuthorizer.UnavailableMessage))
+                Left(unavailable(OpaAuthorizer.UnavailableMessage))
 
   /** The locations OPA is told about, each with the scope or folder QoD admitted it under (rule 4
     * already passed every one, so the rules are read).

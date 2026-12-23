@@ -220,6 +220,15 @@ object BootPreflight extends LazyLogging:
       "so anyone able to make the manager read such an answer can run it out of descriptors or " +
       "memory. Run the manager on JDK 25 or later."
 
+  /** What boot says on stderr when access decisions are asked for and there is no history to hold
+    * them.
+    */
+  def accessDecisionsWarning(accessDecisions: Boolean, storeEnabled: Boolean): Option[String] =
+    Option.when(accessDecisions && !storeEnabled)(
+      "WARNING: QOD_STMT_HISTORY_ACCESS_DECISIONS is on but telemetry has no Postgres store " +
+        "(QOD_TELEMETRY_STORE), so no access decision is recorded."
+    )
+
   /** Pure gate: a JDK below 21 cannot close what a client holds (`BoundedHttp.canShutdownNow`), and
     * the build can still compile on 17, so `scripts/run-jar.sh` does not refuse such a JDK. The
     * manager boots all the same, with this warning for `Main.bootManager` to print on stderr: the

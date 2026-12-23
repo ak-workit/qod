@@ -56,12 +56,18 @@ object GrantMatch:
       table: String,
       verb: Verb
   ): Boolean =
-    permissions.exists(p =>
-      verbCovers(p.verb, verb) &&
-        catalogMatch(p.catalogName, catalog, sessionCatalogs) &&
-        wildcardMatch(p.schemaName, schema) &&
-        wildcardMatch(p.tableName, table)
-    )
+    permissions.exists(grantsTable(_, sessionCatalogs, catalog, schema, table, verb))
+
+  /** Every permission [[covers]] would accept. */
+  def matching(
+      permissions: List[RolePermission],
+      sessionCatalogs: Set[String],
+      catalog: String,
+      schema: String,
+      table: String,
+      verb: Verb
+  ): List[RolePermission] =
+    permissions.filter(grantsTable(_, sessionCatalogs, catalog, schema, table, verb))
 
   /** Whether some permission covers `verb` on a whole schema: one whose table part is the wildcard.
     * CREATE / DROP / ALTER SCHEMA in the node decision pipeline.
@@ -73,12 +79,42 @@ object GrantMatch:
       schema: String,
       verb: Verb
   ): Boolean =
-    permissions.exists(p =>
-      p.tableName == RolePermission.Wildcard &&
-        verbCovers(p.verb, verb) &&
-        catalogMatch(p.catalogName, catalog, sessionCatalogs) &&
-        wildcardMatch(p.schemaName, schema)
-    )
+    permissions.exists(grantsSchema(_, sessionCatalogs, catalog, schema, verb))
+
+  /** Every permission [[coversSchema]] would accept. */
+  def matchingSchema(
+      permissions: List[RolePermission],
+      sessionCatalogs: Set[String],
+      catalog: String,
+      schema: String,
+      verb: Verb
+  ): List[RolePermission] =
+    permissions.filter(grantsSchema(_, sessionCatalogs, catalog, schema, verb))
+
+  private def grantsTable(
+      p: RolePermission,
+      sessionCatalogs: Set[String],
+      catalog: String,
+      schema: String,
+      table: String,
+      verb: Verb
+  ): Boolean =
+    verbCovers(p.verb, verb) &&
+      catalogMatch(p.catalogName, catalog, sessionCatalogs) &&
+      wildcardMatch(p.schemaName, schema) &&
+      wildcardMatch(p.tableName, table)
+
+  private def grantsSchema(
+      p: RolePermission,
+      sessionCatalogs: Set[String],
+      catalog: String,
+      schema: String,
+      verb: Verb
+  ): Boolean =
+    p.tableName == RolePermission.Wildcard &&
+      verbCovers(p.verb, verb) &&
+      catalogMatch(p.catalogName, catalog, sessionCatalogs) &&
+      wildcardMatch(p.schemaName, schema)
 
   /** Whether the permissions hold an unrestricted `*.*.* ALL` grant. */
   def hasWildcardAll(permissions: List[RolePermission]): Boolean =

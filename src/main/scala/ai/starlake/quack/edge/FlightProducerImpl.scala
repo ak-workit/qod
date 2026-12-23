@@ -295,13 +295,13 @@ final class FlightProducerImpl(
     */
   private def toFlightException(f: RouterFailure): Throwable =
     val status = f match
-      case RouterFailure.AccessDenied(_)  => CallStatus.UNAUTHORIZED
-      case RouterFailure.NotFound(_)      => CallStatus.NOT_FOUND
-      case RouterFailure.BadRequest(_)    => CallStatus.INVALID_ARGUMENT
-      case RouterFailure.Unavailable(_)   => CallStatus.UNAVAILABLE
-      case RouterFailure.Internal(_)      => CallStatus.INTERNAL
-      case RouterFailure.AlreadyExists(_) => CallStatus.ALREADY_EXISTS
-      case RouterFailure.TimedOut(_)      => CallStatus.TIMED_OUT
+      case RouterFailure.AccessDenied(_, _) => CallStatus.UNAUTHORIZED
+      case RouterFailure.NotFound(_)        => CallStatus.NOT_FOUND
+      case RouterFailure.BadRequest(_)      => CallStatus.INVALID_ARGUMENT
+      case RouterFailure.Unavailable(_)     => CallStatus.UNAVAILABLE
+      case RouterFailure.Internal(_)        => CallStatus.INTERNAL
+      case RouterFailure.AlreadyExists(_)   => CallStatus.ALREADY_EXISTS
+      case RouterFailure.TimedOut(_)        => CallStatus.TIMED_OUT
     status.withDescription(f.reason).toRuntimeException()
 
   /** INTERNAL Flight exception for an unexpected throwable. The raw message may leak SQL, hostnames
@@ -1006,7 +1006,12 @@ final class FlightProducerImpl(
             Array.emptyByteArray
         finally qr.close()
       case other =>
-        logger.warn(s"probe schema for $ident failed: $other")
+        // Never the failure as a whole: a refusal carries its access record.
+        val why = other match
+          case scala.util.Success(Left(f)) => f.reason
+          case scala.util.Failure(t)       => t.toString
+          case _                           => ""
+        logger.warn(s"probe schema for $ident failed: $why")
         Array.emptyByteArray
 
   /** Build a single-batch VectorSchemaRoot conforming to the Flight SQL
@@ -1875,7 +1880,7 @@ final class FlightProducerImpl(
                 listener.error(commitConflictOrInternal("streaming Arrow batches", t))
           },
           refused = { f =>
-            logger.warn(s"router.execute Left: $f")
+            logger.warn(s"router.execute Left: ${f.productPrefix}: ${f.reason}")
             listener.error(toFlightException(f))
           },
           failed = t => listener.error(internalError("router.execute", t))

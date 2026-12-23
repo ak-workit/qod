@@ -21,7 +21,9 @@ final case class DecideContext(
     effective: EffectiveSet,
     poolKey: PoolKey,
     restriction: Option[TokenRestriction],
-    purpose: DecidePurpose
+    purpose: DecidePurpose,
+    // Set when the statement's access record is kept. Not part of [[DecideContext.json]].
+    access: Option[AccessLog] = None
 )
 
 object DecideContext:

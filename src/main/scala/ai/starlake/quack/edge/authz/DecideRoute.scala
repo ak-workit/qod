@@ -116,18 +116,18 @@ final class DecideRoute(
             val d = Description
               .decode(r.description)
               .fold(
-                why => Decision.Refuse(s"malformed description: $why"),
+                why => malformed(entry, why),
                 plan =>
                   entry match
                     case Some(e) if dryRun => judgeDryRun(h.nonce, who, e.context, plan)
-                    case _                 => decider.decidePlan(who, plan)
+                    case _                 => decider.decidePlan(recording(who, plan), plan)
               )
             (d, decider.lifetimeMs(who))
           else
             val d = ScreenDescription
               .decode(r.description)
               .fold(
-                why => Decision.Refuse(s"malformed description: $why"),
+                why => malformed(entry, why),
                 decider.decideScreen(who, _)
               )
             (d, 0L)
@@ -163,6 +163,12 @@ final class DecideRoute(
           )
           (Status.Ok, Verdicts.sign(v, key))
 
+  private def malformed(entry: Option[MintedHandles.Minted], why: String): Decision =
+    entry
+      .flatMap(_.context.access)
+      .foreach(_.refused(AccessLog.Refusal(AccessLog.Rule.InvalidPlan)))
+    Decision.Refuse(s"malformed description: $why")
+
   /** A dry run's plan (decision 25). The pool's own USE prelude, which the router sends before
     * every statement, is allowed as for any session. Any other plan is judged with the tenant's OPA
     * asked past its cache; the OPA call's outcome is kept under the handle's nonce, and the answer
@@ -181,6 +187,15 @@ final class DecideRoute(
       decision match
         case Decision.Allow => Decision.Refuse(AuthzDecider.DryRunReason)
         case other          => other
+
+  /** `who` for `d`: the router's USE prelude leaves no access record, as it says nothing of the
+    * client's statement, which may then fail or go undecided.
+    */
+  private def recording(who: DecidePrincipal, d: Description): DecidePrincipal =
+    who.context match
+      case Some(c) if c.access.isDefined && isUsePrelude(d, paths(c.poolKey)) =>
+        who.copy(context = Some(c.copy(access = None)))
+      case _ => who
 
   /** The registered context is the one the handle was minted with: its user, its pool and the `ctx`
     * digest computed at mint (never recomputed per call).

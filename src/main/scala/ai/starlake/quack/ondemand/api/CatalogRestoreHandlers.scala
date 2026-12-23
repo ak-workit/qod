@@ -340,7 +340,7 @@ final class CatalogRestoreHandlers(
             .map {
               case Left(_) =>
                 denied(StatusCode.BadGateway, "restore_failed", "dry-run summary query timed out")
-              case Right(Left(RouterFailure.AccessDenied(reason))) =>
+              case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
                 denied(StatusCode.Forbidden, "acl_denied", reason)
               case Right(Left(failure)) =>
                 denied(StatusCode.BadGateway, "restore_failed", failure.reason)
@@ -499,7 +499,7 @@ final class CatalogRestoreHandlers(
                       s"restore timed out after ${cfg.restoreTimeoutSec}s"
                     case other => s"restore failed: ${other.getMessage}"
                   IO.blocking(settle(msg, canStillLand = false))
-                case Right(Left(RouterFailure.AccessDenied(reason))) =>
+                case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
                   IO.pure(refused(StatusCode.Forbidden, "acl_denied", reason))
                 // A statement that failed before any COMMIT: the COMMIT only fires when a result
                 // is read, so none is in flight.

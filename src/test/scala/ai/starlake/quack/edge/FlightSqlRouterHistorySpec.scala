@@ -34,7 +34,7 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
 
   private def defaultStub: () => QuackResponse = () => TestArrow.okResponse()
 
-  private def buildSupervisor(): PoolSupervisor = {
+  private def buildSupervisor(nodes: Int = 1): PoolSupervisor = {
     val backend = new QuackBackend {
       def allowsLocalFiles = true
 
@@ -72,7 +72,7 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
         writerTrusted = true
       )
       .unsafeRunSync()
-    sup.createPool(poolKey, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    sup.createPool(poolKey, RoleDistribution(0, 0, nodes)).unsafeRunSync()
     sup
   }
 
@@ -81,9 +81,20 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     * searchStatements.
     */
   private def setupWithJournal(
-      stub: () => QuackResponse = defaultStub
+      stub: () => QuackResponse = defaultStub,
+      recordAccess: Boolean = false,
+      keys: ai.starlake.quack.edge.authz.NodeKeys =
+        ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      // Stands in for the node: told the prelude of each statement it is sent.
+      node: Option[String => Unit] = None,
+      nodes: Int = 1,
+      guard: ai.starlake.quack.edge.policy.ProtectedWriteGuard =
+        ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
+      // Given, the router records per tenant as Main wires it, `recordAccess` the default.
+      supervisor: Option[PoolSupervisor] = None,
+      events: ai.starlake.quack.spi.ManagerEventSink = ai.starlake.quack.spi.ManagerEventSink.noop
   ): (FlightSqlRouter, EventJournal, RecordingTelemetryStore) = {
-    val sup     = buildSupervisor()
+    val sup     = supervisor.getOrElse(buildSupervisor(nodes))
     val store   = new RecordingTelemetryStore
     val journal = new EventJournal(store)
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
@@ -96,10 +107,9 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
           authorize: () => String,
           interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
       ) =
-        IO.pure(stub())
+        IO { node.foreach(_(authorize())); stub() }
     }
-    val adapter =
-      new QuackHttpAdapter(client, tracker, ai.starlake.quack.edge.authz.NodeKeys.ephemeral())
+    val adapter  = new QuackHttpAdapter(client, tracker, keys)
     val sessions = new SessionRegistry
     val router   = new FlightSqlRouter(
       sup,
@@ -108,7 +118,10 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       adapter,
       journal = journal,
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
-      protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
+      protectedWriteGuard = guard,
+      events = events,
+      recordAccess = tenant =>
+        supervisor.fold(recordAccess)(_.recordsAccessDecisions(tenant, recordAccess))
     )
     (router, journal, store)
   }
@@ -220,4 +233,553 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     rows.head.event.sql.length shouldBe 500
   }
 
+  private val root = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+    ai.starlake.quack.ondemand.state.RbacUser("u-0", None, "root", "admin"),
+    Nil,
+    Nil,
+    Nil,
+    Nil
+  )
+
+  "the access record" should "be kept on the history row only when recording is on" in
+    List(true -> Some("""{"decidedBy":"superuser"}"""), false -> None).foreach { (on, expected) =>
+      val (router, journal, store) = setupWithJournal(recordAccess = on)
+      router
+        .execute("acc-1", "root", poolKey, "SELECT 1", effectiveSet = Some(root))
+        .unsafeRunSync()
+      journal.drainNow()
+      store.searchStatements(StatementQuery()).map(_.event.accessDecision) shouldBe List(expected)
+    }
+
+  it should "be written on every row of a statement, then dropped from its context" in {
+    import ai.starlake.quack.edge.authz.*
+    val minted = new MintedHandles(maxEntries = 100L)
+    val keys   = new NodeKeys(
+      NodeKeys.randomSecret(),
+      "http://127.0.0.1:20900",
+      minted = Some(minted),
+      readOnlyCatalogs = ReadOnlyCatalogs.none,
+      versions = PolicyVersions.zero
+    )
+    val alice = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+      ai.starlake.quack.ondemand.state.RbacUser("u-1", Some("acme"), "alice", "user"),
+      Nil,
+      Nil,
+      Nil,
+      Nil
+    )
+    val orders = DescribedObject("table", "read", "c", "ducklake", "main", "orders", Nil, None)
+    val logs   = scala.collection.mutable.ListBuffer.empty[AccessLog]
+    // The node asks on its first call only, as if it then answered from its own cache.
+    def node(prelude: String): Unit =
+      val nonce = HandleInspector.payload(prelude).hcursor.get[String]("nonce").toOption.get
+      minted.get(nonce).flatMap(_.context.access).foreach { log =>
+        if logs.isEmpty then log.byGrants(alice, List(orders -> Nil))
+        logs += log
+      }
+    val answers = scala.collection.mutable.Queue[() => QuackResponse](
+      () => QuackResponse.Failed(QuackError.Transient("gone", notSent = true)),
+      defaultStub
+    )
+    val (router, journal, store) = setupWithJournal(
+      stub = () => answers.dequeue()(),
+      recordAccess = true,
+      keys = keys,
+      node = Some(node),
+      nodes = 2
+    )
+    router
+      .execute("acc-2", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+      .unsafeRunSync()
+    journal.drainNow()
+    val rows = store.searchStatements(StatementQuery())
+    rows.map(_.event.status).toSet shouldBe Set("transient", "ok")
+    rows.foreach(r => r.event.accessDecision.get should include(""""table":"orders""""))
+    logs.head.retained shouldBe 0
+    logs.head.record() shouldBe None
+  }
+
+  private val alice = ai.starlake.quack.ondemand.rbac.EffectiveSet(
+    ai.starlake.quack.ondemand.state.RbacUser("u-1", Some("acme"), "alice", "user"),
+    Nil,
+    Nil,
+    Nil,
+    Nil
+  )
+
+  private val nodeRefusal: () => QuackResponse = () =>
+    QuackResponse.Failed(QuackError.Permanent("Permission Error: QoD: user:alice lacks grants"), 4L)
+
+  private val NodeRecord = """{"refusal":{"rule":"node"}}"""
+
+  private def records(journal: EventJournal, store: RecordingTelemetryStore) = {
+    journal.drainNow()
+    store
+      .searchStatements(StatementQuery())
+      .sortBy(_.id)
+      .map(r => r.event.status -> r.event.accessDecision)
+  }
+
+  private def rulesKeys() = {
+    import ai.starlake.quack.edge.authz.*
+    val minted = new MintedHandles(maxEntries = 100L)
+    val keys   = new NodeKeys(
+      NodeKeys.randomSecret(),
+      "http://127.0.0.1:20900",
+      minted = Some(minted),
+      readOnlyCatalogs = ReadOnlyCatalogs.none,
+      versions = PolicyVersions.zero
+    )
+    (minted, keys)
+  }
+
+  // The access log of the statement a node was sent, found by its handle.
+  private def logOf(minted: ai.starlake.quack.edge.authz.MintedHandles, prelude: String) = {
+    val nonce = ai.starlake.quack.edge.authz.HandleInspector
+      .payload(prelude)
+      .hcursor
+      .get[String]("nonce")
+      .toOption
+      .get
+    minted.get(nonce).flatMap(_.context.access)
+  }
+
+  "a refused statement" should "say the node refused it when the manager's rules did not" in
+    List(true -> Some(NodeRecord), false -> None).foreach { (on, expected) =>
+      val (router, journal, store) = setupWithJournal(stub = nodeRefusal, recordAccess = on)
+      val out                      = router
+        .execute("ref-1", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+        .unsafeRunSync()
+      records(journal, store) shouldBe List("denied" -> expected)
+      val failure = out.left.toOption.get
+      // The record travels with the failure for the history row, never in its words.
+      FlightSqlRouter.accessOf(failure) shouldBe expected
+      failure.reason should not include "refusal"
+    }
+
+  it should "say what the manager's rules refused it for" in {
+    import ai.starlake.quack.edge.authz.AccessLog
+    val (minted, keys) = rulesKeys()
+    val why            = AccessLog.Refusal(
+      AccessLog.Rule.MissingGrant,
+      List(AccessLog.RefusedObject("c", "main", "orders", "table", "read", "read", None))
+    )
+    val (router, journal, store) = setupWithJournal(
+      stub = nodeRefusal,
+      recordAccess = true,
+      keys = keys,
+      node = Some(prelude => logOf(minted, prelude).foreach(_.refused(why)))
+    )
+    router
+      .execute("ref-2", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+      .unsafeRunSync()
+    records(journal, store) shouldBe List("denied" -> Some(AccessLog.refusedRecord(why)))
+  }
+
+  it should "leave the record on the refused try alone when the first failed in transport" in {
+    val answers = scala.collection.mutable.Queue[() => QuackResponse](
+      () => QuackResponse.Failed(QuackError.Transient("gone", notSent = true)),
+      nodeRefusal
+    )
+    val (router, journal, store) =
+      setupWithJournal(stub = () => answers.dequeue()(), recordAccess = true, nodes = 2)
+    router
+      .execute("ref-3", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+      .unsafeRunSync()
+    records(journal, store) shouldBe List("transient" -> None, "denied" -> Some(NodeRecord))
+  }
+
+  it should "keep a refused probe's record for the row the probe's refusal writes" in
+    List(true -> Some(NodeRecord), false -> None).foreach { (on, expected) =>
+      val (router, journal, store) = setupWithJournal(stub = nodeRefusal, recordAccess = on)
+      val failure                  = router
+        .execute(
+          "ref-4",
+          "alice",
+          poolKey,
+          "SELECT 1",
+          effectiveSet = Some(alice),
+          recordExecution = false
+        )
+        .unsafeRunSync()
+        .left
+        .toOption
+        .get
+      records(journal, store) shouldBe Nil
+      router.recordRefusedProbe("alice", poolKey, "SELECT 1", Some(alice), failure)
+      records(journal, store) shouldBe List("denied" -> expected)
+    }
+
+  private def rule(name: String) = Some(s"""{"refusal":{"rule":"$name"}}""")
+
+  it should "name the router's own rules" in {
+    import ai.starlake.quack.ondemand.state.{RoleRowPolicy, RolePermission}
+    val guard = new ai.starlake.quack.edge.policy.ProtectedWriteGuard(
+      new ai.starlake.quack.edge.cls.ColumnCatalog.MapCatalog(),
+      clsEnabled = true,
+      rlsEnabled = true
+    )
+    val holder = alice.copy(
+      permissions = List(RolePermission("p-1", "r-1", "*", "*", "*", "ALL")),
+      rowPolicies = List(RoleRowPolicy("rp-1", "r-1", "*", "*", "customer", "c_region = 'X'"))
+    )
+    List(
+      ("clientDataScan", "SELECT * FROM scan_data_from_quack_client(1)", alice),
+      (
+        "metadataFilter",
+        "COPY (SELECT table_name FROM information_schema.tables) TO 's3://acme-etl/out/t.csv'",
+        alice
+      ),
+      ("protectedWrite", "DELETE FROM customer", holder),
+      ("protectedRead", "SELECT * FROM customer; SELECT 1", holder),
+      ("policyTarget", "DROP TABLE customer", holder),
+      ("statementScreen", "SELECT * FROM query_table('customer'); SELECT 1", holder),
+      (
+        "changeFeed",
+        "SELECT * FROM ducklake_table_insertions('c', 'main', 'customer', 0, 1)",
+        holder
+      )
+    ).foreach { (name, sql, who) =>
+      val (router, journal, store) = setupWithJournal(recordAccess = true, guard = guard)
+      router.execute("ref-5", "alice", poolKey, sql, effectiveSet = Some(who)).unsafeRunSync()
+      withClue(name)(records(journal, store) shouldBe List("denied" -> rule(name)))
+    }
+  }
+
+  private def refusedBy(message: String) = {
+    val (router, journal, store) = setupWithJournal(
+      stub = () => QuackResponse.Failed(QuackError.Permanent(message), 1L),
+      recordAccess = true
+    )
+    router
+      .execute("ref-6", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+      .unsafeRunSync()
+    records(journal, store)
+  }
+
+  it should "name the rule of a refusal the node made alone, from its whole text" in {
+    val Plain    = "Permission Error: QoD: "
+    val Screen   = "Invalid Input Error: Authorization callback failed: Permission Error: QoD: "
+    val policies = List(
+      "access to a column is denied by a column policy"                       -> "columnPolicy",
+      "field_denied: a connector scan uses a column that has a column policy" -> "columnPolicy",
+      "conflicting column masks" -> "columnMaskConflict",
+      "writes to a row-policy table require write-check policies, which node RLS does not " +
+        "yet support"                                                   -> "rowPolicyWrite",
+      "writes to a column-policy table are not supported in native CLS" -> "columnPolicyWrite"
+    )
+    val others = List(
+      "catalog lake is read-only"                                         -> "readOnlyCatalog",
+      "catalog __qod_x is reserved"                                       -> "reservedCatalog",
+      "function duckdb_secrets is superuser-only"                         -> "superuserOnly",
+      "function my_fn is not classified"                                  -> "unclassified",
+      "s3://other/x.parquet is outside the tenant's authorized locations" -> "fileLocation"
+    )
+    // A user's error() can copy the screen's form, so no policy rule is read from it.
+    val expected = policies.map((text, name) => (Plain + text, name)) ++
+      policies.map((text, _) => (Screen + text, "node")) ++
+      List(Plain, Screen).flatMap(prefix => others.map((text, name) => (prefix + text, name)))
+    expected.foreach { (text, name) =>
+      withClue(text)(refusedBy(text) shouldBe List("denied" -> rule(name)))
+    }
+    // A text that only quotes one, or says more than it, names no rule.
+    List(
+      "function f: access to a column is denied by a column policy",
+      "access to a column is denied by a column policy, says error()",
+      "catalog a is read-only\ncatalog b is reserved for me"
+    ).foreach { text =>
+      withClue(text)(refusedBy(Plain + text) shouldBe List("denied" -> rule("node")))
+    }
+    // A user's own error is no refusal at all.
+    refusedBy("Invalid Input Error: QoD: catalog lake is read-only") shouldBe
+      List("permanent" -> None)
+  }
+
+  it should "name the one deny policy the node held, and none when it held several" in {
+    import ai.starlake.quack.edge.authz.{NodeColumnPolicy, NodePolicySnapshot}
+    def deny(id: String, column: String) =
+      NodeColumnPolicy(id, "c", "main", "customer", column, "deny", "")
+    val mask    = NodeColumnPolicy("cp-m", "c", "main", "customer", "c_phone", "mask", "'x'")
+    val refusal =
+      "Permission Error: QoD: access to a column is denied by a column policy"
+    // Raised for a mask too, so the one deny held may not be the policy behind it.
+    val connector =
+      "Permission Error: QoD: field_denied: a connector scan uses a column that has a column policy"
+    List(
+      (
+        refusal,
+        List(deny("cp-1", "c_name"), mask)
+      ) -> ("""{"refusal":{"rule":"columnPolicy","policies":""" +
+        """[{"id":"cp-1","catalog":"c","schema":"main","table":"customer","column":"c_name"}]}}"""),
+      (refusal, List(deny("cp-1", "c_name"), deny("cp-2", "c_address"))) ->
+        """{"refusal":{"rule":"columnPolicy"}}""",
+      (connector, List(deny("cp-1", "c_name"), mask)) ->
+        """{"refusal":{"rule":"columnPolicy"}}"""
+    ).foreach { case ((text, held), expected) =>
+      val (minted, keys)           = rulesKeys()
+      val (router, journal, store) = setupWithJournal(
+        stub = () => QuackResponse.Failed(QuackError.Permanent(text), 1L),
+        recordAccess = true,
+        keys = keys,
+        node = Some(p => logOf(minted, p).foreach(_.applies(NodePolicySnapshot(Nil, held))))
+      )
+      router
+        .execute("ref-7", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+        .unsafeRunSync()
+      records(journal, store) shouldBe List("denied" -> Some(expected))
+    }
+  }
+
+  it should "give a probe its door refused the door's rule, when the tenant records" in
+    List(true -> rule("poolAccess"), false -> None).foreach { (on, expected) =>
+      val (router, journal, store) = setupWithJournal(recordAccess = on)
+      router.recordRefusedProbe(
+        "alice",
+        poolKey,
+        "SELECT 1",
+        None,
+        RouterFailure.AccessDenied("user 'alice' has no permission on pool 'sales'"),
+        door = Some(ai.starlake.quack.edge.authz.AccessLog.Rule.PoolAccess)
+      )
+      records(journal, store) shouldBe List("denied" -> expected)
+    }
+
+  it should "not give a killed probe the door's rule" in {
+    val (router, journal, store) = setupWithJournal(recordAccess = true)
+    router.recordRefusedProbe(
+      "alice",
+      poolKey,
+      "SELECT 1",
+      None,
+      RouterFailure.AccessDenied(FlightSqlRouter.KilledReason),
+      door = Some(ai.starlake.quack.edge.authz.AccessLog.Rule.PoolAccess)
+    )
+    records(journal, store) shouldBe List("denied" -> None)
+  }
+
+  it should "say a statement too deeply nested to analyze was refused for that" in {
+    // A walk overflowing where nothing but executeGuarded's backstop catches it.
+    val (router, journal, store) = setupWithJournal(
+      recordAccess = true,
+      events = _ => throw new StackOverflowError
+    )
+    router
+      .execute("ref-8", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+      .unsafeRunSync()
+      .isLeft shouldBe true
+    records(journal, store) shouldBe List("denied" -> rule("tooDeep"))
+  }
+
+  "an allowed statement" should "keep what was read to compute its file location" in {
+    import ai.starlake.quack.edge.authz.DescribedObject
+    def table(name: String) =
+      DescribedObject("table", "read", "c", "ducklake", "main", name, Nil, None)
+    val (minted, keys) = rulesKeys()
+    val asked          = Iterator("lookup", "orders")
+    val answers        = scala.collection.mutable.Queue[() => QuackResponse](
+      () =>
+        QuackResponse.Ok(
+          TestArrow.readerFor("SELECT 's3://acme-etl/in/x.csv' AS location"),
+          1L,
+          () => ()
+        ),
+      defaultStub
+    )
+    val (router, journal, store) = setupWithJournal(
+      stub = () => answers.dequeue()(),
+      recordAccess = true,
+      keys = keys,
+      node =
+        Some(p => logOf(minted, p).foreach(_.byGrants(alice, List(table(asked.next()) -> Nil))))
+    )
+    val evaluate: FlightSqlRouter.NodeSend[NodeRows] = (node, wrapped, _, _, principal, _) =>
+      router.adapter.send(node, wrapped, principal, None).map {
+        case QuackResponse.Ok(rows, ms, close) =>
+          try
+            NodeRows.read(rows).fold(NodeOutcome.Permanent(_, ms), NodeOutcome.Ok(_, ms, () => ()))
+          finally close()
+        case QuackResponse.Failed(e, ms) => NodeOutcome.Permanent(e.toString, ms)
+      }
+    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrapped, _, _, principal, _) =>
+      router.adapter.send(node, wrapped, principal, None).map {
+        case QuackResponse.Ok(_, ms, close) => NodeOutcome.Ok((), ms, close)
+        case QuackResponse.Failed(e, ms)    => NodeOutcome.Permanent(e.toString, ms)
+      }
+    router
+      .executeWith(
+        "loc-1",
+        "alice",
+        poolKey,
+        "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv')",
+        Some(alice),
+        relay,
+        evaluate = Some(evaluate),
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .unsafeRunSync()
+      .foreach(_.close())
+    val List((status, record)) = records(journal, store): @unchecked
+    status shouldBe "ok"
+    record.get should include(""""table":"lookup"""")
+    record.get should include(""""table":"orders"""")
+  }
+
+  it should "keep what a read ahead of it was allowed when that read fails" in {
+    import ai.starlake.quack.edge.authz.DescribedObject
+    val orders = DescribedObject("table", "read", "c", "ducklake", "main", "orders", Nil, None)
+    val (minted, keys)           = rulesKeys()
+    val (router, journal, store) = setupWithJournal(
+      stub = () => QuackResponse.Failed(QuackError.Permanent("Invalid Input Error: 1=a"), 1L),
+      recordAccess = true,
+      keys = keys,
+      node = Some(p => logOf(minted, p).foreach(_.byGrants(alice, List(orders -> Nil))))
+    )
+    val evaluate: FlightSqlRouter.NodeSend[NodeRows] = (node, wrapped, _, _, principal, _) =>
+      router.adapter.send(node, wrapped, principal, None).map {
+        case QuackResponse.Failed(QuackError.Permanent(e), ms) => NodeOutcome.Permanent(e, ms)
+        case other                                             => fail(s"unexpected answer $other")
+      }
+    val relay: FlightSqlRouter.NodeSend[Unit] =
+      (_, _, _, _, _, _) => fail("the summary ran after its columns could not be read")
+    router
+      .executeWith(
+        "sum-1",
+        "alice",
+        poolKey,
+        "SUMMARIZE orders",
+        Some(alice),
+        relay,
+        evaluate = Some(evaluate),
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .unsafeRunSync()
+      .isLeft shouldBe true
+    val List((status, record)) = records(journal, store): @unchecked
+    status shouldBe "permanent"
+    record.get should include(""""table":"orders"""")
+  }
+
+  it should "keep what a first file location read when the second one is refused" in {
+    import ai.starlake.quack.edge.authz.DescribedObject
+    val lookup = DescribedObject("table", "read", "c", "ducklake", "main", "lookup", Nil, None)
+    val (minted, keys) = rulesKeys()
+    val answers        = scala.collection.mutable.Queue[() => QuackResponse](
+      defaultStub,
+      () =>
+        QuackResponse.Ok(
+          TestArrow.readerFor("SELECT 's3://acme-etl/in/x.csv' AS location"),
+          1L,
+          () => ()
+        ),
+      nodeRefusal
+    )
+    val sent                     = new java.util.concurrent.atomic.AtomicInteger
+    val (router, journal, store) = setupWithJournal(
+      stub = () => answers.dequeue()(),
+      recordAccess = true,
+      keys = keys,
+      // BEGIN, the first location, the second: only the first location reads a table.
+      node = Some { p =>
+        if sent.incrementAndGet() == 2 then
+          logOf(minted, p).foreach(_.byGrants(alice, List(lookup -> Nil)))
+      }
+    )
+    val evaluate: FlightSqlRouter.NodeSend[NodeRows] = (node, wrapped, _, _, principal, _) =>
+      router.adapter.send(node, wrapped, principal, None).map {
+        case QuackResponse.Ok(rows, ms, close) =>
+          try
+            NodeRows.read(rows).fold(NodeOutcome.Permanent(_, ms), NodeOutcome.Ok(_, ms, () => ()))
+          finally close()
+        case QuackResponse.Failed(QuackError.Permanent(e), ms) => NodeOutcome.Permanent(e, ms)
+        case QuackResponse.Failed(e, _)                        => fail(s"unexpected answer $e")
+      }
+    val relay: FlightSqlRouter.NodeSend[Unit] = (node, wrapped, _, _, principal, _) =>
+      router.adapter.send(node, wrapped, principal, None).map {
+        case QuackResponse.Ok(_, ms, close) => NodeOutcome.Ok((), ms, close)
+        case QuackResponse.Failed(e, ms)    => NodeOutcome.Permanent(e.toString, ms)
+      }
+    def run(sql: String) = router
+      .executeWith(
+        "loc-2",
+        "alice",
+        poolKey,
+        sql,
+        Some(alice),
+        relay,
+        evaluate = Some(evaluate),
+        failInTransaction = Some(_ => cats.effect.IO.unit),
+        purpose = ai.starlake.quack.edge.authz.DecidePurpose.Live
+      )
+      .unsafeRunSync()
+    run("BEGIN").foreach(_.close())
+    run(
+      "SELECT * FROM read_csv('s3://acme-etl/in/' || 'x.csv'), " +
+        "read_csv('s3://acme-etl/in/' || 'y.csv')"
+    ).isLeft shouldBe true
+    sent.get shouldBe 3
+    val (status, record) = records(journal, store).last
+    status shouldBe "denied"
+    record.get should startWith("""{"refusal":{"rule":"node"}""")
+    record.get should include(""""table":"lookup"""")
+  }
+
+  "a tenant's setting" should "decide whether its own statements are recorded" in
+    // (server default, the tenant's setting, recorded)
+    List(
+      (false, None, false),
+      (false, Some(true), true),
+      (false, Some(false), false),
+      (true, None, true),
+      (true, Some(false), false),
+      (true, Some(true), true)
+    ).foreach { (default, setting, recorded) =>
+      withClue(s"default=$default setting=$setting") {
+        val sup = buildSupervisor()
+        // Another tenant that records changes nothing for this one.
+        sup.createTenant(Tenant("other")).unsafeRunSync()
+        sup.setTenantAccessDecisions("other", Some(true)).unsafeRunSync()
+        sup.setTenantAccessDecisions(poolKey.tenant, setting).unsafeRunSync()
+        val (minted, keys) = rulesKeys()
+        val logs           = scala.collection.mutable.ListBuffer.empty[Boolean]
+        val answers        =
+          scala.collection.mutable.Queue[() => QuackResponse](defaultStub, nodeRefusal)
+        val (router, journal, store) = setupWithJournal(
+          stub = () => answers.dequeue()(),
+          recordAccess = default,
+          keys = keys,
+          node = Some { prelude =>
+            val log = logOf(minted, prelude)
+            logs += log.isDefined
+            log.foreach(_.noGrantNeeded())
+          },
+          supervisor = Some(sup)
+        )
+        def run() = router
+          .execute("set-1", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
+          .unsafeRunSync()
+        run()
+        run()
+        records(journal, store) shouldBe List(
+          "ok"     -> Option.when(recorded)("""{"decidedBy":"noGrantNeeded"}"""),
+          "denied" -> Option.when(recorded)(NodeRecord)
+        )
+        // Off, the statement carries no log, so the node's verdict cache is left as it was.
+        logs.toList shouldBe List(recorded, recorded)
+      }
+    }
+
+  it should "apply to the next statement of a running router" in {
+    val sup                      = buildSupervisor()
+    val (router, journal, store) = setupWithJournal(supervisor = Some(sup))
+    def run()                    = router
+      .execute("set-2", "root", poolKey, "SELECT 1", effectiveSet = Some(root))
+      .unsafeRunSync()
+    run()
+    sup.setTenantAccessDecisions(poolKey.tenant, Some(true)).unsafeRunSync()
+    run()
+    sup.setTenantAccessDecisions(poolKey.tenant, None).unsafeRunSync()
+    run()
+    records(journal, store).map(_._2) shouldBe
+      List(None, Some("""{"decidedBy":"superuser"}"""), None)
+  }
 }

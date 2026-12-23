@@ -243,7 +243,10 @@ final case class ManifestTenant(
     // opt-out. Export always writes it. On import: absent keeps the stored value, false turns
     // OAuth off and revokes every grant of the tenant (as tenant/setMcpOAuth does), true turns it
     // on and restores no grant.
-    mcpOAuth: Option[Boolean] = None
+    mcpOAuth: Option[Boolean] = None,
+    // Whether statement history records why the tenant's statements were allowed or refused: on, off
+    // or default (the manager's setting). Export always writes it; absent keeps the stored value.
+    accessDecisions: Option[String] = None
 ):
   /** Prints `clientSecret`, and the value of a `clientSecret` key inside `authConfig` (which the
     * importer refuses), as [[FederatedSecret.RedactedMarker]], the way

@@ -2549,6 +2549,7 @@ Trend filters: `granularity` (required: `hour` or `day`), `tenant`, `pool`, `fro
 | Env var | Default | Effect |
 |---|---|---|
 | `QOD_STMT_HISTORY_RETENTION_DAYS` | `7` | Delete raw statement rows older than N days (hourly purge); set to `0` to keep forever |
+| `QOD_STMT_HISTORY_ACCESS_DECISIONS` | `false` | Default for tenants with no setting of their own (`qod tenant set-access-decisions <tenant> --mode on\|off\|default`). Records on each history row why the statement was allowed (roles, groups, grants, policies) or refused (rule, missing grants), read with `qod history statements --include-access-decision` by superusers and tenant admins. No node reuses a cached verdict for a recorded tenant |
 | `QOD_HOURLY_ROLLUP_RETENTION_DAYS` | `90` | Delete hourly rollup rows older than N days (hourly purge); set to `0` to keep forever |
 | `QOD_ROLLUP_INTERVAL_SEC` | `300` | How often the rollup job recomputes touched buckets (leader-gated in HA mode) |
 

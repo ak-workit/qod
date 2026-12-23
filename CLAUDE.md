@@ -451,7 +451,34 @@ stderr, never the logger, whose default level is ERROR. A plan
 verdict lives 60 s (an OPA tenant's: its OPA cache TTL,
 at least 5 s) and is cached per node (LRU, `QOD_AUTHZ_CACHE_ENTRIES`, default 10000) by principal,
 policy version, session context and fingerprint (statements that differ only in constants share
-one); screen verdicts are never cached. Decide timeout `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (default
+one); screen verdicts are never cached.
+
+**Access record** (`telemetry.accessDecisions`, `edge.authz.AccessLog`, Liquibase `0072`,
+`qodstate_stmt_history.access_decision`). Recording is per tenant: `Tenant.accessDecisions`
+(`qodstate_tenant.access_decisions`, `POST /api/tenant/setAccessDecisions`), NULL following the
+server default. The router gives each recorded statement's `DecideContext` an `AccessLog`,
+`AuthzDecider` fills it on an allow or a refusal, and `NodeKeys` mints its handles with a `ctx` of its
+own (`NodeHandles.statementDigest`). That `ctx` is what keeps the record complete: a node's cached
+verdict makes no decide call, so a recorded statement must never hit one. Anything that lets a node
+admit a plan without asking, keyed by less than `ctx`, leaves tables out of the record without any
+error. Policy snapshots stay keyed by the shared context digest. `DecideRoute` records nothing for
+the router's USE prelude, and the router releases the log when the statement ends, as
+`MintedHandles` keeps the context for minutes after. Only `GET /api/history/statements` with
+`includeAccessDecision=true` reads the record (it names roles and policies), never
+`/api/profile/statements`.
+
+A refusal's record is `{"refusal":{rule, objects, location, policies}}`, with the `tables` and
+`files` allowed before it: allowed, not committed. A table lists the column policies on the columns
+its scans read, picked as the node's `Chosen` (column_policies.cpp) picks them, so the two change
+together; a table read twice has its columns joined. Whatever cuts a text or an entry sets
+`truncated`. A new refusal in `AuthzDecider` or the
+router names its `AccessLog.Rule`, else it reads as `node`. A refusal the node makes alone gets its
+rule from its exact text (`AccessLog.nodeRule`), so a changed text in qod-node changes there too. A
+policy rule is never read from the parse screen's form, which a user's `error()` can copy. The record
+travels on `RouterFailure.AccessDenied.access`, so a refused Prepare probe can write it: log
+`reason`, never the failure as a whole.
+
+Decide timeout `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (default
 2000). The manager reads both (`quack-on-demand.nodeAuthzLimits`, refused at boot outside qod-node's
 ranges, 1 to 60000 ms and 0 to 10000000 entries) and forwards them to every node on every runtime:
 the local spawn env, the Kubernetes pod env and the fleet assignment's `authzLimits`
