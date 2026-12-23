@@ -8901,6 +8901,86 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/user/pat/list:
+    post:
+      operationId: postApiUserPatList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserPatListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/user/pat/revoke:
+    post:
+      operationId: postApiUserPatRevoke
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserPatRevokeRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatRevokeResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/user/s3/list:
     post:
       operationId: postApiUserS3List
@@ -13667,6 +13747,25 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UserResponse'
+    UserPatListRequest:
+      title: UserPatListRequest
+      type: object
+      required:
+      - userId
+      properties:
+        userId:
+          type: string
+    UserPatRevokeRequest:
+      title: UserPatRevokeRequest
+      type: object
+      required:
+      - userId
+      - id
+      properties:
+        userId:
+          type: string
+        id:
+          type: string
     UserResponse:
       title: UserResponse
       type: object

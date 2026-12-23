@@ -153,6 +153,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/user/s3/",       // an admin's view of a user's S3 credentials: REST, CLI and UI
     "POST /api/profile/apps/",  // OAuth grants of MCP: REST, CLI and the console only (Q16)
     "POST /api/user/apps/",
+    "POST /api/user/pat/", // an admin's view of a user's tokens: REST, CLI and console only
     "POST /api/tenant/setMcpOAuth",
     "POST /api/scim/", // IdP wire protocol
     "PUT /api/scim/",
@@ -345,7 +346,12 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
       val url = TestPostgres.dbUrl(dbName)
       new LiquibaseRunner(url, TestPostgres.pgUser, TestPostgres.pgPass).run()
       pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
-      val patsH = new PatHandlers(pats, new SessionTokenStore(), userOf = (_, _) => None)
+      val patsH = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        userById = _ => None
+      )
 
       val boom: CatalogPreviewHandlers.PreviewExecutor =
         (_, _, _) => cats.effect.IO.raiseError(new UnsupportedOperationException("not exercised"))

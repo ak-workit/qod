@@ -6,17 +6,22 @@ import sttp.tapir._
 import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 
-/** Personal-access-token self-service surface (`/api/auth/pat/create|list|revoke|delete|tools`),
-  * split out of [[Endpoints]] to stay below the JVM's 64KB `<clinit>` ceiling (see
-  * [[RbacEndpoints]] for the rationale). Registered in [[EndpointModules.all]].
+/** Personal-access-token self-service surface (`/api/auth/pat/create|list|revoke|delete|tools`) and
+  * an admin's view of one user's tokens (`/api/user/pat/list|revoke`), split out of [[Endpoints]]
+  * to stay below the JVM's 64KB `<clinit>` ceiling (see [[RbacEndpoints]] for the rationale).
+  * Registered in [[EndpointModules.all]].
   *
-  * Every route is strictly self-scoped: the acting identity comes from the bearer token via
-  * [[Endpoints.authToken]], so there is deliberately NO tenant, user, or owner input anywhere on
-  * this surface -- a caller can only ever mint, list and revoke its own tokens (or, presenting a
-  * PAT, the subtree it minted), and no request field can widen that. Both a session JWT and a PAT
-  * are accepted here: see [[PatHandlers]]'s scaladoc for why admitting a PAT is safe (the
-  * revocation cascade) and what it narrows to (the presenting token's own subtree, never a sibling
-  * or its parent).
+  * Every `/api/auth/pat` route is strictly self-scoped: the acting identity comes from the bearer
+  * token via [[Endpoints.authToken]], so there is deliberately NO tenant, user, or owner input
+  * anywhere on this surface -- a caller can only ever mint, list and revoke its own tokens (or,
+  * presenting a PAT, the subtree it minted), and no request field can widen that. Both a session
+  * JWT and a PAT are accepted here: see [[PatHandlers]]'s scaladoc for why admitting a PAT is safe
+  * (the revocation cascade) and what it narrows to (the presenting token's own subtree, never a
+  * sibling or its parent).
+  *
+  * The `/api/user/pat` routes name the user in the body. A tenant admin reaches their own tenant's
+  * users only (TenantScopeCheck), a superuser anyone's. They list and revoke; they never mint,
+  * delete or show a token value.
   */
 object PatEndpoints:
 
@@ -101,3 +106,29 @@ object PatEndpoints:
       .in("auth" / "pat" / "tools")
       .in(authToken)
       .out(jsonBody[PatToolsResponse])
+
+  /** One user's tokens as an admin sees them, live and retired, metadata only. */
+  val listForUser: PublicEndpoint[
+    (UserPatListRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    PatListResponse,
+    Any
+  ] =
+    base.post
+      .in("user" / "pat" / "list")
+      .in(jsonBody[UserPatListRequest])
+      .in(authToken)
+      .out(jsonBody[PatListResponse])
+
+  /** Retire one of the user's tokens and every token minted from it. */
+  val revokeForUser: PublicEndpoint[
+    (UserPatRevokeRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    PatRevokeResponse,
+    Any
+  ] =
+    base.post
+      .in("user" / "pat" / "revoke")
+      .in(jsonBody[UserPatRevokeRequest])
+      .in(authToken)
+      .out(jsonBody[PatRevokeResponse])

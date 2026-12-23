@@ -1280,6 +1280,12 @@ final case class PatRevokeRequest(id: String)
   */
 final case class PatRevokeResponse(status: String = "ok", killedStatements: Int = 0)
 
+/** An admin's list of one user's tokens. */
+final case class UserPatListRequest(userId: String)
+
+/** An admin's revoke of one of a user's tokens. */
+final case class UserPatRevokeRequest(userId: String, id: String)
+
 /** Discard a dead (revoked or expired) token row from the listing; a live id is refused. */
 final case class PatDeleteRequest(id: String)
 
@@ -2440,6 +2446,9 @@ object Dtos:
   given Codec[PatRevokeRequest]  = ConfiguredCodec.derived
   given Codec[PatRevokeResponse] = ConfiguredCodec.derived
   given Codec[PatDeleteRequest]  = ConfiguredCodec.derived
+
+  given Codec[UserPatListRequest]   = ConfiguredCodec.derived
+  given Codec[UserPatRevokeRequest] = ConfiguredCodec.derived
 
   given Codec[StatementHistoryEntry]    = deriveCodec
   given Codec[StatementHistoryResponse] = deriveCodec

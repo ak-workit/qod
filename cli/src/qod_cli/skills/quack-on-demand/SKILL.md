@@ -398,6 +398,15 @@ qod auth pat list
 qod auth pat revoke --id pat-...
 ```
 
+An admin lists and revokes another user's tokens, a tenant admin for their own tenant's users and a
+superuser for anyone. A revoke also ends the tokens made from that one and their running
+statements. No token value is ever shown:
+
+```bash
+qod user pat list <user id>
+qod user pat revoke <user id> <pat id>
+```
+
 `qod auth pat create --help` lists the full scope flag set (`--role`, `--database`,
 `--pool`, `--tool` are repeatable; `--verb-ceiling`; `--drop-admin`; `--stmt-timeout-ms`;
 `--max-rows`). A flag left off the command line is unrestricted on that axis, not empty -

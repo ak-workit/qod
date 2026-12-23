@@ -121,7 +121,12 @@ class McpPlatformToolsSpec extends AnyFlatSpec with Matchers:
       val (_, rootRaw) =
         pats.mint(uid, "root", TokenRestriction.Unrestricted, None, 0)
 
-      val patsH = new PatHandlers(pats, new SessionTokenStore(), userOf = (_, _) => None)
+      val patsH = new PatHandlers(
+        pats,
+        new SessionTokenStore(),
+        userOf = (_, _) => None,
+        userById = _ => None
+      )
 
       // Shared by McpPlatformTools' own scopeOf and FederatedSourceHandlers' own scopeOf below,
       // so the PAT-aware gates (SuperuserCheck, TenantScopeCheck) inside FederatedSourceHandlers

@@ -2340,6 +2340,16 @@ after the create, quietly, so under `--json` stdout holds only the new token's d
 stderr), and, signed in with a token, refuses an id that token's `pat/list` does not show.
 `CronExpr` reads ranges and lists (day of week 0 to 6, Sunday 0), maintenance policies included.
 
+**An admin's view of a user's tokens** (`POST /api/user/pat/list` `{userId}` and `revoke`
+`{userId, id}`; `qod user pat list|revoke`; the console's Personal access tokens card of the admin
+user view; no MCP tool). `TenantScopeCheck.rejectForUser`: a tenant admin reaches their own tenant's
+users only, a superuser anyone's; a disabled user's tokens included. It never mints, deletes or
+returns a token value. A revoke cascades, kills and broadcasts as the owner's own does
+(`PatHandlers.afterRevoke`), audits `by=admin` with the user's tenant, and answers one
+`404 not_found` for an unknown, another user's or an already revoked id (an unknown user is
+`404 not_found` too). A PAT whose owner is the named user sees and revokes only its own subtree, as
+on `/api/auth/pat`; one with an `RO` ceiling lists only (`ReadOnlyCeilingRoutes.ReadsByPost`).
+
 **What a scoped token keeps of its owner's standing** (GHSA-vg6c-5r7v-wqr8). No admin route and no
 admin MCP tool holds a token to its `roles`, `databases`, `pools` or `branchOnly` axis or to a verb
 ceiling of `RW` or `DDL`, so a token carrying one holds none of its owner's admin or platform

@@ -611,6 +611,7 @@ object ManagerServerHarness:
         pats,
         sessions,
         patUserOf.getOrElse((tenant, username) => store.findUser(tenant, username)),
+        store.getUserById,
         audit = audit,
         maxDepth = patMaxDepth
       )

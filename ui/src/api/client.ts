@@ -293,6 +293,8 @@ export const api = {
   revokeMyApp:  (id: string) => post<OAuthGrantEntry>('/profile/apps/revoke', { id }),
   listUserApps: (userId: string) => post<OAuthGrantListResponse>('/user/apps/list', { userId }),
   revokeUserApp: (id: string) => post<OAuthGrantEntry>('/user/apps/revoke', { id }),
+  listUserPats: (userId: string) => post<PatListResponse>('/user/pat/list', { userId }),
+  revokeUserPat: (userId: string, id: string) => post<void>('/user/pat/revoke', { userId, id }),
   // Per-tenant login mode (unauthenticated). Drives the password-form vs. SSO-redirect branch.
   authMode: (tenant?: string) =>
     get<AuthModeResponse>('/auth/mode' + (tenant ? `?tenant=${encodeURIComponent(tenant)}` : '')),

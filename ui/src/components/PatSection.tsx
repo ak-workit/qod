@@ -29,7 +29,7 @@ function fmtAxis(values: string[] | null | undefined, noun: string): string | nu
   return `${values.length} ${noun}s`;
 }
 
-function scopeSummary(scope: PatScope | null | undefined): string {
+export function scopeSummary(scope: PatScope | null | undefined): string {
   const parts: string[] = [];
   if (scope?.verbCeiling) parts.push(scope.verbCeiling);
   const standing = adminStanding(scope);
