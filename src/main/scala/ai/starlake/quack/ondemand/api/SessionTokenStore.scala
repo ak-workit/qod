@@ -14,6 +14,14 @@ import java.util.{Base64, Date, UUID}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters._
 
+/** qod_revocation NOTIFY payload: the revoked `jti` and how long to keep refusing it, as
+  * `<jti>|<epoch seconds>`.
+  */
+object RevocationBroadcast:
+  val Channel = "qod_revocation"
+
+  def encode(jti: String, exp: Instant): String = s"$jti|${exp.getEpochSecond}"
+
 /** Session token registry for UI logins. Tokens are HS256-signed JWTs over the configured `secret`;
   * the server holds no per-session row, only a small in-process denylist of revoked `jti`s. Any
   * replica that shares the secret can verify any token, and a pinned secret across deploys means
@@ -243,6 +251,14 @@ final class SessionTokenStore(
   def addRevoked(jti: String, exp: Instant): Unit =
     denylist.put(jti, exp)
     sweepDenylist()
+
+  /** qod_revocation channel receiver, wired into the HaCoordinator handler map by Main. A payload
+    * that is not two fields goes to `unreadable`. An expiry that is not a number throws.
+    */
+  def onRevocationBroadcast(payload: String, unreadable: () => Unit): Unit =
+    payload.split('|') match
+      case Array(jti, epoch) => addRevoked(jti, Instant.ofEpochSecond(epoch.toLong))
+      case _                 => unreadable()
 
   def seedRevoked(entries: Iterable[(String, Instant)]): Unit =
     entries.foreach { case (jti, exp) => denylist.put(jti, exp) }
