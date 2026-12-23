@@ -129,6 +129,12 @@
   could get another node's old port as its second one, which the system refuses for up to a minute.
   The node then exited at once: a pool started another one, but a branch merge waited two minutes
   and failed (`did not accept connections within 120s`). A port now always keeps the same role.
+- **On FlightSQL, REST and MCP, a stamped write recorded killed or timed out no longer commits.** With
+  `QOD_STAMP_WRITES` on (the default), a client that read its answer just after a kill, a token
+  revocation or the statement time limit could still commit the rows. The commit is now switched
+  off before the statement is recorded. A write whose commit has already started is left to finish:
+  it is not recorded `killed` or `timeout`, and a kill on the replica that runs it answers
+  `already-completed`.
 
 ## 0.19.0
 

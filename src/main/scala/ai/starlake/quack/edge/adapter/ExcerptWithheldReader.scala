@@ -24,6 +24,10 @@ final class ExcerptWithheldReader(underlying: ArrowReader)
     case c: CommitOnClose => c.disarm()
     case _                => ()
 
+  override def tryDisarm(): Boolean = underlying match
+    case c: CommitOnClose => c.tryDisarm()
+    case _                => true
+
   override def committedAtEnd: Boolean = underlying match
     case c: CommitOnClose => c.committedAtEnd
     case _                => false

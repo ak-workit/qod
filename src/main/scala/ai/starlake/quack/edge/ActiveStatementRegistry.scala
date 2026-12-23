@@ -34,6 +34,11 @@ final case class ActiveStatement(
   * node interrupt the statement (a CANCEL_REQUEST), and once the node answered it closes the
   * stream, the node interrupting a statement still running (GHSA-5px6-7m8w-p99q).
   *
+  * A stop has two halves. The fence runs inside [[kill]] and [[takeOverdue]], before they return,
+  * and never blocks: it marks the answer stopped and disarms a stamped write's COMMIT. The cancel
+  * handle talks to the node and may run later. A fence that answers false (the COMMIT was already
+  * taken) leaves the statement registered: it is neither killed nor timed out.
+  *
   * An entry may hold its statement's deadline: [[takeOverdue]] (a sweep `Main` runs every second)
   * removes the entries past theirs and hands their handles to the sweep, which runs each as
   * [[kill]] does, and remembers that they timed out ([[timedOut]]) so the router answers a timeout
@@ -41,9 +46,11 @@ final case class ActiveStatement(
   */
 final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
 
+  private final case class Handle(fence: () => Boolean, cancel: () => Unit)
+
   private final case class Entry(
       info: ActiveStatement,
-      cancel: AtomicReference[() => Unit],
+      handle: AtomicReference[Handle],
       deadline: Option[Instant]
   )
 
@@ -74,12 +81,28 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     val id      = UUID.randomUUID().toString
     val preview = if sql.length <= sqlPreviewChars then sql else sql.take(sqlPreviewChars) + "…"
     val info    = ActiveStatement(id, user, tenant, pool, nodeId, preview, now, patId, listed)
-    entries.put(id, Entry(info, new AtomicReference(() => ()), deadline))
+    val handle  = Handle(() => true, () => ())
+    entries.put(id, Entry(info, new AtomicReference(handle), deadline))
     id
 
-  /** Swap in the real cancel handle once the node starts streaming. */
-  def attachCancel(id: String, cancel: () => Unit): Unit =
-    entries.get(id).foreach(_.cancel.set(cancel))
+  /** Swap in the real cancel handle once the node starts streaming, with its `fence`, which must
+    * not block.
+    */
+  def attachCancel(id: String, cancel: () => Unit, fence: () => Boolean = () => true): Unit =
+    // Locked on the entry, as `take` is: a stop never fences the old handle while the statement
+    // goes on under the new one.
+    entries.get(id).foreach(e => e.synchronized(e.handle.set(Handle(fence, cancel))))
+
+  /** Fences `id` and removes it, with its cancel handle; None when it is gone or its fence says to
+    * leave it.
+    */
+  private def take(id: String): Option[(ActiveStatement, () => Unit)] =
+    entries.get(id).flatMap { e =>
+      e.synchronized {
+        val handle = e.handle.get()
+        if handle.fence() then entries.remove(id).map(_ => (e.info, handle.cancel)) else None
+      }
+    }
 
   def deregister(id: String): Unit =
     entries.remove(id)
@@ -92,7 +115,8 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
   def list(): List[ActiveStatement] =
     entries.values.map(_.info).filter(_.listed).toList.sortBy(_.startedAt).reverse
 
-  /** Best-effort kill: invoke the cancel handle, drop the entry, return it. Handle exceptions are
+  /** Best-effort kill: fence the statement, drop the entry, invoke the cancel handle, return it.
+    * None, and nothing done, when it is gone or its COMMIT was already taken. Handle exceptions are
     * swallowed; teardown may race natural completion. `runStop` runs the handle, which can wait for
     * the node: by default here, before this returns.
     */
@@ -100,9 +124,9 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
       id: String,
       runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
   ): Option[ActiveStatement] =
-    entries.remove(id).map { e =>
-      runStop(e.cancel.get())
-      e.info
+    take(id).map { (info, stop) =>
+      runStop(stop)
+      info
     }
 
   /** Kill every live statement issued with one of `patIds`: same remove-then-cancel best-effort
@@ -128,8 +152,8 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
       info
     }
 
-  /** Every entry whose deadline is at or before `now`, recorded as timed out ([[timedOut]]) and
-    * removed, with its cancel handle, which it does not run: the caller runs each, so that one
+  /** Every entry whose deadline is at or before `now`, fenced, recorded as timed out ([[timedOut]])
+    * and removed, with its cancel handle, which it does not run: the caller runs each, so that one
     * handle that blocks (a node that does not answer its interrupt) delays no other statement's
     * stop. Also forgets timed-out records older than [[ActiveStatementRegistry.TimedOutRetention]].
     */
@@ -159,7 +183,10 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     if !entries.contains(id) then None
     else
       expired.put(id, now)
-      entries.remove(id).map(e => (e.info, e.cancel.get()))
+      val taken = take(id)
+      // Left by its fence: still registered, so not timed out.
+      if taken.isEmpty && entries.contains(id) then expired.remove(id)
+      taken
 
   /** True when [[expire]] removed `id` and nothing deregistered it since. */
   def timedOut(id: String): Boolean = expired.contains(id)
