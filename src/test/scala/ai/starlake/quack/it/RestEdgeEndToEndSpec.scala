@@ -419,6 +419,12 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     ) shouldBe List(90, 100)
   }
 
+  it should "filter on an emoji" in {
+    val emoji = "%F0%9F%98%80"
+    val r = okResp(get(rowsOf("orders"), alice, s"select=o_id&o_id=eq.10&o_customer=neq.$emoji"))
+    ints(r, "o_id") shouldBe List(10)
+  }
+
   it should "read a DuckLake view like a table" in {
     ints(okResp(get(rowsOf("v_orders"), alice, "o_total=lt.40&order=o_id")), "o_id") shouldBe
       List(10, 20)

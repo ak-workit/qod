@@ -49,10 +49,10 @@ private[starlake] object SqlLexer:
 
   /** `sql` as DuckDB's tokenizer receives it, position for position: each unicode space the
     * pre-pass converts becomes an ASCII space, and each one it KEEPS becomes a distinct stand-in (a
-    * lone surrogate, which no decoded wire input can contain) that the tokenizer treats exactly as
-    * it treats the kept character. The stand-ins make the view a fixpoint: the pre-pass finds
-    * nothing to convert in it or in any slice of it, so a statement cut out of the view lexes alone
-    * exactly as it lexed in place. A slice of the ORIGINAL text would not: the pre-pass state at a
+    * lone surrogate, which no valid text can contain) that the tokenizer treats exactly as it
+    * treats the kept character. The stand-ins make the view a fixpoint: the pre-pass finds nothing
+    * to convert in it or in any slice of it, so a statement cut out of the view lexes alone exactly
+    * as it lexed in place. A slice of the ORIGINAL text would not: the pre-pass state at a
     * statement boundary depends on everything before it.
     */
   def engineView(sql: String): String =
@@ -63,7 +63,9 @@ private[starlake] object SqlLexer:
       var i         = 0
       while i < out.length do
         if converted(i) then out(i) = ' '
-        else if isPrepassSpace(out(i)) then out(i) = standIn(out(i))
+        // After half a character a stand-in would complete it, and that text must stay refused.
+        else if isPrepassSpace(out(i)) && !(i > 0 && out(i - 1).isHighSurrogate) then
+          out(i) = standIn(out(i))
         i += 1
       new String(out)
 
@@ -74,12 +76,16 @@ private[starlake] object SqlLexer:
     * too, since the conversion ran before any quote was read. A literal body that will run as SQL
     * (`query('...')` runs one) must be read from this text: DuckDB pre-passes that SQL again, and a
     * kept space outside every literal of the BODY becomes a space there, where a stand-in would
-    * read as an identifier character. A lone low surrogate in the input that happens to equal a
-    * stand-in maps to a space character too; no decoded wire input carries one.
+    * read as an identifier character. The second half of a character beyond U+FFFF can equal a
+    * stand-in (U+1F400 is one), so one after a high surrogate stays as it is.
     */
   def keptSpacesRestored(view: String): String =
     if view == null || !view.exists(isStandIn) then view
-    else view.map(c => if isStandIn(c) then PrepassSpaces(c - StandInBase) else c)
+    else
+      val out = view.toCharArray
+      for i <- out.indices if isStandIn(out(i)) && !(i > 0 && view.charAt(i - 1).isHighSurrogate)
+      do out(i) = PrepassSpaces(out(i) - StandInBase)
+      new String(out)
 
   /** Index just past the block comment opening at `from` (slash, star), tracking nesting depth. An
     * unterminated comment consumes the rest of the input (DuckDB rejects it).

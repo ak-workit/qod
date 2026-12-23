@@ -29,7 +29,8 @@ object QuackNativeBridge:
   @native def serializeConnectionRequest(token: String, heartbeatTimeoutSec: Long): Array[Byte]
 
   /** Serializes a `PREPARE_REQUEST` message binding `sql` to an existing connection identified by
-    * `connectionId`.
+    * `connectionId`. Not for a statement: JNI's string is not UTF-8 outside the BMP
+    * ([[QuackProtocol.prepareRequest]]).
     */
   @native def serializePrepareRequest(connectionId: String, sql: String): Array[Byte]
 
@@ -70,7 +71,8 @@ object QuackNativeBridge:
   @native def extractConnectionId(bytes: Array[Byte]): String
 
   /** Parses `bytes` as an `ERROR_RESPONSE` and returns the server's human-readable error message.
-    * Raises `RuntimeException` if the message is a different type.
+    * Garbles a character outside the BMP: [[QuackProtocol.errorText]] does not. Raises
+    * `RuntimeException` if the message is a different type.
     */
   @native def extractErrorMessage(bytes: Array[Byte]): String
 

@@ -412,7 +412,7 @@ object QuackNodeLink:
   val MaxCollectBytes: Long = 16L << 20
 
   /** A fresh query uuid for a statement the manager runs itself. */
-  private[quack] def randomUuid(): QuackWire.Hugeint =
+  private[edge] def randomUuid(): QuackWire.Hugeint =
     val u = java.util.UUID.randomUUID()
     QuackWire.Hugeint(u.getMostSignificantBits, u.getLeastSignificantBits)
 
