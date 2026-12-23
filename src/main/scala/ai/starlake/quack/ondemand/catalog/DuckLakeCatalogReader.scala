@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.catalog
 
+import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.api.{
   CatalogColumnEntry,
@@ -1511,6 +1512,9 @@ object DuckLakeCatalogReader:
     cfg.setJdbcUrl(
       PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls)
     )
+    // The queries name the ducklake_* tables bare: each connection's search_path is the row's
+    // metadata schema alone, so a missing catalog fails instead of reading another in public.
+    TenantDb.metadataSchema(meta).foreach(cfg.setSchema)
     // No login is a row of another server that holds none of its own: it fails to connect, and
     // browsing degrades as for a catalog that is down.
     cfg.setUsername(meta.getOrElse("pgUser", "postgres"))

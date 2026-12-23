@@ -58,6 +58,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
   // Catalog Postgres (metastore) section, a superuser's: 'default' sends no pg keys (server
   // resolves them from defaultMetastore); 'custom' sends only non-empty fields.
   const [msMode, setMsMode]         = useState<'default' | 'custom'>('default');
+  const [metadataSchema, setMetadataSchema] = useState('');
   const [msKeys, setMsKeys]         = useState<Record<string, string>>({});
   const [msDefaults, setMsDefaults] = useState<MetastoreDefaultsResponse | null>(null);
 
@@ -114,6 +115,7 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
     setEncrypted(false);
     setEncryptionKey('');
     setMsMode('default');
+    setMetadataSchema('');
     setMsKeys({});
     setError(null);
   }
@@ -166,7 +168,10 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
         if (v) m[k] = v;
       }
     }
-    const forbid = new Set(['schemaName', 'dataPath', ...(superuser ? [] : superuserKeys(kind))]);
+    if (superuser && kind === 'ducklake' && metadataSchema.trim()) {
+      m.metadataSchema = metadataSchema.trim();
+    }
+    const forbid = new Set(['schemaName', 'metadataSchema', 'dataPath', ...(superuser ? [] : superuserKeys(kind))]);
     Object.assign(m, parseStoreExtras(extrasText, forbid));
     return m;
   }
@@ -690,6 +695,17 @@ export default function DatabaseSection({ tenant }: { tenant: string }) {
                   </label>
                 </>
               )}
+              <label>
+                Metadata schema (optional)
+                <input value={metadataSchema} onChange={ev => setMetadataSchema(ev.target.value)}
+                  placeholder="public" />
+              </label>
+              <p className="subtle" style={{ marginTop: 0 }}>
+                The Postgres schema that holds the catalog&rsquo;s <code>ducklake_*</code> tables. Set it to
+                attach a catalog that is already there, made with DuckLake&rsquo;s <code>METADATA_SCHEMA</code>.
+                It cannot be changed later. Not the schema
+                above, which is inside the lake.
+              </p>
             </fieldset>
           )}
 

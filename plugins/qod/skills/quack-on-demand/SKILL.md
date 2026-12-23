@@ -732,7 +732,7 @@ qod tenant create acme
 qod database create --tenant acme --name tpch \
   --metastore schemaName=tpch1
 # A metastore holds only pgHost, pgPort, pgUser, pgPassword, dbName, schemaName,
-# dataPath, catalogAlias and encryptionKey. Only the non-secret ones become a node's
+# metadataSchema, dataPath, catalogAlias and encryptionKey. Only the non-secret ones become a node's
 # environment variables; pgPassword and encryptionKey reach the node only as files.
 # Any other key is refused with 400 invalid_metastore_key (database create, database
 # update, manifest import) before anything is written; database update still takes one
@@ -756,7 +756,7 @@ qod database create --tenant acme --name tpch \
 # only with such a remote path, as its own keys.
 #
 # Only a superuser names a Postgres server: pgHost, pgPort, pgUser, pgPassword and a DuckLake
-# database's dbName answer anyone else 403 superuser_required, nothing written (the dbName of a
+# database's dbName and metadataSchema answer anyone else 403 superuser_required, nothing written (the dbName of a
 # duckdb-file database names a catalog in its file and stays free). A superuser may put a database on
 # another server, with a login of its own: QoD's login goes only to QoD's server, so a metastore whose
 # pgHost or pgPort differ from the default's, compared as text after normalizing (127.0.0.1 is not
@@ -769,6 +769,23 @@ qod database create --tenant acme --name tpch \
 qod database create --tenant acme --name byo \
   --metastore pgHost=pg.acme.example --metastore pgPort=5432 \
   --metastore pgUser=acme --metastore pgPassword=...
+# metadataSchema opens a catalog that is already there, one made with DuckLake's METADATA_SCHEMA. It
+# names the Postgres schema holding its ducklake_* tables, in its exact case, and dbName the Postgres
+# database they are in (<tenant>_<name> when left out). No schema or catalog is made under it: a name
+# with no catalog is refused, and QoD does not create the database dbName names. In SQL the lake is
+# called catalogAlias, else dbName: two lakes of one Postgres database each need their own
+# catalogAlias, and a name another database of the tenant has is refused. It is set at create
+# and cannot be changed or removed later. Deleting such a database keeps its Postgres database. Left
+# out, the catalog is public's, and none is created there while another schema of that Postgres
+# database holds one. It goes only with kind=ducklake, and is not schemaName, a schema inside the
+# lake. Give every catalog a data path of its own. QoD upgrades an older catalog when it opens it,
+# and an older DuckLake client can then no longer open it. Do not set it behind PgBouncer in transaction
+# mode: QoD can then read the wrong catalog, for any database that shares the pooler. Upgrade every
+# manager, node image, fleet server and CLI first, and do not roll back while it is set: older ones
+# ignore it, use public, and can lose data.
+qod database create --tenant acme --name warehouse --data-path s3://acme/warehouse \
+  --metastore pgHost=pg.acme.example --metastore pgUser=acme --metastore pgPassword=... \
+  --metastore dbName=warehouse --metastore metadataSchema=lake_metadata
 # On QoD's own server, a tenant admin's create makes the database, reuses an empty one, and answers
 # 409 database_name_taken for one holding anything, touching nothing (choose another name). A
 # superuser's create, qod serve's provisioning and a manifest import take over what is there.
@@ -1717,7 +1734,8 @@ qod database update --tenant acme --name acme_tpch \
   --metastore dbName=acme_tpch --metastore pgHost=localhost --metastore pgPort=5432 \
   --metastore pgUser=postgres --metastore schemaName=main --metastore pgPassword=newpass
 # Anyone but a superuser gets 403 superuser_required when the result would add, change or remove any
-# of pgHost, pgPort, pgUser, pgPassword or a DuckLake database's dbName, on any database. On QoD's own
+# of pgHost, pgPort, pgUser, pgPassword or a DuckLake database's dbName, on any database (and nobody,
+# a superuser included, changes metadataSchema: left out, it and dbName are kept). On QoD's own
 # server they are shown no host, port or user: leave those out and they stay as stored, as naming one
 # is refused whatever it says. On another server, send them back as the row holds them. Leave the
 # password out either way. A password sent counts as a change whatever it says. catalogAlias and

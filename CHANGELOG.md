@@ -33,6 +33,22 @@
   - It needs the Postgres store: switching a tenant on without one answers with a warning. It is
     best effort, is kept as long as the history row, and is not in the audit sink lines or the
     console.
+- **A DuckLake database can open a catalog kept in its own Postgres schema.** The new metastore key
+  `metadataSchema` names the schema holding the `ducklake_*` tables, as DuckLake's `METADATA_SCHEMA`
+  does, and `dbName` the Postgres database they are in
+  (`--metastore dbName=warehouse --metastore metadataSchema=lake_metadata`). The manager and every
+  node attach with it, and the Catalog tab, branches, merges and restores read it. Left out, the
+  catalog is `public`'s as before. The key opens a catalog that is already there: no schema or catalog
+  is made under it, so a wrong name or case is refused, and QoD does not create the database
+  `dbName` names. In SQL the lake is called `catalogAlias`, else `dbName`, and a name another
+  database of the tenant has is refused. Only a superuser sets it, at create, and nobody changes it
+  later. `schemaName` still names the schema inside the lake. Give every catalog a data path of its
+  own. QoD upgrades an older catalog when it opens it, and an older DuckLake client can then no
+  longer open it. Do not set the key behind PgBouncer in transaction mode: QoD can then read the
+  wrong catalog, for any database that shares the pooler.
+  **Upgrade everything before you set it, and do not roll back while it is set.** An older manager
+  (an older replica beside a new one included), node image, fleet server or CLI spawn script
+  ignores the key and uses `public`, so it can send writes to the wrong catalog and lose data.
 
 ### Changed
 
@@ -53,6 +69,10 @@
   front door, a request that carries both `Content-Length` and `Transfer-Encoding`, two different
   lengths, or one that cannot be read is now answered `400` and its connection closed. HTTP clients
   and proxies normally never send one: check only those that write their headers themselves.
+- **Deleting a database drops less.** Its Postgres database is now kept when the database sets
+  `metadataSchema` or its `dbName` is not its own name, when it holds another catalog or another
+  database uses it, or when its schemas cannot be read. And with no `metadataSchema`, no catalog is
+  created in `public` while another schema of the same Postgres database holds one.
 
 ### Fixed
 

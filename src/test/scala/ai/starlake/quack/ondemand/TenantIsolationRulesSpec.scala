@@ -1155,6 +1155,181 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
       Right("acme_lake")
   }
 
+  "A superuser's metadataSchema" should "reach the initializer and be fixed from then on" in {
+    val f = new Fixture
+    f.create("lake", Map("metadataSchema" -> "lake_metadata")).isRight shouldBe true
+    f.inits.head._1.get("metadataSchema") shouldBe Some("lake_metadata")
+    f.sup.effectiveMetastoreFor("acme", "acme_lake").get("metadataSchema") shouldBe
+      Some("lake_metadata")
+    def stored = f.row("acme_lake").metastore.get("metadataSchema")
+    f.patch("acme_lake", Map("dbName" -> "acme_lake"), writerTrusted = true).isRight shouldBe true
+    stored shouldBe Some("lake_metadata")
+    f.patch("acme_lake", Map("metadataSchema" -> "lake_metadata"), writerTrusted = true)
+      .isRight shouldBe true
+    val before = f.row("acme_lake")
+    List("other", "Lake_Metadata", "public", "").foreach { v =>
+      withClue(s"'$v'") {
+        f.patch("acme_lake", Map("metadataSchema" -> v), writerTrusted = true)
+          .left
+          .toOption
+          .map(_.message)
+          .getOrElse("") should include("metadataSchema of database 'acme_lake' cannot be changed")
+      }
+    }
+    f.row("acme_lake") shouldBe before
+    f.create("plain").isRight shouldBe true
+    f.patch("acme_plain", Map("metadataSchema" -> "lake_metadata"), writerTrusted = true)
+      .isLeft shouldBe true
+    f.row("acme_plain").metastore.get("metadataSchema") shouldBe None
+  }
+
+  it should "be refused when no SQL or script reads it as one plain name" in {
+    val f = new Fixture
+    List(
+      "",
+      "a b",
+      "x'y",
+      "x\"y",
+      "x;y",
+      "x$(id)",
+      "1a",
+      "a" * 64,
+      "pg_catalog",
+      "PG_x",
+      "information_schema",
+      "qod_meta",
+      "qod_merge_fence",
+      "QOD_Merge_Fence_ab12cd34"
+    ).foreach { v =>
+      withClue(s"'$v'") {
+        f.create("lake", Map("metadataSchema" -> v)).left.toOption.get.message should
+          include("invalid metadataSchema")
+      }
+    }
+    f.create(
+      "file",
+      Map("dbName" -> "f", "schemaName" -> "main", "metadataSchema" -> "m"),
+      TenantDbKind.DuckDbFile,
+      Some("/data/f.duckdb")
+    ).left
+      .toOption
+      .get
+      .message should
+      include("metadataSchema")
+    f.admin.created.toList shouldBe Nil
+    f.create("lake", Map("metadataSchema" -> "Lake_Meta")).isRight shouldBe true
+  }
+
+  "A superuser naming metadataSchema and dbName" should "keep that dbName, and QoD make and drop nothing" in {
+    val f    = new Fixture
+    val lake = Map("metadataSchema" -> "lake_metadata", "dbName" -> "warehouse")
+    f.create("lake", lake).isRight shouldBe true
+    f.row("acme_lake").metastore.get("dbName") shouldBe Some("warehouse")
+    f.inits.head._1.get("dbName") shouldBe Some("warehouse")
+    f.inits.head._2 shouldBe false
+    f.admin.created.toList shouldBe Nil
+    f.sup.effectiveMetastoreForTest(f.row("acme_lake")).get("createDatabase") shouldBe None
+    f.sup.deleteTenantDb("acme", "acme_lake").unsafeRunSync() shouldBe Right(())
+    f.admin.dropped.toList shouldBe Nil
+  }
+
+  it should "keep that dbName when an update leaves it out" in {
+    val f    = new Fixture
+    val lake = Map("metadataSchema" -> "lake_metadata", "dbName" -> "warehouse")
+    f.create("lake", lake).isRight shouldBe true
+    for
+      trusted <- List(true, false)
+      sent    <- List(Map("schemaName" -> s"s_$trusted"), lake - "dbName")
+    do
+      withClue(s"trusted=$trusted $sent") {
+        f.patch("acme_lake", sent, writerTrusted = trusted).isRight shouldBe true
+        f.row("acme_lake").metastore.get("dbName") shouldBe Some("warehouse")
+        f.sup
+          .effectiveMetastoreForTest(f.row("acme_lake"))
+          .get("createDatabase") shouldBe None
+      }
+    f.admin.created.toList shouldBe Nil
+  }
+
+  it should "create no database either when it leaves dbName out" in {
+    val f = new Fixture
+    f.create("lake", Map("metadataSchema" -> "lake_metadata")).isRight shouldBe true
+    f.row("acme_lake").metastore.get("dbName") shouldBe Some("acme_lake")
+    f.inits.head._2 shouldBe false
+    f.admin.created.toList shouldBe Nil
+  }
+
+  it should "be refused when another database of the tenant has its name in SQL" in {
+    val f    = new Fixture
+    val lake = Map("metadataSchema" -> "lake_a", "dbName" -> "warehouse")
+    f.create("a", lake).isRight shouldBe true
+    f.create("b", lake + ("metadataSchema" -> "lake_b")).left.toOption.get.message should
+      include("Set catalogAlias to another name")
+    f.create("b", lake ++ Map("metadataSchema" -> "lake_b", "catalogAlias" -> "warehouse_b"))
+      .isRight shouldBe true
+    f.create("plain").isRight shouldBe true
+    f.create("c", Map("metadataSchema" -> "lake_c", "dbName" -> "acme_plain")).isLeft shouldBe true
+    f.rows.sorted shouldBe List("acme_a", "acme_b", "acme_plain")
+  }
+
+  it should "be refused on another database's data folder" in {
+    val f    = new Fixture
+    val lake = Map("metadataSchema" -> "lake_a", "dbName" -> "warehouse", "catalogAlias" -> "a")
+    val same = lake + ("catalogAlias" -> "b")
+    f.create("held", dataPath = Some("s3://shared/lake/")).isRight shouldBe true
+    f.create("a", lake, dataPath = Some("s3://shared/lake/")).left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+    f.create("a", lake, dataPath = Some("s3://shared/other/")).isRight shouldBe true
+    f.create("b", same, dataPath = Some("s3://shared/other/")).left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+    f.rows.sorted shouldBe List("acme_a", "acme_held")
+  }
+
+  it should "be refused when an update gives it another database's name in SQL" in {
+    val f    = new Fixture
+    val lake = Map("metadataSchema" -> "lake_a", "dbName" -> "warehouse")
+    val b    = Map("metadataSchema" -> "lake_b", "dbName" -> "warehouse")
+    f.create("a", lake).isRight shouldBe true
+    f.create("b", b + ("catalogAlias" -> "warehouse_b")).isRight shouldBe true
+    // Left out, the name falls back to dbName, which is what "a" is called.
+    List(b, b + ("catalogAlias" -> "WAREHOUSE"), b + ("catalogAlias" -> "acme_a")).foreach { m =>
+      withClue(s"$m: ") {
+        f.patch("acme_b", m, writerTrusted = true).left.toOption.get.message should
+          include("Set catalogAlias to another name")
+      }
+    }
+    f.row("acme_b").metastore.get("catalogAlias") shouldBe Some("warehouse_b")
+    f.patch("acme_b", b + ("catalogAlias" -> "warehouse_c"), writerTrusted = true)
+      .isRight shouldBe true
+    f.patch("acme_a", lake + ("schemaName" -> "s2"), writerTrusted = true).isRight shouldBe true
+  }
+
+  it should "leave dbName as it was without the key, and refuse anyone else both" in {
+    val f = new Fixture
+    f.create("plain", Map("dbName" -> "warehouse")).isRight shouldBe true
+    f.row("acme_plain").metastore.get("dbName") shouldBe Some("acme_plain")
+    f.untrusted("lake", Map("metadataSchema" -> "lake_metadata", "dbName" -> "warehouse"))
+      .left
+      .toOption
+      .get shouldBe a[SupervisorError.SuperuserChoice]
+    f.rows shouldBe List("acme_plain")
+  }
+
+  it should "create no database when such a row moves onto QoD's own server" in {
+    val f = new Fixture
+    f.create(
+      "lake",
+      Map("metadataSchema" -> "lake_metadata", "dbName" -> "warehouse") ++ OwnLogin
+    ).isRight shouldBe true
+    f.patch(
+      "acme_lake",
+      Map("dbName" -> "warehouse", "schemaName" -> "main", "pgPassword" -> ""),
+      writerTrusted = true
+    ).isRight shouldBe true
+    f.row("acme_lake").metastore.get("pgHost") shouldBe None
+    f.admin.created.toList shouldBe Nil
+  }
+
   "A tenant admin's update" should "add no key of a Postgres server to a row" in {
     val f = new Fixture
     f.create("lake").isRight shouldBe true
@@ -1196,6 +1371,27 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
     refused("no pgPassword", shown + ("pgPassword" -> ""))
     refused("nothing", Map("schemaName" -> "main"))
     f.row("acme_lake") shouldBe before
+  }
+
+  it should "neither name, change nor remove a metadataSchema, and may leave it out" in {
+    val f = new Fixture
+    codeOf(f.rest(tenantAdmin, "mine", Map("metadataSchema" -> "lake_metadata"))) shouldBe
+      (StatusCode.Forbidden, "superuser_required")
+    f.untrusted("mine", Map("metadataSchema" -> "lake_metadata")).left.toOption.get shouldBe
+      a[SupervisorError.SuperuserChoice]
+    f.create("lake", Map("metadataSchema" -> "lake_metadata")).isRight shouldBe true
+    val before = f.row("acme_lake")
+    List("other", "").foreach { v =>
+      withClue(s"'$v'") {
+        val out = f.update(tenantAdmin, "acme_lake", Map("metadataSchema" -> v))
+        codeOf(out) shouldBe (StatusCode.Forbidden, "superuser_required")
+        out.left.toOption.get._2.message should include("metadataSchema")
+      }
+    }
+    f.row("acme_lake") shouldBe before
+    f.update(tenantAdmin, "acme_lake", Map("dbName" -> "acme_lake", "schemaName" -> "s2"))
+      .isRight shouldBe true
+    f.row("acme_lake").metastore.get("metadataSchema") shouldBe Some("lake_metadata")
   }
 
   it should "read a removal of pgHost as a change of server" in {

@@ -141,7 +141,8 @@ _CLOUD_SETTING_KEYS = ("QOD_S3_ENDPOINT", "QOD_S3_REGION", "QOD_S3_URL_STYLE", "
 # process sets. The manager filters too; this is defense in depth against an older manager or a
 # manager bug. Same set as TenantDb.NodeEnvKeys on the manager (NodeSecretFilesSpec pins it).
 _NODE_ENV_KEYS = (
-    "pgHost", "pgPort", "pgUser", "dbName", "catalogAlias", "schemaName", "dataPath", "encrypted", "createDatabase",
+    "pgHost", "pgPort", "pgUser", "dbName", "catalogAlias", "schemaName", "metadataSchema", "dataPath",
+    "encrypted", "createDatabase",
 )
 # The metastore's own secrets, taken from an assignment's env in any spelling: same set as
 # TenantDb.NodeSecretEnvKeys (NodeSecretFilesSpec pins it).

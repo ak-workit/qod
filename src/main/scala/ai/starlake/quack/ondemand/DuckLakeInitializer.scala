@@ -1,6 +1,8 @@
 package ai.starlake.quack.ondemand
 
 import java.util.Locale
+import ai.starlake.quack.model.TenantDb
+import ai.starlake.quack.ondemand.state.PostgresDbAdmin
 import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
 
@@ -67,6 +69,9 @@ object DuckLakeInitializer extends LazyLogging:
     * implicit-dangerous-value hazard, one no caller would notice until the catalog was already
     * created unencrypted and unfixable.
     *
+    * The metastore's `metadataSchema`, when set, is the only schema the init reads, migrates or
+    * creates the catalog in; DuckLake creates a missing one.
+    *
     * `createMissingDatabase`, equally without a default, says whether a missing catalog database is
     * created here: only for a row of QoD's own server. On another server the catalog is its owner's
     * to manage, and a missing one is a [[CatalogDatabaseMissingException]].
@@ -104,6 +109,7 @@ object DuckLakeInitializer extends LazyLogging:
         pgPassword,
         dbName,
         schemaName,
+        TenantDb.metadataSchema(metastore),
         dataPath,
         encrypted,
         createMissingDatabase,
@@ -127,6 +133,7 @@ object DuckLakeInitializer extends LazyLogging:
       pgPassword: String,
       dbName: String,
       schemaName: String,
+      metadataSchema: Option[String],
       dataPath: String,
       encrypted: Boolean,
       createMissingDatabase: Boolean,
@@ -134,7 +141,8 @@ object DuckLakeInitializer extends LazyLogging:
   ): Unit =
     logger.info(
       s"DuckLake pre-init: ATTACHing ducklake:postgres://$pgHost:$pgPort/$dbName " +
-        s"(dataPath=$dataPath, schema=$schemaName)"
+        s"(dataPath=$dataPath, schema=$schemaName" +
+        s"${metadataSchema.fold("")(s => s", metadataSchema=$s")})"
     )
     Class.forName("org.duckdb.DuckDBDriver")
     Class.forName("org.postgresql.Driver")
@@ -182,6 +190,8 @@ object DuckLakeInitializer extends LazyLogging:
           // Every lock this connection waits for (the init lock below, the catalog tables the
           // guards and the plan read, the stamp's DDL) is bounded like the ATTACH's.
           boundLockWaits(pgConn)
+          // The one schema DuckLake reads: a catalog elsewhere in the database is not this one.
+          val target        = metadataSchema.getOrElse("public")
           val (state, plan) = mapLockTimeout(dbName, "the init lock or a catalog table lock") {
             // Two installations (e.g. a dev checkout and the `qod` launcher) can end up
             // sharing the same control-plane Postgres. When that happens this manager's
@@ -190,8 +200,8 @@ object DuckLakeInitializer extends LazyLogging:
             // below would fail per-node with DuckDB's raw DATA_PATH mismatch error -- once
             // per spawn attempt, forever. Catch it here instead, before the lock and the
             // ATTACH, with one clear message naming the fix.
-            guardDataPath(pgConn, dbName, dataPath)
-            guardEncryption(pgConn, dbName, encrypted)
+            guardDataPath(pgConn, dbName, dataPath, Some(target))
+            guardEncryption(pgConn, dbName, encrypted, Some(target))
 
             val lockStmt = pgConn.prepareStatement(
               "SELECT pg_advisory_lock(hashtext(?))"
@@ -206,7 +216,8 @@ object DuckLakeInitializer extends LazyLogging:
             // Decided under the lock: every other writer of this catalog (initializers, node
             // spawns) holds the same lock around its ATTACH, so what is read here is what the
             // ATTACH below will find.
-            val state = readCatalogState(pgConn)
+            guardCatalogPresent(pgConn, dbName, metadataSchema)
+            val state = readCatalogState(pgConn, Some(target))
             val plan  = migrationPlan(
               state.version,
               state.established,
@@ -217,7 +228,14 @@ object DuckLakeInitializer extends LazyLogging:
             (state, plan)
           }
           val attach =
-            attachSql(connstr, dbName, dataPath, encrypted, plan == MigrationPlan.Migrate)
+            attachSql(
+              connstr,
+              dbName,
+              dataPath,
+              encrypted,
+              plan == MigrationPlan.Migrate,
+              metadataSchema
+            )
           if plan == MigrationPlan.Migrate then
             val from = state.version match
               case MetadataRead.Value(v) => v
@@ -255,7 +273,7 @@ object DuckLakeInitializer extends LazyLogging:
           // never fails an init that already succeeded.
           if plan != MigrationPlan.AsIs then
             build.foreach { b =>
-              try writeMigrationStamp(pgConn, b)
+              try writeMigrationStamp(pgConn, b, Some(target))
               catch
                 case t: Throwable =>
                   logger.warn(
@@ -353,8 +371,8 @@ object DuckLakeInitializer extends LazyLogging:
       case t: java.sql.SQLException if t.getSQLState == "3D000" =>
         throw CatalogDatabaseMissingException(
           s"the catalog database '$dbName' does not exist on $pgHost:$pgPort: QoD creates no " +
-            "database on a server other than its own, so create it there, then send this " +
-            "request again"
+            "database on a server other than its own, nor one a metadataSchema catalog is to be " +
+            "opened in, so create it there, then send this request again"
         )
 
   /** Emit the SQL needed for httpfs / azure secrets when the data path lives on object storage.
@@ -434,11 +452,13 @@ object DuckLakeInitializer extends LazyLogging:
       dbName: String,
       dataPath: String,
       encrypted: Boolean,
-      migrate: Boolean
+      migrate: Boolean,
+      metadataSchema: Option[String] = None
   ): String =
     val secret = CatalogPgSecret.metadataParameters(CatalogPgSecret.Name)
     s"ATTACH ${duckdbLiteral(connstr)} AS ${quoteIdent(dbName)} " +
-      s"(${attachOptions(dataPath, encrypted, migrate)}, $secret)"
+      s"(${attachOptions(dataPath, encrypted, migrate)}" +
+      s"${CatalogPgSecret.metadataSchemaOption(metadataSchema)}, $secret)"
 
   /** The option list of [[attachSql]] without the metadata secret, which only a Postgres catalog
     * takes; `DuckLakeInitializerMigrationSpec` runs it against a DuckDB-file catalog.
@@ -706,8 +726,12 @@ object DuckLakeInitializer extends LazyLogging:
     * metadata schema afresh, since a creating ATTACH has only just made it; skips silently when
     * there is still none.
     */
-  private[ondemand] def writeMigrationStamp(pgConn: java.sql.Connection, build: String): Unit =
-    metadataSchema(pgConn).foreach { schema =>
+  private[ondemand] def writeMigrationStamp(
+      pgConn: java.sql.Connection,
+      build: String,
+      configured: Option[String] = None
+  ): Unit =
+    catalogSchema(pgConn, configured).foreach { schema =>
       val table = s"${quoteIdent(StampSchema)}.${quoteIdent(StampTable)}"
       val ddl   = pgConn.createStatement()
       try
@@ -814,6 +838,47 @@ object DuckLakeInitializer extends LazyLogging:
   final case class EncryptionMismatchException(message: String)
       extends PreInitMismatchException(message)
 
+  /** Raised by [[guardCatalogPresent]]. `forTenant` is the message without the database's other
+    * schemas.
+    */
+  final case class MissingCatalogException(message: String, forTenant: String)
+      extends PreInitMismatchException(message)
+
+  /** Refuses an ATTACH that would not open the catalog meant. A named `metadataSchema` opens one
+    * that is already there. With none named, `public` is not filled while another schema of the
+    * database holds a catalog.
+    */
+  private def guardCatalogPresent(
+      pgConn: java.sql.Connection,
+      dbName: String,
+      metadataSchema: Option[String]
+  ): Unit =
+    val target  = metadataSchema.getOrElse("public")
+    val holding =
+      val st = pgConn.createStatement()
+      try
+        val rs = st.executeQuery(PostgresDbAdmin.CatalogSchemasSql)
+        Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList
+      finally st.close()
+    if !holding.contains(target) && (metadataSchema.isDefined || holding.nonEmpty) then
+      val missing = s"tenant-db $dbName: the Postgres schema '$target' holds no DuckLake catalog."
+      val remedy  =
+        if metadataSchema.isDefined then
+          " metadataSchema names the schema of a catalog that is already there, in its exact case," +
+            " and is set when the database is created."
+        else
+          " To open a catalog of another schema, delete this database, which keeps the Postgres" +
+            " database, then create it again with metadataSchema set to that schema."
+      val found =
+        if holding.isEmpty then ""
+        else s" This database has one in ${holding.map(s => s"'$s'").mkString(", ")}."
+      val forTenant =
+        if metadataSchema.isDefined then remedy
+        else
+          " Another schema of its Postgres database holds one. Ask a superuser to create this" +
+            " database again with metadataSchema set to that schema."
+      throw MissingCatalogException(missing + found + remedy, missing + forTenant)
+
   /** Strict URI scheme prefix, e.g. `s3://`, `gs://`, `az://`. Mirrors the scheme regex
     * `PoolSupervisor.replaceLastSegment` uses for the same "is this a URI root" question.
     */
@@ -844,21 +909,25 @@ object DuckLakeInitializer extends LazyLogging:
   private[ondemand] def guardDataPath(
       pgConn: java.sql.Connection,
       dbName: String,
-      effectiveDataPath: String
+      effectiveDataPath: String,
+      configured: Option[String] = None
   ): Unit =
+    val inSchema   = configured.fold("")(_ => " AND table_schema = ?")
+    val table      = configured.fold("")(s => s"${quoteIdent(s)}.") + "ducklake_metadata"
     val existsStmt = pgConn.prepareStatement(
-      "SELECT 1 FROM information_schema.tables WHERE table_name = ? LIMIT 1"
+      s"SELECT 1 FROM information_schema.tables WHERE table_name = ?$inSchema LIMIT 1"
     )
     val tableExists =
       try
         existsStmt.setString(1, "ducklake_metadata")
+        configured.foreach(existsStmt.setString(2, _))
         val rs = existsStmt.executeQuery()
         try rs.next()
         finally rs.close()
       finally existsStmt.close()
     if tableExists then
       val valueStmt = pgConn.prepareStatement(
-        "SELECT value FROM ducklake_metadata WHERE key = 'data_path' LIMIT 1"
+        s"SELECT value FROM $table WHERE key = 'data_path' LIMIT 1"
       )
       val recordedOpt =
         try
@@ -877,10 +946,13 @@ object DuckLakeInitializer extends LazyLogging:
         else if effectiveDataPath.stripSuffix("/") != recorded.stripSuffix("/") then
           throw DataPathMismatchException(
             s"tenant-db $dbName: control-plane dataPath ($effectiveDataPath) does not match the " +
-              s"DuckLake catalog's recorded data_path ($recorded). This control plane is probably " +
+              s"DuckLake catalog's recorded data_path ($recorded)" +
+              configured.fold("")(s => s" in Postgres schema '$s'") +
+              ". This control plane is probably " +
               "shared by two installations (e.g. a dev checkout and the qod launcher on the same " +
               "Postgres). Fix: point them at separate control planes with QOD_PG_DBNAME, or reset " +
-              "this world (drop the control-plane and tenant-db databases, then re-seed), or if the " +
+              "this world (drop the control-plane database and the catalog, then re-seed; drop the " +
+              "tenant-db database only if it holds no other catalog), or if the " +
               "data really moved, update the database's dataPath via POST /api/database/update. " +
               "After fixing, update the database via POST /api/database/update or restart the " +
               "manager to re-attempt.",
@@ -900,16 +972,21 @@ object DuckLakeInitializer extends LazyLogging:
     case NoRow
     case Value(value: String)
 
-  /** The schema holding `ducklake_metadata`, or None when no schema has it. Mirrors
-    * `BranchCloner.metaSchema`: prefer `public` when the table exists in more than one schema,
-    * otherwise take whichever schema has it.
+  /** The schema holding `ducklake_metadata`, or None when no schema has it. `configured` (the row's
+    * `metadataSchema`) is the only one looked at when set. Otherwise prefer `public` when the table
+    * exists in more than one schema, else take whichever schema has it.
     */
-  private def metadataSchema(pgConn: java.sql.Connection): Option[String] =
+  private[ondemand] def catalogSchema(
+      pgConn: java.sql.Connection,
+      configured: Option[String]
+  ): Option[String] =
+    val inSchema   = configured.fold("")(_ => "AND table_schema = ? ")
     val schemaStmt = pgConn.prepareStatement(
       "SELECT table_schema FROM information_schema.tables WHERE table_name = 'ducklake_metadata' " +
-        "ORDER BY (table_schema = 'public') DESC LIMIT 1"
+        s"${inSchema}ORDER BY (table_schema = 'public') DESC LIMIT 1"
     )
     try
+      configured.foreach(schemaStmt.setString(1, _))
       val rs = schemaStmt.executeQuery()
       try if rs.next() then Some(rs.getString(1)) else None
       finally rs.close()
@@ -918,9 +995,10 @@ object DuckLakeInitializer extends LazyLogging:
   /** Resolves the schema holding `ducklake_metadata` and reads the `value` recorded for `key`. */
   private[ondemand] def readMetadata(
       pgConn: java.sql.Connection,
-      key: String
+      key: String,
+      configured: Option[String] = None
   ): MetadataRead =
-    metadataSchema(pgConn) match
+    catalogSchema(pgConn, configured) match
       case None         => MetadataRead.NoTable
       case Some(schema) =>
         val valueStmt = pgConn.prepareStatement(
@@ -958,8 +1036,11 @@ object DuckLakeInitializer extends LazyLogging:
     * is in-memory, it holds until a manager restart. Reading every key in one snapshot makes that
     * interleaving unrepresentable. The migration decision reads it again under the lock.
     */
-  private[ondemand] def readCatalogState(pgConn: java.sql.Connection): CatalogState =
-    metadataSchema(pgConn) match
+  private[ondemand] def readCatalogState(
+      pgConn: java.sql.Connection,
+      configured: Option[String] = None
+  ): CatalogState =
+    catalogSchema(pgConn, configured) match
       case None =>
         CatalogState(None, MetadataRead.NoTable, established = false, MetadataRead.NoTable)
       case Some(schema) =>
@@ -1025,10 +1106,12 @@ object DuckLakeInitializer extends LazyLogging:
   private[ondemand] def guardEncryption(
       pgConn: java.sql.Connection,
       dbName: String,
-      encrypted: Boolean
+      encrypted: Boolean,
+      configured: Option[String] = None
   ): Unit =
-    val state = readCatalogState(pgConn)
+    val state = readCatalogState(pgConn, configured)
     encryptionMismatch(recordedEncryption(state.encrypted, state.established), encrypted).foreach {
       msg =>
-        throw EncryptionMismatchException(s"DuckLake catalog '$dbName': $msg")
+        val where = configured.fold("")(s => s" (Postgres schema '$s')")
+        throw EncryptionMismatchException(s"DuckLake catalog '$dbName'$where: $msg")
     }
