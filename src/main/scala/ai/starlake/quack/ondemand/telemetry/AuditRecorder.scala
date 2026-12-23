@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.{Cache, Caffeine, Expiry}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.time.Instant
+import java.util.Locale
 import scala.util.control.NonFatal
 
 /** Synchronous best-effort audit writer for the low-volume control-plane and auth event families
@@ -88,7 +89,8 @@ final class AuditRecorder(
     * the path it records. No caller needs a longer value whole. The longest legitimate values are a
     * module's recorded SQL, which its own caller cuts to 500 characters, and the joined role and
     * group lists of a created user (`UserHandlers`), which pass 1024 characters only for some 50
-    * roles and are stored as memberships anyway.
+    * roles and are stored as memberships anyway. `tenant` is also written in lowercase
+    * ([[AuditRecorder.cleanTenant]]).
     */
   def restAs(
       actor: String,
@@ -108,7 +110,7 @@ final class AuditRecorder(
   ): Unit =
     if store.enabled then
       try
-        import AuditRecorder.{MaxDetailChars, MaxNameChars, clean}
+        import AuditRecorder.{MaxDetailChars, MaxNameChars, clean, cleanTenant}
         store.appendAudit(
           List(
             AuditEvent(
@@ -116,7 +118,7 @@ final class AuditRecorder(
               family,
               clean(actor, MaxNameChars),
               actorRealm,
-              tenant.map(clean(_, MaxNameChars)),
+              tenant.map(cleanTenant),
               action,
               target.map(clean(_, MaxNameChars)),
               outcome,
@@ -153,6 +155,12 @@ object AuditRecorder:
     if readable.length <= max then readable
     else if Character.isHighSurrogate(readable.charAt(max - 1)) then readable.substring(0, max - 1)
     else readable.substring(0, max)
+
+  /** The `tenant` of a row: a caller may name one in any letter case, ids are lowercase, and a
+    * tenant's admin reads the rows of the id alone.
+    */
+  private[telemetry] def cleanTenant(name: String): String =
+    clean(name, MaxNameChars).toLowerCase(Locale.ROOT)
 
 /** One event per key per interval; used to keep anonymous /api 401 bursts (port scans) from
   * flooding the audit table.

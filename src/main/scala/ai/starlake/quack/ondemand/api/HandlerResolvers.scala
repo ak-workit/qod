@@ -1,6 +1,5 @@
 package ai.starlake.quack.ondemand.api
 
-import java.util.Locale
 import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.SessionScope
@@ -12,18 +11,11 @@ import ai.starlake.quack.ondemand.storage.ManagedBucketMask
   */
 object HandlerResolvers:
 
-  /** Resolve a `tenant` request field (display name OR surrogate id) to the canonical
-    * `qodstate_tenant.id`, the same way `Role`/`Group`/`PoolPermission` handlers do. Distinct from
-    * [[TenantDbGate.resolveTenantId]], which resolves through
-    * `sup.getTenantById(...).orElse(sup.getTenant(...))` and has different fallback semantics; left
-    * alone here.
+  /** The stored id of the tenant a request names by its id, in any letter case; None for anything
+    * else. A display name never resolves: it is a label, and it can equal another tenant's id.
     */
   def resolveTenantId(sup: PoolSupervisor, raw: String): Option[String] =
-    val tenants = sup.listTenants()
-    tenants
-      .find(_.id == raw)
-      .map(_.id)
-      .orElse(tenants.find(_.displayName == raw.toLowerCase(Locale.ROOT)).map(_.id))
+    sup.getTenantById(raw).orElse(sup.getTenant(raw)).map(_.id)
 
   /** Hide secret-like keys ([[TenantDb.isSecretKey]]: pgPassword plus the object-store secret keys)
     * from a metastore/objectStore map before it goes out on the wire.

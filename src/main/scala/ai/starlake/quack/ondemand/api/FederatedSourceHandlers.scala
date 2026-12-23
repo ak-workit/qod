@@ -26,7 +26,7 @@ import sttp.model.StatusCode
   * @param resolver
   *   resolves (tenantName, tenantDbName) to the surrogate tenantDbId, or None if not found
   * @param tenantIdResolver
-  *   resolves a tenant name / display-name to its surrogate tenant id for audit attribution
+  *   resolves the tenant a request names to its id for audit attribution
   * @param catalogAliasOf
   *   resolves a tenantDbId to the tenant-db's own DuckDB catalog alias, or None if not found. Fed
   *   into `extraReserved` so an iceberg_rest source cannot be aliased onto the tenant-db's own

@@ -130,9 +130,8 @@ describe('mappableUsers', () => {
   const user = (id: string, tenant: string | null, username: string): UserResponse => ({
     id, tenant, username, kind: 'user', enabled: true, roles: [], groups: [], poolGrants: [],
   });
-  it('keeps every tenant row, whose tenant is the display name, and no tenant-less row', () => {
-    // `/api/user/list?tenant=acme` of tenant id `acme`, display name `Acme`.
-    const rows = [user('1', 'Acme', 'ann'), user('2', 'Acme', 'alice'), user('3', null, 'admin')];
+  it('keeps every tenant row and no tenant-less row', () => {
+    const rows = [user('1', 'acme', 'ann'), user('2', 'acme', 'alice'), user('3', null, 'admin')];
     expect(mappableUsers(rows).map(u => u.username)).toEqual(['ann', 'alice']);
   });
 });

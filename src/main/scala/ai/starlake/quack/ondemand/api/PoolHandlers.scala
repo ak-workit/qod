@@ -723,9 +723,8 @@ final class PoolHandlers(
     val filtered =
       if scope.superuser then all
       else
-        // PoolResponse.tenant carries the tenant id (PoolKey.tenant), so filter
-        // directly against the manageable tenant-id set. Display names are
-        // free-form labels and may differ from the id.
+        // PoolResponse.tenant carries the tenant id (PoolKey.tenant), as the
+        // manageable tenant set does.
         all.filter(p => scope.manageableTenants.contains(p.tenant))
     Right(PoolListResponse(filtered))
   }

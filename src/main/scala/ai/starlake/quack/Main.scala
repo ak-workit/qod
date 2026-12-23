@@ -1385,8 +1385,8 @@ object Main extends IOApp with LazyLogging:
       authModeResolver = mgmtAuth.authModeResolver,
       cookieSecureOverride = mgmtAuth.cookieSecureOverride,
       cookiePath = mgrCfg.auth.management.sessionCookiePath,
-      // Let operators log in with either the tenant id or its display name.
-      resolveTenant = (raw: String) => sup.getTenantById(raw).orElse(sup.getTenant(raw)).map(_.id),
+      // A login names its tenant by id, in any letter case.
+      resolveTenant = ai.starlake.quack.ondemand.api.HandlerResolvers.resolveTenantId(sup, _),
       oidc = mgmtAuth.oidcSso,
       sqlToken = mgmtAuth.sqlToken,
       audit = auditRecorder,
@@ -1429,8 +1429,8 @@ object Main extends IOApp with LazyLogging:
       users = userStore,
       tokens = resetTokens,
       mail = mailSender,
-      // Same tenant resolution as login: id or display name -> surrogate id.
-      resolveTenant = (raw: String) => sup.getTenantById(raw).orElse(sup.getTenant(raw)).map(_.id),
+      // Same tenant resolution as login.
+      resolveTenant = ai.starlake.quack.ondemand.api.HandlerResolvers.resolveTenantId(sup, _),
       publicBaseUrl = mgrCfg.publicBaseUrl.trim
     )
     // Ends a token's statements on the other replicas, over qod_pat_kill, after this replica's own
@@ -1478,7 +1478,7 @@ object Main extends IOApp with LazyLogging:
       },
       audit = auditRecorder
     )
-    val historyHandlers = new StatementHistoryHandlers(stmtHistory, sup)
+    val historyHandlers = new StatementHistoryHandlers(stmtHistory)
     val auditHandlers   = new ai.starlake.quack.ondemand.api.AuditHandlers(telemetryStore)
     // A statement an OAuth grant of MCP ran names its chat client, read once per page whatever
     // the switch says, as grants stay listed while it is off (issue #496).
@@ -2493,7 +2493,6 @@ object Main extends IOApp with LazyLogging:
         // owner sees the same self-scoped profile a login session would.
         t => bearerSessionOf(t).orElse(mcpOAuthAuth.flatMap(_.sessionOf(t))),
         telemetryStore,
-        id => sup.getTenantById(id),
         sup,
         restCaller,
         // A token reads the history of the tokens minted from it, at any depth.

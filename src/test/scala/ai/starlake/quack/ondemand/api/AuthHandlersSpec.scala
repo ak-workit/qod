@@ -278,30 +278,26 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       case Right(_) => fail("expected 401")
   }
 
-  it should "resolve a tenant DISPLAY NAME to its surrogate id before forwarding the scope" in {
+  it should "forward the tenant id the resolver answers, not the name as typed" in {
     val profile = AuthenticatedProfile(
       username = "alice",
       role = "admin",
       groups = Set.empty,
       claims = Map.empty,
       authMethod = DbAuthMethod,
-      tenant = Some("t-abc123")
+      tenant = Some("acme")
     )
     val calls = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
-    // Operator typed the human-readable name "acme"; the resolver maps it to id.
+    // The resolver reads an id in any letter case.
     val h = makeHandlers(
       Right(profile),
       calls,
-      resolveTenant = {
-        case "acme"     => Some("t-abc123")
-        case "t-abc123" => Some("t-abc123")
-        case _          => None
-      }
+      resolveTenant = name => Some(name.toLowerCase(java.util.Locale.ROOT)).filter(_ == "acme")
     )
 
-    h.login(LoginRequest("alice", "secret", tenant = Some("acme"))).unsafeRunSync()
+    h.login(LoginRequest("alice", "secret", tenant = Some("Acme"))).unsafeRunSync()
 
-    calls.head._1 shouldBe AuthScope.Tenant("t-abc123")
+    calls.head._1 shouldBe AuthScope.Tenant("acme")
   }
 
   it should "accept the tenant id directly (resolver is identity on a known id)" in {

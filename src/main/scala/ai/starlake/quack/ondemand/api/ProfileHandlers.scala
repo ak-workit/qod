@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.model.{Tenant, TenantDb}
+import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.{PoolState, PoolSupervisor}
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
 import ai.starlake.quack.ondemand.telemetry.{StatementQuery, TelemetryStore, UsageQuery}
@@ -18,9 +18,8 @@ import java.time.temporal.ChronoUnit
   * verified session and from nowhere else -- no route accepts a tenant or user input -- so these
   * endpoints cannot be aimed at another principal. Rows are matched on:
   *   - `username`, exactly as recorded by the FlightSQL router, and
-  *   - the session tenant's ALIAS SET (`{id, displayName}`), because telemetry and the statement
-  *     ring carry whichever shape the router held at execution time. This mirrors the allow-set
-  *     that [[StatementHistoryHandlers]] builds for tenant admins;
+  *   - the id of the session's tenant, which is what telemetry and the statement ring record, never
+  *     its display name: one tenant's display name can be another tenant's id;
   *   - for a personal access token, the token that ran the statement: the caller's own, or one
   *     minted from it (`tokensMintedFrom`: the owner's tokens below that one, not it). A token
   *     never reads what its owner ran from the console or with another token. The usage counts are
@@ -29,12 +28,11 @@ import java.time.temporal.ChronoUnit
   * The tenant scope is keyed off the session SCOPE, not `profile.tenant`: only a superuser matches
   * on username alone across tenants. A non-superuser whose profile carries no tenant (a
   * system-realm login in OIDC mode) falls back to its `manageableTenants`, and a non-superuser with
-  * neither gets an empty alias set that matches nothing: fail closed, never an unfiltered window. A
+  * neither gets an empty set that matches nothing: fail closed, never an unfiltered window. A
   * caller whose credential no longer resolves (a session that expired between the guard and the
   * handler) has no identity to scope by and gets `400 no_session_identity`.
   *
-  * `tenantById` is a lookup seam (`PoolSupervisor.getTenantById` in production) and `now` is
-  * injectable, so the whole contract is testable without Postgres.
+  * `now` is injectable, so the whole contract is testable without Postgres.
   *
   * `sessionOf` is the composed bearer lookup (session JWT first, then PAT), not the raw
   * `SessionTokenStore`: a personal access token authenticates AS its owning user and must see the
@@ -43,7 +41,6 @@ import java.time.temporal.ChronoUnit
 final class ProfileHandlers(
     sessionOf: String => Option[SessionTokenStore.Session],
     telemetry: TelemetryStore,
-    tenantById: String => Option[Tenant],
     // The pool listing: the supervisor's pools and handshake decision, and the resolver that
     // turns the bearer into the caller the routed executor would run (session or PAT).
     sup: PoolSupervisor,
@@ -72,14 +69,14 @@ final class ProfileHandlers(
       val d       = clamp(days, DefaultDays, MaxDays)
       val toTs    = now()
       val fromTs  = toTs.minus(d.toLong, ChronoUnit.DAYS)
-      val aliases = visibleTenantAliases(s)
+      val tenants = visibleTenants(s)
       val result  = telemetry.queryUsage(
-        UsageQuery(groupBy = "user", tenants = aliases, pool = None, from = fromTs, to = toTs)
+        UsageQuery(groupBy = "user", tenants = tenants, pool = None, from = fromTs, to = toTs)
       )
       // The store-side `tenants` filter above is an optimization; this filter is
       // the contract. A store that ignores the hint still cannot widen the view.
       val mine = result.groups.filter { g =>
-        g.username.contains(s.profile.username) && aliases.forall(_.contains(g.tenant))
+        g.username.contains(s.profile.username) && tenants.forall(_.contains(g.tenant))
       }
       UsageResponse(
         from = fromTs.toString,
@@ -125,7 +122,7 @@ final class ProfileHandlers(
         // ones its owner ran another way; the filter below is the contract, as in `usage`.
         val rows = telemetry.searchStatements(
           StatementQuery(
-            tenants = visibleTenantAliases(s),
+            tenants = visibleTenants(s),
             user = Some(s.profile.username),
             limit = clamp(limit, DefaultLimit, MaxStatements),
             patIds = tokens
@@ -146,12 +143,12 @@ final class ProfileHandlers(
         s      <- requireSession(token)
         tokens <- ranWith(token)
         run    <- {
-          val aliases = visibleTenantAliases(s)
+          val tenants = visibleTenants(s)
           HistoryHandlers.runOf(
             id.toLongOption.flatMap(telemetry.statementById),
             r =>
               r.event.username == s.profile.username &&
-                aliases.forall(_.contains(r.event.tenant)) &&
+                tenants.forall(_.contains(r.event.tenant)) &&
                 ranBy(tokens, r.event.patId)
           )
         }
@@ -296,22 +293,12 @@ final class ProfileHandlers(
       case Some(s) => Right(s)
       case None    => Left(NoSessionIdentity)
 
-  /** Tenant alias set the session may see, or None for an unrestricted (superuser) session.
+  /** The ids of the tenants the session may see, or None for an unrestricted (superuser) session.
     * Fail-closed: a non-superuser with no resolvable tenant yields an empty set (matches nothing)
     * rather than dropping the tenant predicate. Keyed on the session SCOPE, never on
     * `profile.tenant` -- a system-realm login in OIDC mode mints `profile.tenant = None` with
     * `superuser = false`, and must still be tenant-confined.
     */
-  private def visibleTenantAliases(s: SessionTokenStore.Session): Option[Set[String]] =
+  private def visibleTenants(s: SessionTokenStore.Session): Option[Set[String]] =
     if s.scope.superuser then None
-    else
-      val ids = s.profile.tenant.map(Set(_)).getOrElse(s.scope.manageableTenants)
-      Some(ids.flatMap(tenantAliases))
-
-  /** Both shapes a recorded tenant may carry. An id that no longer resolves (tenant deleted after
-    * the rows were written) degrades to the id alone rather than to "match anything".
-    */
-  private def tenantAliases(tenantId: String): Set[String] =
-    tenantById(tenantId) match
-      case Some(t) => Set(t.id, t.displayName)
-      case None    => Set(tenantId)
+    else Some(s.profile.tenant.map(Set(_)).getOrElse(s.scope.manageableTenants))

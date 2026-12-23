@@ -59,6 +59,12 @@ class HandshakeAuditSpec extends AnyFlatSpec with Matchers:
     f.rows.head.detail("source") shouldBe "unknown"
   }
 
+  it should "keep the tenant's id in lowercase, however the client spelled it" in {
+    val f = new Fixture
+    f.audit.refused("flightsql", refusal().copy(tenant = Some("ACME")))
+    f.rows.map(_.tenant) shouldBe List(Some("acme"))
+  }
+
   it should "strip control characters and cut what a stranger typed" in {
     val f = new Fixture
     f.audit.refused("quack", refusal(user = Some("al\u0000ice\n" + "x" * 1000)))

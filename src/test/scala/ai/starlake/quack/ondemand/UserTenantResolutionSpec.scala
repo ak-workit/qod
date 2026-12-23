@@ -2,7 +2,14 @@ package ai.starlake.quack.ondemand
 
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.api.{UserCreateRequest, UserHandlers}
+import ai.starlake.quack.ondemand.api.{
+  AddTenantLocationRequest,
+  PoolPermissionHandlers,
+  TenantLocationHandlers,
+  TenantLocationListRequest,
+  UserCreateRequest,
+  UserHandlers
+}
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.rbac.UserMemberships
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
@@ -14,9 +21,9 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.util.Try
 
-/** A tenant named by a caller resolves to one tenant id, and the user list and user create both
-  * check scope on that id and act on it. A display name is unique among display names, but it can
-  * equal another tenant's id: here tenant `beta` is labelled `alpha`, the id of another tenant.
+/** A tenant is named by its id alone, and the user list and user create both check scope on that id
+  * and act on it. A display name is a label that names nothing: it can equal another tenant's id,
+  * and here tenant `beta` is labelled `alpha`, the id of another tenant.
   */
 class UserTenantResolutionSpec extends AnyFlatSpec with Matchers:
 
@@ -99,18 +106,31 @@ class UserTenantResolutionSpec extends AnyFlatSpec with Matchers:
     listed(w, Some("beta"), as = "beta") shouldBe Set("ben")
   }
 
-  it should "resolve a label only when no tenant has it for its id, and check scope on the tenant it finds" in
+  it should "find no tenant by its label, whoever asks" in
     withWorld { w =>
-      listed(w, Some("zeta"), as = "alpha") shouldBe Set("ann")
+      listed(w, Some("zeta"), as = "alpha") shouldBe Set.empty
+      listed(w, Some("zeta"), as = "root") shouldBe Set.empty
       // `alpha` is a tenant's id, so it names that tenant and never beta, which beta's admin does
       // not manage.
       listed(w, Some("alpha"), as = "beta") shouldBe Set.empty
     }
 
-  it should "give a superuser any tenant, by id first" in withWorld { w =>
+  it should "give a superuser any tenant by its id, in any letter case" in withWorld { w =>
     listed(w, Some("alpha"), as = "root") shouldBe Set("ann")
-    listed(w, Some("zeta"), as = "root") shouldBe Set("ann")
+    listed(w, Some("ALPHA"), as = "root") shouldBe Set("ann")
     listed(w, Some("nosuch"), as = "root") shouldBe Set.empty
+  }
+
+  it should "name each user's tenant by its id, in the row and in its pool grants" in withWorld {
+    w =>
+      // The label of beta is alpha's id: shown as the tenant, it named the wrong one.
+      def rows(tenant: Option[String], as: String) =
+        w.handlers.listUsers(tenant, Some(as))(scopeOf).unsafeRunSync() match
+          case Right(r)  => r.users
+          case Left(err) => fail(s"user list refused: $err")
+      rows(Some("beta"), "root").map(_.tenant) shouldBe List(Some("beta"))
+      rows(None, "beta").map(u => (u.username, u.tenant)) shouldBe List(("ben", Some("beta")))
+      create(w, "beta", "bea", as = "beta").toOption.get.poolGrants shouldBe List("beta/*")
   }
 
   "Creating a user" should "check scope on the tenant it creates the user in" in withWorld { w =>
@@ -123,7 +143,51 @@ class UserTenantResolutionSpec extends AnyFlatSpec with Matchers:
 
   it should "create the user in the tenant its admin named" in withWorld { w =>
     create(w, "alpha", "amy", as = "alpha").isRight shouldBe true
-    create(w, "zeta", "zoe", as = "alpha").isRight shouldBe true
-    w.stored("alpha") shouldBe Set("ann", "amy", "zoe")
+    w.stored("alpha") shouldBe Set("ann", "amy")
     w.stored("beta") shouldBe Set("ben")
   }
+
+  it should "find no tenant by its label" in withWorld { w =>
+    create(w, "zeta", "zoe", as = "alpha").isLeft shouldBe true
+    // The answer a name no tenant holds gets, but for that name.
+    def refusal(name: String) = create(w, name, "zoe", as = "root").left.toOption
+      .map((status, err) => (status, err.error, err.message.replace(name, "<name>")))
+    refusal("zeta") should not be empty
+    refusal("zeta") shouldBe refusal("nosuch")
+    w.stored("alpha") shouldBe Set("ann")
+    w.stored("beta") shouldBe Set("ben")
+  }
+
+  "The pool grant list" should "answer nothing for a tenant it cannot find, never every tenant" in
+    withWorld { w =>
+      def tenants(tenant: Option[String], as: String): Set[String] =
+        new PoolPermissionHandlers(w.sup, w.handlers)
+          .list(tenant, None, None, Some(as))(scopeOf)
+          .unsafeRunSync() match
+          case Right(r)  => r.permissions.map(_.tenantId).toSet
+          case Left(err) => fail(s"pool grant list refused: $err")
+      tenants(None, as = "root") shouldBe Set("alpha", "beta")
+      tenants(Some("ALPHA"), as = "root") shouldBe Set("alpha")
+      // `zeta` is only alpha's label.
+      tenants(Some("zeta"), as = "root") shouldBe Set.empty
+      tenants(Some("nosuch"), as = "root") shouldBe Set.empty
+      tenants(None, as = "alpha") shouldBe Set("alpha")
+      tenants(Some("zeta"), as = "alpha") shouldBe Set.empty
+    }
+
+  "A tenant admin" should "name their tenant in any letter case, and no other tenant" in
+    withWorld { w =>
+      val handlers                        = new TenantLocationHandlers(w.sup, Some("/files"))
+      def add(tenant: String, as: String) =
+        handlers
+          .add(AddTenantLocationRequest(tenant, "/files/alpha/in"), Some(as))(scopeOf)
+          .unsafeRunSync()
+      add("ALPHA", as = "beta").left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
+      add("ALPHA", as = "alpha").isRight shouldBe true
+      w.store.listTenantLocations("alpha").map(_.location) shouldBe List("/files/alpha/in/")
+      handlers
+        .list(TenantLocationListRequest("Alpha"), Some("alpha"))(scopeOf)
+        .unsafeRunSync()
+        .toOption
+        .map(_.locations.size) shouldBe Some(1)
+    }

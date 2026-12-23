@@ -15,13 +15,6 @@ import sttp.model.StatusCode
   */
 object TenantDbGate:
 
-  /** Resolve a tenant request value (surrogate id OR display name) to the canonical id via the
-    * supervisor cache. Distinct from [[HandlerResolvers.resolveTenantId]], which resolves against
-    * `sup.listTenants()` with a lowercased display-name fallback.
-    */
-  def resolveTenantId(sup: PoolSupervisor, raw: String): Option[String] =
-    sup.getTenantById(raw).orElse(sup.getTenant(raw)).map(_.id)
-
   def apply(
       sup: PoolSupervisor,
       rawTenant: String,
@@ -33,7 +26,7 @@ object TenantDbGate:
   ): Either[(StatusCode, ErrorResponse), (String, String)] =
     def err(code: StatusCode, error: String, msg: String) =
       Left((code, ErrorResponse(error, msg)))
-    resolveTenantId(sup, rawTenant) match
+    HandlerResolvers.resolveTenantId(sup, rawTenant) match
       case None =>
         err(StatusCode.NotFound, "not_found", s"tenant '$rawTenant' is not registered")
       case Some(tid) =>

@@ -6,9 +6,8 @@ import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import cats.effect.IO
 import sttp.model.StatusCode
 
-/** REST handlers for the role surface (`/api/role/...`). Resolves the `tenant` query/body field to
-  * a surrogate id via the supervisor's tenant cache so the UI can keep typing display names while
-  * the Postgres rows stay keyed by `qodstate_tenant.id`.
+/** REST handlers for the role surface (`/api/role/...`). The `tenant` query/body field names a
+  * tenant by its id, in any letter case ([[HandlerResolvers.resolveTenantId]]).
   *
   * Every mutating endpoint enforces a per-request tenant-scope check before touching the store
   * (body-tenant for create/list; id-of-resource for delete/grant/revoke/list). See

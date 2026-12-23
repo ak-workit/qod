@@ -360,18 +360,18 @@ final class TenantDbHandlers(
   def listTenantDbs(tenant: String, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[TenantDbListResponse] =
-    // Resolve to the tenant id before the scope check (the query param may be a
-    // display name); an unknown tenant falls through on the raw value, so an
-    // out-of-scope session gets the same 403 whether the tenant exists or not
-    // (no existence leak) while a superuser keeps the empty-list response.
-    val tid = sup.getTenantById(tenant).orElse(sup.getTenant(tenant)).map(_.id).getOrElse(tenant)
+    // Resolve to the tenant id before the scope check; an unknown tenant falls
+    // through on the raw value, so an out-of-scope session gets the same 403
+    // whether the tenant exists or not (no existence leak) while a superuser
+    // keeps the empty-list response.
+    val tid = HandlerResolvers.resolveTenantId(sup, tenant).getOrElse(tenant)
     TenantScopeCheck.reject(apiKey, tid)(scopeOf) match
       case Some(err) => IO.pure(Left(err))
       case None      =>
         IO.blocking {
           Right(
             TenantDbListResponse(
-              sup.listTenantDbsByTenant(tenant).map(td => toResponse(tenant, td, scopeOf(apiKey)))
+              sup.listTenantDbsByTenant(tid).map(td => toResponse(tid, td, scopeOf(apiKey)))
             )
           )
         }
