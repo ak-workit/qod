@@ -1,0 +1,34 @@
+# Version updates are on for the GitHub Actions only: one pull request a month.
+#
+# ui/ and cli/ get security updates only (a limit of 0 turns their version updates off), grouped so
+# that a batch of advisories is one pull request per folder. No check on a pull request builds or
+# tests the UI, so routine bumps there would go in untested.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      ui-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /cli
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      cli-security:
+        applies-to: security-updates
+        patterns: ["*"]

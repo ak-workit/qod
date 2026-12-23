@@ -1,0 +1,49 @@
+# CodeQL on the UI and the CLI. It has no Scala support, so the manager is not covered here:
+# trivy.yml covers the libraries it ships, nothing reads its source.
+#
+# Findings go to the Security tab, and on a pull request only the new ones are shown. Not a required
+# check. Weekly as well, as the queries change when the code does not.
+name: codeql
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.ts", "**.tsx", "**.js", "**.py", ".github/workflows/codeql.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["**.ts", "**.tsx", "**.js", "**.py", ".github/workflows/codeql.yml"]
+  schedule:
+    - cron: "23 4 * * 1" # Mondays 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: ${{ matrix.language }}
+    # Forks get the file too; only this repository runs it on a schedule.
+    if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # security-events: the findings upload. GitHub also accepts it from a fork's pull request.
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
