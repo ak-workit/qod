@@ -386,16 +386,37 @@ final class PatHandlers(
       val id                 = req.id.trim
       val (uid, isReachable) = reachable(caller, id)
       if !isReachable then
-        audit.rest(token, "auth", AuditActions.AuthPatRevoke, "denied", target = Some(id))
+        denied(token, AuditActions.AuthPatRevoke, id)
         Left(notFound)
       else
         val revokedIds = pats.revoke(uid, id)
         if revokedIds.nonEmpty then Right(afterRevoke(token, id, revokedIds))
         else
-          audit.rest(token, "auth", AuditActions.AuthPatRevoke, "denied", target = Some(id))
+          denied(token, AuditActions.AuthPatRevoke, id)
           Left(notFound)
     }
   }
+
+  /** The row of a refused revoke or delete, its owner's or an admin's: `id` is the target only when
+    * it has a token id's shape, as it is what the caller sent and a pasted token would be stored
+    * otherwise.
+    */
+  private def denied(
+      token: Option[String],
+      action: String,
+      id: String,
+      tenant: Option[String] = None,
+      who: Map[String, String] = Map.empty
+  ): Unit =
+    audit.rest(
+      token,
+      "auth",
+      action,
+      "denied",
+      tenant = tenant,
+      target = Option.when(PatHandlers.isPatId(id))(id),
+      detail = who
+    )
 
   /** What follows a committed revoke of `id`, its owner's or an admin's: the statements of every
     * revoked token are killed here and on the other replicas, and the revoke is audited.
@@ -466,17 +487,7 @@ final class PatHandlers(
           if own.forall(pats.isInSubtree(user.id, _, id)) then pats.revoke(user.id, id) else Nil
         _ <- Either.cond(revokedIds.nonEmpty, (), notFound)
       yield afterRevoke(token, id, revokedIds, user.tenant, who)
-    // The target only when it has a token id's shape: a pasted token would be one otherwise.
-    if out.isLeft then
-      audit.rest(
-        token,
-        "auth",
-        AuditActions.AuthPatRevoke,
-        "denied",
-        tenant = found.flatMap(_.tenant),
-        target = Option.when(PatHandlers.isPatId(id))(id),
-        detail = who
-      )
+    if out.isLeft then denied(token, AuditActions.AuthPatRevoke, id, found.flatMap(_.tenant), who)
     out
   }
 
@@ -508,7 +519,7 @@ final class PatHandlers(
       val id                 = req.id.trim
       val (uid, isReachable) = reachable(caller, id)
       if !isReachable then
-        audit.rest(token, "auth", AuditActions.AuthPatDelete, "denied", target = Some(id))
+        denied(token, AuditActions.AuthPatDelete, id)
         Left(notFound)
       else
         pats.delete(uid, id) match
@@ -516,7 +527,7 @@ final class PatHandlers(
             audit.rest(token, "auth", AuditActions.AuthPatDelete, "ok", target = Some(id))
             Right(())
           case PatStore.DeleteOutcome.Live =>
-            audit.rest(token, "auth", AuditActions.AuthPatDelete, "denied", target = Some(id))
+            denied(token, AuditActions.AuthPatDelete, id)
             Left(
               (
                 StatusCode.BadRequest,
@@ -524,7 +535,7 @@ final class PatHandlers(
               )
             )
           case PatStore.DeleteOutcome.NotFound =>
-            audit.rest(token, "auth", AuditActions.AuthPatDelete, "denied", target = Some(id))
+            denied(token, AuditActions.AuthPatDelete, id)
             Left(notFound)
     }
   }

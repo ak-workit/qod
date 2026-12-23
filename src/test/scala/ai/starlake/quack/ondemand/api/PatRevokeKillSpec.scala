@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.{SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, UserStore}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
@@ -252,4 +253,60 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       )
       denied.foreach(_.detail.get("by") shouldBe Some("admin"))
       auditStore.events.mkString should not include "pasted-secret"
+    }
+
+  /** What an owner's refused `revoke` and `delete` leave in the audit log, as `caller` makes them
+    * for each of `ids`: the targets, in order, revokes first.
+    */
+  private def refusedTargets(
+      users: UserStore,
+      pats: PatStore,
+      caller: SessionTokenStore => String,
+      ids: List[String]
+  ): (List[Option[String]], String) =
+    val auditStore = new RecordingTelemetryStore
+    val sessions   = new SessionTokenStore()
+    val h          = new PatHandlers(
+      pats,
+      sessions,
+      userOf = (tenant, username) => users.userIdOf(tenant, username).flatMap(users.userById),
+      userById = _ => None,
+      audit = new AuditRecorder(auditStore, _ => None)
+    )
+    val token = Some(caller(sessions))
+    ids.foreach(id =>
+      h.revoke(token, PatRevokeRequest(id)).unsafeRunSync().left.map(_._1) shouldBe
+        Left(StatusCode.NotFound)
+    )
+    ids.foreach(id =>
+      h.delete(token, PatDeleteRequest(id)).unsafeRunSync().left.map(_._1) shouldBe
+        Left(StatusCode.NotFound)
+    )
+    auditStore.events.map(_.outcome).distinct.loneElement shouldBe "denied"
+    (auditStore.events.map(_.target).toList, auditStore.events.mkString)
+
+  it should "record no pasted token when a session's own revoke or delete is refused" in
+    withFreshDb { (users, pats) =>
+      seedUser(users)
+      val unknown         = s"pat-${"0" * 32}"
+      val (targets, rows) = refusedTargets(
+        users,
+        pats,
+        _.mintWithScope(
+          AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, "db"),
+          SessionScope.Superuser
+        ),
+        List(unknown, PatStore.TokenPrefix + "pasted-secret")
+      )
+      targets shouldBe List(Some(unknown), None, Some(unknown), None)
+      rows should not include "pasted-secret"
+    }
+
+  it should "record no pasted token when a token's own revoke or delete is refused" in
+    withFreshDb { (users, pats) =>
+      val uid             = seedUser(users)
+      val (root, raw)     = pats.mint(uid, "root", TokenRestriction.Unrestricted, None, 0)
+      val (targets, rows) = refusedTargets(users, pats, _ => raw, List(root.id, raw))
+      targets shouldBe List(Some(root.id), None, Some(root.id), None)
+      rows should not include raw
     }

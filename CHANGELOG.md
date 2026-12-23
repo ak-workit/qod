@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- **A personal access token pasted in place of its id is no longer stored in the audit log.** When
+  `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
+  the audit row kept it as its target, a whole token included. Rows already written are not changed:
+  look in the audit log for a target starting with `qod_pat_`, and revoke that token.
 - **A node that does not answer no longer delays a revocation.** Revoking a personal access token,
   or a chat client's MCP OAuth grant, stopped its statements one after another, about 2 s for each
   one on such a node, before it answered and, under HA, before the other replicas were told. Each
