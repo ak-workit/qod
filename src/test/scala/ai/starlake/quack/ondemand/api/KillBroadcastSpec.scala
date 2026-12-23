@@ -5,6 +5,10 @@ import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future}
+
 class KillBroadcastSpec extends AnyFlatSpec with Matchers:
 
   private def freshHandlers(registry: ActiveStatementRegistry, history: StatementHistoryStore) =
@@ -59,6 +63,25 @@ class KillBroadcastSpec extends AnyFlatSpec with Matchers:
     h.killByPats(Set("pat-shared")) shouldBe 2
     registry.list().map(_.id) shouldBe List(idSession)
     history.snapshot(10).map(_.status) shouldBe List("killed", "killed")
+
+  it should "take and count every statement at once, and stop each apart" in:
+    val registry = new ActiveStatementRegistry()
+    val history  = new StatementHistoryStore()
+    val h        = freshHandlers(registry, history)
+    val held     = new CountDownLatch(1)
+    val stopped  = new CountDownLatch(3)
+    // Nodes that do not answer their interrupt: each handle blocks until released.
+    (1 to 3).foreach { i =>
+      val id = registry.register("agent", "acme", "bi", s"n$i", "SELECT 1", patId = Some("pat-a"))
+      registry.attachCancel(id, () => { stopped.countDown(); held.await() })
+    }
+    val killed = Future(h.killByPats(Set("pat-a")))(using ExecutionContext.global)
+    try
+      Await.result(killed, 5.seconds) shouldBe 3
+      registry.list() shouldBe Nil
+      history.snapshot(10).map(_.status) shouldBe List("killed", "killed", "killed")
+      stopped.await(5, TimeUnit.SECONDS) shouldBe true
+    finally held.countDown()
 
   "expireOverdue" should "stop the statements past their deadline and record each as timeout" in:
     val registry = new ActiveStatementRegistry()

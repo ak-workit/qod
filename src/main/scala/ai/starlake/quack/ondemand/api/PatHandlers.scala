@@ -409,17 +409,17 @@ final class PatHandlers(
   ): PatRevokeResponse =
     val ids = revokedIds.toSet
     // Order is load-bearing: the cascade has committed, so no new statement can start with any
-    // of these ids, and nothing is killed while its token is still live. The other replicas are
-    // told first, since a local kill can wait on a node that does not answer. A failure of either
-    // must not turn a successful revoke into an error: it is logged and flagged in the audit row,
-    // and a statement left running stays bounded by its own timeout.
-    val castAttempt = scala.util.Try(broadcastKill(ids))
-    castAttempt.failed.foreach(e =>
-      logger.warn(s"pat revoke $id: kill broadcast failed for ${ids.size} revoked ids", e)
-    )
+    // of these ids, and nothing is killed while its token is still live. The local kill comes
+    // first: it waits on no node, while the broadcast waits on the control plane. A failure of
+    // either must not turn a successful revoke into an error: it is logged and flagged in the
+    // audit row, and a statement left running stays bounded by its own timeout.
     val killAttempt = scala.util.Try(killStatements(ids))
     killAttempt.failed.foreach(e =>
       logger.warn(s"pat revoke $id: local statement kill failed for ${ids.size} revoked ids", e)
+    )
+    val castAttempt = scala.util.Try(broadcastKill(ids))
+    castAttempt.failed.foreach(e =>
+      logger.warn(s"pat revoke $id: kill broadcast failed for ${ids.size} revoked ids", e)
     )
     val killed = killAttempt.getOrElse(0)
     audit.rest(

@@ -12,8 +12,10 @@
 
 ### Fixed
 
-- **A revoked token's statements end on the other replicas even when a node here does not answer.**
-  Under HA, the other replicas are now told before this one stops its own statements.
+- **A node that does not answer no longer delays a revocation.** Revoking a personal access token,
+  or a chat client's MCP OAuth grant, stopped its statements one after another, about 2 s for each
+  one on such a node, before it answered and, under HA, before the other replicas were told. Each
+  statement is now stopped on its own.
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
   others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
   message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left

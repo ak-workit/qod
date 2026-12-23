@@ -1274,9 +1274,9 @@ final case class PatToolsResponse(tools: List[PatToolEntry] = Nil)
 
 final case class PatRevokeRequest(id: String)
 
-/** Outcome of a revoke: `killedStatements` counts the live statements killed synchronously on the
-  * replica that served the call; kills on other replicas are best-effort via qod_pat_kill and land
-  * in statement history as `killed`.
+/** Outcome of a revoke: `killedStatements` counts the live statements stopped on the replica that
+  * served the call; kills on other replicas are best-effort via qod_pat_kill and land in statement
+  * history as `killed`.
   */
 final case class PatRevokeResponse(status: String = "ok", killedStatements: Int = 0)
 

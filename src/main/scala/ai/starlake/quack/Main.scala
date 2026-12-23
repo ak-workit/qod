@@ -1456,7 +1456,7 @@ object Main extends IOApp with LazyLogging:
       userById = store.getUserById,
       audit = auditRecorder,
       maxDepth = mgrCfg.pat.maxDepth,
-      // Revocation also kills: this replica synchronously, the others via qod_pat_kill.
+      // Revocation also kills: this replica at once, the others via qod_pat_kill.
       killStatements = ids => activeStmtHandlers.killByPats(ids),
       broadcastKill = broadcastPatKill
     )

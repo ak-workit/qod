@@ -157,23 +157,23 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
         .map(_.outcome) shouldBe List("ok", "denied")
     }
 
-  it should "tell the other replicas before a local kill that does not return" in
+  it should "kill here before a broadcast that the control plane does not answer" in
     withFreshDb { (users, pats) =>
       val uid         = seedUser(users)
       val (root, raw) = pats.mint(uid, "root", TokenRestriction.Unrestricted, None, 0)
       val (child, _)  = pats.mint(uid, "child", TokenRestriction.Unrestricted, Some(root.id), 1)
-      val sent        = new CountDownLatch(1)
+      val killed      = new CountDownLatch(1)
       val release     = new CountDownLatch(1)
       val h           = new PatHandlers(
         pats,
         new SessionTokenStore(),
         userOf = (_, _) => None,
         userById = _ => None,
-        killStatements = _ => { release.await(30, TimeUnit.SECONDS); 0 },
-        broadcastKill = _ => sent.countDown()
+        killStatements = _ => { killed.countDown(); 0 },
+        broadcastKill = _ => { release.await(30, TimeUnit.SECONDS); () }
       )
       val running = h.revoke(Some(raw), PatRevokeRequest(child.id)).unsafeToFuture()
-      try sent.await(10, TimeUnit.SECONDS) shouldBe true
+      try killed.await(10, TimeUnit.SECONDS) shouldBe true
       finally release.countDown()
       Await.result(running, 30.seconds).isRight shouldBe true
     }
