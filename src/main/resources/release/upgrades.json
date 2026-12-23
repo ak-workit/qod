@@ -299,15 +299,6 @@
         { "when": "before", "boot_refuses_until_done": false, "text": "Name tenants by their id wherever something calls QoD with a display name: scripts, SCIM connectors (their base URL) and manifests written by hand. qod tenant list shows both; a display name now finds no tenant, and a manifest import naming one is refused." },
         { "when": "before", "boot_refuses_until_done": false, "text": "Update what reads the user list: tenant and poolGrants hold the tenant's id where they held its display name." }
       ]
-    },
-    {
-      "version": "0.19.1",
-      "changesets": [],
-      "min_from_version": "0.10.0",
-      "rollback_without_restore": true,
-      "rollback_blocked_by": [],
-      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.19.1/CHANGELOG.md",
-      "steps": []
     }
   ]
 }
