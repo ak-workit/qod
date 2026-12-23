@@ -49,8 +49,8 @@ class CrossReplicaPropagationSpec extends AnyFlatSpec with Matchers:
         pgPass,
         LockSession(1),
         handlers = Map(
-          "qod_topology" -> (_ => supB.restore()),
-          "qod_rbac"     -> (_ => supB.restore())
+          "qod_topology" -> HaCoordinator.Handler.Latest(_ => supB.restore()),
+          "qod_rbac"     -> HaCoordinator.Handler.Latest(_ => supB.restore())
         ),
         onAcquired = () => ()
       )

@@ -1308,19 +1308,19 @@ object Main extends IOApp with LazyLogging:
           meta("pgPassword"),
           haLockSession,
           handlers = Map(
-            "qod_topology"   -> (_ => refreshFromStore()),
-            "qod_rbac"       -> (_ => refreshFromStore()),
-            "qod_revocation" -> { payload =>
+            "qod_topology"   -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            "qod_rbac"       -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            "qod_revocation" -> HaCoordinator.Handler.Every { payload =>
               payload.split('|') match
                 case Array(jti, epoch) =>
                   sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
                 case _ => refreshFromStore()
             },
-            ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> (payload =>
-              activeStmtHandlers.onKillBroadcast(payload)
+            ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> HaCoordinator.Handler.Every(
+              activeStmtHandlers.onKillBroadcast
             ),
-            ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> (payload =>
-              activeStmtHandlers.onPatKillBroadcast(payload)
+            ai.starlake.quack.ondemand.api.PatKillBroadcast.Channel -> HaCoordinator.Handler.Every(
+              activeStmtHandlers.onPatKillBroadcast
             )
           ),
           onAcquired = onAcquired
