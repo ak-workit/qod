@@ -784,14 +784,11 @@ def serve(
     if tail_note:
         typer.echo(tail_note, err=True)
 
-    # Mirrors Names.normalizeTenantDbName's refusal: DuckDB cannot attach a catalog
-    # under the name of an existing one. Caught here so the failure costs no JVM boot.
-    if resolved.name.lower() == tenant.lower():
-        typer.echo(
-            f"error: the database name {resolved.name!r} would equal the tenant name, which "
-            "DuckDB refuses (a catalog cannot shadow an existing one). Pass --name.",
-            err=True,
-        )
+    # The server would refuse these names too, but only after the JVM boot.
+    try:
+        composed_db_name(tenant, resolved.name)
+    except TargetError as exc:
+        typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1)
 
     # DuckDB's file lock is single-writer: a second node attaching the same

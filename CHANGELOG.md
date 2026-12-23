@@ -47,6 +47,16 @@
   tenant, which made one of kind `admin` a superuser.
 - **Turning off MCP OAuth acts on the tenant it names.** A display name was looked up in lowercase,
   so `Acme` could select the tenant whose display name is `acme`, and revoke its grants.
+- **`qod serve` refuses a too-long database name before it starts anything.** The server stores a
+  database as `<tenant>_<name>` and allows 63 characters in total. A name that was too long only
+  with the tenant added was refused after the manager had started. `qod serve` now stops first,
+  shows the full name and its length, and asks for a shorter `--name`.
+
+### Contributors
+
+Thanks to the external contributors whose work ships in this release:
+
+- [@ak-workit](https://github.com/ak-workit) (#520)
 
 ## 0.18.0
 
