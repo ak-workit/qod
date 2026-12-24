@@ -272,8 +272,11 @@ TOKEN=$(curl -s -X POST \
   -d client_id=qod-flightsql \
   -d client_secret=qod-flightsql-secret \
   -d username=admin -d password=admin \
-  | jq -r .access_token)
+  -d scope=openid \
+  | jq -r .id_token)
 ```
+
+Take the ID token, not the access token: the edge accepts a token only when its `aud` holds the client ID (`qod-flightsql`), and Keycloak puts `account` in the access token's `aud` unless the client has an audience mapper.
 
 The token is a FlightSQL credential: the manager's `AuthenticationService` chain accepts it as a bearer on the FlightSQL edge (ADBC option `adbc.flight.sql.authorization_header` = `Bearer $TOKEN`), and the Keycloak provider runs alongside Basic auth, so `admin/admin` over Basic still works for clients that don't speak OIDC. The REST API does not take IdP tokens: use a `qod login` session or a personal access token there.
 
