@@ -23,8 +23,9 @@
   token the same identity provider had issued for another application was accepted. Before you
   upgrade, set `QOD_AUTH_KEYCLOAK_CLIENT_ID`, `QOD_AUTH_GOOGLE_CLIENT_ID`,
   `QOD_AUTH_AZURE_CLIENT_ID` or `QOD_AUTH_AWS_CLIENT_ID` for each one that is on, and check that the
-  tokens your clients send carry it in `aud`. A Keycloak access token does only with an audience
-  mapper, and a Cognito access token has no `aud`: send the ID token there.
+  tokens your clients send carry it in `aud`. The ID token issued to that client does. A Keycloak
+  access token does only with an audience mapper, and a Cognito access token has no `aud` by
+  default: send the ID token. An install that sets the client ID already sees no change.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
