@@ -53,7 +53,10 @@ private[starlake] object SqlLexer:
     * treats the kept character. The stand-ins make the view a fixpoint: the pre-pass finds nothing
     * to convert in it or in any slice of it, so a statement cut out of the view lexes alone exactly
     * as it lexed in place. A slice of the ORIGINAL text would not: the pre-pass state at a
-    * statement boundary depends on everything before it.
+    * statement boundary depends on everything before it. This holds for valid text only: a kept
+    * space right after a lone high surrogate stays as it is (a stand-in would complete the
+    * surrogate into a real character), so a slice holding it can lex differently. A statement
+    * holding a lone surrogate is refused when it is sent (`QuackProtocol.prepareRequest`).
     */
   def engineView(sql: String): String =
     if sql == null || !sql.exists(isPrepassSpace) then sql
@@ -77,7 +80,8 @@ private[starlake] object SqlLexer:
     * (`query('...')` runs one) must be read from this text: DuckDB pre-passes that SQL again, and a
     * kept space outside every literal of the BODY becomes a space there, where a stand-in would
     * read as an identifier character. The second half of a character beyond U+FFFF can equal a
-    * stand-in (U+1F400 is one), so one after a high surrogate stays as it is.
+    * stand-in (U+1F400 is one), so one after a high surrogate stays as it is. A lone low surrogate
+    * that equals a stand-in cannot be told from one, and maps to a space character too.
     */
   def keptSpacesRestored(view: String): String =
     if view == null || !view.exists(isStandIn) then view
