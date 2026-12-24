@@ -39,7 +39,7 @@
   left and deletes nothing more. Lines that do not fit are still dropped and counted until it
   succeeds.
 - **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
-  then fail without a word. A stop now waits up to 2 s for the running one.
+  then fail without a word. A stop now lets the running one finish.
 
 ## 0.19.0
 

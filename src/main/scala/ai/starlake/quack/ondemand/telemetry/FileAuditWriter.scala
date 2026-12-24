@@ -41,7 +41,6 @@ final class FileAuditWriter(
     move: (Path, Path) => Unit = (from, to) => { Files.move(from, to); () },
     force: FileChannel => Unit = _.force(false)
 ) extends LazyLogging:
-  import FileAuditWriter.FlushWait
   require(maxFiles >= 1, "maxFiles must be at least 1")
 
   private val posix     = path.getFileSystem.supportedFileAttributeViews.contains("posix")
@@ -97,11 +96,9 @@ final class FileAuditWriter(
   }
 
   def close(): Unit =
-    // Interrupting a flush closes the channel, and the last flush below would then fail.
-    syncer.foreach { s =>
-      s.shutdown()
-      if !s.awaitTermination(FlushWait.toMillis, TimeUnit.MILLISECONDS) then s.shutdownNow()
-    }
+    // Never an interrupt: it closes the channel, so the last flush below would fail, and it does not
+    // end a flush the disk is slow to answer. `synchronized` waits for one that is running.
+    syncer.foreach(_.shutdown())
     synchronized {
       if !closed then
         closed = true
@@ -126,8 +123,7 @@ final class FileAuditWriter(
     * the line that did not fit, so a line is never split across two files.
     */
   private def rotate(ch: FileChannel): FileChannel =
-    // A file someone else removed is not shifted: rotating anyway would delete a rotated file per
-    // line while the move kept failing.
+    // A file someone else removed is not shifted: its move would fail on every line.
     if Files.exists(path) then
       // A free slot left by a rotation that failed half way is filled first, so retrying one on
       // every line does not delete a file each time.
@@ -185,9 +181,6 @@ final class FileAuditWriter(
     else FileChannel.open(path, CREATE, WRITE, APPEND)
 
 object FileAuditWriter:
-  /** How long `close` waits for a flush that is running, on a disk that may not answer. */
-  private val FlushWait = 2.seconds
-
   def apply(cfg: AuditFileConfig): FileAuditWriter =
     new FileAuditWriter(
       Path.of(cfg.path),
