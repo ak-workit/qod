@@ -310,7 +310,9 @@ The exchange port is the node port plus one on every runtime (`ExchangePort`), s
 most 65534: the chart refuses a larger `quackNode.port` and a Kubernetes manager a larger
 `QOD_K8S_QUACK_PORT` at boot (`BootPreflight.checkKubernetesNodePort`; `qod fleet join --node-port`
 does not check it yet). The local
-`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+`PortAllocator` leases pairs when the binary serves the exchange, aligned on the range's first port so that
+a port never changes role (on Linux the exchange cannot listen for up to a minute on a port a node just
+served SQL on), Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
 apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
