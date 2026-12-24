@@ -557,6 +557,50 @@ def test_a_subdirectory_that_cannot_be_entered_is_no_crash(tmp_path):
     assert 'VIEW "orders"' in t.init_sql
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="needs a permission the caller is held to",
+)
+def test_a_subdirectory_that_cannot_be_read_is_named(tmp_path):
+    data = tmp_path / "data"
+    _touch(data / "orders" / "a.parquet", data / "orders" / "y=1" / "b.parquet")
+    _touch(data / "regions" / "r.parquet")
+    locked = [data / "orders" / "y=1", data / "regions"]
+    for folder in locked:
+        folder.chmod(0)
+    try:
+        t = resolve(str(data), data_root=tmp_path)
+        with pytest.raises(TargetError, match=r"b cannot be read .*no parquet or csv files"):
+            only = tmp_path / "only"
+            (only / "b").mkdir(parents=True)
+            (only / "b").chmod(0)
+            locked.append(only / "b")
+            resolve(str(only), data_root=tmp_path)
+    finally:
+        for folder in locked:
+            folder.chmod(0o755)
+    assert 'VIEW "orders"' in t.init_sql
+    assert 'VIEW "regions"' not in t.init_sql
+    assert [w.split(" cannot be read")[0] for w in t.warnings] == [str(f) for f in locked[:2]]
+
+
+@pytest.mark.parametrize(
+    "stray", ["_delta_log/1.checkpoint.parquet", "y=1/_temporary/b.PQ", ".b.parquet"]
+)
+def test_a_parquet_under_a_hidden_name_is_named_and_does_not_change_the_view(tmp_path, stray):
+    # `**` on the node goes into hidden folders, so the view reads it. A rerun compares the views,
+    # so a file a tool left there must not make it refuse the same directory.
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet", orders / "b.pq", orders / "c.PQ")
+    before = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert before.warnings == ()
+    _touch(orders / stray)
+    after = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert after.init_sql == before.init_sql
+    [warning] = after.warnings
+    assert f'the view "orders" also reads {stray!r}' in warning
+
+
 def test_stray_files_in_a_parquet_subdirectory_are_left_alone(tmp_path):
     orders = tmp_path / "data" / "orders"
     _touch(

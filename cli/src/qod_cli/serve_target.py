@@ -216,37 +216,49 @@ def _table_views(tables: list[str]) -> list[str]:
     return stmts
 
 
-def _folder_view(name: str, folder: Path) -> tuple[str | None, str | None]:
+def _folder_view(name: str, folder: Path) -> tuple[str | None, list[str]]:
     """A hive-partitioned view over the parquet `folder` holds at any depth, else over its
-    csv, None when it holds neither; and a warning when csv is left out beside parquet.
-    The node's glob is case-sensitive and fails on a pattern that matches nothing, so there
+    csv, None when it holds neither; and the warnings to print. The node's glob is case-sensitive and fails on a pattern that matches nothing, so there
     is one pattern per suffix found, as it is spelled. That takes every file name, but no
     look at a file itself: a folder can hold very many."""
     parquet: set[str] = set()
     csv: set[str] = set()
     csv_files = 0
-    first_csv = hidden_csv = ""
-    for base, subfolders, files in os.walk(folder):
+    first_csv = hidden_csv = hidden_parquet = ""
+    unreadable: list[OSError] = []
+    for base, subfolders, files in os.walk(folder, onerror=unreadable.append):
         subfolders.sort()  # the walk follows this order: the file a message names is stable
         inside = Path(base).relative_to(folder)
         for filename in sorted(files):
             reader = _reader_for(filename)
+            if reader is None:
+                continue
+            hidden = any(part.startswith((".", "_")) for part in (*inside.parts, filename))
             if reader == "read_parquet":
                 parquet.add(_data_suffix(filename))
-            elif reader is None:
-                continue
-            elif any(part.startswith((".", "_")) for part in (*inside.parts, filename)):
+                if hidden:
+                    hidden_parquet = hidden_parquet or (inside / filename).as_posix()
+            elif hidden:
                 # A csv under a `.` or `_` name is some tool's own file, not data to serve.
                 hidden_csv = hidden_csv or (inside / filename).as_posix()
             else:
                 csv.add(_data_suffix(filename))
                 csv_files += 1
                 first_csv = first_csv or (inside / filename).as_posix()
+    warnings = [
+        f"{error.filename} cannot be read ({error.strerror}): its files are not served"
+        for error in unreadable
+    ]
     if not parquet and not csv:
-        return None, None
-    warning = None
+        return None, warnings
+    if hidden_parquet:
+        # Leaving it out would change the view, and a rerun refuses a directory whose views changed.
+        warnings.append(
+            f'the view "{name}" also reads {hidden_parquet!r} in {folder}. A name starting with '
+            "'.' or '_' is usually a tool's own file: if it is not data, move or delete it"
+        )
     if parquet and csv:
-        warning = (
+        warnings.append(
             f'the view "{name}" reads the parquet files of {folder} and leaves out {csv_files} '
             f"csv file(s), such as {first_csv!r}: a view reads one format. To serve them too, "
             "move them to a folder of their own beside it"
@@ -259,7 +271,7 @@ def _folder_view(name: str, folder: Path) -> tuple[str | None, str | None]:
     prefix = _literal(folder)
     patterns = [f"{prefix}/**/*{suffix}" for suffix in sorted(parquet or csv)]
     reader = "read_parquet" if parquet else "read_csv"
-    return _view(name, reader, patterns[0] if len(patterns) == 1 else patterns, True), warning
+    return _view(name, reader, patterns[0] if len(patterns) == 1 else patterns, True), warnings
 
 
 def _views_for_directory(root: Path) -> tuple[list[str], list[str]]:
@@ -288,16 +300,16 @@ def _views_for_directory(root: Path) -> tuple[list[str], list[str]]:
             view_name = sanitize_name(child.name)
             if not view_name:
                 continue
-            view, warning = _folder_view(view_name, child)
+            view, folder_warnings = _folder_view(view_name, child)
+            warnings += folder_warnings
             if view is None:
                 continue
             _claim_view_name(seen, view_name, child.name, f"entries of {root}")
             stmts.append(view)
-            if warning:
-                warnings.append(warning)
     if not stmts:
         raise TargetError(
-            f"no parquet or csv files found under {root}. Point qod serve at a directory "
+            "".join(f"{warning}. " for warning in warnings)
+            + f"no parquet or csv files found under {root}. Point qod serve at a directory "
             "holding .parquet/.csv files, at a single such file, or at a .duckdb file."
         )
     return stmts, warnings
