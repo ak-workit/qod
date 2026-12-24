@@ -340,6 +340,11 @@ trait ControlPlaneStore:
     */
   def getPasswordHash(tenant: Option[String], username: String): Option[String]
 
+  /** What a console session depends on in the row of `(tenant, username)`, read in one statement;
+    * None when there is no such row.
+    */
+  def accountRow(tenant: Option[String], username: String): Option[AccountRow]
+
   /** Upsert a user row carrying its bcrypt hash verbatim. Returns the user id (newly generated for
     * inserts, existing for updates). Unlike [[upsertUserIdentity]] this writes the `password_hash`
     * column. The hash is stored as-is -- the caller is responsible for bcrypt-ing the plaintext

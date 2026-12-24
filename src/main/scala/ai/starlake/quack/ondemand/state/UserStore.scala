@@ -522,7 +522,8 @@ final class UserStore(
     * Only rows of the realm count in these cases: in a tenant realm, a disabled row of another
     * tenant neither denies nor stops the fallback.
     *
-    * Returns one `UserGrant` per enabled row. Order is unspecified.
+    * Returns one `UserGrant` per enabled row, naming the email that matched it when the fallback
+    * did. Order is unspecified.
     */
   def grantsForIdentity(
       realm: LoginRealm,
@@ -536,12 +537,12 @@ final class UserStore(
         case Lookup.Missing     =>
           email
             .filter(e => e.nonEmpty && e != identity)
-            .map(lookupByUsername(c, realm, _))
-            .map {
-              case Lookup.AllDisabled => Nil
-              case Lookup.Found(gs)   => gs
-              case Lookup.Missing     => Nil
-            }
+            .map(e =>
+              lookupByUsername(c, realm, e) match
+                case Lookup.AllDisabled => Nil
+                case Lookup.Found(gs)   => gs.map(_.copy(matchedEmail = Some(e)))
+                case Lookup.Missing     => Nil
+            )
             .getOrElse(Nil)
     }
 

@@ -28,13 +28,15 @@ final case class ManagerContext(
     /** Resolves the caller's credential (the X-API-Key header or `qod_session` cookie value, None
       * when the request carried neither) to its scope, PAT-aware and total: no credential, or one
       * that does not resolve, is `SessionScope.NoAccess`. Same seam core handlers use for
-      * TenantScopeCheck / SuperuserCheck. Exempt from the SPI stability promise, like supervisor
-      * and users.
+      * TenantScopeCheck / SuperuserCheck. It can read the control-plane database (a session's
+      * account rows, a PAT's verify), so call it inside `IO.blocking`, and it throws when that
+      * database does not answer. Exempt from the SPI stability promise, like supervisor and users.
       */
     scopeOf: ai.starlake.quack.ondemand.auth.SessionScope.Resolver,
     /** Resolves a session JWT to the full session (identity + scope), None for anything else (a
       * personal access token included). scopeOf is the scope-only projection; portal-style modules
-      * need the caller's username/tenant too. Exempt from the SPI stability promise.
+      * need the caller's username/tenant too. A session whose account changed since the login is
+      * None. Reads the database and throws like `scopeOf`. Exempt from the SPI stability promise.
       */
     sessionOf: String => Option[ai.starlake.quack.ondemand.api.SessionTokenStore.Session],
     /** The caller behind a credential (the same input as `scopeOf`) as a platform caller: a

@@ -495,6 +495,11 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
       )
     )
 
+  def accountRow(tenant: Option[String], username: String): Option[AccountRow] =
+    findUser(tenant, username).map(u =>
+      AccountRow(u.id, u.kind, u.enabled, passwordHashes.getOrElse(u.id, ""))
+    )
+
   def getPasswordHash(tenant: Option[String], username: String): Option[String] =
     findUser(tenant, username).flatMap(u => passwordHashes.get(u.id))
 

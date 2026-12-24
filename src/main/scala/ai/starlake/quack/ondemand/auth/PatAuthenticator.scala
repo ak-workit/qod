@@ -213,7 +213,7 @@ final class PatAuthenticator(
 
   private def scopeFor(user: RbacUser): SessionScope =
     val manageable = (UserGrant(user.tenant, user.kind) :: grantsFor(user)).collect {
-      case UserGrant(Some(t), r) if r.equalsIgnoreCase("admin") => t
+      case UserGrant(Some(t), r, _) if r.equalsIgnoreCase("admin") => t
     }.toSet
     SessionScope(
       superuser = user.isSuperuser,

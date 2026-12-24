@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { Navigate, useParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import {
   DEFAULT_PROFILE_SECTION,
@@ -39,8 +39,9 @@ function mergeDays(days: UsageDayEntry[][]): UsageDayEntry[] {
 /** One section of the Profile, the one the URL names (`/settings/profile/<section>`); each has its own
  *  entry under Profile in the sidebar. A section this session cannot open goes to the first one. */
 export default function Profile() {
-  const { username, tenant, role, superuser, staff } = useAuth();
+  const { username, tenant, role, superuser, staff, login, logout } = useAuth();
   const { section } = useParams();
+  const navigate = useNavigate();
   const visible = profileSectionVisible(section, { staff, superuser });
   const needsStats = visible && (section === 'usage' || section === 'statements');
 
@@ -68,12 +69,24 @@ export default function Profile() {
         currentPassword,
         newPassword,
       });
-      setPwNotice('Password changed. Your session stays signed in.');
+    } catch (e) {
+      setPwErr(errorMessage(e));
+      setPwBusy(false);
+      return;
+    }
+    // The change ended every session opened with the old password, this one included.
+    try {
+      await login(username ?? '', newPassword, tenant ?? undefined);
+      setPwNotice('Password changed. Your other sessions are signed out.');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-    } catch (e) {
-      setPwErr(errorMessage(e));
+    } catch {
+      navigate('.', {
+        replace: true,
+        state: { notice: 'Password changed - sign in with your new password.' },
+      });
+      await logout();
     } finally {
       setPwBusy(false);
     }

@@ -348,7 +348,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
       pats = new PatStore(url, TestPostgres.pgUser, TestPostgres.pgPass, PatStore.NoCeiling)
       val patsH = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None
       )

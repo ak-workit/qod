@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.SessionScope
 import org.scalatest.flatspec.AnyFlatSpec
@@ -47,7 +48,7 @@ class SessionTokenStoreLookupResultSpec extends AnyFlatSpec, Matchers:
 
   it should "return Invalid for a JWT signed with a different secret (rotated key)" in {
     val (mintStore, _) = fixture()
-    val token          = mintStore.mintWithScope(profile, scope)
+    val token          = mintStore.mintFor(profile, scope)
     val readStore      = new SessionTokenStore(
       secret = "other-secret-padding-padding-padding-padding=",
       maxLifetime = 10.minutes,
@@ -58,21 +59,21 @@ class SessionTokenStoreLookupResultSpec extends AnyFlatSpec, Matchers:
 
   it should "return Expired for a token whose exp is in the past" in {
     val (s, now) = fixture(maxLifetime = 5.minutes)
-    val token    = s.mintWithScope(profile, scope)
+    val token    = s.mintFor(profile, scope)
     now.set(now.get().plusSeconds(10 * 60))
     s.lookupResult(token) shouldBe SessionTokenStore.LookupResult.Expired
   }
 
   it should "return Revoked for a still-valid token whose jti is on the denylist" in {
     val (s, _) = fixture()
-    val token  = s.mintWithScope(profile, scope)
+    val token  = s.mintFor(profile, scope)
     s.revoke(token)
     s.lookupResult(token) shouldBe SessionTokenStore.LookupResult.Revoked
   }
 
   it should "return Ok with the reconstructed session for a fresh valid token" in {
     val (s, _) = fixture()
-    val token  = s.mintWithScope(profile, scope)
+    val token  = s.mintFor(profile, scope)
     s.lookupResult(token) match
       case SessionTokenStore.LookupResult.Ok(session) =>
         session.profile.username shouldBe "alice"
@@ -83,7 +84,7 @@ class SessionTokenStoreLookupResultSpec extends AnyFlatSpec, Matchers:
   // Backward compat: existing callers shouldn't see behaviour shifts.
   "get" should "still return Some for a fresh token and None for any failure reason" in {
     val (s, now) = fixture(maxLifetime = 5.minutes)
-    val token    = s.mintWithScope(profile, scope)
+    val token    = s.mintFor(profile, scope)
     s.get(token) shouldBe defined
 
     s.get("") shouldBe empty

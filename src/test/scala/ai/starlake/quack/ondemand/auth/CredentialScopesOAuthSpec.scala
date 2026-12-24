@@ -27,6 +27,7 @@ class CredentialScopesOAuthSpec extends AnyFlatSpec with Matchers:
     new SessionTokenStore(),
     None,
     _ => None,
+    TestAccounts.everyone(),
     oauthSessionOf = t => Option.when(t == Token)(session)
   )
 

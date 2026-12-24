@@ -123,7 +123,7 @@ class McpPlatformToolsSpec extends AnyFlatSpec with Matchers:
 
       val patsH = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None
       )

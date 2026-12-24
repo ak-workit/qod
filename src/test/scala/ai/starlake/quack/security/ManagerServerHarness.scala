@@ -196,8 +196,41 @@ object ManagerServerHarness:
       supervisor: PoolSupervisor,
       // The server's own credential resolver as a platform caller (CredentialScopes, as Main hands
       // it to modules in ManagerContext.platformCallerOf), for a module the spec does not start.
-      platformCallerOf: Option[String] => Option[ai.starlake.quack.spi.PlatformCaller]
+      platformCallerOf: Option[String] => Option[ai.starlake.quack.spi.PlatformCaller],
+      // What the server checks its sessions with, over `store`'s rows.
+      standing: ai.starlake.quack.ondemand.auth.AccountStanding
   ):
+
+    /** A session as a login mints it, bound to the rows it names in `store`, for the logins this
+      * harness does not run (an SSO one). `account` is the rows' user name when it is not the
+      * session's own. The rows must exist.
+      */
+    def openSession(
+        profile: ai.starlake.quack.edge.auth.AuthenticatedProfile,
+        scope: ai.starlake.quack.ondemand.auth.SessionScope,
+        account: Option[String] = None
+    ): String =
+      val name = account.getOrElse(profile.username)
+      tokens.mintWithScope(
+        profile,
+        scope,
+        standing
+          .bind(name, profile, scope, before = None)
+          .getOrElse(
+            throw new IllegalStateException(s"no row '$name' gives this session its rights")
+          )
+      )
+
+    /** The session of a superuser who signed in through an identity provider as `username`, matched
+      * to the row `account` by its verified email.
+      */
+    def ssoSuperuserSession(username: String, account: String): String =
+      openSession(
+        ai.starlake.quack.edge.auth
+          .AuthenticatedProfile(username, "admin", Set.empty, Map.empty, "oidc", None),
+        ai.starlake.quack.ondemand.auth.SessionScope.Superuser,
+        Some(account)
+      )
 
     /** A session of a new tenant-less `staff` row `username` holding one platform role with
       * `permissions` (issue #274). The row and the role are written to the store, the supervisor's
@@ -214,7 +247,7 @@ object ManagerServerHarness:
       val role = store.insertPlatformRole("r-" + username, None, permissions)
       store.setUserPlatformRoles(id, Set(role.id))
       supervisor.restore()
-      tokens.mintWithScope(
+      openSession(
         ai.starlake.quack.edge.auth.AuthenticatedProfile(
           username,
           ai.starlake.quack.ondemand.state.UserKind.Staff,
@@ -489,11 +522,16 @@ object ManagerServerHarness:
     // credential resolver (session JWT checked live, then PAT) backs every scope and session
     // lookup below, the ManagerServer's own included.
     val livePatAuth = patAuth.map(_.withStaffPrincipal(sup.staffPrincipal))
+    val standing    = new ai.starlake.quack.ondemand.auth.AccountStanding(
+      store.accountRow,
+      () => sup.policyVersions.generation
+    )
     val credentials =
       new ai.starlake.quack.ondemand.auth.CredentialScopes(
         sessions,
         livePatAuth,
         sup.staffPrincipal,
+        standing,
         oauthSessionOf = t => mcpOAuthAuth.flatMap(_.sessionOf(t))
       )
     // A session JWT only, checked live (Main's jwtSessionOf): RestCaller resolves a PAT itself.
@@ -565,8 +603,9 @@ object ManagerServerHarness:
       audit = audit,
       events = events,
       patSessionOf = t => livePatAuth.flatMap(_.sessionOf(t)),
-      // Mirror Main: whoami checks a staff session against its live row.
-      enrichSession = credentials.enrich,
+      // Mirror Main: whoami checks a session against its account's rows.
+      liveSession = credentials.live,
+      standing = standing,
       // The spec's token store, when it has one, resolving the owner as the PAT routes do.
       patMaximumFor = (tenant, username) =>
         patStore.flatMap(pats =>
@@ -601,7 +640,8 @@ object ManagerServerHarness:
       ),
       mail = new ai.starlake.quack.mail.LogMailSender(),
       resolveTenant = raw => sup.getTenantById(raw).map(_.id),
-      publicBaseUrl = ""
+      publicBaseUrl = "",
+      onPasswordReset = () => standing.invalidateAll()
     )
 
     // Mounted only when the spec supplies a (Postgres-backed) PAT store.
@@ -609,7 +649,7 @@ object ManagerServerHarness:
     val patHandlers = patStore.map { pats =>
       new ai.starlake.quack.ondemand.api.PatHandlers(
         pats,
-        sessions,
+        jwtSessionOf,
         patUserOf.getOrElse((tenant, username) => store.findUser(tenant, username)),
         store.getUserById,
         audit = audit,
@@ -1015,6 +1055,7 @@ object ManagerServerHarness:
       oauthGrants = oauthGrantHandlers,
       mcpOAuthIssuer = mcpOAuth.map(_.issuer),
       staffPrincipal = sup.staffPrincipal,
+      accountStanding = standing,
       icebergCatalog = icebergSourcesOf.map { sourcesOf =>
         new IcebergCatalogHandlers(
           sup,
@@ -1080,6 +1121,7 @@ object ManagerServerHarness:
       store = store,
       supervisor = sup,
       platformCallerOf = credentials.platformCallerOf,
+      standing = standing,
       shutdown = () => {
         closeHttpClient()
         // Release the server. Ember's default shutdown drain is 30 s which

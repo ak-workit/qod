@@ -1065,6 +1065,35 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
+  def accountRow(tenant: Option[String], username: String): Option[AccountRow] = withConn { c =>
+    val columns = "SELECT id, kind, enabled, password_hash FROM qodstate_user"
+    val ps      = tenant match
+      case Some(t) =>
+        val p = c.prepareStatement(s"$columns WHERE tenant = ? AND username = ?")
+        p.setString(1, t)
+        p.setString(2, username)
+        p
+      case None =>
+        val p = c.prepareStatement(s"$columns WHERE tenant IS NULL AND username = ?")
+        p.setString(1, username)
+        p
+    try
+      val rs = ps.executeQuery()
+      try
+        if rs.next() then
+          Some(
+            AccountRow(
+              id = rs.getString(1),
+              kind = rs.getString(2),
+              enabled = rs.getBoolean(3),
+              passwordHash = Option(rs.getString(4)).getOrElse("")
+            )
+          )
+        else None
+      finally rs.close()
+    finally ps.close()
+  }
+
   def getPasswordHash(tenant: Option[String], username: String): Option[String] = withConn { c =>
     val ps = tenant match
       case Some(t) =>

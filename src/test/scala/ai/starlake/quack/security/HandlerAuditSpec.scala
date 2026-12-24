@@ -1,6 +1,7 @@
 // src/test/scala/ai/starlake/quack/security/HandlerAuditSpec.scala
 package ai.starlake.quack.security
 
+import ai.starlake.quack.ondemand.auth.TestAccounts
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.{FederatedSecret, FederatedSource, Tenant}
@@ -440,7 +441,8 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
       grantsForIdentity = (_, _, _) => Nil,
       audit = audit,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
     (handlers, sessions)
 
@@ -603,7 +605,8 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
       grantsForIdentity = (_, _, _) => Nil,
       audit = audit,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
     (handlers, sessions)
 
@@ -622,7 +625,8 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
       grantsForIdentity = (_, _, _) => Nil,
       audit = audit,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
     val loginResult = handlers
       .login(LoginRequest(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword))
@@ -654,7 +658,8 @@ class HandlerAuditSpec extends AnyFlatSpec with Matchers with OptionValues:
       grantsForIdentity = (_, _, _) => Nil,
       audit = audit,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
     val loginResult = handlers
       .login(LoginRequest(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword))

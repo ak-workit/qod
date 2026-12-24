@@ -1,6 +1,8 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.mail.MailSender
+import ai.starlake.quack.ondemand.auth.{AccountStanding, CredentialScopes, SessionScope}
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PostgresControlPlaneStore, UserStore}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.telemetry.AuditRateLimiter
@@ -55,11 +57,12 @@ class PasswordResetHandlersSpec extends AnyFlatSpec with Matchers with Eventuall
       users: UserStore,
       mail: MailSender,
       tokens: ResetTokenStore = new ResetTokenStore(secret),
-      limiter: AuditRateLimiter = new AuditRateLimiter()
+      limiter: AuditRateLimiter = new AuditRateLimiter(),
+      onPasswordReset: () => Unit = () => ()
   ): PasswordResetHandlers =
     // resolveTenant is a pass-through here (unknown -> keep the raw value): the
     // fixtures store rows under the literal tenant id they were upserted with.
-    new PasswordResetHandlers(users, tokens, mail, _ => None, base, limiter)
+    new PasswordResetHandlers(users, tokens, mail, _ => None, base, onPasswordReset, limiter)
 
   private val tokenRe                            = """token=([^\s]+)""".r
   private def extractToken(body: String): String =
@@ -158,6 +161,33 @@ class PasswordResetHandlersSpec extends AnyFlatSpec with Matchers with Eventuall
       val hash = store.getPasswordHash(Some("t1"), "carol").get
       BCrypt.verifyer().verify("newpass".toCharArray, hash).verified shouldBe true
       BCrypt.verifyer().verify("oldpw".toCharArray, hash).verified shouldBe false
+  }
+
+  it should "end the account's sessions at once" in withFreshDb { (store, users) =>
+    val standing = new AccountStanding(store.accountRow, () => 0L)
+    val tokens   = new SessionTokenStore
+    val creds    = new CredentialScopes(tokens, None, _ => None, standing)
+    val mail     = new CapturingMail
+    val h        = handlers(users, mail, onPasswordReset = () => standing.invalidateAll())
+    users.upsertUser(Some("t1"), "carol", "oldpw", "user", email = Some(Some("carol@x.io")))
+    val profile = AuthenticatedProfile(
+      "carol",
+      "user",
+      Set.empty,
+      Map.empty,
+      "database",
+      Some("t1")
+    )
+    val binding = standing.bind("carol", profile, SessionScope.NoAccess, None).get
+    val session = tokens.mintWithScope(profile, SessionScope.NoAccess, binding)
+    creds.sessionOf(session) should not be empty
+
+    h.forgotPassword(ForgotPasswordRequest(Some("t1"), "carol")).unsafeRunSync()
+    val link = awaitToken(mail)
+    // Asking for a link changes nothing.
+    creds.sessionOf(session) should not be empty
+    h.resetPassword(ResetPasswordRequest(link, "newpass")).unsafeRunSync() shouldBe Right(())
+    creds.sessionOf(session) shouldBe None
   }
 
   it should "400 invalid_token on a tampered token" in withFreshDb { (_, users) =>

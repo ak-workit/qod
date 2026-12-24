@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.SessionScope
 import org.scalatest.flatspec.AnyFlatSpec
@@ -32,23 +33,23 @@ class TenantScopeCheckSpec extends AnyFlatSpec, Matchers:
   }
 
   it should "pass through a superuser session for any tenant" in {
-    val tok = store.mintWithScope(profile, SessionScope.Superuser)
+    val tok = store.mintFor(profile, SessionScope.Superuser)
     TenantScopeCheck.reject(Some(tok), "t-x")(scopeOf) shouldBe None
   }
 
   it should "pass through a multi-tenant admin for a managed tenant" in {
-    val tok = store.mintWithScope(profile, SessionScope(false, Set("t-a", "t-b")))
+    val tok = store.mintFor(profile, SessionScope(false, Set("t-a", "t-b")))
     TenantScopeCheck.reject(Some(tok), "t-a")(scopeOf) shouldBe None
   }
 
   it should "read the tenant a request names in any letter case" in {
-    val tok = store.mintWithScope(profile, SessionScope(false, Set("acme")))
+    val tok = store.mintFor(profile, SessionScope(false, Set("acme")))
     TenantScopeCheck.reject(Some(tok), "ACME")(scopeOf) shouldBe None
     codes(TenantScopeCheck.reject(Some(tok), "ACME2")(scopeOf)) shouldBe Forbidden
   }
 
   it should "reject a multi-tenant admin for a non-managed tenant" in {
-    val tok = store.mintWithScope(profile, SessionScope(false, Set("t-a")))
+    val tok = store.mintFor(profile, SessionScope(false, Set("t-a")))
     codes(TenantScopeCheck.reject(Some(tok), "t-c")(scopeOf)) shouldBe Forbidden
   }
 
