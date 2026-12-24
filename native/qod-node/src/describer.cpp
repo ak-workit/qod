@@ -57,7 +57,9 @@
 #include "duckdb/parser/parsed_data/extra_drop_info.hpp"
 #include "duckdb/parser/parsed_data/load_info.hpp"
 #include "duckdb/parser/parsed_data/transaction_info.hpp"
+#include "duckdb/parser/parsed_data/vacuum_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/execute_statement.hpp"
@@ -65,6 +67,7 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/vacuum_statement.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/list.hpp"
@@ -806,6 +809,9 @@ private:
 		case ReachedName::Kind::TABLE_CALL:
 			Resolution(reached.name, reached.arguments, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
 			break;
+		case ReachedName::Kind::FEED_RELATION:
+			// The feed's own call is judged; its table is read for DescribeUnbound only.
+			break;
 		case ReachedName::Kind::VALUE_CALL:
 			// A column name the binder may bind as a call: Statement passes one only when collecting.
 			Resolution(reached.name, 0, CatalogType::SCALAR_FUNCTION_ENTRY, retriever);
@@ -1471,6 +1477,208 @@ void JudgeCallNames(ClientContext &context, LogicalOperator &plan, const std::st
 	};
 	executes(plan);
 }
+
+//! The tables and views a statement that did not bind names, as the objects a description carries: the
+//! screen's names (ReachedNames) with CTE scope, plain views followed into their bodies, a secure view
+//! listed as itself. No columns: the plan that would name them does not exist.
+class UnboundWalk {
+public:
+	explicit UnboundWalk(ClientContext &context) : context_(context) {
+	}
+
+	void Statement(SQLStatement &statement, CatalogEntryRetriever &retriever) {
+		auto reached = AllReachedNames(context_, statement);
+		if (!reached) {
+			unsure = true;
+			return;
+		}
+		for (auto &each : *reached) {
+			switch (each.kind) {
+			case ReachedName::Kind::RELATION:
+				if (!each.cte) {
+					Relation(each.name, retriever, {"read"}, each.versioned);
+					Scoped(each, retriever);
+				}
+				break;
+			case ReachedName::Kind::FEED_RELATION:
+				Relation(each.name, retriever, {"read"}, true);
+				break;
+			case ReachedName::Kind::INSERT_TARGET:
+			case ReachedName::Kind::UPDATE_TARGET:
+			case ReachedName::Kind::DELETE_TARGET:
+			case ReachedName::Kind::MERGE_TARGET:
+				Relation(each.name, retriever, each.accesses, false);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	//! The statements the screen's walk reads no table of, though their binder errors quote one.
+	void Altered(SQLStatement &statement, CatalogEntryRetriever &retriever) {
+		if (statement.type == StatementType::ALTER_STATEMENT) {
+			auto &info = *statement.Cast<AlterStatement>().info;
+			if (info.type != AlterType::ALTER_SCHEMA && info.type != AlterType::ALTER_DATABASE) {
+				Relation(info.GetQualifiedName(), retriever, {"alter"}, false);
+			}
+		} else if (statement.type == StatementType::VACUUM_STATEMENT) {
+			auto &info = *statement.Cast<VacuumStatement>().info;
+			if (info.has_table && info.ref && info.ref->type == TableReferenceType::BASE_TABLE) {
+				Relation(info.ref->Cast<BaseTableRef>().GetQualifiedName(), retriever, {"read"}, false);
+			}
+		} else if (statement.type == StatementType::CREATE_STATEMENT) {
+			auto &info = *statement.Cast<CreateStatement>().info;
+			auto &name = info.GetQualifiedName();
+			if (!info.temporary) {
+				Created(name, retriever);
+			}
+			if (info.type == CatalogType::INDEX_ENTRY) {
+				Relation(name.WithName(info.Cast<CreateIndexInfo>().table), retriever, {"alter"}, false);
+			} else if (info.type == CatalogType::TABLE_ENTRY) {
+				for (auto &constraint : info.Cast<CreateTableInfo>().constraints) {
+					if (constraint->type == ConstraintType::FOREIGN_KEY) {
+						auto &foreign = constraint->Cast<ForeignKeyConstraint>().info;
+						auto &named = constraint->Cast<ForeignKeyConstraint>().referenced_table;
+						Relation(named.Path().size() > 1 ? named : name.WithName(foreign.table), retriever, {"alter"},
+						         false);
+					}
+				}
+			}
+		}
+	}
+
+	Elements objects;
+	//! As Described's.
+	std::set<std::string> written_catalogs;
+	std::set<std::string> catalogs;
+	//! Something the statement reads could not be listed.
+	bool unsure = false;
+
+private:
+	static constexpr idx_t kMaxViewDepth = 16;
+
+	//! The catalog a CREATE writes to.
+	void Created(const QualifiedName &name, CatalogEntryRetriever &retriever) {
+		try {
+			auto named = Binder::BindTableName(retriever, name).Catalog();
+			if (named.empty()) {
+				named = ClientData::Get(context_).catalog_search_path->GetDefault().GetCatalog();
+			}
+			// An invalid name gives the session's default database.
+			auto entry = Catalog::GetCatalogEntry(context_, named);
+			auto catalog = entry ? Text(entry->GetName()) : Text(named);
+			catalogs.insert(StringUtil::Lower(catalog));
+			written_catalogs.insert(StringUtil::Lower(catalog));
+		} catch (std::exception &) {
+			unsure = true;
+		}
+	}
+
+	//! A name in an UPDATE's SET may bind on the updated table's own path instead (see ReachedName): when
+	//! that gives another table, which of the two DuckDB read is unknown.
+	void Scoped(const ReachedName &reached, CatalogEntryRetriever &retriever) {
+		if (!reached.scoped) {
+			return;
+		}
+		try {
+			auto lookup = [&](CatalogEntryRetriever &from, const QualifiedName &name) {
+				return from.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, Binder::BindTableName(from, name)),
+				                     OnEntryNotFound::RETURN_NULL);
+			};
+			auto table = lookup(retriever, reached.scope);
+			if (!table || table->type != CatalogType::TABLE_ENTRY) {
+				return;
+			}
+			CatalogEntryRetriever own(context_);
+			vector<CatalogSearchEntry> search;
+			search.emplace_back(table->ParentCatalog().GetName(), table->ParentSchema().name);
+			search.emplace_back(table->ParentCatalog().GetName(), Identifier::DefaultSchema());
+			own.SetSearchPath(std::move(search));
+			auto other = lookup(own, reached.name);
+			unsure = unsure || (other && other.get() != lookup(retriever, reached.name).get());
+		} catch (std::exception &) {
+			unsure = true;
+		}
+	}
+
+	void Relation(const QualifiedName &name, CatalogEntryRetriever &retriever,
+	              const std::vector<std::string> &accesses, bool versioned) {
+		// An AT clause reads the table of that name at the snapshot, which may be another than today's.
+		unsure = unsure || versioned;
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = retriever.GetEntry(
+			    EntryLookupInfo(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name)),
+			    OnEntryNotFound::RETURN_NULL);
+		} catch (BinderException &) {
+			// A name that resolves to nothing: the statement did not bind it either.
+			return;
+		} catch (CatalogException &) {
+			return;
+		} catch (std::exception &) {
+			unsure = true;
+			return;
+		}
+		if (!entry) {
+			return;
+		}
+		if (entry->type == CatalogType::TABLE_ENTRY) {
+			Object("table", *entry, accesses);
+			return;
+		}
+		if (entry->type != CatalogType::VIEW_ENTRY || BuiltIn(*entry)) {
+			return;
+		}
+		auto &view = entry->Cast<ViewCatalogEntry>();
+		if (view.security_type == ViewSecurityType::SECURE_VIEW) {
+			Object("secure_view", *entry, accesses);
+			return;
+		}
+		for (auto &access : accesses) {
+			if (access != "read") {
+				Object("view", *entry, {access});
+			}
+		}
+		if (path_.count(entry.get()) != 0 || path_.size() >= kMaxViewDepth) {
+			unsure = true;
+			return;
+		}
+		path_.insert(entry.get());
+		CatalogEntryRetriever body(context_);
+		vector<CatalogSearchEntry> search;
+		search.emplace_back(view.ParentCatalog().GetName(), view.ParentSchema().name);
+		search.emplace_back(view.ParentCatalog().GetName(), Identifier::InvalidSchema(), true);
+		body.SetSearchPath(std::move(search));
+		auto query = view.GetQuery().Copy();
+		Statement(*query, body);
+		path_.erase(entry.get());
+	}
+
+	void Object(const std::string &kind, CatalogEntry &entry, const std::vector<std::string> &accesses) {
+		auto &standard = entry.Cast<InCatalogEntry>();
+		auto &catalog = standard.ParentCatalog();
+		auto alias = StringUtil::Lower(Text(catalog.GetName()));
+		catalogs.insert(alias);
+		for (auto &access : accesses) {
+			if (access != "read") {
+				written_catalogs.insert(alias);
+			}
+			Add(objects, JsonObject({{"access", JsonString(access)},
+			                         {"catalog", JsonString(Text(catalog.GetName()))},
+			                         {"catalogType", JsonString(catalog.GetCatalogType())},
+			                         {"columns", Strings({})},
+			                         {"kind", JsonString(kind)},
+			                         {"name", JsonString(Text(entry.name))},
+			                         {"schema", JsonString(Text(standard.ParentSchema().name))},
+			                         {"via", StringOrNull("")}}));
+		}
+	}
+
+	ClientContext &context_;
+	//! The views on the walk's current path, for cycles.
+	std::set<const CatalogEntry *> path_;
+};
 
 class Walker {
 public:
@@ -3603,6 +3811,40 @@ void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &
 		// The walk cannot resolve what the binder could not bind either (a missing catalog): the binder's
 		// own error stands, as it quotes no call's value.
 	}
+}
+
+UnboundStatement DescribeUnbound(ClientContext &context, SQLStatement &statement) {
+	UnboundStatement out;
+	try {
+		UnboundWalk walk(context);
+		CatalogEntryRetriever session(context);
+		auto inner = Unwrapped(&statement);
+		walk.Statement(*inner, session);
+		if (inner->type == StatementType::EXECUTE_STATEMENT) {
+			auto &prepared = ClientData::Get(context).prepared_statements;
+			auto found = prepared.find(inner->Cast<ExecuteStatement>().name);
+			if (found != prepared.end() && found->second && found->second->unbound_statement) {
+				auto copy = found->second->unbound_statement->Copy();
+				auto prepared_inner = Unwrapped(copy.get());
+				walk.Statement(*prepared_inner, session);
+				walk.Altered(*prepared_inner, session);
+			}
+		}
+		walk.Altered(*inner, session);
+		out.unsure = walk.unsure;
+		if (!walk.objects.empty()) {
+			auto canonical = CanonicalJson(JsonObject({{"control", ToArray({})},
+			                                           {"functions", ToArray({})},
+			                                           {"objects", ToArray(walk.objects)},
+			                                           {"settings", ToArray({})},
+			                                           {"statement", JsonString(kUnboundStatement)},
+			                                           {"v", JsonInt(1)}}));
+			out.described = Described {canonical, Hex(Sha256(canonical)), walk.written_catalogs, walk.catalogs};
+		}
+	} catch (std::exception &) {
+		out.unsure = true;
+	}
+	return out;
 }
 
 void ExpectSessionPath(duckdb::ClientContext &context, const std::string &path) {

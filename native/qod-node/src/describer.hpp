@@ -9,6 +9,7 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -120,6 +121,22 @@ std::vector<ReachedCall> ReachedCalls(duckdb::ClientContext &context, const std:
 //! of current_setting(...) that fails). When the walk itself cannot resolve a name, returns: the binder's
 //! error stands.
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
+
+//! The `statement` member of the description of a statement that did not bind, which the manager reads
+//! (DecideRoute): no plan's root operator has this name.
+constexpr const char *kUnboundStatement = "UNBOUND";
+
+struct UnboundStatement {
+	//! The tables and views `statement` names, described; none when it names none that exists.
+	std::optional<Described> described;
+	//! The list may be short (a name the walk cannot read, an AT clause).
+	bool unsure = false;
+};
+
+//! The tables and views `statement` reads or writes, read from its parsed form, for the grant check of a
+//! statement DuckDB or the checks refused (node_hooks, OnPlanningError): its binder errors quote the
+//! columns and types of the tables it names. Never throws.
+UnboundStatement DescribeUnbound(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
 
 //! The first name of `sql` that qualifies another and IsReservedCatalog (authz.hpp), lowercased: an identifier a '.'
 //! follows, read from DuckDB's tokens, so before anything binds and in a view's body too. A table alias so named

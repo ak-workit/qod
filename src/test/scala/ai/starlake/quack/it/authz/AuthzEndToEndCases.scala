@@ -1180,6 +1180,53 @@ abstract class AuthzEndToEndCases(
     refused("alice", "lake", s"SELECT * FROM $lake.main.secret")
   }
 
+  "a statement that does not bind" should "answer alike for a real and an unknown column" in {
+    ready()
+    // olga reads lake.main.events only. `x` is the column of lake.main.secret.
+    def errors(sql: String): List[String] =
+      doors.map(d => as(d, "olga", "lake", sql).left.getOrElse(fail(s"[$d] $sql: got rows")))
+    List(
+      "SELECT %s FROM " + s"$lake.main.secret",
+      "SELECT filename, %s FROM " + s"$lake.main.secret",
+      "SELECT s.%s FROM " + s"$lake.main.events e, $lake.main.secret s",
+      "SELECT 1 FROM " + s"$lake.main.secret WHERE %s = 1",
+      "WITH c AS (SELECT %s FROM " + s"$lake.main.secret) SELECT * FROM c",
+      "EXPLAIN SELECT %s FROM " + s"$lake.main.secret"
+    ).foreach { sql =>
+      val real    = errors(sql.format("x"))
+      val unknown = errors(sql.format("nope"))
+      // The native door echoes the client's own statement below the first line.
+      def firstLines(errs: List[String]) = errs.map(_.linesIterator.next())
+      withClue(s"$sql: ") {
+        firstLines(unknown) shouldBe firstLines(real)
+        unknown.foreach(_ should include(s"lacks grants on $lake.main.secret:read"))
+        unknown.foreach(_ should not include "Candidate")
+      }
+    }
+  }
+
+  it should "keep DuckDB's error on a table the user may read" in {
+    ready()
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        val out = as(d, "olga", "lake", s"SELECT nope FROM $lake.main.events")
+        out.left.getOrElse(fail("got rows")) should include("nope")
+        out.left.getOrElse(fail("got rows")) should not include "QoD: "
+      }
+    }
+  }
+
+  it should "keep DuckLake's error on a snapshot that does not exist" in {
+    ready()
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        val out = as(d, "olga", "lake", s"SELECT * FROM $lake.main.events AT (VERSION => 99999)")
+        out.left.getOrElse(fail("got rows")) should include("No snapshot found at version 99999")
+        out.left.getOrElse(fail("got rows")) should not include "QoD: "
+      }
+    }
+  }
+
   "SHOW TABLES" should "list every table, unchanged, for a user granted every table" in {
     ready()
     // T19 N5: the gateway rewrites SHOW TABLES only where the metadata filter narrows a listing.

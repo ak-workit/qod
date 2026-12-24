@@ -30,6 +30,7 @@
 #include "function_classes.hpp"
 
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -442,6 +443,9 @@ public:
 		}
 		auto outer = nesting_;
 		nesting_ = nesting;
+		// query('...') sees none of the CTEs around it.
+		auto outer_ctes = std::move(ctes_);
+		ctes_.clear();
 		judged_.emplace_back();
 		named_.emplace_back();
 		targets_.emplace_back();
@@ -467,6 +471,7 @@ public:
 		named_.pop_back();
 		judged_.pop_back();
 		nesting_ = outer;
+		ctes_ = std::move(outer_ctes);
 	}
 
 	std::vector<Location> locations;
@@ -546,13 +551,24 @@ private:
 		}
 	}
 
+	//! The CTE names bound where the walk is, lower case.
+	std::set<std::string> ctes_;
+
 	//! A table on whose search path the names reached now may bind too.
 	const QualifiedName *scope_ = nullptr;
 
 	//! The table a write statement names as a base table, recorded as its target.
-	void WriteTarget(ReachedName::Kind kind, const unique_ptr<TableRef> &table) {
+	void WriteTarget(ReachedName::Kind kind, const unique_ptr<TableRef> &table, std::vector<std::string> accesses) {
 		if (table && table->type == TableReferenceType::BASE_TABLE) {
 			Reach(kind, table->Cast<BaseTableRef>().GetQualifiedName());
+			Verbs(std::move(accesses));
+		}
+	}
+
+	//! The verbs of the write target reached last.
+	void Verbs(std::vector<std::string> accesses) {
+		if (reached_) {
+			reached_->back().accesses = std::move(accesses);
 		}
 	}
 
@@ -793,6 +809,10 @@ private:
 
 	void Node(QueryNode &node) {
 		Deeper deeper(depth_);
+		auto outer_ctes = ctes_;
+		for (auto &entry : node.cte_map.map) {
+			ctes_.insert(StringUtil::Lower(entry.first.GetIdentifierName()));
+		}
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE: {
 			auto &select = node.Cast<SelectNode>();
@@ -818,6 +838,8 @@ private:
 		case QueryNodeType::RECURSIVE_CTE_NODE: {
 			auto &cte = node.Cast<RecursiveCTENode>();
 			Node(*cte.left);
+			// Only the recursive term reads the CTE by its own name.
+			ctes_.insert(StringUtil::Lower(cte.ctename.GetIdentifierName()));
 			Node(*cte.right);
 			for (auto &expression : cte.key_targets) {
 				Walk(expression);
@@ -832,6 +854,15 @@ private:
 			// INSERT INTO t (a) / INSERT INTO t (SELECT ...): the target before a parenthesis.
 			Target(insert.qualified_name.Name());
 			Reach(ReachedName::Kind::INSERT_TARGET, insert.qualified_name);
+			std::vector<std::string> accesses {"insert"};
+			if (!insert.returning_list.empty()) {
+				accesses.push_back("read");
+			}
+			auto conflict = insert.on_conflict_info ? insert.on_conflict_info->action_type : OnConflictAction::THROW;
+			if (conflict == OnConflictAction::UPDATE || conflict == OnConflictAction::REPLACE) {
+				accesses.push_back("update");
+			}
+			Verbs(std::move(accesses));
 			if (insert.table_ref) {
 				Ref(*insert.table_ref);
 			}
@@ -855,7 +886,7 @@ private:
 			if (update.table) {
 				Ref(*update.table);
 			}
-			WriteTarget(ReachedName::Kind::UPDATE_TARGET, update.table);
+			WriteTarget(ReachedName::Kind::UPDATE_TARGET, update.table, {"read", "update"});
 			if (update.from_table) {
 				Ref(*update.from_table);
 			}
@@ -885,7 +916,7 @@ private:
 			if (del.table) {
 				Ref(*del.table);
 			}
-			WriteTarget(ReachedName::Kind::DELETE_TARGET, del.table);
+			WriteTarget(ReachedName::Kind::DELETE_TARGET, del.table, {"read", "delete"});
 			for (auto &clause : del.using_clauses) {
 				Ref(*clause);
 			}
@@ -900,7 +931,19 @@ private:
 			if (merge.target) {
 				Ref(*merge.target);
 			}
-			WriteTarget(ReachedName::Kind::MERGE_TARGET, merge.target);
+			std::vector<std::string> accesses {"read"};
+			for (auto &entry : merge.actions) {
+				for (auto &action : entry.second) {
+					if (action->action_type == MergeActionType::MERGE_UPDATE) {
+						accesses.push_back("update");
+					} else if (action->action_type == MergeActionType::MERGE_DELETE) {
+						accesses.push_back("delete");
+					} else if (action->action_type == MergeActionType::MERGE_INSERT) {
+						accesses.push_back("insert");
+					}
+				}
+			}
+			WriteTarget(ReachedName::Kind::MERGE_TARGET, merge.target, std::move(accesses));
 			if (merge.source) {
 				Ref(*merge.source);
 			}
@@ -964,6 +1007,8 @@ private:
 				       ", which QoD does not support");
 			}
 		}
+		// Each CTE's body sees the CTEs before it, not its own name or a later one: those are tables.
+		ctes_ = outer_ctes;
 		for (auto &entry : node.cte_map.map) {
 			if (!entry.second->aliases.empty()) {
 				Named(entry.first);
@@ -971,7 +1016,9 @@ private:
 			if (entry.second->query_node) {
 				Node(*entry.second->query_node);
 			}
+			ctes_.insert(StringUtil::Lower(entry.first.GetIdentifierName()));
 		}
+		ctes_ = std::move(outer_ctes);
 	}
 
 	void Ref(TableRef &ref) {
@@ -983,6 +1030,12 @@ private:
 		case TableReferenceType::BASE_TABLE: {
 			auto &base = ref.Cast<BaseTableRef>();
 			Reach(ReachedName::Kind::RELATION, base.GetQualifiedName());
+			auto &name = base.GetQualifiedName();
+			if (reached_) {
+				reached_->back().cte = name.Path().size() == 1 &&
+				                       ctes_.count(StringUtil::Lower(name.Name().GetIdentifierName())) != 0;
+				reached_->back().versioned = base.at_clause != nullptr;
+			}
 			if (base.at_clause) {
 				// bind_basetableref.cpp:111-117 (BindAtClause).
 				InSlot slot(*this, "an AT clause");
@@ -1167,6 +1220,11 @@ private:
 		auto positional = Positional(call);
 		if (IsChangeFeedCall(name)) {
 			ChangeFeed(call, name, positional, table_position);
+			std::vector<Identifier> path;
+			for (idx_t i = 0; i < 3; i++) {
+				path.emplace_back(positional[i]->Cast<ConstantExpression>().GetLiteral().text);
+			}
+			Reach(ReachedName::Kind::FEED_RELATION, QualifiedName(path[0], path[1], path[2]), true);
 		} else if (name == "query") {
 			if (positional.size() != 1 || !IsStringLiteral(*positional[0])) {
 				Refuse("query() needs a literal SQL string");
@@ -1416,6 +1474,7 @@ private:
 		} else {
 			// COPY <table> FROM binds an INSERT into it (bind_copy.cpp, BindCopyFrom).
 			Reach(ReachedName::Kind::INSERT_TARGET, info.GetQualifiedName());
+			Verbs({"insert"});
 		}
 		CopyOptions(info);
 		if (!info.select_list.empty()) {
