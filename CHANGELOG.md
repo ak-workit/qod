@@ -140,6 +140,29 @@
   The node then exited at once: a pool started another one, but a branch merge waited two minutes
   and failed (`did not accept connections within 120s`). A port now always keeps the same role.
 
+### Upgrading
+
+- **If a tenant signs in through an identity provider on your own network, set
+  `QOD_AUTH_PRIVATE_ISSUER_HOSTS` before upgrading**, on every replica, or that tenant's SSO and
+  bearer sign-ins stop working. Look at each tenant's `issuerUrl` and, for keycloak, `baseUrl`: a
+  host that resolves to a private, loopback, link-local or other non-public address must be listed.
+  List also the hosts its discovery document names in `token_endpoint` and `jwks_uri`, and any host
+  its key set redirects to. This holds for a tenant using the same Keycloak as
+  `QOD_AUTH_KEYCLOAK_BASE_URL` too. Host names only, comma-separated, with no scheme or port:
+  `QOD_AUTH_PRIVATE_ISSUER_HOSTS=keycloak,sso.corp.internal`. If the manager reaches the internet
+  only through a proxy and cannot resolve a public provider's name itself, list that host as well.
+
+### Security
+
+- **A tenant's identity provider must be on a public address, unless you list its host**
+  (GHSA-3r9m-mg32-7pj6). A tenant admin picks `issuerUrl` (and, for keycloak, `baseUrl`), and the
+  manager fetched it, and the URLs its discovery document names, from any address, its own network
+  and cloud metadata included. These fetches, redirects included, now go only to hosts that resolve
+  to public addresses or are listed in `QOD_AUTH_PRIVATE_ISSUER_HOSTS` (empty by default). The
+  sign-in fails as for an unreachable provider, and the manager's log names the host and the
+  setting. The manager-wide providers (`QOD_MGMT_OIDC_*`, `QOD_AUTH_KEYCLOAK_*` and the other
+  `QOD_AUTH_*` ones) are not affected.
+
 ## 0.19.0
 
 ### Changed

@@ -7,6 +7,7 @@ import ai.starlake.quack.edge.config.{
   KeycloakAuthConfig
 }
 import ai.starlake.quack.model.Tenant
+import com.nimbusds.jose.util.ResourceRetriever
 import com.typesafe.scalalogging.LazyLogging
 
 import java.util.concurrent.ConcurrentHashMap
@@ -46,10 +47,15 @@ import java.util.concurrent.ConcurrentHashMap
   * secret. A tenant's stored client secret and its `clientSecretRef` serve the admin-console SSO
   * code exchange only ([[OidcEndpointResolver]]); the provider configs built here carry
   * `clientSecret = ""`, a field [[OidcProviderFactory]] never reads.
+  *
+  * A tenant admin's `baseUrl` (keycloak) or `region` (aws) names the host of the key set, so those
+  * two read it through `tenantKeys` ([[OidcBearerAuthenticator.tenantJwksRetriever]]). Google and
+  * azure publish theirs on a fixed host.
   */
 final class TenantOidcRegistry(
     loadTenant: String => Option[Tenant],
-    roleClaim: String
+    roleClaim: String,
+    tenantKeys: ResourceRetriever
 ) extends LazyLogging:
 
   import TenantOidcRegistry.{Entry, Fingerprint}
@@ -125,7 +131,11 @@ final class TenantOidcRegistry(
       val values = fp.fields.collect { case (k, Some(v)) => k -> v }.toMap
       if values.size != provider.keys.size then None
       else
-        val auth = provider.make(TenantOidcRegistry.declaredOnly(fp.provider, values), roleClaim)
+        val auth = provider.make(
+          TenantOidcRegistry.declaredOnly(fp.provider, values),
+          roleClaim,
+          tenantKeys
+        )
         logger.info(
           s"TenantOidcRegistry: built per-tenant ${fp.provider} authenticator for tenant " +
             s"'$tenantId' (${provider.keys.map(k => s"$k=${values(k)}").mkString(" ")})"
@@ -145,7 +155,7 @@ object TenantOidcRegistry:
     */
   private[auth] final class Provider(
       val keys: List[String],
-      val make: (String => String, String) => OidcBearerAuthenticator
+      val make: (String => String, String, ResourceRetriever) => OidcBearerAuthenticator
   )
 
   /** Every supported provider by `authProvider` value. AWS Cognito: the JWKS URL and the issuer
@@ -154,7 +164,7 @@ object TenantOidcRegistry:
   private[auth] val Providers: Map[String, Provider] = Map(
     "google" -> Provider(
       List("clientId"),
-      (f, roleClaim) =>
+      (f, roleClaim, _) =>
         OidcProviderFactory.createGoogle(
           GoogleAuthConfig(
             enabled = true,
@@ -169,7 +179,7 @@ object TenantOidcRegistry:
     ),
     "keycloak" -> Provider(
       List("baseUrl", "realm", "clientId"),
-      (f, roleClaim) =>
+      (f, roleClaim, keys) =>
         OidcProviderFactory.createKeycloak(
           KeycloakAuthConfig(
             enabled = true,
@@ -178,12 +188,13 @@ object TenantOidcRegistry:
             clientId = f("clientId"),
             clientSecret = ""
           ),
-          roleClaim
+          roleClaim,
+          keys
         )
     ),
     "azure" -> Provider(
       List("tenantId", "clientId"),
-      (f, roleClaim) =>
+      (f, roleClaim, _) =>
         OidcProviderFactory.createAzure(
           AzureAuthConfig(
             enabled = true,
@@ -196,7 +207,7 @@ object TenantOidcRegistry:
     ),
     "aws" -> Provider(
       List("region", "userPoolId", "clientId"),
-      (f, roleClaim) =>
+      (f, roleClaim, keys) =>
         OidcProviderFactory.createAws(
           AwsAuthConfig(
             enabled = true,
@@ -204,7 +215,8 @@ object TenantOidcRegistry:
             userPoolId = f("userPoolId"),
             clientId = f("clientId")
           ),
-          roleClaim
+          roleClaim,
+          keys
         )
     )
   )

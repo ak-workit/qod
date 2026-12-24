@@ -1099,7 +1099,10 @@ object Main extends IOApp with LazyLogging:
     // quack-flightsql.auth.<provider> block.
     val tenantOidcRegistry = new ai.starlake.quack.edge.auth.TenantOidcRegistry(
       loadTenant = id => sup.getTenantById(id),
-      roleClaim = authCfg.roleClaim
+      roleClaim = authCfg.roleClaim,
+      tenantKeys = ai.starlake.quack.edge.auth.OidcBearerAuthenticator.tenantJwksRetriever(
+        new ai.starlake.quack.edge.auth.TenantIssuerGuard(authCfg.privateIssuerHosts)
+      )
     )
     val authService = new AuthenticationService(
       authCfg,

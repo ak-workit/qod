@@ -49,7 +49,8 @@ class OidcEndpointResolverSpec extends AnyFlatSpec with Matchers:
       case _ => None
     },
     secrets = secrets,
-    discovery = discovery
+    discovery = discovery,
+    tenantDiscovery = discovery
   )
 
   private val mgmt = ManagementOidcConfig(
@@ -91,7 +92,8 @@ class OidcEndpointResolverSpec extends AnyFlatSpec with Matchers:
     val badResolver = new OidcEndpointResolver(
       loadTenant = _ => None,
       secrets = secrets,
-      discovery = new OidcDiscovery(httpGet = _ => Left("boom"))
+      discovery = new OidcDiscovery(httpGet = _ => Left("boom")),
+      tenantDiscovery = new OidcDiscovery(httpGet = _ => Left("boom"))
     )
     badResolver.endpointsFor(OidcScope.System, mgmt) shouldBe Left(OidcSsoError.DiscoveryFailed)
   }
@@ -101,7 +103,7 @@ class OidcEndpointResolverSpec extends AnyFlatSpec with Matchers:
       _ => Right("""{"issuer":"https://i","authorization_endpoint":"https://i/a",
               |"token_endpoint":"https://i/t","jwks_uri":"https://i/j"}""".stripMargin)
     )
-    val r = new OidcEndpointResolver(_ => None, secrets, noLogout)
+    val r = new OidcEndpointResolver(_ => None, secrets, noLogout, noLogout)
     r.endpointsFor(OidcScope.System, ManagementOidcConfig(issuerUrl = "https://i", clientId = "c"))
       .toOption
       .get
@@ -124,7 +126,8 @@ class OidcEndpointResolverSpec extends AnyFlatSpec with Matchers:
     new OidcEndpointResolver(
       loadTenant = id => Option.when(id == "acme")(t),
       secrets = recording,
-      discovery = discovery
+      discovery = discovery,
+      tenantDiscovery = discovery
     )
 
   it should "send the tenant's stored client secret when no reference is set" in {
