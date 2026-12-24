@@ -12,11 +12,26 @@
 
 ### Fixed
 
+- **Two databases can no longer share a data folder** (GHSA-r3h8-5p65-j58q). A superuser could give
+  a DuckLake database the data path of another one, or a path inside or above it. The orphan step of
+  one's maintenance then deleted the other's files. Such a create, or an update that moves
+  `metastore.dataPath` there, now answers `409 data_path_taken`, as it already did for a tenant
+  admin. Databases that overlap already are not changed, nor are those a manifest import writes: give
+  each one a folder of its own, and leave maintenance off until then.
+- **The manager refuses to start when a sign-in provider of the data plane has no client ID**
+  (GHSA-x7v2-fr76-jmm8). With Keycloak, Google, Azure or AWS sign-in on and its client ID blank, a
+  token the same identity provider had issued for another application was accepted. Before you
+  upgrade, set `QOD_AUTH_KEYCLOAK_CLIENT_ID`, `QOD_AUTH_GOOGLE_CLIENT_ID`,
+  `QOD_AUTH_AZURE_CLIENT_ID` or `QOD_AUTH_AWS_CLIENT_ID` for each one that is on, and check that the
+  tokens your clients send carry it in `aud`. The ID token issued to that client does. A Keycloak
+  access token does only with an audience mapper, and a Cognito access token has no `aud` by
+  default: send the ID token. An install that sets the client ID already sees no change.
 - **A NUL character in a statement no longer removes other users' statements from the history**
   (GHSA-94pw-2ff7-mqp9). Postgres refuses a NUL, and the whole batch of up to 500 statements was
-  lost with it, whoever ran them. A NUL is now stored as U+FFFD. The audit log's data-plane rows had
-  the same gap. Rows already lost cannot be brought back: look for `telemetry journal statement
-  append failed` in the manager's log.
+  lost with it, whoever ran them. Such a statement is now refused as soon as it arrives. A NUL that
+  reaches the history or the audit log's data-plane rows any other way is stored as U+FFFD. Rows
+  already lost cannot be brought back: look for `telemetry journal statement append failed` in the
+  manager's log.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
@@ -37,7 +52,16 @@
   other character beyond the first 65,536 of Unicode, anywhere in its text failed with `Invalid
   unicode detected in value construction`. It now runs, and such a character in a node's error
   message reads as it was written. A few of them, U+1F400 to U+1F411 among others, were also changed
-  in a statement the manager rewrites, for native Quack clients too. They are now kept.
+  in a statement the manager rewrites, for native Quack clients too. They are now kept. A statement
+  holding a NUL or half of such a character, which a JSON body on REST or MCP can spell, is refused
+  with that same error as soon as it arrives, before anything else reads it, and is not recorded.
+- **A failing rotation of the audit file no longer deletes a rotated file per line**
+  (`QOD_AUDIT_SINK=file`). While one of the renames kept failing, every line deleted the oldest file
+  again, so the older files were soon gone. A retry now fills the free number the failed rotation
+  left and deletes nothing more. Lines that do not fit are still dropped and counted until it
+  succeeds.
+- **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
+  then fail without a word. A stop now lets the running one finish.
 
 ## 0.19.0
 

@@ -3986,6 +3986,35 @@ final class PoolSupervisor(
           )
         )
 
+  /** Why the data folder of `td`, a row a trusted writer makes or moves, cannot be its own: it lies
+    * at, under or above that of another database, or of a dropped managed one not purged yet. The
+    * orphan step of a DuckLake database's maintenance deletes every file under its data path that
+    * its own catalog does not know, so two duckdb-file rows are not compared. The default data path
+    * and the folder of a dropped database do not count, unlike in [[namedDataPathTaken]]: a
+    * superuser may use the first, and take the second over.
+    */
+  private def ownFolderTaken(td: TenantDb): Option[SupervisorError] =
+    import ai.starlake.quack.edge.authz.location.{DataFolders, LocalRealPath}
+    def folderOf(o: TenantDb): Option[String] = Option(dataPathOf(o).trim).filter(_.nonEmpty)
+    val lake                                  = td.kind == TenantDbKind.DuckLake
+    folderOf(td).filter(_ => td.kind != TenantDbKind.InMemory).flatMap { folder =>
+      val rows = tenantDbs.values.toList
+        .filter(o => o.id != td.id && o.kind != TenantDbKind.InMemory)
+        .filter(o => lake || o.kind == TenantDbKind.DuckLake)
+        .flatMap(o => folderOf(o).map(s"database '${o.name}'" -> _))
+      val dropped = store
+        .unpurgedManagedPrefixes()
+        .filterNot(p => p.id == td.id || tenantDbs.contains(p.id))
+        .map(p => s"the dropped database '${p.tenantDbName}'" -> p.prefix)
+      (rows ++ dropped).collectFirst {
+        case (who, other) if DataFolders.overlap(folder, other, LocalRealPath.of) =>
+          SupervisorError.DataPathTaken(
+            s"the data path overlaps the folder of $who: choose another path, as maintenance on " +
+              "one would delete the other's files"
+          )
+      }
+    }
+
   /** The Postgres database of a new DuckLake row of QoD's own server. A create that may adopt keeps
     * whatever is there; any other refuses a database already held by another tenant's row, or
     * holding anything at all, and reuses an empty one: what a crash between the create and the
@@ -4206,6 +4235,7 @@ final class PoolSupervisor(
                           defaultDatabaseRefusal(td).map(SupervisorError.DefaultDatabaseMismatch(_))
                         )
                         .orElse(localFilesCreateRefusal(td))
+                        .orElse(Option.when(writerTrusted)(ownFolderTaken(td)).flatten)
                     refused match
                       case Some(err) => Left(err)
                       case None      =>
@@ -4512,10 +4542,17 @@ final class PoolSupervisor(
                 ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(td.metastore))
             )
             .map(SupervisorError.ReservedName(_))
+        // Only a row the update moves: one stored in a shared folder keeps taking other updates.
+        lazy val folderTaken =
+          Option.when(dataPathOf(merged) != dataPathOf(td))(ownFolderTaken(merged)).flatten
         (
           choice,
           TenantDb.validateSafety(merged),
-          refused.orElse(reservedAlias).orElse(defaultDatabaseMismatch).orElse(blockedByUpdate)
+          refused
+            .orElse(reservedAlias)
+            .orElse(defaultDatabaseMismatch)
+            .orElse(blockedByUpdate)
+            .orElse(folderTaken)
         ) match
           case (Some(err), _, _) => IO.pure(Left(err))
           case (_, Some(msg), _) =>

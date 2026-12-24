@@ -11,7 +11,6 @@ import org.apache.arrow.vector.ipc.ArrowReader
 
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
-import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
@@ -208,15 +207,31 @@ object QuackProtocol extends LazyLogging:
   val DatabaseClosed: String = "the node's database is closed or invalidated"
 
   /** DuckDB's words for text that is not valid UTF-8. */
-  private val InvalidUnicode = "Invalid Input Error: Invalid unicode detected in value construction"
+  val InvalidUnicode: String = "Invalid Input Error: Invalid unicode detected in value construction"
+
+  /** Whether a node takes `sql`: it holds no NUL, and each surrogate in it is half of a pair, high
+    * then low. DuckDB refuses anything else ([[InvalidUnicode]]). One pass over the chars, with no
+    * copy, so a router can ask it of every statement before anything reads one.
+    */
+  def sendable(sql: String): Boolean =
+    var i  = 0
+    var ok = true
+    while ok && i < sql.length do
+      val c = sql.charAt(i)
+      if c == '\u0000' then ok = false
+      else if Character.isHighSurrogate(c) then
+        if i + 1 < sql.length && Character.isLowSurrogate(sql.charAt(i + 1)) then i += 1
+        else ok = false
+      else if Character.isLowSurrogate(c) then ok = false
+      i += 1
+    ok
 
   /** The PREPARE_REQUEST for `sql`. Encoded here and not by [[QuackNativeBridge]]: JNI gives C++ a
     * character outside the BMP (an emoji) as two 3-byte halves, which is not UTF-8, and the node
     * refuses the whole statement. A NUL or half a surrogate pair is refused, as it always was.
     */
   private[adapter] def prepareRequest(connectionId: String, sql: String): Array[Byte] =
-    if sql.indexOf('\u0000') >= 0 || !UTF_8.newEncoder().canEncode(sql) then
-      throw QuackWireError.Permanent(InvalidUnicode)
+    if !sendable(sql) then throw QuackWireError.Permanent(InvalidUnicode)
     QuackWire.encodePrepareRequest(
       connectionId,
       QuackWire.InvalidIndex,

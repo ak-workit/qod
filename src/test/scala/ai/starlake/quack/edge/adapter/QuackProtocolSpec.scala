@@ -223,6 +223,34 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
       finally allocator.close()
     }
 
+  describe("sendable"):
+    it("takes text whose every surrogate is half of a pair, and no NUL") {
+      for sql <- List(
+          "",
+          "SELECT 1",
+          "SELECT '\uD83D\uDE00'",
+          "SELECT 'h\u00e9 \u65e5 \uD840\uDC00'"
+        )
+      do QuackProtocol.sendable(sql) shouldBe true
+    }
+
+    it("refuses a NUL, a lone half of either kind, and a pair in the wrong order") {
+      for sql <- List(
+          "\u0000",
+          "SELECT 'a\u0000b'",
+          "SELECT 1 AS \uDC00",
+          "SELECT '\uD83D'",
+          "SELECT 1 \uD83D",
+          "\uD83D",
+          "\uDE00\uD83D",
+          "SELECT '\uD83D\uD83D\uDE00'"
+        )
+      do
+        withClue(sql.map(c => f"\\u${c.toInt}%04X").mkString)(
+          QuackProtocol.sendable(sql) shouldBe false
+        )
+    }
+
   describe("errorText"):
     def error(message: String, tpe: String): Array[Byte] =
       def text(field: Int, s: String) =

@@ -307,7 +307,9 @@
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.19.1/CHANGELOG.md",
-      "steps": []
+      "steps": [
+        { "when": "before", "boot_refuses_until_done": true, "text": "Set the client ID of every FlightSQL sign-in provider that is on (QOD_AUTH_KEYCLOAK_CLIENT_ID, QOD_AUTH_GOOGLE_CLIENT_ID, QOD_AUTH_AZURE_CLIENT_ID, QOD_AUTH_AWS_CLIENT_ID): a manager that finds one blank refuses to start. If it was blank, clients must then send a token that carries it in aud: the ID token, or a Keycloak access token with an audience mapper." }
+      ]
     }
   ]
 }
