@@ -93,7 +93,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
         suffix: String,
         metastore: Map[String, String] = Map.empty,
         kind: TenantDbKind = TenantDbKind.DuckLake,
-        dataPath: String = "/data/x"
+        dataPath: Option[String] = None
     ): Either[SupervisorError, TenantDb] =
       sup
         .createTenantDb(
@@ -101,7 +101,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
           suffix,
           kind,
           metastore,
-          if kind == TenantDbKind.InMemory then "" else dataPath,
+          if kind == TenantDbKind.InMemory then "" else dataPath.getOrElse(s"/data/$suffix"),
           writerTrusted = true
         )
         .unsafeRunSync()
@@ -555,13 +555,13 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
 
   it should "resolve nothing when two databases of the tenant answer to the name" in {
     val f = new Fixture
-    f.create("one", Map(TenantDb.CatalogAliasKey -> "sales"), dataPath = "/data/one")
+    f.create("one", Map(TenantDb.CatalogAliasKey -> "sales"), dataPath = Some("/data/one"))
       .isRight shouldBe true
-    f.create("two", Map(TenantDb.CatalogAliasKey -> "sales"), dataPath = "/data/two")
+    f.create("two", Map(TenantDb.CatalogAliasKey -> "sales"), dataPath = Some("/data/two"))
       .isRight shouldBe true
-    f.create("three", Map(TenantDb.CatalogAliasKey -> "acme_four"), dataPath = "/data/three")
+    f.create("three", Map(TenantDb.CatalogAliasKey -> "acme_four"), dataPath = Some("/data/three"))
       .isRight shouldBe true
-    f.create("four", dataPath = "/data/four").isRight shouldBe true
+    f.create("four", dataPath = Some("/data/four")).isRight shouldBe true
     f.sup.findTenantDbByCatalogName("acme", "sales") shouldBe None
     f.sup.findTenantDbByCatalogName("acme", "acme_four") shouldBe None
   }
@@ -902,12 +902,12 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
     val f = new Fixture
     f.rest(superuser, "su") shouldBe Right("acme_su")
     f.row("acme_su").dataPath shouldBe "/data/acme_su"
-    f.create("direct", dataPath = "").map(_.dataPath) shouldBe Right("/data/acme_direct")
+    f.create("direct", dataPath = Some("")).map(_.dataPath) shouldBe Right("/data/acme_direct")
   }
 
   it should "follow a remote default, under its bucket" in {
     val f = new Fixture(defaults = Defaults.updated("dataPath", "s3://qod-bucket/lakes/root/"))
-    f.create("lake", dataPath = "").map(_.dataPath) shouldBe Right(
+    f.create("lake", dataPath = Some("")).map(_.dataPath) shouldBe Right(
       "s3://qod-bucket/lakes/acme_lake"
     )
   }
@@ -931,7 +931,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
 
   it should "be refused 409 data_path_taken over a row's folder, by whole segments, naming no one" in {
     val f = new Fixture
-    f.create("under", dataPath = "/data/acme_lake/below").isRight shouldBe true
+    f.create("under", dataPath = Some("/data/acme_lake/below")).isRight shouldBe true
     val out = f.rest(tenantAdmin, "lake")
     codeOf(out) shouldBe (StatusCode.Conflict, "data_path_taken")
     out.left.toOption.get._2.message should not include "under"
@@ -939,16 +939,16 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
     f.rows shouldBe List("acme_under")
 
     val above = new Fixture
-    above.create("up", dataPath = "/data").isRight shouldBe true
+    above.create("up", dataPath = Some("/data")).isRight shouldBe true
     codeOf(above.rest(tenantAdmin, "lake")) shouldBe (StatusCode.Conflict, "data_path_taken")
 
     val at = new Fixture
-    at.create("same", dataPath = "/data/acme_lake").isRight shouldBe true
+    at.create("same", dataPath = Some("/data/acme_lake")).isRight shouldBe true
     codeOf(at.rest(tenantAdmin, "lake")) shouldBe (StatusCode.Conflict, "data_path_taken")
 
     // A folder whose name only begins the same is another folder.
     val beside = new Fixture
-    beside.create("near", dataPath = "/data/acme_lake2").isRight shouldBe true
+    beside.create("near", dataPath = Some("/data/acme_lake2")).isRight shouldBe true
     beside.rest(tenantAdmin, "lake") shouldBe Right("acme_lake")
   }
 
@@ -1025,7 +1025,9 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
     f.rest(superuser, "su3", dataPath = Remote) shouldBe Right("acme_su3")
     f.serve("sv") shouldBe Right("acme_sv")
     f.row("acme_sv").dataPath shouldBe "/data/x"
-    f.create("direct", dataPath = "/data/direct").map(_.dataPath) shouldBe Right("/data/direct")
+    f.create("direct", dataPath = Some("/data/direct")).map(_.dataPath) shouldBe Right(
+      "/data/direct"
+    )
   }
 
   "An update" should "move no metastore dataPath for a tenant admin, or a caller stating nothing" in {
@@ -1623,7 +1625,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
   "A tenant admin's named remote path" should
     "be refused 409 at, under or above a row's folder, in any spelling, naming no one" in {
       val f = new Fixture
-      f.create("held", dataPath = "s3://shared/lakes/held/").isRight shouldBe true
+      f.create("held", dataPath = Some("s3://shared/lakes/held/")).isRight shouldBe true
       List(
         "s3://shared/lakes/held/",
         "s3://shared/lakes/held",
@@ -1652,7 +1654,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
 
   it should "be free beside a folder, even one whose name begins the same" in {
     val f = new Fixture
-    f.create("held", dataPath = "s3://shared/lakes/held/").isRight shouldBe true
+    f.create("held", dataPath = Some("s3://shared/lakes/held/")).isRight shouldBe true
     named(f, "s3://shared/lakes/held2/") shouldBe Right("acme_mine")
     named(f, "s3://other/lakes/held/", "mine2") shouldBe Right("acme_mine2")
   }
@@ -1735,7 +1737,7 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
 
   it should "meet a direct call stating no trusted writer the same" in {
     val f = new Fixture
-    f.create("held", dataPath = "s3://shared/lakes/held/").isRight shouldBe true
+    f.create("held", dataPath = Some("s3://shared/lakes/held/")).isRight shouldBe true
     f.untrusted("a", dataPath = "s3://shared/lakes/held/x/", objectStore = OwnKeys)
       .left
       .toOption
@@ -1744,11 +1746,21 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
       a[SupervisorError.SuperuserChoice]
   }
 
-  it should "not be judged for a superuser, qod serve's provisioning or a direct trusted call" in {
+  "A data path a superuser names" should "be refused at, under or above another database's" in {
     val f = new Fixture
-    f.create("held", dataPath = "s3://shared/lakes/held/").isRight shouldBe true
-    f.rest(superuser, "su", dataPath = "s3://shared/lakes/held/x/") shouldBe Right("acme_su")
-    f.rest(superuser, "root", dataPath = "s3://shared/") shouldBe Right("acme_root")
+    f.create("held", dataPath = Some("s3://shared/lakes/held/")).isRight shouldBe true
+    for path <- List(
+        "s3://shared/lakes/held",
+        "s3a://shared/lakes/held/x/",
+        "s3://shared/lakes/",
+        "s3://shared/"
+      )
+    do
+      withClue(path) {
+        val out = f.rest(superuser, "su", dataPath = path)
+        codeOf(out) shouldBe (StatusCode.Conflict, "data_path_taken")
+        out.left.toOption.get._2.message should include("'acme_held'")
+      }
     f.handlers
       .createTenantDbAs(
         TenantDbRequest(
@@ -1761,8 +1773,74 @@ class TenantIsolationRulesSpec extends AnyFlatSpec with Matchers:
         AuditActor.System
       )
       .unsafeRunSync()
+      .left
+      .toOption
+      .get
+      ._2
+      .error shouldBe "data_path_taken"
+    f.create("direct", dataPath = Some("s3://shared/lakes/")).left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+    f.rest(superuser, "beside", dataPath = "s3://shared/lakes/held2/") shouldBe Right("acme_beside")
+  }
+
+  it should "be refused over a dropped managed database's until its files are purged" in {
+    val f   = new Fixture
+    val now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+    f.store.insertManagedPrefix(
+      "td-gone",
+      "globex",
+      "globex_old",
+      "s3://managed/globex_old-1/",
+      now
+    )
+    f.store.markManagedPrefixDeleted("td-gone", now, now.plusSeconds(3600))
+    codeOf(f.rest(superuser, "a", dataPath = "s3://managed/")) shouldBe
+      (StatusCode.Conflict, "data_path_taken")
+  }
+
+  it should "be free under the default data path and where a dropped database lay" in {
+    val f = new Fixture(defaults = Defaults.updated("dataPath", "s3://shared/root/"))
+    f.sup.dataFolderDenySet = () => Right(List("s3://shared/root/", "s3://shared/old/"))
+    f.rest(superuser, "a", dataPath = "s3://shared/root/a/") shouldBe Right("acme_a")
+    f.rest(superuser, "b", dataPath = "s3://shared/old/") shouldBe Right("acme_b")
+  }
+
+  it should "be shared by two duckdb-file databases only, never with a DuckLake one" in {
+    val f                                = new Fixture
+    def file(name: String, path: String) =
+      f.create(
+        name,
+        Map("dbName" -> name, "schemaName" -> "main"),
+        TenantDbKind.DuckDbFile,
+        Some(path)
+      )
+    file("one", "/data/files/a.duckdb").isRight shouldBe true
+    file("two", "/data/files/a.duckdb").isRight shouldBe true
+    f.create("lake", dataPath = Some("/data/files/")).left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+    f.create("lake", dataPath = Some("/data/lake/")).isRight shouldBe true
+    file("three", "/data/lake/c.duckdb").left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+  }
+
+  it should "be judged on an update that moves the database, and on no other" in {
+    val f = new Fixture
+    rowWith(f, "acme_a", "")
+    rowWith(f, "acme_b", "")
+    f.sup.restore()
+    val own = Map("dbName" -> "acme_b", "dataPath" -> "/data/b/")
+    f.patch("acme_a", Map("dbName" -> "acme_a", "dataPath" -> "/data/a/"), true)
       .isRight shouldBe true
-    f.create("direct", dataPath = "s3://shared/lakes/").map(_.name) shouldBe Right("acme_direct")
+    f.patch("acme_b", own, true).isRight shouldBe true
+    f.patch("acme_b", own.updated("dataPath", "/data/a/b/"), true).left.toOption.get shouldBe
+      a[SupervisorError.DataPathTaken]
+    // A pair that overlaps already, as an earlier release allowed.
+    f.store.upsertTenantDb(
+      f.sup.findTenantDb("acme", "acme_b").get.copy(metastore = own.updated("dataPath", "/data/a/"))
+    )
+    f.sup.restore()
+    f.patch("acme_b", own.updated("dataPath", "/data/a/") + ("schemaName" -> "s"), true)
+      .isRight shouldBe true
   }
 
   it should "not reach a path QoD derives, which recreating a database of that name may reuse" in {

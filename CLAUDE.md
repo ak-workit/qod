@@ -551,7 +551,10 @@ one path when one does not qualify (else each one's tenant), a path a holder lef
 within `RecentMs`, a managed prefix within retention; a store read that fails gives no list, so no
 verdict. A location several folders cover is refused if any counts against the user.
 `namedDataPathTaken` and `409 data_path_taken` keep the whole set (`LiveLocationRules.dataFolders`),
-whoever owns it. **On a bucket tenants share, a user's own keys reach another tenant's folder holding
+whoever owns it. A trusted writer's row is judged by `PoolSupervisor.ownFolderTaken` instead, on a
+create and on an update that moves its data path: other databases' folders and unpurged managed prefixes
+only, as the orphan step of a DuckLake database's maintenance deletes every file under its path that its
+catalog does not know. A manifest import does not come here. **On a bucket tenants share, a user's own keys reach another tenant's folder holding
 its own keys wherever the store allows them, for reads and writes; the store's key permissions are what
 protects it.** A node holds no secret of another tenant's row. A change of a row's keys moves every
 tenant's policy version (`0057`). Every handle carries `creds`, the
