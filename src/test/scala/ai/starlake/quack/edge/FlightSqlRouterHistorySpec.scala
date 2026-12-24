@@ -473,7 +473,21 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       "catalog __qod_x is reserved"                                       -> "reservedCatalog",
       "function duckdb_secrets is superuser-only"                         -> "superuserOnly",
       "function my_fn is not classified"                                  -> "unclassified",
-      "s3://other/x.parquet is outside the tenant's authorized locations" -> "fileLocation"
+      "s3://other/x.parquet is outside the tenant's authorized locations" -> "fileLocation",
+      "a b.csv is a relative path"                                        -> "fileLocation",
+      "https://host/x.csv uses a scheme QoD does not admit (only s3:// URLs and absolute " +
+        "local paths)"                                                    -> "fileLocation",
+      "/data/../x.csv has an empty, '.' or '..' segment"                  -> "fileLocation",
+      "ATTACH is reserved to superusers"                                  -> "superuserOnly",
+      "secrets are reserved to superusers"                                -> "superuserOnly",
+      "query_table is reserved to superusers: it runs SQL no screen sees" -> "superuserOnly",
+      "PRAGMA database_list is reserved to superusers"                    -> "superuserOnly",
+      "SET and RESET of s3_endpoint are reserved to superusers"           -> "superuserOnly",
+      "main.duckdb_logs is reserved to superusers: it lists the objects of every catalog" ->
+        "superuserOnly",
+      "table function duckdb_secrets is not available to non-superusers" -> "superuserOnly",
+      // A path worded like another refusal is still a path.
+      "ATTACH is reserved to superusers is a relative path" -> "fileLocation"
     )
     // A user's error() can copy the screen's form, so no policy rule is read from it.
     val expected = policies.map((text, name) => (Plain + text, name)) ++
@@ -486,7 +500,12 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     List(
       "function f: access to a column is denied by a column policy",
       "access to a column is denied by a column policy, says error()",
-      "catalog a is read-only\ncatalog b is reserved for me"
+      "catalog a is read-only\ncatalog b is reserved for me",
+      "is a relative path",
+      "a\nb.csv is a relative path",
+      "ATTACH is reserved to superusers: says error()",
+      "the statement does not parse: ATTACH is reserved to superusers",
+      "f calls g, and g is reserved to superusers"
     ).foreach { text =>
       withClue(text)(refusedBy(Plain + text) shouldBe List("denied" -> rule("node")))
     }

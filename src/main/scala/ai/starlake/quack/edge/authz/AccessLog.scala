@@ -325,6 +325,47 @@ object AccessLog:
   private val UnclassifiedText = "function [^\n]+ is not classified".r
   private val LocationText     = "[^\n]+ is outside the tenant's authorized locations".r
 
+  // locations.cpp: why a path is no location the node can judge.
+  private val PathReasons = List(
+    "is a relative path",
+    "has an empty, '.' or '..' segment",
+    "names no bucket",
+    "uses a scheme QoD does not admit (only s3:// URLs and absolute local paths)",
+    "carries a query string or a fragment, which QoD does not admit in an s3:// URL (httpfs reads " +
+      "credentials from it)",
+    "cannot be resolved: it passes through a symbolic link that leads nowhere or a folder this " +
+      "node cannot read",
+    "is not an absolute path with a drive letter"
+  ).map(" " + _)
+
+  // screen_rules.cpp, and describer.cpp for a view that lists every catalog.
+  private val SuperuserTexts = Set(
+    "EXPORT DATABASE is reserved to superusers",
+    "CREATE MACRO is reserved to superusers",
+    "secrets are reserved to superusers",
+    "CONNECT and DISCONNECT are reserved to superusers",
+    "external resources are reserved to superusers: they run SQL no screen sees",
+    "LOAD or INSTALL of a file, a URL or a repository, and extension repositories, are reserved " +
+      "to superusers",
+    "SHOW and DESCRIBE listings are reserved to superusers (they list every attached catalog; " +
+      "duckdb_tables() and information_schema.tables list what you are granted)",
+    "DESCRIBE, SHOW and SUMMARIZE of a table or query are reserved to superusers " +
+      "(duckdb_tables() and duckdb_columns() list the same)"
+  )
+  private val ReservedNameText =
+    ("(PRAGMA )?\\S+ is reserved to superusers" +
+      "(: it runs SQL no screen sees|: it lists the objects of every catalog)?").r
+  private val ReservedSettingText = "SET and RESET of \\S+ are reserved to superusers".r
+  private val TableFunctionText   = "table function \\S+ is not available to non-superusers".r
+
+  private def isPathText(text: String): Boolean =
+    !text.contains('\n') && PathReasons.exists(r => text.length > r.length && text.endsWith(r))
+
+  private def isSuperuserText(text: String): Boolean =
+    SuperuserTexts(text) ||
+      List(SuperuserText, ReservedNameText, ReservedSettingText, TableFunctionText)
+        .exists(_.matches(text))
+
   /** The rule behind a refusal the node made alone, from its whole text after the `QoD: ` prefix:
     * anything else, a text that only quotes one included, is [[Rule.Node]]. `screened`: it came
     * from the parse screen, which knows no policy. A user's `error()` can copy that form, so it
@@ -337,9 +378,9 @@ object AccessLog:
       .getOrElse(
         if ReadOnlyText.matches(text) then Rule.ReadOnlyCatalog
         else if ReservedText.matches(text) then Rule.ReservedCatalog
-        else if SuperuserText.matches(text) then Rule.SuperuserOnly
+        else if isSuperuserText(text) then Rule.SuperuserOnly
         else if UnclassifiedText.matches(text) then Rule.Unclassified
-        else if LocationText.matches(text) then Rule.FileLocation
+        else if LocationText.matches(text) || isPathText(text) then Rule.FileLocation
         else Rule.Node
       )
 

@@ -446,6 +446,22 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     recorded(loader, "SELECT v FROM loaded")._1 shouldBe Right(List("99"))
   }
 
+  it should "name the rule of a statement the node refuses before it asks" in
+    List(
+      "SELECT * FROM read_csv('relative.csv')"                 -> "fileLocation",
+      "SELECT * FROM read_csv('https://example.com/x.csv')"    -> "fileLocation",
+      "ATTACH ':memory:' AS other"                             -> "superuserOnly",
+      "CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 'secret')" -> "superuserOnly",
+      "SELECT * FROM duckdb_secrets()"                         -> "superuserOnly"
+    ).foreach { (sql, rule) =>
+      val (answer, log) = recorded(AllTables, sql)
+      withClue(s"$sql: $answer") {
+        refusedRecord(answer, log).hcursor
+          .downField("refusal")
+          .get[String]("rule") shouldBe Right(rule)
+      }
+    }
+
   it should "keep the table an error text shaped like a refusal was read from" in {
     val (answer, log) = recorded(
       AllTables,
