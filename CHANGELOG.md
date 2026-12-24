@@ -15,14 +15,16 @@
 - **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
   the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
   is `lake`, after its folder. A database served from a glob without `--name` under the old name is
-  still there, but the same command now creates a second one: pass `--name <old name>` to keep
-  using the first.
+  still there: pass `--name <old name>` to keep using it. Without it, the same command asks for a
+  new database, and is refused because the pool already serves the first one: pass another `--pool`
+  too if you want both.
 - **`qod serve` on a directory serves its csv subdirectories.** Each becomes a view, as parquet
-  ones do. A subdirectory holding both csv and parquet, or a csv one that also has csv files under
-  a name starting with `.` or `_`, is refused with the file to move. So is a csv subdirectory with
-  the same name as a file beside it, such as `orders/` and `orders.parquet`: rename one. If you
-  already serve a directory whose views change, running the same command again is refused
-  (`initSql differs`): serve it under another `--name`.
+  ones do. A subdirectory holding both is still served as parquet, now with a warning that names a
+  csv file left out. A csv one that also has csv files under a name starting with `.` or `_` is
+  refused with the file to move. So is a csv subdirectory with the same name as a file beside it,
+  such as `orders/` and `orders.parquet`: rename one. If you already serve a directory whose views
+  change, running the same command again is refused (`initSql differs`): serve it under another
+  `--name` and another `--pool`.
 
 ### Fixed
 

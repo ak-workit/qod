@@ -53,6 +53,8 @@ class ServeTarget:
     object_store: dict = field(default_factory=dict)
     init_sql: str = ""
     description: str = ""
+    # What the caller prints: data the target holds that no view serves.
+    warnings: tuple[str, ...] = ()
 
 
 def sanitize_name(raw: str) -> str:
@@ -149,11 +151,11 @@ def _reader_for(filename: str) -> str | None:
     return None
 
 
-def _data_suffix(path: Path) -> str:
+def _data_suffix(filename: str) -> str:
     """The data suffix of a readable file, in the file's own letter case."""
-    low = path.name.lower()
+    low = filename.lower()
     suffix = next(s for s in _PARQUET_SUFFIXES + _CSV_SUFFIXES if low.endswith(s))
-    return path.name[-len(suffix) :]
+    return filename[-len(suffix) :]
 
 
 def _literal(path: Path) -> str:
@@ -214,51 +216,61 @@ def _table_views(tables: list[str]) -> list[str]:
     return stmts
 
 
-def _folder_view(name: str, folder: Path) -> str | None:
-    """A hive-partitioned view over the parquet, or the csv, `folder` holds at any depth;
-    None when it holds neither. The node's glob is case-sensitive and fails on a pattern
-    that matches nothing, so there is one pattern per suffix found, as it is spelled."""
-    parquet: list[Path] = []
-    csv: list[Path] = []
-    # A csv under a `.` or `_` name is some tool's own file, not data to serve.
-    hidden_csv: list[Path] = []
-    for p in sorted(folder.rglob("*")):
-        reader = _reader_for(p.name)
-        if reader is None or not p.is_file():
-            continue
-        relative = p.relative_to(folder)
-        if reader == "read_parquet":
-            parquet.append(relative)
-        elif any(part.startswith((".", "_")) for part in relative.parts):
-            hidden_csv.append(relative)
-        else:
-            csv.append(relative)
+def _folder_view(name: str, folder: Path) -> tuple[str | None, str | None]:
+    """A hive-partitioned view over the parquet `folder` holds at any depth, else over its
+    csv, None when it holds neither; and a warning when csv is left out beside parquet.
+    The node's glob is case-sensitive and fails on a pattern that matches nothing, so there
+    is one pattern per suffix found, as it is spelled. That takes every file name, but no
+    look at a file itself: a folder can hold very many."""
+    parquet: set[str] = set()
+    csv: set[str] = set()
+    csv_files = 0
+    first_csv = hidden_csv = ""
+    for base, subfolders, files in os.walk(folder):
+        subfolders.sort()  # the walk follows this order: the file a message names is stable
+        inside = Path(base).relative_to(folder)
+        for filename in sorted(files):
+            reader = _reader_for(filename)
+            if reader == "read_parquet":
+                parquet.add(_data_suffix(filename))
+            elif reader is None:
+                continue
+            elif any(part.startswith((".", "_")) for part in (*inside.parts, filename)):
+                # A csv under a `.` or `_` name is some tool's own file, not data to serve.
+                hidden_csv = hidden_csv or (inside / filename).as_posix()
+            else:
+                csv.add(_data_suffix(filename))
+                csv_files += 1
+                first_csv = first_csv or (inside / filename).as_posix()
+    if not parquet and not csv:
+        return None, None
+    warning = None
     if parquet and csv:
-        raise TargetError(
-            f"{folder} mixes csv and parquet files ({parquet[0].as_posix()!r}, "
-            f"{csv[0].as_posix()!r}); one view reads one format, so give each its own folder"
+        warning = (
+            f'the view "{name}" reads the parquet files of {folder} and leaves out {csv_files} '
+            f"csv file(s), such as {first_csv!r}: a view reads one format. To serve them too, "
+            "move them to a folder of their own beside it"
         )
-    if csv and hidden_csv:
+    elif csv and hidden_csv:
         raise TargetError(
             f"the view over the csv files of {folder} would also read "
-            f"{hidden_csv[0].as_posix()!r}; move or delete it"
+            f"{hidden_csv!r}; move or delete it"
         )
-    files = parquet or csv
-    if not files:
-        return None
     prefix = _literal(folder)
-    patterns = [f"{prefix}/**/*{suffix}" for suffix in sorted({_data_suffix(p) for p in files})]
+    patterns = [f"{prefix}/**/*{suffix}" for suffix in sorted(parquet or csv)]
     reader = "read_parquet" if parquet else "read_csv"
-    return _view(name, reader, patterns[0] if len(patterns) == 1 else patterns, True)
+    return _view(name, reader, patterns[0] if len(patterns) == 1 else patterns, True), warning
 
 
-def _views_for_directory(root: Path) -> list[str]:
-    """One view per immediate child: a readable FILE becomes a view over that file,
-    a SUBDIRECTORY holding parquet or csv at any depth becomes a hive-partitioned view.
-    Entries starting with '.' or '_' are skipped, which covers _delta_log,
-    _SUCCESS, .DS_Store and friends. An entry whose stem sanitizes to an empty
-    name (all-punctuation) is skipped too, rather than emitting `VIEW ""`."""
+def _views_for_directory(root: Path) -> tuple[list[str], list[str]]:
+    """The views over a directory, and the warnings to print. One view per immediate
+    child: a readable FILE becomes a view over that file, a SUBDIRECTORY holding parquet
+    or csv at any depth becomes a hive-partitioned view. Entries starting with '.' or '_'
+    are skipped, which covers _delta_log, _SUCCESS, .DS_Store and friends. An entry whose
+    stem sanitizes to an empty name (all-punctuation) is skipped too, rather than emitting
+    `VIEW ""`."""
     stmts: list[str] = []
+    warnings: list[str] = []
     seen: dict[str, str] = {}
     for child in sorted(root.iterdir()):
         if child.name.startswith((".", "_")):
@@ -276,17 +288,19 @@ def _views_for_directory(root: Path) -> list[str]:
             view_name = sanitize_name(child.name)
             if not view_name:
                 continue
-            view = _folder_view(view_name, child)
+            view, warning = _folder_view(view_name, child)
             if view is None:
                 continue
             _claim_view_name(seen, view_name, child.name, f"entries of {root}")
             stmts.append(view)
+            if warning:
+                warnings.append(warning)
     if not stmts:
         raise TargetError(
             f"no parquet or csv files found under {root}. Point qod serve at a directory "
             "holding .parquet/.csv files, at a single such file, or at a .duckdb file."
         )
-    return stmts
+    return stmts, warnings
 
 
 def _as_ducklake(display: str, data_path: str, db: str, object_store: dict) -> ServeTarget:
@@ -425,7 +439,7 @@ def _resolve_local(
                 f"--kind {kind} only applies to a directory holding a DuckLake's data files "
                 "('ducklake'); a directory of loose parquet/csv is 'memory', the default."
             )
-        stmts = _table_views(tables) if tables else _views_for_directory(path)
+        stmts, warnings = (_table_views(tables), []) if tables else _views_for_directory(path)
         return ServeTarget(
             kind="memory",
             name=db,
@@ -433,6 +447,7 @@ def _resolve_local(
             object_store=dict(object_store),
             init_sql="\n".join(stmts),
             description=f"{len(stmts)} view(s) over {path.resolve()}",
+            warnings=tuple(warnings),
         )
     if kind is not None:
         raise TargetError(

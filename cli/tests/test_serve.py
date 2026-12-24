@@ -1492,6 +1492,21 @@ def test_serve_attaches_to_a_manager_that_is_not_ready_yet(
     assert captured["attached"] is True
 
 
+def test_serve_warns_of_the_csv_it_leaves_out_and_still_serves(
+    runner, wired, respx_mock, tmp_path
+):
+    respx_mock.get(f"{BASE}/ready").mock(side_effect=httpx.ConnectError("refused"))
+    orders = tmp_path / "lake" / "orders"
+    orders.mkdir(parents=True)
+    (orders / "a.parquet").write_bytes(b"")
+    (orders / "README.csv").write_bytes(b"")
+    result = _invoke(runner, wired, str(tmp_path / "lake"))
+    assert result.exit_code == 0, result.output
+    assert "warning: " in result.output
+    assert "'README.csv'" in result.output
+    assert "cmd" in wired
+
+
 def test_serve_boots_normally_when_the_ready_probe_errors(runner, wired, respx_mock, tmp_path):
     # Guards the probe's failure posture: any exception from the GET (connection
     # refused, timeout, ...) must mean "nothing is running" and fall through to

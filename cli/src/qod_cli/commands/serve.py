@@ -699,8 +699,8 @@ def serve(
 
     Provisions tenant/database/pool around TARGET on an embedded Postgres, so
     nothing external is required. Re-running is safe: every step creates only what
-    is missing, so `qod serve ./other.duckdb` adds a second database beside the
-    first. Ctrl-C tears the manager and its nodes down gracefully. With --demo,
+    is missing, so `qod serve ./other.duckdb --pool other` adds a second database
+    beside the first. Ctrl-C tears the manager and its nodes down gracefully. With --demo,
     runs the self-contained throwaway demo (sample data, insecure by design)
     instead. --s3 or --s3-path keeps the demo's data on S3 instead of a temp folder.
     If a manager is already running at the configured URL (loopback
@@ -802,6 +802,9 @@ def serve(
     except TargetError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1)
+
+    for warning in resolved.warnings:
+        typer.echo(f"warning: {warning}", err=True)
 
     tail_note = _credential_tail_note(target, list(table))
     if tail_note:

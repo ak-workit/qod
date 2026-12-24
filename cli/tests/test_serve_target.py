@@ -519,11 +519,42 @@ def test_a_csv_subdirectory_becomes_a_view(tmp_path):
     ) in t.init_sql
 
 
-def test_a_subdirectory_mixing_csv_and_parquet_is_an_error(tmp_path):
+def test_a_subdirectory_mixing_csv_and_parquet_serves_the_parquet_and_warns(tmp_path):
     orders = tmp_path / "data" / "orders"
-    _touch(orders / "a.parquet", orders / "sub" / "b.csv")
-    with pytest.raises(TargetError, match=r"orders mixes csv and parquet.*a\.parquet.*sub/b\.csv"):
-        resolve(str(tmp_path / "data"), data_root=tmp_path)
+    _touch(orders / "y=1" / "a.parquet", orders / "sub" / "c.csv", orders / "sub" / "b.TSV")
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert f"read_parquet('{orders.resolve().as_posix()}/**/*.parquet', " in t.init_sql
+    assert "read_csv" not in t.init_sql
+    [warning] = t.warnings
+    assert 'the view "orders" reads the parquet files' in warning
+    assert "leaves out 2 csv file(s), such as 'sub/b.TSV'" in warning
+
+
+def test_a_csv_beside_the_parquet_does_not_change_the_views(tmp_path):
+    # A rerun compares the views: a stray csv must not make it refuse the same directory.
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet")
+    before = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert before.warnings == ()
+    _touch(orders / "README.csv")
+    after = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert after.init_sql == before.init_sql
+    assert len(after.warnings) == 1
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="needs a permission the caller is held to",
+)
+def test_a_subdirectory_that_cannot_be_entered_is_no_crash(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet")
+    orders.chmod(0o444)
+    try:
+        t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    finally:
+        orders.chmod(0o755)
+    assert 'VIEW "orders"' in t.init_sql
 
 
 def test_stray_files_in_a_parquet_subdirectory_are_left_alone(tmp_path):
@@ -538,6 +569,7 @@ def test_stray_files_in_a_parquet_subdirectory_are_left_alone(tmp_path):
     )
     t = resolve(str(tmp_path / "data"), data_root=tmp_path)
     assert f"read_parquet('{orders.resolve().as_posix()}/**/*.parquet', " in t.init_sql
+    assert t.warnings == ()
 
 
 def test_a_csv_subdirectory_whose_glob_would_read_a_hidden_file_is_an_error(tmp_path):

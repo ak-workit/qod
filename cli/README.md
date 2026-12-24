@@ -59,11 +59,15 @@ no external Postgres), use `qod serve <target>`.
 `qod serve <target>` takes a `.duckdb` file, a parquet or csv file, a directory
 of them, a quoted glob or a remote prefix. In a directory, each file and each
 subdirectory becomes a view. A subdirectory's view reads its parquet or its csv
-files at any depth. One holding both is refused.
+files at any depth. One holding both is served as parquet, with a warning that
+names a csv file left out.
 
 Without `--name`, a glob is named after its pattern: `'lake/sales_*.parquet'` is
 `sales`, `'lake/*.parquet'` is `lake`. A path that exists is always taken as a
 path, even with `[` or `*` in its name.
+
+A pool serves one database, and the default pool is `bi`: give a second target
+its own, `qod serve ./other.duckdb --pool other`.
 
 If a manager already runs on the port, `qod serve` adds your data to it. If
 another program answers there, it stops with an error.
