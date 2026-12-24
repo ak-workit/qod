@@ -608,6 +608,8 @@ final class FlightSqlRouter(
       arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, QueryResult]] =
     adminExecutor match
+      // Before anything reads it: see FlightSqlRouter.Unsendable.
+      case _ if !QuackProtocol.sendable(sql) => IO.pure(Left(FlightSqlRouter.Unsendable))
       case Some(exec) if adminDispatch && ai.starlake.quack.edge.admin.AdminSqlParser.claims(sql) =>
         // Claimed admin statements are answered by the manager (or rejected) and are
         // never forwarded to a node - the fail-closed contract of the admin dialect.
@@ -925,7 +927,8 @@ final class FlightSqlRouter(
       /** [[execute]]'s `arrivedAt`: when the statement's time limit starts. None is now. */
       arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, Routed[A]]] =
-    if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
+    if !QuackProtocol.sendable(sql) then IO.pure(Left(FlightSqlRouter.Unsendable))
+    else if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
       IO.pure(Left(FlightSqlRouter.dryRunRefused))
     else
       executeFor(
@@ -2861,6 +2864,14 @@ object FlightSqlRouter:
       "so a transaction cannot span requests: send BEGIN, its statements and COMMIT (or " +
       "ROLLBACK) as one request, or use the native Quack front door (ATTACH 'quack:<host>:9494') " +
       "for an interactive transaction"
+
+  /** The answer to a statement no node takes ([[QuackProtocol.sendable]]): a NUL, or half a
+    * surrogate pair, which JSON on REST and MCP can spell. [[FlightSqlRouter.execute]] and
+    * [[FlightSqlRouter.executeWith]] refuse it where it enters, before the admin dialect, the
+    * transaction check or any rewrite reads it, and send and record nothing, as for the transaction
+    * check's refusals. Its text is DuckDB's, which the send already answered.
+    */
+  val Unsendable: RouterFailure = RouterFailure.BadRequest(QuackProtocol.InvalidUnicode)
 
   val UndropInTransaction: RouterFailure = RouterFailure.BadRequest(
     "UNDROP TABLE cannot run inside a transaction: its recovery commits on its own; COMMIT or " +
