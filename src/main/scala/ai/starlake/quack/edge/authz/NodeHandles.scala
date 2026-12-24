@@ -171,6 +171,12 @@ object NodeHandles:
   def contextDigest(context: Option[DecideContext]): String =
     CanonicalJson.sha256Hex(context.fold(Json.obj())(DecideContext.json))
 
+  /** A `ctx` no other statement has, from its context's digest and its own id. */
+  def statementDigest(context: String, statement: String): String =
+    CanonicalJson.sha256Hex(
+      Json.obj("context" -> Json.fromString(context), "statement" -> Json.fromString(statement))
+    )
+
   /** [[contextDigest]] of no context. */
   val EmptyContextDigest: String = contextDigest(None)
 

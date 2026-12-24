@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
-import ai.starlake.quack.edge.quack.QuackWire
+import ai.starlake.quack.edge.quack.{QuackNodeLink, QuackWire}
 import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.IORuntime
 import com.typesafe.scalalogging.LazyLogging
@@ -206,13 +206,57 @@ object QuackProtocol extends LazyLogging:
     */
   val DatabaseClosed: String = "the node's database is closed or invalidated"
 
+  /** DuckDB's words for text that is not valid UTF-8. */
+  val InvalidUnicode: String = "Invalid Input Error: Invalid unicode detected in value construction"
+
+  /** Whether a node takes `sql`: it holds no NUL, and each surrogate in it is half of a pair, high
+    * then low. DuckDB refuses anything else ([[InvalidUnicode]]). One pass over the chars, with no
+    * copy, so a router can ask it of every statement before anything reads one.
+    */
+  def sendable(sql: String): Boolean =
+    var i  = 0
+    var ok = true
+    while ok && i < sql.length do
+      val c = sql.charAt(i)
+      if c == '\u0000' then ok = false
+      else if Character.isHighSurrogate(c) then
+        if i + 1 < sql.length && Character.isLowSurrogate(sql.charAt(i + 1)) then i += 1
+        else ok = false
+      else if Character.isLowSurrogate(c) then ok = false
+      i += 1
+    ok
+
+  /** The PREPARE_REQUEST for `sql`. Encoded here and not by [[QuackNativeBridge]]: JNI gives C++ a
+    * character outside the BMP (an emoji) as two 3-byte halves, which is not UTF-8, and the node
+    * refuses the whole statement. A NUL or half a surrogate pair is refused, as it always was.
+    */
+  private[adapter] def prepareRequest(connectionId: String, sql: String): Array[Byte] =
+    if !sendable(sql) then throw QuackWireError.Permanent(InvalidUnicode)
+    QuackWire.encodePrepareRequest(
+      connectionId,
+      QuackWire.InvalidIndex,
+      QuackWire.PrepareRequest(sql, Some(QuackNodeLink.randomUuid()), None)
+    )
+
+  /** The text of an ERROR_RESPONSE as [[QuackNativeBridge.extractErrorMessage]] words it, with the
+    * node's message read here: the bridge garbles a character outside the BMP. A NUL reads `\0`, as
+    * DuckDB writes it.
+    */
+  private[adapter] def errorText(bytes: Array[Byte]): String =
+    val text =
+      for
+        message <- QuackWire.decodeErrorMessage(bytes)
+        blank   <- QuackWire.mapErrorMessage(bytes, _ => "", Set.empty)
+      yield QuackNativeBridge.extractErrorMessage(blank) + message.replace("\u0000", "\\0")
+    text.getOrElse(QuackNativeBridge.extractErrorMessage(bytes))
+
   /** A node's ERROR_RESPONSE to CONNECTION_REQUEST. Transient when it sets `must_invalidate`: the
     * node's database is closed (the node is stopping) or invalidated, nothing of a statement was
     * sent, and another node can take it. Its text is [[DatabaseClosed]], the node's logged at
     * DEBUG. Permanent otherwise (a refused token), with the node's text.
     */
   private[adapter] def connectRefused(bytes: Array[Byte]): QuackWireError =
-    val message = QuackNativeBridge.extractErrorMessage(bytes)
+    val message = errorText(bytes)
     if QuackWire.invalidatesNode(bytes) then
       logger.debug(
         s"node refused the connection, its database closed or invalidated: " +
@@ -458,8 +502,8 @@ final class Connection private[adapter] (
     * blocking-API edges.
     */
   def execute(sql: String)(using runtime: IORuntime): IO[ArrowReader] = IO.defer {
-    // Inside the IO: a native throw must fail the IO, so the caller's error path closes us.
-    val prepBody = QuackNativeBridge.serializePrepareRequest(connectionId, sql)
+    // Inside the IO: a throw must fail the IO, so the caller's error path closes us.
+    val prepBody = QuackProtocol.prepareRequest(connectionId, sql)
     transport.post(url, prepBody).map { respBytes =>
       val wireOrdinal = QuackNativeBridge.parseMessageType(respBytes)
       MessageType.fromWireOrdinal(wireOrdinal) match
@@ -499,7 +543,7 @@ final class Connection private[adapter] (
               catch case NonFatal(c) => e.addSuppressed(c)
               throw unexportable(e).getOrElse(e)
         case Some(MessageType.ErrorResponse) =>
-          val msg = QuackNativeBridge.extractErrorMessage(respBytes)
+          val msg = QuackProtocol.errorText(respBytes)
           throw QuackWireError.Permanent(msg)
         case other =>
           val label = other.map(_.toString).getOrElse(wireOrdinal.toString)
@@ -687,7 +731,7 @@ private[adapter] final class ChainedQuackArrowReader(
           if loadInto(nextChild) then return true
           // else: fall through to loop, fire another FETCH.
         case Some(MessageType.ErrorResponse) =>
-          throw QuackWireError.Permanent(QuackNativeBridge.extractErrorMessage(fetchBytes))
+          throw QuackWireError.Permanent(QuackProtocol.errorText(fetchBytes))
         case other =>
           val label = other.map(_.toString).getOrElse(wireOrd.toString)
           throw QuackWireError.Permanent(

@@ -17,16 +17,20 @@ import ai.starlake.quack.edge.config.{
   JwtAuthConfig,
   KeycloakAuthConfig
 }
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.ondemand.auth.{
+  AccountStanding,
+  CredentialScopes,
   GrantsLookup,
   LoginRealm,
   ManagementAuthMode,
   ManagementAuthModeResolver,
   ManagementIdentitySource,
-  SessionScope
+  SessionScope,
+  TestAccounts
 }
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.state.UserGrant
+import ai.starlake.quack.ondemand.state.{AccountRow, UserGrant}
 import ai.starlake.quack.ondemand.telemetry.{AuditRateLimiter, AuditRecorder}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
@@ -111,9 +115,11 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       events: ManagerEventSink = ManagerEventSink.noop,
       patSessionOf: String => Option[SessionTokenStore.Session] = _ => None,
       publicDenialAudit: AuditRateLimiter = new AuditRateLimiter(),
-      // The live check of a staff session (`CredentialScopes.enrich` in Main). The identity unless
-      // a test exercises staff permissions.
-      enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session] = s => Some(s),
+      // The live check of a session (`CredentialScopes.live` in Main). The identity unless a test
+      // exercises it.
+      liveSession: SessionTokenStore.Session => Option[SessionTokenStore.Session] = s => Some(s),
+      // The account rows a login binds its session to: every account's, unless a test has its own.
+      standing: AccountStanding = TestAccounts.everyone(),
       patMaximumFor: (Option[String], String) => Option[
         ai.starlake.quack.ondemand.auth.PatMaximum
       ] = (_, _) => None,
@@ -146,7 +152,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       events = events,
       patSessionOf = patSessionOf,
       publicDenialAudit = publicDenialAudit,
-      enrichSession = enrichSession,
+      liveSession = liveSession,
+      standing = standing,
       patMaximumFor = patMaximumFor,
       patNoticesFor = patNoticesFor,
       tenantMcpOAuth = tenantMcpOAuth
@@ -1512,7 +1519,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       Right(DatabaseAuthenticator.profileFor("sam", "staff", None)),
       noCalls(),
       tokens = tokens,
-      enrichSession = s => Some(s.copy(scope = s.scope.copy(platformPermissions = Set("m.read"))))
+      liveSession = s => Some(s.copy(scope = s.scope.copy(platformPermissions = Set("m.read"))))
     )
     val token = sessionOf(h.login(LoginRequest("sam", "pw", tenant = None)).unsafeRunSync()).token
     val who   = h.whoami(Some(token), None).unsafeRunSync().toOption.get
@@ -1528,7 +1535,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       Right(DatabaseAuthenticator.profileFor("sam", "staff", None)),
       noCalls(),
       tokens = tokens,
-      enrichSession = _ => None
+      liveSession = _ => None
     )
     val token = sessionOf(h.login(LoginRequest("sam", "pw", tenant = None)).unsafeRunSync()).token
     val (status, err) = h.whoami(Some(token), None).unsafeRunSync().swap.toOption.get
@@ -1628,7 +1635,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       tenant = Some("t-abc123")
     )
     val store = new SessionTokenStore
-    val token = store.mintWithScope(
+    val token = store.mintFor(
       profile,
       SessionScope(superuser = false, manageableTenants = Set("t-abc123"))
     )
@@ -1679,7 +1686,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     // Token minted by a DIFFERENT secret -- the most common real-world cause of confusion,
     // which used to surface as "expired" and mislead operators.
     val foreign = new SessionTokenStore(secret = "stranger-secret-padding-padding-padding-padding=")
-    val token   = foreign.mintWithScope(
+    val token   = foreign.mintFor(
       AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, None),
       SessionScope(superuser = true, manageableTenants = Set.empty)
     )
@@ -1698,7 +1705,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     val store   = new SessionTokenStore
     val profile = AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, None)
     val token   =
-      store.mintWithScope(profile, SessionScope(superuser = true, manageableTenants = Set.empty))
+      store.mintFor(profile, SessionScope(superuser = true, manageableTenants = Set.empty))
     store.revoke(token)
     val calls    = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
     val handlers = makeHandlers(Right(profile), calls, store)
@@ -1734,7 +1741,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       "invalid"
     // A live session JWT is answered by the session: the PAT lookup is never asked for it.
     val store   = new SessionTokenStore
-    val session = store.mintWithScope(owner, SessionScope(superuser = false, Set.empty))
+    val session = store.mintFor(owner, SessionScope(superuser = false, Set.empty))
     val viaJwt  = makeHandlers(
       Right(owner),
       scala.collection.mutable.Buffer.empty,
@@ -1749,7 +1756,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     val profile =
       AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, Some("t-abc123"))
     val store    = new SessionTokenStore
-    val token    = store.mintWithScope(profile, SessionScope(superuser = false, Set("t-abc123")))
+    val token    = store.mintFor(profile, SessionScope(superuser = false, Set("t-abc123")))
     val handlers = makeHandlers(
       Right(profile),
       scala.collection.mutable.Buffer.empty,
@@ -1766,7 +1773,7 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
     val profile =
       AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, DbAuthMethod, Some("t-abc123"))
     val store    = new SessionTokenStore
-    val token    = store.mintWithScope(profile, SessionScope(superuser = false, Set("t-abc123")))
+    val token    = store.mintFor(profile, SessionScope(superuser = false, Set("t-abc123")))
     val asked    = scala.collection.mutable.Buffer.empty[(Option[String], String)]
     val handlers = makeHandlers(
       Right(profile),
@@ -1823,13 +1830,13 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
         throw new java.sql.SQLException("control plane unreachable")
       }
     )
-    val userToken = store.mintWithScope(tenantUser, SessionScope(superuser = false, Set.empty))
+    val userToken = store.mintFor(tenantUser, SessionScope(superuser = false, Set.empty))
     val result    = failing.whoami(Some(userToken), None).unsafeRunSync()
     withClue(result)(result shouldBe a[Right[?, ?]])
     (result.toOption.get.username, result.toOption.get.mcpOAuth) shouldBe ("alice", None)
     asked.toList shouldBe List("acme")
     // A session with no tenant (a superuser) is never asked about.
-    val rootToken = store.mintWithScope(root, SessionScope(superuser = true, Set.empty))
+    val rootToken = store.mintFor(root, SessionScope(superuser = true, Set.empty))
     failing.whoami(Some(rootToken), None).unsafeRunSync().toOption.get.mcpOAuth shouldBe None
     asked.toList shouldBe List("acme")
   }
@@ -1932,7 +1939,8 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
       grantsForIdentity = fakeDirectory,
       authModeResolver = new ManagementAuthModeResolver(loadTenant, ManagementAuthMode.Oidc),
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
 
   "login (oidc)" should "treat tenant=NULL admin row as superuser, ignoring JWT role" in {
@@ -2206,10 +2214,125 @@ class AuthHandlersSpec extends AnyFlatSpec with Matchers:
   it should "refuse a session the live check no longer admits" in {
     val (store, _) = idleStore()
     val calls      = scala.collection.mutable.Buffer.empty[(AuthScope, String, String)]
-    val h = makeHandlers(Right(testProfile), calls, tokens = store, enrichSession = _ => None)
+    val h = makeHandlers(Right(testProfile), calls, tokens = store, liveSession = _ => None)
     val (cookie, _) = h.login(testReq).unsafeRunSync().toOption.get
     h.refresh(Some(cookie.value), None).unsafeRunSync().left.map(_._2.error) shouldBe
       Left("revoked")
+  }
+
+  // ----- the account a session is opened for (GHSA-4wr4-7rgg-v3fj) -----
+
+  private val aliceKey = (Option("acme"), "alice")
+  private val aliceRow = AccountRow("u-alice", "admin", enabled = true, passwordHash = "h1")
+
+  /** Account rows a test changes. */
+  private final class Rows(initial: ((Option[String], String), AccountRow)*):
+    var all: Map[(Option[String], String), AccountRow] = initial.toMap
+    val standing = new AccountStanding((t, n) => all.get((t, n)), () => 0L)
+
+  "a login" should "open a session that ends when its account changes" in {
+    val rows  = new Rows((None, "alice") -> aliceRow)
+    val store = new SessionTokenStore
+    val creds =
+      new CredentialScopes(store, None, _ => None, rows.standing)
+    val h = makeHandlers(
+      Right(testProfile),
+      noCalls(),
+      tokens = store,
+      standing = rows.standing,
+      liveSession = creds.live
+    )
+    val (cookie, resp) = h.login(testReq).unsafeRunSync().toOption.get
+    h.whoami(Some(resp.token), None).unsafeRunSync().map(_.superuser) shouldBe Right(true)
+    h.ssoTicket(Some(resp.token)).unsafeRunSync().isRight shouldBe true
+
+    rows.all = Map((None, "alice") -> aliceRow.copy(kind = "user"))
+    rows.standing.invalidateAll()
+    h.whoami(Some(resp.token), None).unsafeRunSync().left.map(_._2.error) shouldBe Left("revoked")
+    h.refresh(Some(cookie.value), None).unsafeRunSync().left.map(_._2.error) shouldBe
+      Left("revoked")
+    h.ssoTicket(Some(resp.token)).unsafeRunSync().left.map((s, e) => (s, e.error)) shouldBe
+      Left((StatusCode.Unauthorized, "unauthorized"))
+  }
+
+  it should "read the account before the password is checked" in {
+    val rows  = new Rows(aliceKey -> aliceRow)
+    val store = new SessionTokenStore
+    val creds = new CredentialScopes(store, None, _ => None, rows.standing)
+    val h     = makeHandlers(
+      {
+        // The password is reset while the old one is being checked, and the old one passes.
+        rows.all = Map(aliceKey -> aliceRow.copy(passwordHash = "h2"))
+        Right(testProfile.copy(tenant = Some("acme")))
+      },
+      noCalls(),
+      tokens = store,
+      resolveTenant = Some(_),
+      standing = rows.standing
+    )
+    val out = h.login(LoginRequest("alice", "old", tenant = Some("acme"))).unsafeRunSync()
+    creds.sessionOf(sessionOf(out).token) shouldBe None
+  }
+
+  it should "be not_provisioned when the account has no row, or a locked one" in
+    Seq(new Rows(), new Rows((None, "alice") -> aliceRow.copy(enabled = false))).foreach { rows =>
+      val h = makeHandlers(Right(testProfile), noCalls(), standing = rows.standing)
+      refusalOf(h.login(testReq).unsafeRunSync()) shouldBe
+        ((StatusCode.Forbidden, "not_provisioned"))
+    }
+
+  it should "stand on the row its email matched" in {
+    val email = "alice@acme.example"
+    val rows  = new Rows((None, email) -> aliceRow)
+    val store = new SessionTokenStore
+    val h     = makeHandlers(
+      Right(passwordGrantProfile()),
+      noCalls(),
+      tokens = store,
+      grantsForIdentity = (_, _, _) => List(UserGrant(None, "admin", matchedEmail = Some(email))),
+      standing = rows.standing
+    )
+    val resp = sessionOf(h.login(testReq).unsafeRunSync())
+    store.get(resp.token).flatMap(_.binding).map(_.account) shouldBe Some(email)
+    store.get(resp.token).map(_.profile.username) shouldBe Some("alice")
+  }
+
+  private val down = new AccountStanding(
+    (_, _) => throw new java.sql.SQLException("jdbc:postgresql://secret-host down"),
+    () => 0L
+  )
+
+  it should "answer 503 when the account cannot be read, and only to the right password" in {
+    val good = makeHandlers(Right(testProfile), noCalls(), standing = down)
+    good.login(testReq).unsafeRunSync().left.map(identity) shouldBe Left(
+      (
+        StatusCode.ServiceUnavailable,
+        ErrorResponse("auth_unavailable", AccountStanding.Unreadable)
+      )
+    )
+    val bad = makeHandlers(
+      Left(AuthFailure.InvalidCredentials("Invalid password")),
+      noCalls(),
+      standing = down
+    )
+    refusalOf(bad.login(testReq).unsafeRunSync()) shouldBe
+      ((StatusCode.Unauthorized, "invalid_credentials"))
+  }
+
+  "a session that cannot be checked" should "get 503 from whoami, refresh and the ticket" in {
+    val store = new SessionTokenStore
+    val creds = new CredentialScopes(store, None, _ => None, down)
+    val h     =
+      makeHandlers(Right(testProfile), noCalls(), tokens = store, liveSession = creds.live)
+    val (cookie, resp) = h.login(testReq).unsafeRunSync().toOption.get
+    val token          = Some(resp.token)
+    val answers        = List(
+      h.whoami(token, None).unsafeRunSync().left.toOption,
+      h.refresh(Some(cookie.value), None).unsafeRunSync().left.toOption,
+      h.ssoTicket(token).unsafeRunSync().left.toOption
+    )
+    answers.map(_.map((s, e) => (s, e.error))) shouldBe
+      List.fill(3)(Some((StatusCode.ServiceUnavailable, "auth_unavailable")))
   }
 
   "whoami" should "say how long the presented session token has left" in {

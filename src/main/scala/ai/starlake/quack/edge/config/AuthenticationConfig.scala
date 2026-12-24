@@ -56,7 +56,8 @@ case class KeycloakAuthConfig(
     realm: String,
     @field @ConfigField(
       envVar = "QOD_AUTH_KEYCLOAK_CLIENT_ID",
-      description = "Keycloak client ID for ROPC."
+      description =
+        "Keycloak client ID, for ROPC and as the audience (aud) a bearer token must carry. Required when the provider is on."
     )
     clientId: String,
     @field @ConfigField(
@@ -85,7 +86,8 @@ case class GoogleAuthConfig(
     enabled: Boolean,
     @field @ConfigField(
       envVar = "QOD_AUTH_GOOGLE_CLIENT_ID",
-      description = "Google OAuth client ID."
+      description =
+        "Google OAuth client ID, the audience (aud) a bearer token must carry. Required when the provider is on."
     )
     clientId: String,
     @field @ConfigField(
@@ -121,7 +123,8 @@ case class AzureAuthConfig(
     tenantId: String,
     @field @ConfigField(
       envVar = "QOD_AUTH_AZURE_CLIENT_ID",
-      description = "Azure AD application (client) ID."
+      description =
+        "Azure AD application (client) ID, the audience (aud) a bearer token must carry. Required when the provider is on."
     )
     clientId: String,
     @field @ConfigField(
@@ -145,7 +148,11 @@ case class AwsAuthConfig(
     region: String,
     @field @ConfigField(envVar = "QOD_AUTH_AWS_USER_POOL_ID", description = "Cognito user pool ID.")
     userPoolId: String,
-    @field @ConfigField(envVar = "QOD_AUTH_AWS_CLIENT_ID", description = "Cognito app client ID.")
+    @field @ConfigField(
+      envVar = "QOD_AUTH_AWS_CLIENT_ID",
+      description =
+        "Cognito app client ID, the audience (aud) a bearer token must carry. Required when the provider is on."
+    )
     clientId: String
 ) derives ConfigReader
 

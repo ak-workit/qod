@@ -18,9 +18,13 @@ import ai.starlake.quack.edge.config.{
 }
 import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.auth.{
+  AccountStanding,
+  CredentialScopes,
   ManagementAuthMode,
   ManagementAuthModeResolver,
-  ManagementIdentitySource
+  ManagementIdentitySource,
+  SessionScope,
+  TestAccounts
 }
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PostgresControlPlaneStore, UserStore}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
@@ -113,7 +117,8 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
     */
   private def handlers(
       users: Option[UserStore],
-      audit: AuditRecorder = AuditRecorder.noop
+      audit: AuditRecorder = AuditRecorder.noop,
+      standing: AccountStanding = TestAccounts.everyone()
   ): AuthHandlers =
     val fakeSvc = new AuthenticationService(emptyConfig, "x", lockoutStore = None):
       override val hasProviders: Boolean = true
@@ -138,7 +143,8 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
       changePasswordStore = users,
       audit = audit,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = standing
     )
 
   private def handlers(users: UserStore): AuthHandlers = handlers(Some(users))
@@ -178,6 +184,25 @@ class ChangePasswordHandlerSpec extends AnyFlatSpec with Matchers:
         auth.authenticate(AuthScope.System, "alice", "temp") shouldBe
           Left(AuthFailure.InvalidCredentials("Invalid password"))
       finally auth.close()
+    }
+
+  it should "end the sessions opened with the old password at once" in
+    withFreshDb { (store, userStore, _) =>
+      userStore.upsertUser(None, "alice", "old-pw", "admin")
+      val standing = new AccountStanding(store.accountRow, () => 0L)
+      val tokens   = new SessionTokenStore
+      val creds    = new CredentialScopes(tokens, None, _ => None, standing)
+      val profile  = DatabaseAuthenticator.profileFor("alice", "admin", None)
+      val binding  = standing.bind("alice", profile, SessionScope.Superuser, None).get
+      val session  = tokens.mintWithScope(profile, SessionScope.Superuser, binding)
+      val h        = handlers(Some(userStore), standing = standing)
+      def change(current: String) =
+        h.changePassword(ChangePasswordRequest(None, "alice", current, "new-pw")).unsafeRunSync()
+
+      change("wrong").isLeft shouldBe true
+      creds.sessionOf(session) should not be empty
+      change("old-pw") shouldBe Right(())
+      creds.sessionOf(session) shouldBe None
     }
 
   it should "401 invalid_credentials on a wrong current password" in

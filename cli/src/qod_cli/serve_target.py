@@ -53,6 +53,8 @@ class ServeTarget:
     object_store: dict = field(default_factory=dict)
     init_sql: str = ""
     description: str = ""
+    # What the caller prints: data the target holds that no view serves.
+    warnings: tuple[str, ...] = ()
 
 
 def sanitize_name(raw: str) -> str:
@@ -149,13 +151,34 @@ def _reader_for(filename: str) -> str | None:
     return None
 
 
-def _view(name: str, reader: str, target: str, hive: bool) -> str:
+def _data_suffix(filename: str) -> str:
+    """The data suffix of a readable file, in the file's own letter case."""
+    low = filename.lower()
+    suffix = next(s for s in _PARQUET_SUFFIXES + _CSV_SUFFIXES if low.endswith(s))
+    return filename[-len(suffix) :]
+
+
+def _literal(path: Path) -> str:
+    """A local path as a reader's argument. The reader takes `*`, `?` and `[` in it for a
+    pattern: unescaped, `sales[1].parquet` would read `sales1.parquet`."""
+    # Local paths are always emitted POSIX-style: the server rejects backslashes in
+    # dataPath (TenantDb.DataPathForbiddenChars), and both DuckDB and the JVM accept
+    # forward slashes on Windows, so `.as_posix()` (not `str(...)`) is what turns a
+    # resolved Path into wire form everywhere in this module.
+    return _glob.escape(path.resolve().as_posix())
+
+
+def _view(name: str, reader: str, target: str | list[str], hive: bool) -> str:
     # A secure view: tenants read the files through a read grant on the view, the reader running
     # with the view owner's rights (the node's init), not with theirs on a path they never
     # authorized. The reader is qualified: unqualified, a macro of that name a user creates in the
     # view's schema would be what the view binds, and the node refuses a secure view naming one (so
     # no served file could be read any more).
-    args = _sql_str(target) + (", hive_partitioning = true" if hive else "")
+    if isinstance(target, str):
+        source = _sql_str(target)
+    else:
+        source = "[" + ", ".join(_sql_str(t) for t in target) + "]"
+    args = source + (", hive_partitioning = true" if hive else "")
     body = f"SELECT * FROM system.main.{reader}({args})"
     return f"CREATE OR REPLACE SECURE VIEW {_sql_ident(name)} AS {body};"
 
@@ -193,13 +216,61 @@ def _table_views(tables: list[str]) -> list[str]:
     return stmts
 
 
-def _views_for_directory(root: Path) -> list[str]:
-    """One view per immediate child: a readable FILE becomes a view over that file,
-    a SUBDIRECTORY holding parquet at any depth becomes a hive-partitioned view.
-    Entries starting with '.' or '_' are skipped, which covers _delta_log,
-    _SUCCESS, .DS_Store and friends. An entry whose stem sanitizes to an empty
-    name (all-punctuation) is skipped too, rather than emitting `VIEW ""`."""
+def _folder_view(name: str, folder: Path) -> tuple[str | None, str | None]:
+    """A hive-partitioned view over the parquet `folder` holds at any depth, else over its
+    csv, None when it holds neither; and a warning when csv is left out beside parquet.
+    The node's glob is case-sensitive and fails on a pattern that matches nothing, so there
+    is one pattern per suffix found, as it is spelled. That takes every file name, but no
+    look at a file itself: a folder can hold very many."""
+    parquet: set[str] = set()
+    csv: set[str] = set()
+    csv_files = 0
+    first_csv = hidden_csv = ""
+    for base, subfolders, files in os.walk(folder):
+        subfolders.sort()  # the walk follows this order: the file a message names is stable
+        inside = Path(base).relative_to(folder)
+        for filename in sorted(files):
+            reader = _reader_for(filename)
+            if reader == "read_parquet":
+                parquet.add(_data_suffix(filename))
+            elif reader is None:
+                continue
+            elif any(part.startswith((".", "_")) for part in (*inside.parts, filename)):
+                # A csv under a `.` or `_` name is some tool's own file, not data to serve.
+                hidden_csv = hidden_csv or (inside / filename).as_posix()
+            else:
+                csv.add(_data_suffix(filename))
+                csv_files += 1
+                first_csv = first_csv or (inside / filename).as_posix()
+    if not parquet and not csv:
+        return None, None
+    warning = None
+    if parquet and csv:
+        warning = (
+            f'the view "{name}" reads the parquet files of {folder} and leaves out {csv_files} '
+            f"csv file(s), such as {first_csv!r}: a view reads one format. To serve them too, "
+            "move them to a folder of their own beside it"
+        )
+    elif csv and hidden_csv:
+        raise TargetError(
+            f"the view over the csv files of {folder} would also read "
+            f"{hidden_csv!r}; move or delete it"
+        )
+    prefix = _literal(folder)
+    patterns = [f"{prefix}/**/*{suffix}" for suffix in sorted(parquet or csv)]
+    reader = "read_parquet" if parquet else "read_csv"
+    return _view(name, reader, patterns[0] if len(patterns) == 1 else patterns, True), warning
+
+
+def _views_for_directory(root: Path) -> tuple[list[str], list[str]]:
+    """The views over a directory, and the warnings to print. One view per immediate
+    child: a readable FILE becomes a view over that file, a SUBDIRECTORY holding parquet
+    or csv at any depth becomes a hive-partitioned view. Entries starting with '.' or '_'
+    are skipped, which covers _delta_log, _SUCCESS, .DS_Store and friends. An entry whose
+    stem sanitizes to an empty name (all-punctuation) is skipped too, rather than emitting
+    `VIEW ""`."""
     stmts: list[str] = []
+    warnings: list[str] = []
     seen: dict[str, str] = {}
     for child in sorted(root.iterdir()):
         if child.name.startswith((".", "_")):
@@ -212,31 +283,24 @@ def _views_for_directory(root: Path) -> list[str]:
             if not view_name:
                 continue
             _claim_view_name(seen, view_name, child.name, f"entries of {root}")
-            # Local paths are always emitted POSIX-style: the server rejects
-            # backslashes in dataPath (TenantDb.DataPathForbiddenChars), and both
-            # DuckDB and the JVM accept forward slashes on Windows, so `.as_posix()`
-            # (not `str(...)`) is what turns a resolved Path into wire form
-            # everywhere in this module.
-            stmts.append(_view(view_name, reader, child.resolve().as_posix(), False))
-        elif child.is_dir() and next(child.rglob("*.parquet"), None) is not None:
+            stmts.append(_view(view_name, reader, _literal(child), False))
+        elif child.is_dir():
             view_name = sanitize_name(child.name)
             if not view_name:
                 continue
+            view, warning = _folder_view(view_name, child)
+            if view is None:
+                continue
             _claim_view_name(seen, view_name, child.name, f"entries of {root}")
-            stmts.append(
-                _view(
-                    view_name,
-                    "read_parquet",
-                    f"{child.resolve().as_posix()}/**/*.parquet",
-                    True,
-                )
-            )
+            stmts.append(view)
+            if warning:
+                warnings.append(warning)
     if not stmts:
         raise TargetError(
             f"no parquet or csv files found under {root}. Point qod serve at a directory "
             "holding .parquet/.csv files, at a single such file, or at a .duckdb file."
         )
-    return stmts
+    return stmts, warnings
 
 
 def _as_ducklake(display: str, data_path: str, db: str, object_store: dict) -> ServeTarget:
@@ -288,13 +352,39 @@ def _resolve_remote(
     )
 
 
+def _exists(target: str) -> bool:
+    """Whether a path is there, every folder it goes through included: Windows takes a `..`
+    away before it looks, so `*/..` would exist there."""
+    path = Path(os.path.expanduser(target))
+    return all(os.path.exists(p) for p in (path, *path.parents))
+
+
+def _split_glob(target: str) -> tuple[Path, list[str]]:
+    """The folder a pattern starts from, and the parts after it. A part that names an
+    existing folder is a folder, whatever characters it holds."""
+    parts = (Path.cwd() / os.path.expanduser(target)).parts
+    base, i = Path(parts[0]), 1
+    while i < len(parts) - 1 and os.path.exists(base / parts[i]):
+        base, i = base / parts[i], i + 1
+    rest = Path(os.path.normpath(Path(*parts[i:]))).parts
+    return base, list(rest or parts[i:])
+
+
+def _glob_name(base: Path, rest: list[str]) -> str:
+    """The name of an unnamed glob, from the pattern alone so that it stays the same when
+    the files change: the file part without its wildcards, else the nearest folder that has none."""
+    named = sanitize_name(_stem(re.sub(r"\[[^\]]*\]|[*?]", "_", rest[-1])))
+    folders = [os.path.basename(os.path.normpath(base))] + [p for p in rest[:-1] if not any(ch in p for ch in _GLOB_CHARS)]
+    return named or sanitize_name(folders[-1])
+
+
 def _resolve_glob(target: str, name: str | None, object_store: dict) -> ServeTarget:
-    # Path.resolve() only absolutizes; it does not expand glob metacharacters, so
-    # it is safe to call on a pattern. A relative glob is resolved against the
-    # CLI's cwd, but the emitted view SQL runs in the node process's cwd, so the
-    # pattern used to match here MUST be the same absolutized (POSIX-styled)
-    # expression that lands in the view, or the node would match nothing.
-    pattern = Path(os.path.expanduser(target)).resolve().as_posix()
+    # A relative glob is resolved against the CLI's cwd, but the emitted view SQL
+    # runs in the node process's cwd, so the pattern used to match here MUST be the
+    # same absolutized (POSIX-styled) expression that lands in the view, or the node
+    # would match nothing.
+    base, rest = _split_glob(target)
+    pattern = f"{_literal(base).rstrip('/')}/{'/'.join(rest)}"
     files = sorted(m for m in _glob.glob(pattern, recursive=True) if os.path.isfile(m))
     matches = [m for m in files if _reader_for(m)]
     if not matches:
@@ -321,7 +411,7 @@ def _resolve_glob(target: str, name: str | None, object_store: dict) -> ServeTar
             "own pattern"
         )
     reader = _reader_for(matches[0])
-    db = _database_name(name, sanitize_name(_stem(Path(matches[0]).name)), target)
+    db = _database_name(name, _glob_name(base, rest), target)
     return ServeTarget(
         kind="memory",
         name=db,
@@ -349,7 +439,7 @@ def _resolve_local(
                 f"--kind {kind} only applies to a directory holding a DuckLake's data files "
                 "('ducklake'); a directory of loose parquet/csv is 'memory', the default."
             )
-        stmts = _table_views(tables) if tables else _views_for_directory(path)
+        stmts, warnings = (_table_views(tables), []) if tables else _views_for_directory(path)
         return ServeTarget(
             kind="memory",
             name=db,
@@ -357,6 +447,7 @@ def _resolve_local(
             object_store=dict(object_store),
             init_sql="\n".join(stmts),
             description=f"{len(stmts)} view(s) over {path.resolve()}",
+            warnings=tuple(warnings),
         )
     if kind is not None:
         raise TargetError(
@@ -384,7 +475,7 @@ def _resolve_local(
         name=db,
         data_path="",
         object_store=dict(object_store),
-        init_sql=_view(db, reader, path.resolve().as_posix(), False),
+        init_sql=_view(db, reader, _literal(path), False),
         description=f"1 view over {path.resolve()}",
     )
 
@@ -399,7 +490,7 @@ def resolve(
     object_store: dict | None = None,
     data_root: Path,
 ) -> ServeTarget:
-    """Dispatch order: URI scheme, then glob metacharacters, then a filesystem stat.
+    """Dispatch order: URI scheme, then an existing path, then glob metacharacters.
 
     `kind` is an override for the genuinely ambiguous targets only: a directory or
     a remote prefix can hold either loose parquet (views over it, the default) or a
@@ -421,7 +512,7 @@ def resolve(
         )
     if target.lower().startswith(_REMOTE_SCHEMES):
         return _resolve_remote(target, name, tables, store, kind)
-    if any(ch in target for ch in _GLOB_CHARS):
+    if not _exists(target) and any(ch in target for ch in _GLOB_CHARS):
         if kind is not None:
             raise TargetError(
                 f"--kind {kind}: only 'ducklake' or 'memory' apply to a directory or a "

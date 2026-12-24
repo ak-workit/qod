@@ -1,5 +1,6 @@
 package ai.starlake.quack.boot
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.Main
 import ai.starlake.quack.ManagerConfig
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
@@ -106,7 +107,7 @@ class BootPreflightSecretsSpec extends AnyFlatSpec with Matchers:
   it should "keep a session and a reset link minted before a restart valid after it" in
     withControlPlane { ds =>
       val (before, _) = resolve(load(unset), ds)
-      val session     = new SessionTokenStore(secretOf(before)).mintWithScope(
+      val session     = new SessionTokenStore(secretOf(before)).mintFor(
         profile,
         SessionScope(superuser = true, manageableTenants = Set.empty)
       )

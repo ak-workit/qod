@@ -3848,6 +3848,32 @@ final class PoolSupervisor(
       }
     }
 
+  /** Whether `tenantId`'s statements keep their access record: its own setting, else the manager's
+    * `default`. Read from the cached row on every statement.
+    */
+  def recordsAccessDecisions(tenantId: String, default: Boolean): Boolean =
+    getTenantById(tenantId).flatMap(_.accessDecisions).getOrElse(default)
+
+  /** Set whether a tenant's statements keep their access record (None: the manager's default).
+    * Moves no policy version: it changes no verdict. The other replicas reload the row.
+    */
+  def setTenantAccessDecisions(
+      name: String,
+      on: Option[Boolean]
+  ): IO[Either[SupervisorError, Tenant]] =
+    IO.blocking {
+      withCacheRecovery("setTenantAccessDecisions") {
+        getTenant(name) match
+          case None    => Left(SupervisorError.NotFound(s"tenant not found: $name"))
+          case Some(t) =>
+            store.updateTenantAccessDecisions(t.id, on)
+            // Atomic, so a concurrent write of another field of the row is not lost.
+            val updated = tenants.updateWith(t.id)(_.map(_.copy(accessDecisions = on)))
+            publish.topologyChanged()
+            Right(updated.getOrElse(t.copy(accessDecisions = on)))
+      }
+    }
+
   /** The tenant's MCP OAuth opt-out was written (by `tenant/setMcpOAuth`): the cached row takes it,
     * in one atomic update so a concurrent write of another field of the row is not lost, and the
     * other replicas reload theirs. Moves no policy version: the opt-out changes no node verdict,
@@ -3985,6 +4011,35 @@ final class PoolSupervisor(
               "choose another path"
           )
         )
+
+  /** Why the data folder of `td`, a row a trusted writer makes or moves, cannot be its own: it lies
+    * at, under or above that of another database, or of a dropped managed one not purged yet. The
+    * orphan step of a DuckLake database's maintenance deletes every file under its data path that
+    * its own catalog does not know, so two duckdb-file rows are not compared. The default data path
+    * and the folder of a dropped database do not count, unlike in [[namedDataPathTaken]]: a
+    * superuser may use the first, and take the second over.
+    */
+  private def ownFolderTaken(td: TenantDb): Option[SupervisorError] =
+    import ai.starlake.quack.edge.authz.location.{DataFolders, LocalRealPath}
+    def folderOf(o: TenantDb): Option[String] = Option(dataPathOf(o).trim).filter(_.nonEmpty)
+    val lake                                  = td.kind == TenantDbKind.DuckLake
+    folderOf(td).filter(_ => td.kind != TenantDbKind.InMemory).flatMap { folder =>
+      val rows = tenantDbs.values.toList
+        .filter(o => o.id != td.id && o.kind != TenantDbKind.InMemory)
+        .filter(o => lake || o.kind == TenantDbKind.DuckLake)
+        .flatMap(o => folderOf(o).map(s"database '${o.name}'" -> _))
+      val dropped = store
+        .unpurgedManagedPrefixes()
+        .filterNot(p => p.id == td.id || tenantDbs.contains(p.id))
+        .map(p => s"the dropped database '${p.tenantDbName}'" -> p.prefix)
+      (rows ++ dropped).collectFirst {
+        case (who, other) if DataFolders.overlap(folder, other, LocalRealPath.of) =>
+          SupervisorError.DataPathTaken(
+            s"the data path overlaps the folder of $who: choose another path, as maintenance on " +
+              "one would delete the other's files"
+          )
+      }
+    }
 
   /** The Postgres database of a new DuckLake row of QoD's own server. A create that may adopt keeps
     * whatever is there; any other refuses a database already held by another tenant's row, or
@@ -4206,6 +4261,7 @@ final class PoolSupervisor(
                           defaultDatabaseRefusal(td).map(SupervisorError.DefaultDatabaseMismatch(_))
                         )
                         .orElse(localFilesCreateRefusal(td))
+                        .orElse(Option.when(writerTrusted)(ownFolderTaken(td)).flatten)
                     refused match
                       case Some(err) => Left(err)
                       case None      =>
@@ -4512,10 +4568,17 @@ final class PoolSupervisor(
                 ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(td.metastore))
             )
             .map(SupervisorError.ReservedName(_))
+        // Only a row the update moves: one stored in a shared folder keeps taking other updates.
+        lazy val folderTaken =
+          Option.when(dataPathOf(merged) != dataPathOf(td))(ownFolderTaken(merged)).flatten
         (
           choice,
           TenantDb.validateSafety(merged),
-          refused.orElse(reservedAlias).orElse(defaultDatabaseMismatch).orElse(blockedByUpdate)
+          refused
+            .orElse(reservedAlias)
+            .orElse(defaultDatabaseMismatch)
+            .orElse(blockedByUpdate)
+            .orElse(folderTaken)
         ) match
           case (Some(err), _, _) => IO.pure(Left(err))
           case (_, Some(msg), _) =>
@@ -6080,9 +6143,10 @@ final class PoolSupervisor(
                         }
                       withPlatform match
                         case Left(err) =>
-                          // The row's kind or platform roles may have moved (an upsert over a
-                          // staff row, or one becoming staff): drop the staff cache too.
-                          if staff || wasStaff then invalidateEffectiveCache()
+                          // The row's kind, password or platform roles may have moved (an upsert
+                          // over an existing row, or one becoming staff): what is cached of it goes,
+                          // its open sessions included.
+                          if !out.inserted || staff || wasStaff then invalidateEffectiveCache()
                           // User rows and edges live in two connection pools, so they cannot
                           // share a transaction: undo the user row we just inserted.
                           if out.inserted then
@@ -6096,9 +6160,12 @@ final class PoolSupervisor(
                           Left(err)
                         case Right((attachRoles, attachGroups)) =>
                           // A staff row, or one that was, also drops the staff cache: it may hold
-                          // a miss for this name, or the row's former permissions.
-                          if attachRoles.nonEmpty || attachGroups.nonEmpty || staff || wasStaff then
-                            invalidateEffectiveCache()
+                          // a miss for this name, or the row's former permissions. An upsert over
+                          // an existing row may have changed its kind and its password, which ends
+                          // its open sessions (AccountStanding).
+                          if !out.inserted || attachRoles.nonEmpty || attachGroups.nonEmpty ||
+                            staff || wasStaff
+                          then invalidateEffectiveCache()
                           val u = RbacUser(
                             out.id,
                             resolvedTenantId,
@@ -7492,8 +7559,8 @@ final class PoolSupervisor(
         u.tenant.toSet.flatMap(t => graph.groupsByNamesInTenant(t, jwtGroups))
       val directRoleIds  = directRoleIdsLocal ++ jwtRoleIds
       val groupIds       = groupIdsLocal ++ jwtGroupIds
-      val viaGroups      = groupIds.flatMap(graph.rolesForGroup)
-      val allRoleIds     = directRoleIds ++ viaGroups
+      val groupRoles     = groupIds.map(g => g -> graph.rolesForGroup(g)).toMap
+      val allRoleIds     = directRoleIds ++ groupRoles.values.flatten
       val effRoles       = allRoleIds.flatMap(graph.role).toList.sortBy(_.name)
       val effGroups      = groupIds.flatMap(graph.group).toList.sortBy(_.name)
       val effPerms       = graph.permissionsForRoles(allRoleIds)
@@ -7509,7 +7576,9 @@ final class PoolSupervisor(
         directPools ++ viaGroupPools,
         columnPolicies,
         rowPolicies,
-        directRoles = directRoleIdsLocal.toList.flatMap(graph.role).sortBy(_.name)
+        directRoles = directRoleIdsLocal.toList.flatMap(graph.role).sortBy(_.name),
+        groupRoles = groupRoles,
+        claimGroups = jwtGroupIds -- groupIdsLocal
       )
     }
 

@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.policy
 
 import ai.starlake.acl.model.{Config, DenyReason, TableRef}
 import ai.starlake.acl.parser.{SqlParser, StatementResult, TableExtractor, TableQualifier, Verb}
+import ai.starlake.quack.edge.authz.AccessLog.Rule
 import ai.starlake.quack.edge.cls.{ColumnCatalog, SchemaContext}
 import ai.starlake.quack.model.StatementKind
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
@@ -16,7 +17,7 @@ import scala.jdk.CollectionConverters._
 
 enum GuardOutcome:
   case Allow
-  case Deny(reason: String)
+  case Deny(reason: String, rule: Rule)
 
 /** Closes the CLS/RLS write-wrapping bypass (spec 2026-08-20-protected-write-guard). For a
   * non-SELECT statement, or any batch of more than one statement, from a principal with enforced
@@ -81,13 +82,16 @@ final class ProtectedWriteGuard(
       // identity check: native policy coverage is keyed on today's names too.
       CatalogReachingCalls
         .unfilteredChangeFeed(sql)
-        .map(CatalogReachingCalls.denyReason)
-        .orElse(unstableTimeTravel(sql, eff.user.tenant.getOrElse(""), ctx)) match
-        case Some(reason) => Deny(s"access denied: $reason")
-        case None         => Allow
+        .map(c => CatalogReachingCalls.denyReason(c) -> Rule.ChangeFeed)
+        .orElse(
+          unstableTimeTravel(sql, eff.user.tenant.getOrElse(""), ctx).map(_ -> Rule.TimeTravel)
+        ) match
+        case Some((reason, rule)) => Deny(s"access denied: $reason", rule)
+        case None                 => Allow
     else if colPolicies.isEmpty && rowPolicies.isEmpty then Allow
     // A method call this parser cannot analyze with certainty fails closed.
-    else if normalized.refusal.isDefined then Deny(s"access denied: ${normalized.refusal.get}")
+    else if normalized.refusal.isDefined then
+      Deny(s"access denied: ${normalized.refusal.get}", Rule.StatementScreen)
     else
       // Retain conservative screens where this gateway cannot identify a source or scope.
       // Native scan enforcement is independent of these write/history checks.
@@ -99,15 +103,22 @@ final class ProtectedWriteGuard(
           CatalogReachingCalls.sqlValuedSetting(sql).map(CatalogReachingCalls.settingDenyReason)
         )
         .orElse(SessionScopeScreen.find(sql)) match
-        case Some(reason) => Deny(s"access denied: $reason")
+        case Some(reason) => Deny(s"access denied: $reason", Rule.StatementScreen)
         case None         =>
           val config =
             Config.forDuckDB(ctx.defaultDatabase, ctx.defaultSchema, ctx.attachedCatalogs)
           val results = SqlParser.extract(sql, config).statements
           ambiguousName(results)
-            .orElse(CatalogReachingCalls.readingTableMacro(sql, results))
-            .orElse(unstableTimeTravel(sql, eff.user.tenant.getOrElse(""), ctx)) match
-            case Some(reason) => Deny(s"access denied: $reason")
+            .map(_ -> Rule.AmbiguousName)
+            .orElse(
+              CatalogReachingCalls
+                .readingTableMacro(sql, results)
+                .map(_ -> Rule.StatementScreen)
+            )
+            .orElse(
+              unstableTimeTravel(sql, eff.user.tenant.getOrElse(""), ctx).map(_ -> Rule.TimeTravel)
+            ) match
+            case Some((reason, rule)) => Deny(s"access denied: $reason", rule)
             case None if kind == StatementKind.Select && !isBatch(sql) => Allow
             case None                                                  =>
               checkWrite(sql, results, config, eff, ctx, colPolicies, rowPolicies, clientDataScans)
@@ -179,10 +190,10 @@ final class ProtectedWriteGuard(
         ai.starlake.sql.TooDeep.orElse(Some(ai.starlake.sql.TooDeep.Reason))(
           callRefusal(text, colPolicies.nonEmpty)
         ) match
-          case Some(reason) => Deny(s"access denied: $reason")
+          case Some(reason) => Deny(s"access denied: $reason", Rule.StatementScreen)
           case None         =>
             evaluate(results.zip(asts), config, eff, ctx, colPolicies, rowPolicies, clientDataScans)
-      case _ => Deny(IncompleteDeny)
+      case _ => Deny(IncompleteDeny, Rule.IncompleteAnalysis)
 
   private def evaluate(
       pairs: List[(StatementResult, Statement)],
@@ -242,7 +253,7 @@ final class ProtectedWriteGuard(
     result match
       case e: StatementResult.Extracted =>
         clauseReads(ast, config) match
-          case None               => GuardOutcome.Deny(IncompleteDeny)
+          case None               => GuardOutcome.Deny(IncompleteDeny, Rule.IncompleteAnalysis)
           case Some(clauseTables) =>
             val reads =
               e.accesses.filter(_.verb == Verb.Read).map(_.table).toSet ++ clauseTables
@@ -297,19 +308,25 @@ final class ProtectedWriteGuard(
                   .find(t => covers(rowKeys, t) || covers(colKeys, t))
             (DirectWrites.droppedSchema(ast, ctx.defaultDatabase), ddlTarget, rowTarget) match
               case (Some((cat, sch)), _, _) if schemaCovered(cat, sch, rowKeys ++ colKeys) =>
-                GuardOutcome.Deny(schemaDeny(sch))
-              case (_, Some(t), _) => GuardOutcome.Deny(ddlDeny(t.table))
-              case (_, _, Some(t)) => GuardOutcome.Deny(rowWriteDeny(t.table))
+                GuardOutcome.Deny(schemaDeny(sch), Rule.PolicyTarget)
+              case (_, Some(t), _) => GuardOutcome.Deny(ddlDeny(t.table), Rule.PolicyTarget)
+              case (_, _, Some(t)) => GuardOutcome.Deny(rowWriteDeny(t.table), Rule.ProtectedWrite)
               case _               =>
-                if rowHit then GuardOutcome.Deny(deny(firstCovered(reads, rowKeys)))
+                if rowHit then
+                  GuardOutcome.Deny(deny(firstCovered(reads, rowKeys)), Rule.ProtectedRead)
                 else if positionalTarget.isDefined then
-                  GuardOutcome.Deny(positionalDeny(positionalTarget.get.table))
+                  GuardOutcome.Deny(
+                    positionalDeny(positionalTarget.get.table),
+                    Rule.ProtectedWrite
+                  )
                 else if colTarget.nonEmpty &&
                   DirectWrites.readsProtectedColumn(ast, protectedColumns)
-                then GuardOutcome.Deny(colWriteDeny(colTarget.head.table))
-                else if colHit then GuardOutcome.Deny(deny(firstCovered(reads, colKeys)))
+                then GuardOutcome.Deny(colWriteDeny(colTarget.head.table), Rule.ProtectedWrite)
+                else if colHit then
+                  GuardOutcome.Deny(deny(firstCovered(reads, colKeys)), Rule.ProtectedRead)
                 else extractedRest(e, clientDataScans)
-      case _: StatementResult.ParseError  => GuardOutcome.Deny(IncompleteDeny)
+      case _: StatementResult.ParseError =>
+        GuardOutcome.Deny(IncompleteDeny, Rule.IncompleteAnalysis)
       case _: StatementResult.ControlFlow => GuardOutcome.Allow
 
   /** Whether a policy key may cover a table of schema `sch` in catalog `cat` (None: any catalog).
@@ -344,7 +361,7 @@ final class ProtectedWriteGuard(
       e.qualificationErrors.nonEmpty
     then
       // Extraction is incomplete, so a protected read may be unaccounted for. Fail closed.
-      GuardOutcome.Deny(IncompleteDeny)
+      GuardOutcome.Deny(IncompleteDeny, Rule.IncompleteAnalysis)
     else GuardOutcome.Allow
 
   /** Some(refusal) when a statement of `text` holds a call JSqlParser kept fewer arguments of than

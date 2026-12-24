@@ -1,3 +1,10 @@
+import csv
+import io
+import os
+import shutil
+import subprocess
+import sys
+
 import pytest
 
 from qod_cli.serve_target import (
@@ -472,3 +479,252 @@ def test_glob_double_star_ignores_matched_directories(tmp_path):
     (tmp_path / "y=2026" / "part-0.parquet").write_bytes(b"")
     t = resolve(str(tmp_path / "**"), name="stuff", data_root=tmp_path)
     assert "system.main.read_parquet(" in t.init_sql
+
+
+def _touch(*paths):
+    for p in paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+
+
+@pytest.mark.parametrize("filename, suffix", [("a.PARQUET", ".PARQUET"), ("a.pq", ".pq")])
+def test_a_subdirectory_is_served_whatever_its_parquet_suffix(tmp_path, filename, suffix):
+    _touch(tmp_path / "data" / "orders" / "y=2026" / filename)
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    folder = (tmp_path / "data" / "orders").resolve().as_posix()
+    assert t.init_sql == (
+        'CREATE OR REPLACE SECURE VIEW "orders" AS SELECT * FROM system.main.read_parquet('
+        f"'{folder}/**/*{suffix}', hive_partitioning = true);"
+    )
+
+
+def test_a_subdirectory_of_several_parquet_suffixes_reads_each(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet", orders / "b.PARQUET", orders / "c.pq")
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    folder = orders.resolve().as_posix()
+    assert (
+        f"read_parquet(['{folder}/**/*.PARQUET', '{folder}/**/*.parquet', '{folder}/**/*.pq'], "
+        "hive_partitioning = true)"
+    ) in t.init_sql
+
+
+def test_a_csv_subdirectory_becomes_a_view(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "y=2025" / "a.csv", orders / "y=2026" / "b.csv.gz")
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    folder = orders.resolve().as_posix()
+    assert (
+        f"read_csv(['{folder}/**/*.csv', '{folder}/**/*.csv.gz'], hive_partitioning = true)"
+    ) in t.init_sql
+
+
+def test_a_subdirectory_mixing_csv_and_parquet_serves_the_parquet_and_warns(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "y=1" / "a.parquet", orders / "sub" / "c.csv", orders / "sub" / "b.TSV")
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert f"read_parquet('{orders.resolve().as_posix()}/**/*.parquet', " in t.init_sql
+    assert "read_csv" not in t.init_sql
+    [warning] = t.warnings
+    assert 'the view "orders" reads the parquet files' in warning
+    assert "leaves out 2 csv file(s), such as 'sub/b.TSV'" in warning
+
+
+def test_a_csv_beside_the_parquet_does_not_change_the_views(tmp_path):
+    # A rerun compares the views: a stray csv must not make it refuse the same directory.
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet")
+    before = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert before.warnings == ()
+    _touch(orders / "README.csv")
+    after = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert after.init_sql == before.init_sql
+    assert len(after.warnings) == 1
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="needs a permission the caller is held to",
+)
+def test_a_subdirectory_that_cannot_be_entered_is_no_crash(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.parquet")
+    orders.chmod(0o444)
+    try:
+        t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    finally:
+        orders.chmod(0o755)
+    assert 'VIEW "orders"' in t.init_sql
+
+
+def test_stray_files_in_a_parquet_subdirectory_are_left_alone(tmp_path):
+    orders = tmp_path / "data" / "orders"
+    _touch(
+        orders / "a.parquet",
+        orders / "_SUCCESS",
+        orders / "README.md",
+        orders / "_delta_log" / "0.json",
+        orders / "_stats.csv",
+        orders / ".tmp" / "b.csv",
+    )
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert f"read_parquet('{orders.resolve().as_posix()}/**/*.parquet', " in t.init_sql
+    assert t.warnings == ()
+
+
+def test_a_csv_subdirectory_whose_glob_would_read_a_hidden_file_is_an_error(tmp_path):
+    # `**` on the node goes into hidden folders, so the copy would double the rows.
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "a.csv", orders / ".ipynb_checkpoints" / "a-checkpoint.csv")
+    with pytest.raises(TargetError, match=r"\.ipynb_checkpoints/a-checkpoint\.csv"):
+        resolve(str(tmp_path / "data"), data_root=tmp_path)
+
+
+def test_a_subdirectory_with_no_data_is_still_skipped(tmp_path):
+    data = tmp_path / "data"
+    _touch(data / "a.parquet", data / "docs" / "README.md", data / "tmp" / "_x.csv")
+    t = resolve(str(data), data_root=tmp_path)
+    assert t.init_sql.count("CREATE OR REPLACE SECURE VIEW") == 1
+
+
+@pytest.mark.parametrize(
+    "pattern, name",
+    [
+        ("lake/sales_*.parquet", "sales"),
+        ("lake/sales-2026-*.csv.gz", "sales_2026"),
+        ("lake/*.parquet", "lake"),
+        ("lake/orders/**/*.parquet", "orders"),
+        ("lake/orders/y=*/*.parquet", "orders"),
+        ("lake/orders/y=*/part-?.parquet", "part"),
+        ("lake/[ab].parquet", "lake"),
+    ],
+)
+def test_an_unnamed_glob_is_named_after_its_pattern(tmp_path, pattern, name):
+    lake = tmp_path / "lake"
+    _touch(
+        lake / "sales_1.parquet", lake / "sales-2026-01.csv.gz", lake / "a.parquet",
+        lake / "orders" / "y=1" / "part-0.parquet",
+    )
+    t = resolve(str(tmp_path / pattern), data_root=tmp_path)
+    assert t.name == name
+    assert f'VIEW "{name}"' in t.init_sql
+
+
+def test_a_glob_keeps_its_name_when_the_files_change(tmp_path):
+    _touch(tmp_path / "lake" / "sales_2.parquet")
+    pattern = str(tmp_path / "lake" / "sales_*.parquet")
+    before = resolve(pattern, data_root=tmp_path).name
+    _touch(tmp_path / "lake" / "sales_1.parquet")
+    assert resolve(pattern, data_root=tmp_path).name == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a symlink needs a privilege on Windows")
+def test_a_glob_through_a_symlink_keeps_the_name_of_the_link(tmp_path):
+    for month in ("2026-01", "2026-02"):
+        (tmp_path / month).mkdir()
+        (tmp_path / month / "a.parquet").write_bytes(b"")
+    link = tmp_path / "current"
+    for month in ("2026-01", "2026-02"):
+        link.unlink(missing_ok=True)
+        link.symlink_to(tmp_path / month)
+        t = resolve(str(link / "*.parquet"), data_root=tmp_path)
+        assert t.name == "current"
+        assert f"/{month}/*.parquet" in t.init_sql
+
+
+def test_a_relative_glob_is_named_after_the_folder_it_runs_in(tmp_path, monkeypatch):
+    _touch(tmp_path / "lake" / "a.parquet")
+    monkeypatch.chdir(tmp_path / "lake")
+    assert resolve("*.parquet", data_root=tmp_path).name == "lake"
+
+
+def test_an_existing_path_with_brackets_is_a_path(tmp_path):
+    folder = tmp_path / "data[1]"
+    _touch(folder / "sales[2026].parquet", folder / "lake.duckdb", folder / "orders[eu]" / "a.pq")
+    escaped = f"{tmp_path.resolve().as_posix()}/data[[]1]"
+
+    t = resolve(str(folder / "sales[2026].parquet"), data_root=tmp_path)
+    assert t.name == "sales_2026"
+    assert f"read_parquet('{escaped}/sales[[]2026].parquet')" in t.init_sql
+
+    t = resolve(str(folder), data_root=tmp_path)
+    assert t.name == "data_1"
+    assert f"'{escaped}/sales[[]2026].parquet'" in t.init_sql
+    assert f"'{escaped}/orders[[]eu]/**/*.pq'" in t.init_sql
+
+    # dataPath is attached, not globbed: it keeps the path as it is.
+    t = resolve(str(folder / "lake.duckdb"), data_root=tmp_path)
+    assert t.kind == "duckdb-file"
+    assert t.data_path == (folder / "lake.duckdb").resolve().as_posix()
+    t = resolve(str(folder), kind="ducklake", data_root=tmp_path)
+    assert t.data_path == folder.resolve().as_posix()
+
+
+def test_a_glob_inside_a_folder_with_brackets(tmp_path, monkeypatch):
+    folder = tmp_path / "data[1]"
+    _touch(folder / "a.parquet")
+    expected = f"'{tmp_path.resolve().as_posix()}/data[[]1]/*.parquet'"
+    t = resolve(str(folder / "*.parquet"), data_root=tmp_path)
+    assert expected in t.init_sql
+    assert t.name == "data_1"
+    monkeypatch.chdir(folder)
+    assert expected in resolve("*.parquet", data_root=tmp_path).init_sql
+
+
+def test_a_glob_that_goes_nowhere_is_an_error(tmp_path):
+    for pattern in ("*/..", "*/"):
+        with pytest.raises(TargetError, match="matched no"):
+            resolve(str(tmp_path) + "/" + pattern, data_root=tmp_path)
+
+
+def test_a_glob_before_dot_dot_is_no_path_on_windows(tmp_path, monkeypatch):
+    # Windows takes the `..` away before it looks, so `*/..` exists there.
+    real = os.path.exists
+    monkeypatch.setattr(os.path, "exists", lambda p: real(os.path.normpath(p)))
+    with pytest.raises(TargetError, match="matched no"):
+        resolve(str(tmp_path) + "/*/..", data_root=tmp_path)
+
+
+def test_brackets_that_name_no_file_are_still_a_pattern(tmp_path):
+    _touch(tmp_path / "f1.parquet", tmp_path / "f2.parquet")
+    t = resolve(str(tmp_path / "f[12].parquet"), data_root=tmp_path)
+    assert "/f[12].parquet'" in t.init_sql
+    assert "2 file(s) matched" in t.description
+
+
+@pytest.mark.skipif(shutil.which("duckdb") is None, reason="needs the duckdb CLI")
+def test_duckdb_reads_the_files_the_target_named(tmp_path):
+    def duckdb(sql):
+        out = subprocess.run(
+            ["duckdb", "-csv", "-noheader", "-c", sql],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+        )
+        assert out.returncode == 0, out.stderr
+        return sorted(row[0] for row in csv.reader(io.StringIO(out.stdout)))
+
+    def rows(target, view):
+        # SECURE needs a recent DuckDB; what is read does not depend on it.
+        init = resolve(str(target), data_root=tmp_path).init_sql.replace("SECURE VIEW", "VIEW")
+        return duckdb(f'{init} SELECT f FROM "{view}";')
+
+    data = tmp_path / "data[1]"
+    files = {
+        "one[1].parquet": "literal",
+        "one1.parquet": "decoy",
+        "orders/y=1/a.parquet": "a",
+        "orders/y=1/b.PARQUET": "b",
+        "orders/y=2/c.pq": "c",
+        "events/y=1/d.csv": "d",
+        "events/y=2/e.TSV": "e",
+    }
+    for path, value in files.items():
+        f = data / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fmt = "parquet" if f.suffix.lower() in (".parquet", ".pq") else "csv"
+        duckdb(f"COPY (SELECT '{value}' AS f) TO '{f.as_posix()}' (FORMAT {fmt})")
+
+    assert rows(data, "one_1") == ["literal"]
+    assert rows(data / "one[1].parquet", "one_1") == ["literal"]
+    assert rows(data, "orders") == ["a", "b", "c"]
+    assert rows(data, "events") == ["d", "e"]
+    assert rows(data / "orders" / "**" / "*.parquet", "orders") == ["a"]

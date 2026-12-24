@@ -95,7 +95,7 @@ final class AdminStatementExecutor(
           undropFn(connectionId, user, poolKey, effectiveSet, schema, table, asName)
         case Right(cmd) =>
           authorize(user, poolKey, effectiveSet) match
-            case Left(f @ RouterFailure.AccessDenied(_)) =>
+            case Left(f @ RouterFailure.AccessDenied(_, _)) =>
               logger.warn(
                 s"sql-admin denied user=$user tenant=${poolKey.tenant} " +
                   s"cmd=${cmd.getClass.getSimpleName}"

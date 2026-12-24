@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.adapter
 
+import ai.starlake.quack.edge.quack.QuackWire
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
 import org.apache.arrow.memory.RootAllocator
@@ -49,6 +50,21 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
   private val endpoint = "quack:127.0.0.1:21900"
   private val token    = "test-token"
   private val connId   = "conn-test-abc"
+
+  /** The PREPARE_REQUEST `sql` goes out as. */
+  private def prepared(sql: String): Array[Byte] =
+    val transport = FakeTransport(
+      Iterator(
+        QuackTestFixtures.serializeSampleConnectionResponse(connId),
+        QuackTestFixtures.serializeSampleErrorResponse("boom")
+      )
+    )
+    val allocator = new RootAllocator()
+    try
+      val conn = new QuackProtocol(transport, allocator).open(endpoint, token).unsafeRunSync()
+      conn.execute(sql).attempt.unsafeRunSync()
+      transport.requests(1)._2
+    finally allocator.close()
 
   describe("endpointToHttp"):
     it("translates a quack:host:port endpoint into an http URL with /quack path") {
@@ -205,6 +221,60 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
         }
         e.getMessage should include("nodeLeaseSec")
       finally allocator.close()
+    }
+
+  describe("sendable"):
+    it("takes text whose every surrogate is half of a pair, and no NUL") {
+      for sql <- List(
+          "",
+          "SELECT 1",
+          "SELECT '\uD83D\uDE00'",
+          "SELECT 'h\u00e9 \u65e5 \uD840\uDC00'"
+        )
+      do QuackProtocol.sendable(sql) shouldBe true
+    }
+
+    it("refuses a NUL, a lone half of either kind, and a pair in the wrong order") {
+      for sql <- List(
+          "\u0000",
+          "SELECT 'a\u0000b'",
+          "SELECT 1 AS \uDC00",
+          "SELECT '\uD83D'",
+          "SELECT 1 \uD83D",
+          "\uD83D",
+          "\uDE00\uD83D",
+          "SELECT '\uD83D\uD83D\uDE00'"
+        )
+      do
+        withClue(sql.map(c => f"\\u${c.toInt}%04X").mkString)(
+          QuackProtocol.sendable(sql) shouldBe false
+        )
+    }
+
+  describe("errorText"):
+    def error(message: String, tpe: String): Array[Byte] =
+      def text(field: Int, s: String) =
+        val b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        if b.isEmpty then Array.emptyByteArray
+        else Array[Byte](field.toByte, 0, b.length.toByte) ++ b
+      QuackWire.encodeHeader(
+        QuackWire.Header(QuackWire.Type.ErrorResponse, "", QuackWire.InvalidIndex)
+      ) ++ text(1, message) ++ text(2, tpe) ++ Array[Byte](-1, -1)
+
+    it("keeps an emoji in the node's message") {
+      QuackProtocol.errorText(error("no table \uD83D\uDE00!", "Catalog")) shouldBe
+        "Catalog Error: no table \uD83D\uDE00!"
+    }
+
+    it("reads as the native bridge words it otherwise") {
+      for
+        tpe <- List("", "Catalog", "Invalid Input", "INTERNAL", "FATAL", "Unknown Type", "Other")
+        message <- List("", "boom", "h\u00e9 \u65e5", "a\u0000b")
+      do
+        val bytes = error(message, tpe)
+        withClue(s"[$tpe] [$message]: ") {
+          QuackProtocol.errorText(bytes) shouldBe QuackNativeBridge.extractErrorMessage(bytes)
+        }
     }
 
   describe("heartbeatEvery"):
@@ -368,6 +438,44 @@ class QuackProtocolSpec extends AnyFunSpec with Matchers:
         val ex = intercept[QuackWireError.Permanent](program.unsafeRunSync())
         ex.getMessage should include("syntax error")
       finally allocator.close()
+    }
+
+    it("sends a statement as UTF-8, an emoji included") {
+      val sql  = "SELECT '\uD83D\uDE00 h\u00e9 \u65e5' AS \"\uD83D\uDE00\""
+      val sent = prepared(sql)
+      sent.indexOfSlice(sql.getBytes(java.nio.charset.StandardCharsets.UTF_8)) should be > 0
+    }
+
+    it("sends the PREPARE_REQUEST the native bridge would, the random query uuid aside") {
+      def withoutUuid(bytes: Array[Byte]) =
+        val f = QuackWire.frame(bytes).fold(e => fail(e.message), identity)
+        val r = QuackWire.decodePrepareRequest(f).fold(e => fail(e.message), identity)
+        r.queryUuid should not be empty
+        (f.header, r.copy(queryUuid = None))
+      val sql = "SELECT 'h\u00e9 \u65e5'"
+      withoutUuid(prepared(sql)) shouldBe
+        withoutUuid(QuackNativeBridge.serializePrepareRequest(connId, sql))
+    }
+
+    it("refuses a NUL or half a surrogate pair, sending nothing") {
+      for sql <- List(
+          "SELECT 'a\u0000b'",
+          "SELECT 1 -- \u0000",
+          "SELECT 'a\uD83Db'",
+          "SELECT 1 /* \uDE00\uD83D */"
+        )
+      do
+        val transport = FakeTransport(
+          Iterator(QuackTestFixtures.serializeSampleConnectionResponse(connId))
+        )
+        val allocator = new RootAllocator()
+        try
+          val conn = new QuackProtocol(transport, allocator).open(endpoint, token).unsafeRunSync()
+          val ex   = intercept[QuackWireError.Permanent](conn.execute(sql).unsafeRunSync())
+          ex.getMessage shouldBe
+            "Invalid Input Error: Invalid unicode detected in value construction"
+          transport.postCount.get() shouldBe 1
+        finally allocator.close()
     }
 
     // Audit F14: the schema export threw after the import, and nothing closed the imported reader,

@@ -2,6 +2,7 @@ package ai.starlake.quack.ondemand.api
 
 import java.util.Locale
 import scala.util.control.NonFatal
+import scala.util.{Failure, Success, Try}
 import ai.starlake.quack.edge.auth.{
   AuthFailure,
   AuthScope,
@@ -17,6 +18,7 @@ import ai.starlake.quack.edge.auth.{
 }
 import ai.starlake.quack.mcp.oauth.{AuthorizeError, McpOAuthCookie, McpOAuthPages, McpOAuthSignIn}
 import ai.starlake.quack.ondemand.auth.{
+  AccountStanding,
   GrantsLookup,
   LoginRealm,
   ManagementAuthMode,
@@ -158,12 +160,14 @@ final class AuthHandlers(
       * key, a tenant id), never on text the sender chooses.
       */
     publicDenialAudit: AuditRateLimiter = new AuditRateLimiter(),
-    /** The live check of a session [[whoami]] answers for (`CredentialScopes.enrich`, issue #274):
-      * a staff session with its row's current platform permissions, None when that row no longer
-      * qualifies (answered as a revoked session); any other session unchanged. No default, so no
-      * wiring can skip the live staff check.
+    /** The live check of a session token's session (`CredentialScopes.live`), for [[whoami]],
+      * [[refresh]] and [[ssoTicket]]: None once its account changed, answered as a revoked session;
+      * a staff session with its row's current platform permissions (issue #274). It throws when the
+      * control plane cannot be read. No default, so no wiring can skip it.
       */
-    enrichSession: SessionTokenStore.Session => Option[SessionTokenStore.Session],
+    liveSession: SessionTokenStore.Session => Option[SessionTokenStore.Session],
+    /** Binds a login's session to the account rows its rights come from. No default either. */
+    standing: AccountStanding,
     /** The owner's maximum token lifetime, by tenant and user name (`PatStore.ownerMaximum`), for
       * [[whoami]]. Display only, so it has a default: creation enforces the maximum itself.
       */
@@ -423,7 +427,8 @@ final class AuthHandlers(
               forwardedProto,
               ManagementAuthMode.Oidc,
               "oidc",
-              lookupEmail = IdentityNaming.verifiedEmail(result.profile)
+              lookupEmail = IdentityNaming.verifiedEmail(result.profile),
+              before = None
             ) match
               case Left((_, err)) =>
                 (
@@ -723,6 +728,10 @@ final class AuthHandlers(
         case (Some(typed), Some(id), Right(ManagementAuthMode.Oidc)) =>
           ssoRequired(req, typed, id)
         case _ =>
+          // Read before the password is checked, so that a password written meanwhile ends the
+          // session this login opens. A failed read refuses only a login that would otherwise
+          // succeed (mintSessionFor), so no other answer depends on it.
+          val before = readBefore(req.username, req.password, tenantOpt)
           passwordChecked(
             scope,
             req.username,
@@ -753,8 +762,28 @@ final class AuthHandlers(
                 case Right(m) =>
                   // A password login matches the authenticated user name alone: an IdP account's
                   // email is whatever its holder typed, so it must not name a qodstate_user row.
-                  mintSessionFor(profile, required, forwardedProto, m, "rest", lookupEmail = None)
+                  mintSessionFor(
+                    profile,
+                    required,
+                    forwardedProto,
+                    m,
+                    "rest",
+                    lookupEmail = None,
+                    before
+                  )
   }
+
+  /** The account rows a password login names, as they are before its password is checked; None for
+    * an OAuth value of MCP typed as either, which reaches no store ([[passwordChecked]]).
+    */
+  private def readBefore(
+      username: String,
+      password: String,
+      tenant: Option[String]
+  ): Option[Try[AccountStanding.Reading]] =
+    Option.when(
+      !ai.starlake.quack.edge.EdgeHandshake.carriesOAuthValue(None, Some((username, password)))
+    )(Try(standing.readNow(username, Set(tenant))))
 
   /** The password check of every sign-in form that takes one: the console's login ([[login]]) and
     * the MCP OAuth password page ([[mcpPassword]]), so a rule added here reaches both. An OAuth
@@ -927,6 +956,8 @@ final class AuthHandlers(
                     )
                   )
             case Right(()) =>
+              // Written past the supervisor: the user's open sessions end now on this replica.
+              standing.invalidateAll()
               val (actor, typed) = typedName(req.username)
               audit.restAs(
                 actor,
@@ -985,6 +1016,13 @@ final class AuthHandlers(
     * `"rest"` from `login`, `"oidc"` from `oidcCallback`. `login` refuses a tenant whose mode is
     * `Oidc` before authenticating (`sso_required`), so `Oidc` mode reaches here only from the SSO
     * callback and from the system-realm password login under `identitySource=oidc`.
+    *
+    * The token is bound to the rows its rights come from ([[AccountStanding.bind]]): the account
+    * they are kept under is the user name, or the email that matched them. `before` is what a
+    * password login read of its rows before the check. Rows that are missing, locked or changed
+    * since the grants were read bind nothing, and the login is `403 not_provisioned`; so is a user
+    * whom a custom `QOD_AUTH_DB_*_QUERY` reads from another table and who has no `qodstate_user`
+    * row. Rows that cannot be read answer `503 auth_unavailable`.
     */
   private def mintSessionFor(
       authenticated: AuthenticatedProfile,
@@ -992,7 +1030,8 @@ final class AuthHandlers(
       forwardedProto: Option[String],
       mode: ManagementAuthMode,
       via: String,
-      lookupEmail: Option[String]
+      lookupEmail: Option[String],
+      before: Option[Try[AccountStanding.Reading]]
   ): Either[(StatusCode, ErrorResponse), (CookieValueWithMeta, LoginResponse)] =
     // The realm the login was verified in: it bounds the qodstate_user rows its rights may come
     // from.
@@ -1023,9 +1062,8 @@ final class AuthHandlers(
       case _                                    => authenticated
 
     val superuser                      = grants.exists(_.isSuperuser)
-    val manageableTenants: Set[String] = grants.collect {
-      case UserGrant(Some(t), r) if r.equalsIgnoreCase("admin") => t
-    }.toSet
+    val manageableTenants: Set[String] =
+      grants.filter(_.kind.equalsIgnoreCase("admin")).flatMap(_.tenant).toSet
 
     val isAdminPrincipal = superuser || manageableTenants.nonEmpty
     // Issue #274: a tenant-less staff row signs in through the system login only. An identity that
@@ -1035,7 +1073,7 @@ final class AuthHandlers(
     )
     // Tenants where this principal exists at all (any role) -- what a
     // regular user may log into for the profile-only view.
-    val selfTenants: Set[String] = grants.collect { case UserGrant(Some(t), _) => t }.toSet
+    val selfTenants: Set[String] = grants.flatMap(_.tenant).toSet
 
     // `System` scope (no tenant in the login form) accepts any admin role (superuser or
     // tenant-admin) and a platform staff principal. This preserves the original `login` behavior
@@ -1057,7 +1095,8 @@ final class AuthHandlers(
         (mode == ManagementAuthMode.Db && selfTenants.contains(t))
 
     val realm = if superuser || staff then "system" else "tenant"
-    if grants.isEmpty then
+
+    def notProvisioned(): (StatusCode, ErrorResponse) =
       audit.restAs(
         profile.username,
         "tenant",
@@ -1067,15 +1106,15 @@ final class AuthHandlers(
         tenant = profile.tenant,
         detail = Map("reason" -> "not_provisioned")
       )
-      Left(
-        (
-          StatusCode.Forbidden,
-          ErrorResponse(
-            "not_provisioned",
-            s"user '${profile.username}' authenticated but has no qodstate_user grant"
-          )
+      (
+        StatusCode.Forbidden,
+        ErrorResponse(
+          "not_provisioned",
+          s"user '${profile.username}' authenticated but has no qodstate_user grant"
         )
       )
+
+    if grants.isEmpty then Left(notProvisioned())
     else if !scopeOk then
       // Preserve the pre-existing errors byte-for-byte: a non-admin on the
       // system login still gets admin_required; a scope mismatch keeps its
@@ -1160,38 +1199,50 @@ final class AuthHandlers(
           profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff)
         then profile.copy(role = "user")
         else profile
-      val token = tokens.mintWithScope(mintProfile, sessionScope)
-      audit.restAs(
-        profile.username,
-        realm,
-        "auth",
-        AuditActions.AuthLogin,
-        "ok",
-        tenant = profile.tenant,
-        detail = Map("authMethod" -> profile.authMethod, "admin" -> isAdminPrincipal.toString)
-      )
-      // profile.tenant is the tenant the login was verified for: the database authenticator sets
-      // it for a tenant password login, and a tenant login whose rights were read from the realm's
-      // rows (the tenant SSO callback, the manager-wide Keycloak / Azure password grant) has it
-      // stamped above. A system login carries None. SessionScope itself carries only a
-      // superuser flag plus a set of manageable tenants (no single tenant id to
-      // read here), so profile.tenant is the source for tenantOrEmpty.
-      events.emit(
-        ManagerEvent.SessionOpened(profile.tenant.getOrElse(""), profile.username, via)
-      )
-      val resp = LoginResponse(
-        token = token,
-        username = profile.username,
-        tenant = None,
-        superuser = superuser,
-        manageableTenants = manageableTenants.toList.sorted,
-        admin = isAdminPrincipal,
-        staff = staff
-      )
-      // The body keeps the canonical token (the CLI's, good for the session's whole lifetime); the
-      // cookie gets the browser's form, which ends after the idle timeout without a refresh. A
-      // token minted a moment ago is live, so the fallback never applies.
-      Right((sessionCookie(tokens.browserToken(token).getOrElse(token), forwardedProto), resp))
+      // Rows matched by the token's email are kept under that email, not the token's user name.
+      val account = grants.flatMap(_.matchedEmail).headOption.getOrElse(profile.username)
+      // `get` rethrows the failure of a read made before the password check.
+      Try(standing.bind(account, mintProfile, sessionScope, before.map(_.get))) match
+        case Failure(e) =>
+          logger.error(
+            s"login of '${profile.username}' refused: its account could not be read: ${e.getMessage}",
+            e
+          )
+          Left(accountUnreadable)
+        case Success(None)          => Left(notProvisioned())
+        case Success(Some(binding)) =>
+          val token = tokens.mintWithScope(mintProfile, sessionScope, binding)
+          audit.restAs(
+            profile.username,
+            realm,
+            "auth",
+            AuditActions.AuthLogin,
+            "ok",
+            tenant = profile.tenant,
+            detail = Map("authMethod" -> profile.authMethod, "admin" -> isAdminPrincipal.toString)
+          )
+          // profile.tenant is the tenant the login was verified for: the database authenticator
+          // sets it for a tenant password login, and a tenant login whose rights were read from the
+          // realm's rows (the tenant SSO callback, the manager-wide Keycloak / Azure password
+          // grant) has it stamped above. A system login carries None. SessionScope itself carries
+          // only a superuser flag plus a set of manageable tenants (no single tenant id to read
+          // here), so profile.tenant is the source for tenantOrEmpty.
+          events.emit(
+            ManagerEvent.SessionOpened(profile.tenant.getOrElse(""), profile.username, via)
+          )
+          val resp = LoginResponse(
+            token = token,
+            username = profile.username,
+            tenant = None,
+            superuser = superuser,
+            manageableTenants = manageableTenants.toList.sorted,
+            admin = isAdminPrincipal,
+            staff = staff
+          )
+          // The body keeps the canonical token (the CLI's, good for the session's whole lifetime);
+          // the cookie gets the browser's form, which ends after the idle timeout without a
+          // refresh. A token minted a moment ago is live, so the fallback never applies.
+          Right((sessionCookie(tokens.browserToken(token).getOrElse(token), forwardedProto), resp))
 
   /** Logout. Accepts the token via X-API-Key header OR qod_session cookie -- the UI uses the cookie
     * (JS can't read HttpOnly cookies); CLI uses the header. The response always emits a
@@ -1214,10 +1265,9 @@ final class AuthHandlers(
 
   /** Renew the browser's session cookie: the console calls it while its user is active, so a
     * session nobody uses ends after the idle timeout. Cookie only (the CLI's canonical token has
-    * nothing to renew: `400 cookie_required`), and only for a live session, through
-    * [[enrichSession]] like [[whoami]], so a staff session whose row no longer qualifies is
-    * refused. Never past the session's absolute deadline. Not audited: it fires about once a minute
-    * per active console.
+    * nothing to renew: `400 cookie_required`), and only for a live session, through [[liveOf]] like
+    * [[whoami]], so a session whose account changed is refused. Never past the session's absolute
+    * deadline. Not audited: it fires about once a minute per active console.
     */
   def refresh(
       cookie: Option[String],
@@ -1237,13 +1287,40 @@ final class AuthHandlers(
         case Some(token) =>
           tokens.lookupResult(token) match
             case SessionTokenStore.LookupResult.Ok(s) =>
-              enrichSession(s).flatMap(_ => tokens.browserToken(token)) match
-                case Some(renewed) =>
-                  val left = tokens.secondsLeft(renewed).getOrElse(0L)
-                  Right((sessionCookie(renewed, forwardedProto), RefreshResponse(left)))
-                case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+              liveOf(s).flatMap(_ =>
+                tokens
+                  .browserToken(token)
+                  .toRight(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+                  .map { renewed =>
+                    val left = tokens.secondsLeft(renewed).getOrElse(0L)
+                    (sessionCookie(renewed, forwardedProto), RefreshResponse(left))
+                  }
+              )
             case failure => Left(sessionFailure(failure))
     }
+
+  /** The session a session token stated, as it stands now ([[liveSession]]): the 401 a revoked one
+    * gets once its account changed, and `503 auth_unavailable` when the control plane cannot be
+    * read, never a 401 then, which would send every console to its sign-in form.
+    */
+  private def liveOf(
+      s: SessionTokenStore.Session
+  ): Either[(StatusCode, ErrorResponse), SessionTokenStore.Session] =
+    Try(liveSession(s)) match
+      case Success(Some(live)) => Right(live)
+      case Success(None)       => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+      case Failure(e)          =>
+        logger.error(
+          s"the session of '${s.profile.username}' could not be checked: ${e.getMessage}",
+          e
+        )
+        Left(accountUnreadable)
+
+  private val accountUnreadable: (StatusCode, ErrorResponse) =
+    (
+      StatusCode.ServiceUnavailable,
+      ErrorResponse("auth_unavailable", AccountStanding.Unreadable)
+    )
 
   /** Whoami. Same input shape as logout: header OR cookie, whichever carries the live JWT, or a
     * live personal access token, answered with its owner's identity and the token's own scope
@@ -1260,7 +1337,8 @@ final class AuthHandlers(
     *     the manager's `QOD_SESSION_JWT_SECRET`. Signature mismatch usually means the secret
     *     rotated (e.g. helm regenerated the Secret on upgrade).
     *   - `expired` -- the JWT's `exp` claim is in the past. Actually expired.
-    *   - `revoked` -- the jti is on the in-process denylist (an explicit logout, not yet GC'd).
+    *   - `revoked` -- the jti is on the in-process denylist (an explicit logout, not yet GC'd), or
+    *     the session's account changed since the login ([[liveOf]]).
     */
   def whoami(apiKey: Option[String], cookie: Option[String]): Out[WhoamiResponse] =
     // Blocking: a PAT is verified against the control-plane database.
@@ -1268,45 +1346,41 @@ final class AuthHandlers(
       val token = apiKey.orElse(cookie).getOrElse("")
       tokens.lookupResult(token) match
         case SessionTokenStore.LookupResult.Ok(s) =>
-          whoamiOf(s, tokens.secondsLeft(token), byToken = false)
-        // No PAT is ever a JWT: a value without the PAT prefix costs no store call.
+          liveOf(s).map(whoamiOf(_, tokens.secondsLeft(token), byToken = false))
+        // No PAT is ever a JWT: a value without the PAT prefix costs no store call. Its session
+        // comes from its own row, so it takes no live check. Told apart by how it was found, never
+        // by the profile's authMethod: an SSO session's is the issuer host, which a tenant admin
+        // picks.
         case failure =>
-          patSessionOf(token) match
-            case Some(s) => whoamiOf(s, None, byToken = true)
-            case None    => Left(sessionFailure(failure))
+          patSessionOf(token)
+            .map(whoamiOf(_, None, byToken = true))
+            .toRight(sessionFailure(failure))
     }
 
-  /** Whoami's answer for a session, through [[enrichSession]]: a staff session whose row no longer
-    * qualifies gets the 401 a revoked session gets. `byToken`: the credential was a personal access
-    * token, whose `pat/list` shows only the tokens made from it, never warned (owner, Q9), so its
-    * answer names none and reads no token.
+  /** Whoami's answer for a live session. `byToken`: the credential was a personal access token,
+    * whose `pat/list` shows only the tokens made from it, never warned (owner, Q9), so its answer
+    * names none and reads no token.
     */
   private def whoamiOf(
-      raw: SessionTokenStore.Session,
+      s: SessionTokenStore.Session,
       expiresInSec: Option[Long],
       byToken: Boolean
-  ): Either[(StatusCode, ErrorResponse), WhoamiResponse] =
-    enrichSession(raw) match
-      case Some(s) =>
-        val notices = if byToken then PatNotices.Empty else patNoticesOf(s)
-        Right(
-          WhoamiResponse(
-            username = s.profile.username,
-            role = s.profile.role,
-            tenant = s.profile.tenant,
-            superuser = s.scope.superuser,
-            manageableTenants = s.scope.manageableTenants.toList.sorted,
-            staff =
-              s.profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff),
-            permissions = s.scope.platformPermissions.toList.sorted,
-            expiresInSec = expiresInSec,
-            patMaxTtlSec = patMaxTtlSecOf(s),
-            expiringTokens = notices.expiring.map(noticeEntry),
-            stoppedTokens = notices.stopped.map(noticeEntry),
-            mcpOAuth = mcpOAuthOf(s)
-          )
-        )
-      case None => Left(sessionFailure(SessionTokenStore.LookupResult.Revoked))
+  ): WhoamiResponse =
+    val notices = if byToken then PatNotices.Empty else patNoticesOf(s)
+    WhoamiResponse(
+      username = s.profile.username,
+      role = s.profile.role,
+      tenant = s.profile.tenant,
+      superuser = s.scope.superuser,
+      manageableTenants = s.scope.manageableTenants.toList.sorted,
+      staff = s.profile.role.equalsIgnoreCase(ai.starlake.quack.ondemand.state.UserKind.Staff),
+      permissions = s.scope.platformPermissions.toList.sorted,
+      expiresInSec = expiresInSec,
+      patMaxTtlSec = patMaxTtlSecOf(s),
+      expiringTokens = notices.expiring.map(noticeEntry),
+      stoppedTokens = notices.stopped.map(noticeEntry),
+      mcpOAuth = mcpOAuthOf(s)
+    )
 
   /** The caller's maximum token lifetime for [[whoami]], best effort: the field is display only
     * (creation enforces the maximum), so a failed read answers without it rather than failing the
@@ -1372,14 +1446,17 @@ final class AuthHandlers(
     * (token via header or cookie, [[Endpoints.authToken]]); any valid session may call this, admin
     * or not -- the minted grant mirrors whatever admin-ness the QoD session already has
     * ([[SessionTokenStore.isAdmin]]'s exact `role` check), it grants nothing new. `401
-    * unauthorized` on no/invalid/expired/revoked session, collapsed to one code (unlike [[whoami]])
-    * since the caller here is Starlake's redirect target, not a UI that needs to distinguish
-    * failure reasons.
+    * unauthorized` on no/invalid/expired/revoked session, or one whose account changed
+    * ([[liveOf]]), collapsed to one code (unlike [[whoami]]) since the caller here is Starlake's
+    * redirect target, not a UI that needs to distinguish failure reasons.
     */
   def ssoTicket(token: Option[String]): Out[SsoTicketResponse] = IO.blocking {
-    val t = token.getOrElse("")
-    tokens.lookupResult(t) match
-      case SessionTokenStore.LookupResult.Ok(session) =>
+    val t    = token.getOrElse("")
+    val live = tokens.lookupResult(t) match
+      case SessionTokenStore.LookupResult.Ok(s) => liveOf(s)
+      case failure                              => Left(sessionFailure(failure))
+    live match
+      case Right(session) =>
         val grant = SsoGrant(
           // The canonical form: Starlake keeps it for the session's whole lifetime, past the
           // browser form's idle deadline, and the back-channel logout names it by its hash.
@@ -1404,7 +1481,8 @@ final class AuthHandlers(
           tenant = session.profile.tenant
         )
         Right(SsoTicketResponse(ticket))
-      case _ =>
+      case Left(unreadable @ (StatusCode.ServiceUnavailable, _)) => Left(unreadable)
+      case Left(_)                                               =>
         Left((StatusCode.Unauthorized, ErrorResponse("unauthorized", "session required")))
   }
 

@@ -78,7 +78,11 @@ import sttp.model.StatusCode
   */
 final class PatHandlers(
     pats: PatStore,
-    sessions: SessionTokenStore,
+    /** The live session of a session token (`CredentialScopes`), None once its account changed: an
+      * ended session creates, lists and revokes nothing. Never a PAT's, which this class reads
+      * itself.
+      */
+    sessionOf: String => Option[SessionTokenStore.Session],
     userOf: (Option[String], String) => Option[RbacUser],
     /** The user row an admin route names by id. */
     userById: String => Option[RbacUser],
@@ -155,7 +159,7 @@ final class PatHandlers(
           case None      => Left(noIdentity)
       case _ =>
         token
-          .flatMap(sessions.get)
+          .flatMap(sessionOf)
           .flatMap(s => userOf(s.profile.tenant, s.profile.username)) match
           case None                  => Left(noIdentity)
           case Some(u) if !u.enabled => Left(accountDisabled)

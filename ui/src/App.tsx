@@ -32,6 +32,10 @@ const SSO_ERROR_COPY: Record<string, { title: string; detail: string }> = {
     title: 'IdP discovery failed',
     detail: 'The server could not reach the identity provider discovery endpoint. Try again later.',
   },
+  auth_unavailable: {
+    title: 'Sign-in unavailable',
+    detail: 'Your account could not be checked right now. Please try again in a moment.',
+  },
   auth_mode_disabled: {
     title: 'Authentication disabled',
     detail: 'The requested authentication mode is disabled on this server.',

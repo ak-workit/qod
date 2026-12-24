@@ -252,11 +252,11 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
   "authorization" should "deny non-admin principals and missing context" in:
     val (sup, _, exec) = setup()
     exec.execute("carol", poolKey, "CREATE ROLE r1", userEff(sup)).unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(reason)) => reason should include("admin_required")
-      case other                                    => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("admin_required")
+      case other                                       => fail(s"expected AccessDenied, got $other")
     exec.execute("nobody", poolKey, "CREATE ROLE r1", None).unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(_)) => succeed
-      case other                               => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(_, _)) => succeed
+      case other                                  => fail(s"expected AccessDenied, got $other")
 
   "UNDROP TABLE" should "run as its caller, admin or not, through the undrop function" in:
     val (sup, _, _) = setup()
@@ -314,8 +314,8 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
       )
     )
     exec.execute("sam", poolKey, "CREATE ROLE r1", staff).unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(reason)) => reason should include("admin_required")
-      case other                                    => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("admin_required")
+      case other                                       => fail(s"expected AccessDenied, got $other")
     sup.listRoles(tenantId(sup)).map(_.name) should not contain "r1"
 
   it should "deny a tenant admin whose tenant is not the session tenant" in:
@@ -331,8 +331,8 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
       )
     )
     exec.execute("eve", poolKey, "CREATE ROLE r1", crossTenantAdmin).unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(reason)) => reason should include("admin_required")
-      case other                                    => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("admin_required")
+      case other                                       => fail(s"expected AccessDenied, got $other")
 
   "CREATE/DROP ROLE" should "create, reject duplicates, and honor IF EXISTS" in:
     val (sup, _, exec) = setup()
@@ -354,8 +354,8 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
   it should "refuse DROP ROLE on a built-in role and CREATE ROLE with the reserved prefix" in:
     val (sup, _, exec) = setup()
     run(exec, sup, s"DROP ROLE ${BuiltinRbac.AllTables}") match
-      case Left(RouterFailure.AccessDenied(reason)) => reason should include("built-in")
-      case other                                    => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("built-in")
+      case other                                       => fail(s"expected AccessDenied, got $other")
     sup.listRoles(tenantId(sup)).map(_.name) should contain(BuiltinRbac.AllTables)
     run(exec, sup, "CREATE ROLE qod_mine") match
       case Left(RouterFailure.BadRequest(reason)) => reason should include("reserved prefix")
@@ -1011,8 +1011,8 @@ class AdminStatementExecutorSpec extends AnyFlatSpec with Matchers:
   it should "fire the generic sql.admin.denied action on an authorization denial" in:
     val (sup, _, exec, events) = setupWithAudit()
     exec.execute("carol", poolKey, "CREATE ROLE r1", userEff(sup)).unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(_)) => succeed
-      case other                               => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(_, _)) => succeed
+      case other                                  => fail(s"expected AccessDenied, got $other")
     val e = events.find(_.action == AuditActions.SqlAdminDenied).get
     e.outcome shouldBe "denied"
     e.actor shouldBe "carol"

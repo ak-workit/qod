@@ -15,6 +15,46 @@
   statements, and two runs of the same SQL at once in one session both stop. A write or a request of
   several statements is not stopped and answers `NOT_CANCELLABLE`. A statement the session is not
   running answers `NOT_FOUND`. `GetSqlInfo` now says that the server supports cancelling.
+- **Statement history can record why each statement was allowed or refused.** Switch it on per
+  tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
+  (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows
+  `QOD_STMT_HISTORY_ACCESS_DECISIONS` (`telemetry.accessDecisions`, `false`). Superusers and tenant
+  admins read it with `qod history statements --include-access-decision`
+  (`GET /api/history/statements?includeAccessDecision=true`).
+  - An allowed statement lists, per table, the roles, groups and grants that cover it, its row
+    policies and the policies applied to the columns read (a column that only a row policy reads
+    counts), plus the file locations admitted. OPA and superuser rows only say who decided.
+  - A refused statement names the rule, and the missing grants or the refused location. A column
+    refusal by the node also names the deny policy when only one reached the node, except on a
+    connector scan. A node refusal QoD has no name for reads as `node`. The tables and files allowed before the refusal stay next
+    to it. That means allowed, not committed.
+  - URLs are stored without user info and query string (an Azure URL keeps its container). A record
+    holds at most 100 tables, 100 files and 32 KiB, and 1024 characters of a policy or location.
+    `truncated` says when any of it was cut.
+  - A few refusals come before a statement is routed, such as a token's pool or branch limit on MCP.
+    They write no row in statement history, as before.
+  - While a tenant has it on, the manager decides every statement of that tenant and no node reuses
+    a cached verdict. That adds calls (five identical queries made 10 decide calls instead of 2),
+    and a statement is refused if the manager cannot be reached.
+  - It needs the Postgres store: switching a tenant on without one answers with a warning. It is
+    best effort, is kept as long as the history row, and is not in the audit sink lines or the
+    console.
+
+### Changed
+
+- **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
+  the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
+  is `lake`, after its folder. A database served from a glob without `--name` under the old name is
+  still there: pass `--name <old name>` to keep using it. Without it, the same command asks for a
+  new database, and is refused because the pool already serves the first one: pass another `--pool`
+  too if you want both.
+- **`qod serve` on a directory serves its csv subdirectories.** Each becomes a view, as parquet
+  ones do. A subdirectory holding both is still served as parquet, now with a warning that names a
+  csv file left out. A csv one that also has csv files under a name starting with `.` or `_` is
+  refused with the file to move. So is a csv subdirectory with the same name as a file beside it,
+  such as `orders/` and `orders.parquet`: rename one. If you already serve a directory whose views
+  change, running the same command again is refused (`initSql differs`): serve it under another
+  `--name` and another `--pool`.
 
 ### Fixed
 
@@ -24,6 +64,40 @@
   for a cancelled stream, a closed or reset connection and the new cancel action, never for a write
   or a request of several statements, which may have committed. The stored history and the usage
   counts keep the `ok` row alone, as they do for a kill part way.
+- **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
+  rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
+  locked, demoted or deleted, or whose password had been reset, could go on administering, create
+  another admin, and as a superuser unlock their own account. A session now ends at once when its
+  user is locked, deleted, given another kind (`admin`, `user`, `staff`) or another password: on the
+  console, the API and the CLI (`qod login`), and for a SQL sign-in made with a session token. A
+  change made on another replica, or by `qod admin reset-password`, takes at most 5 s more. When the
+  control-plane database does not answer, such a request gets `503 auth_unavailable` instead of being
+  let in. After you change your own password in the console, it signs you in again with the new one.
+  Everyone signs in once more after the upgrade, `qod login` included, and under HA possibly again
+  until the last replica is upgraded. Personal access tokens are not affected. An install whose
+  `QOD_AUTH_DB_SYSTEM_QUERY` or `QOD_AUTH_DB_TENANT_QUERY` reads another table must also have the
+  user in QoD to sign in to the console: without one the login answers `403 not_provisioned`. A lock
+  or a new password in that other table does not end a session.
+- **Two databases can no longer share a data folder** (GHSA-r3h8-5p65-j58q). A superuser could give
+  a DuckLake database the data path of another one, or a path inside or above it. The orphan step of
+  one's maintenance then deleted the other's files. Such a create, or an update that moves
+  `metastore.dataPath` there, now answers `409 data_path_taken`, as it already did for a tenant
+  admin. Databases that overlap already are not changed, nor are those a manifest import writes: give
+  each one a folder of its own, and leave maintenance off until then.
+- **The manager refuses to start when a sign-in provider of the data plane has no client ID**
+  (GHSA-x7v2-fr76-jmm8). With Keycloak, Google, Azure or AWS sign-in on and its client ID blank, a
+  token the same identity provider had issued for another application was accepted. Before you
+  upgrade, set `QOD_AUTH_KEYCLOAK_CLIENT_ID`, `QOD_AUTH_GOOGLE_CLIENT_ID`,
+  `QOD_AUTH_AZURE_CLIENT_ID` or `QOD_AUTH_AWS_CLIENT_ID` for each one that is on, and check that the
+  tokens your clients send carry it in `aud`. The ID token issued to that client does. A Keycloak
+  access token does only with an audience mapper, and a Cognito access token has no `aud` by
+  default: send the ID token. An install that sets the client ID already sees no change.
+- **A NUL character in a statement no longer removes other users' statements from the history**
+  (GHSA-94pw-2ff7-mqp9). Postgres refuses a NUL, and the whole batch of up to 500 statements was
+  lost with it, whoever ran them. Such a statement is now refused as soon as it arrives. A NUL that
+  reaches the history or the audit log's data-plane rows any other way is stored as U+FFFD. Rows
+  already lost cannot be brought back: look for `telemetry journal statement append failed` in the
+  manager's log.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
@@ -40,6 +114,33 @@
   some of their running statements going on the other replicas. A statement kill could be lost the
   same way, and a logout could take until the next refresh. A replica now acts on every one of these
   messages, in order, and a node that does not answer a kill no longer holds up its tick.
+- **A statement can hold an emoji.** Over FlightSQL, REST and MCP, a statement with an emoji, or any
+  other character beyond the first 65,536 of Unicode, anywhere in its text failed with `Invalid
+  unicode detected in value construction`. It now runs, and such a character in a node's error
+  message reads as it was written. A few of them, U+1F400 to U+1F411 among others, were also changed
+  in a statement the manager rewrites, for native Quack clients too. They are now kept. A statement
+  holding a NUL or half of such a character, which a JSON body on REST or MCP can spell, is refused
+  with that same error as soon as it arrives, before anything else reads it, and is not recorded.
+- **A failing rotation of the audit file no longer deletes a rotated file per line**
+  (`QOD_AUDIT_SINK=file`). While one of the renames kept failing, every line deleted the oldest file
+  again, so the older files were soon gone. A retry now fills the free number the failed rotation
+  left and deletes nothing more. Lines that do not fit are still dropped and counted until it
+  succeeds.
+- **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
+  then fail without a word. A stop now lets the running one finish.
+- **`qod serve` no longer skips `.PARQUET` and `.pq` files in a subdirectory.** Only `.parquet` in
+  lowercase was read, and the rest was left out without a word.
+- **`qod serve` takes a path with `[`, `]`, `*` or `?` in its name.** `data[1].parquet` was treated
+  as a pattern. Such a file inside a served directory was worse: its view could read another file
+  (`data1.parquet`).
+- **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
+  answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
+  and `qod start --with-starflow` told you to stop a manager that was not there.
+- **A node on the manager's own host no longer fails to start on a port that just changed role.** Each
+  node takes two ports since 0.17.0, its own and one for distributed queries. On Linux, a new node
+  could get another node's old port as its second one, which the system refuses for up to a minute.
+  The node then exited at once: a pool started another one, but a branch merge waited two minutes
+  and failed (`did not accept connections within 120s`). A port now always keeps the same role.
 
 ## 0.19.0
 

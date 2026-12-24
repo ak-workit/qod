@@ -169,9 +169,7 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       )
       val root2Id = fix.store.findUser(None, "root2").get.id
       val root    = h.mintToken(SecurityFixtures.RootUsername, SecurityFixtures.RootPassword)
-      // Mint root2's session BEFORE locking it: stateless JWTs outlive the lock,
-      // and this still-live session is exactly the hole the guard must close.
-      val root2 = h.mintToken("root2", "root2pw")
+      val root2   = h.mintToken("root2", "root2pw")
 
       // Two enabled superusers: locking one is fine.
       post(
@@ -181,16 +179,21 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         apiKey = Some(root)
       ).statusCode() shouldBe 200
 
-      // root is now the last enabled superuser: root2's live session may not lock it...
-      val viaGhost = post(
+      // The lock ended root2's session.
+      def lockRoot(as: String) = post(
         h.httpClient,
         s"${h.baseUrl}/api/user/update",
         updateBody(fix.rootUserId, Some(false)),
-        apiKey = Some(root2)
+        apiKey = Some(as)
       )
-      withClue(s"ghost-session lock body: ${viaGhost.body()}") {
-        viaGhost.statusCode() shouldBe 400
-        errorCode(viaGhost.body()) should contain("last_superuser")
+      lockRoot(root2).statusCode() shouldBe 401
+
+      // root is now the last enabled superuser. Its own SSO session names another user, so the
+      // self-lock guard does not know it, and the floor refuses.
+      val last = lockRoot(h.ssoSuperuserSession("root.sso", SecurityFixtures.RootUsername))
+      withClue(s"lock of the last superuser: ${last.body()}") {
+        last.statusCode() shouldBe 400
+        errorCode(last.body()) should contain("last_superuser")
       }
     finally h.shutdown()
   }
@@ -227,11 +230,15 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       // Two enabled superusers: demoting one is fine.
       demote(root2Id, root).statusCode() shouldBe 200
 
-      // root is now the last enabled superuser: root2's still-live session may not demote it.
-      val viaGhost = demote(fix.rootUserId, root2)
-      withClue(s"ghost-session demote body: ${viaGhost.body()}") {
-        viaGhost.statusCode() shouldBe 400
-        errorCode(viaGhost.body()) should contain("last_superuser")
+      // The demotion ended root2's session.
+      demote(fix.rootUserId, root2).statusCode() shouldBe 401
+
+      // root is now the last enabled superuser, and not itself to the guard by its SSO name.
+      val last =
+        demote(fix.rootUserId, h.ssoSuperuserSession("root.sso", SecurityFixtures.RootUsername))
+      withClue(s"demotion of the last superuser: ${last.body()}") {
+        last.statusCode() shouldBe 400
+        errorCode(last.body()) should contain("last_superuser")
       }
       fix.store.findUser(None, SecurityFixtures.RootUsername).get.kind shouldBe "admin"
     finally h.shutdown()
@@ -314,8 +321,8 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         self.statusCode() shouldBe 400
         errorCode(self.body()) should contain("cannot_delete_self")
       }
-      // A second superuser whose session outlives its own lock: root is then the last enabled
-      // superuser, so the floor (not the self-check) refuses root2's delete of it.
+      // With a second superuser locked, root is the last enabled one: the floor (not the
+      // self-check, which does not know root by its SSO name) refuses its delete.
       fix.store.upsertUserWithHash(
         tenant = None,
         username = "root2",
@@ -332,15 +339,17 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         updateBody(root2Id, Some(false)),
         apiKey = Some(root)
       ).statusCode() shouldBe 200
-      val viaGhost = post(
+      def deleteRoot(as: String) = post(
         h.httpClient,
         s"${h.baseUrl}/api/user/delete",
         s"""{"id":"${fix.rootUserId}"}""",
-        apiKey = Some(root2)
+        apiKey = Some(as)
       )
-      withClue(s"ghost-session delete-last body: ${viaGhost.body()}") {
-        viaGhost.statusCode() shouldBe 400
-        errorCode(viaGhost.body()) should contain("last_superuser")
+      deleteRoot(root2).statusCode() shouldBe 401
+      val last = deleteRoot(h.ssoSuperuserSession("root.sso", SecurityFixtures.RootUsername))
+      withClue(s"delete of the last superuser: ${last.body()}") {
+        last.statusCode() shouldBe 400
+        errorCode(last.body()) should contain("last_superuser")
       }
       // A second enabled superuser lifts the floor.
       post(
@@ -367,7 +376,7 @@ class UserLockSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       // OIDC sessions carry profile.tenant = None with the grants in manageableTenants;
       // a (None, username) lookup matches nothing for a tenant admin, leaving self-lock
       // silently inert for such sessions. The guard must resolve through the scope.
-      val oidcAlice = h.tokens.mintWithScope(
+      val oidcAlice = h.openSession(
         ai.starlake.quack.edge.auth.AuthenticatedProfile(
           username = SecurityFixtures.AliceUsername,
           role = "admin",

@@ -147,3 +147,5 @@ databaseChangeLog:
       file: db/changelog/0070-pool-statement-timeout.yaml
   - include:
       file: db/changelog/0071-mcp-oauth.yaml
+  - include:
+      file: db/changelog/0072-stmt-history-access-decision.yaml

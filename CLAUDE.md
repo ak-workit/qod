@@ -319,7 +319,9 @@ The exchange port is the node port plus one on every runtime (`ExchangePort`), s
 most 65534: the chart refuses a larger `quackNode.port` and a Kubernetes manager a larger
 `QOD_K8S_QUACK_PORT` at boot (`BootPreflight.checkKubernetesNodePort`; `qod fleet join --node-port`
 does not check it yet). The local
-`PortAllocator` leases pairs when the binary serves the exchange, Kubernetes pods and Services name the
+`PortAllocator` leases pairs when the binary serves the exchange, aligned on the range's first port so that
+a port never changes role (on Linux the exchange cannot listen for up to a minute on a port a node just
+served SQL on), Kubernetes pods and Services name the
 two ports `quack` and `exchange`, `qod fleet join` refuses a qod-node without it and passes the port on
 (fleet servers must reach each other on both ports; the single-host deploy spaces its workers two ports
 apart), and the chart opens `networkPolicy.nodeExchangePort` between node pods.
@@ -460,7 +462,34 @@ stderr, never the logger, whose default level is ERROR. A plan
 verdict lives 60 s (an OPA tenant's: its OPA cache TTL,
 at least 5 s) and is cached per node (LRU, `QOD_AUTHZ_CACHE_ENTRIES`, default 10000) by principal,
 policy version, session context and fingerprint (statements that differ only in constants share
-one); screen verdicts are never cached. Decide timeout `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (default
+one); screen verdicts are never cached.
+
+**Access record** (`telemetry.accessDecisions`, `edge.authz.AccessLog`, Liquibase `0072`,
+`qodstate_stmt_history.access_decision`). Recording is per tenant: `Tenant.accessDecisions`
+(`qodstate_tenant.access_decisions`, `POST /api/tenant/setAccessDecisions`), NULL following the
+server default. The router gives each recorded statement's `DecideContext` an `AccessLog`,
+`AuthzDecider` fills it on an allow or a refusal, and `NodeKeys` mints its handles with a `ctx` of its
+own (`NodeHandles.statementDigest`). That `ctx` is what keeps the record complete: a node's cached
+verdict makes no decide call, so a recorded statement must never hit one. Anything that lets a node
+admit a plan without asking, keyed by less than `ctx`, leaves tables out of the record without any
+error. Policy snapshots stay keyed by the shared context digest. `DecideRoute` records nothing for
+the router's USE prelude, and the router releases the log when the statement ends, as
+`MintedHandles` keeps the context for minutes after. Only `GET /api/history/statements` with
+`includeAccessDecision=true` reads the record (it names roles and policies), never
+`/api/profile/statements`.
+
+A refusal's record is `{"refusal":{rule, objects, location, policies}}`, with the `tables` and
+`files` allowed before it: allowed, not committed. A table lists the column policies on the columns
+its scans read, picked as the node's `Chosen` (column_policies.cpp) picks them, so the two change
+together; a table read twice has its columns joined. Whatever cuts a text or an entry sets
+`truncated`. A new refusal in `AuthzDecider` or the
+router names its `AccessLog.Rule`, else it reads as `node`. A refusal the node makes alone gets its
+rule from its exact text (`AccessLog.nodeRule`), so a changed text in qod-node changes there too. A
+policy rule is never read from the parse screen's form, which a user's `error()` can copy. The record
+travels on `RouterFailure.AccessDenied.access`, so a refused Prepare probe can write it: log
+`reason`, never the failure as a whole.
+
+Decide timeout `QOD_AUTHZ_DECIDE_TIMEOUT_MS` (default
 2000). The manager reads both (`quack-on-demand.nodeAuthzLimits`, refused at boot outside qod-node's
 ranges, 1 to 60000 ms and 0 to 10000000 entries) and forwards them to every node on every runtime:
 the local spawn env, the Kubernetes pod env and the fleet assignment's `authzLimits`
@@ -560,7 +589,10 @@ one path when one does not qualify (else each one's tenant), a path a holder lef
 within `RecentMs`, a managed prefix within retention; a store read that fails gives no list, so no
 verdict. A location several folders cover is refused if any counts against the user.
 `namedDataPathTaken` and `409 data_path_taken` keep the whole set (`LiveLocationRules.dataFolders`),
-whoever owns it. **On a bucket tenants share, a user's own keys reach another tenant's folder holding
+whoever owns it. A trusted writer's row is judged by `PoolSupervisor.ownFolderTaken` instead, on a
+create and on an update that moves its data path: other databases' folders and unpurged managed prefixes
+only, as the orphan step of a DuckLake database's maintenance deletes every file under its path that its
+catalog does not know. A manifest import does not come here. **On a bucket tenants share, a user's own keys reach another tenant's folder holding
 its own keys wherever the store allows them, for reads and writes; the store's key permissions are what
 protects it.** A node holds no secret of another tenant's row. A change of a row's keys moves every
 tenant's policy version (`0057`). Every handle carries `creds`, the
@@ -2011,7 +2043,9 @@ Every bearer token must carry `exp` (`JwtBearerAuthenticator.checkExpiry`,
 refuses one that expires more than `JWT_MAX_LIFETIME_SEC` (`jwt.maxLifetimeSec`, default 0, no
 bound; boot refuses a negative value, `BootPreflight.checkJwtMaxLifetime`) seconds from now; in the
 Starflow pairing keep it at 0 or at least `QOD_SESSION_MAX_LIFETIME_SEC`, a session's `exp` being
-its absolute deadline. `iss` and `aud` stay optional: boot warns on stderr, naming `JWT_ISSUER` /
+its absolute deadline. A Keycloak, Google, Azure or AWS provider needs its client ID, the `aud` it
+checks: boot refuses a blank one (`BootPreflight.checkBearerClientIds`). For the JWT provider `iss`
+and `aud` stay optional: boot warns on stderr, naming `JWT_ISSUER` /
 `JWT_AUDIENCE`, when the JWT provider is on and checks neither or one, except when `JWT_SECRET_KEY`
 equals the configured session secret (the pairing, whose sessions carry neither claim). In that
 pairing the key is the session secret: whoever holds it can sign a superuser's session, which this
@@ -2263,6 +2297,34 @@ On the wire:
 - `ManagerServer.apiKeyGuard` admits a session or a live PAT and nothing else, on the `X-API-Key` header (CLI, scripts; the name is historical) OR the `qod_session` cookie (browser), plus `Authorization: Bearer` on `/api/scim/**`. `/mcp`, outside the guard, admits only a live PAT as `Authorization: Bearer`, or, while MCP OAuth is on, an OAuth access token on the MCP URL its grant names ("MCP OAuth for chat clients" above); sessions are refused there.
 - UI does not stash a token in localStorage; fetch's same-origin credentials policy auto-attaches the cookie.
 
+**A session ends with its account** (GHSA-4wr4-7rgg-v3fj). A session token carries `account` (the
+user name of the `qodstate_user` rows its rights come from: the login's own name, or the verified
+email that matched, `UserGrant.matchedEmail`) and `standing` (16 hex of a SHA-256 over those rows'
+id, tenant, kind and password hash). The rows are `AccountStanding.rowsOf`: the tenant-less one for a
+superuser or staff, one per managed tenant for an admin, else the user's own. `AccountStanding.holds`
+compares it with the rows on every use, so a session ends when one of them is locked, deleted,
+created again, promoted, demoted or given another password, by any writer, a manifest import or
+`qod admin reset-password` included; unlocking makes an unexpired one good again. Roles, groups,
+grants and the email are not in it. A token with neither claim (minted before 0.19.1) never holds.
+The digest is served from memory for 5 s under the policy generation (`PolicyVersionCache`), and a
+mismatch reads the rows again before it refuses. A user's own password change or reset moves no
+generation: `AccountStanding.invalidateAll` covers it on the replica that served it, and the others
+follow within 5 s. `CredentialScopes` applies it for the guard, the handlers, whoami, refresh, the
+SSO ticket, modules (`ManagerContext`), and both SQL front doors through `lookupResult`, where an
+ended session reads `Revoked`, never `Invalid`: with `JWT_SECRET_KEY` equal
+to the session secret (the Starflow pairing) an `Invalid` one would go on to the bearer chain, which
+takes its signature. Never read `SessionTokenStore.get` for authority: it knows signature, expiry and
+logout only. Rows that cannot be read are neither a yes nor a no: `503 auth_unavailable` on REST,
+`UNAVAILABLE` on the SQL doors. A password login reads its rows before it checks the password
+(`AuthHandlers.readBefore`), so a reset that lands meanwhile ends the session it opens. A login whose
+account has no enabled row (a custom `QOD_AUTH_DB_*_QUERY` over another table) is `403
+not_provisioned`, and a lock or a new password in such a table ends nothing: only `qodstate_user` is
+read. Under `identitySource=oidc` a password login stands on the rows that gave its rights, not on
+the one whose password it checked when they differ. Every password write makes a new hash, so a SCIM
+PUT or a manifest import that repeats a plain password ends that user's sessions each time. Signing
+out needs no live check (`ManagerServer`, `signingOut`): any session token of this manager is
+denylisted, or an ended one would be good again after an unlock. Personal access tokens take no part: `PatAuthenticator` reads their owner's row.
+
 **Personal access tokens on FlightSQL.** `EdgeHandshake` takes a `qod_pat_` credential, as the Bearer (the Arrow JDBC driver's `token=`) or as the Basic password with the user `token` or the owner's name (`EdgeHandshake.patTokenOf`, `decidePat`), before the external bearer chain. It resolves through `PatAuthenticator.resolve` (unknown, revoked, expired, a disabled owner: `invalid, revoked or expired token`). Only a tenant user's token: a tenant-less owner, or the `superuser` header, is refused (`PatNotTenant`), since nothing on the node checks a superuser. The owner's tenant binds (a `tenant` header naming another is `TenantForbidden`), the `pool` header picks the pool, `databases` / `pools` are checked there, and the token's `TokenRestriction` rides `AuthzRequest.restriction`, so `roles`, `verbCeiling` and `branchOnly` attenuate the effective set and reach the node's decide step. `dropAdmin` is not enforced by the node (`DecideContext` only forwards it to OPA); it matters for the SQL admin dialect, which a token session never uses: `FlightProducerImpl` passes `adminDispatch = patId.isEmpty` on every `router.execute`, as REST and MCP pass `false` (`RoutedExecutor.viaRouter`), so a claimed admin statement (`CREATE USER`, `GRANT`, `UNDROP TABLE`, ...) goes to the node like any statement. `tools`, `maxRows` and `stmtTimeoutMs` are only the routed executor's, so a token carrying one is refused (`TokenRestriction.flightSqlRefusal`). The session records the token (`ConnectionContext.Entry.patId`, `patLease`), ends no later than its effective expiry, reads the token again by id at most every `PatLifetime.RecheckSec` (10 s) before a statement (`PatLease` over `PatStore.recheck`: read-only, no `last_used_at` stamp), ends when that read finds it stopped (`ConnectionContext.statementEntry`: the statement gets the expired-session refusal, the next handshake `invalid, revoked or expired token`), and answers a read that fails with a retryable `UNAVAILABLE`, keeping the session, passes `patId` to every `router.execute` (history, audit, `killByPats`), and `ActiveStatementHandlers.killByPats`, which revocation runs here and over `qod_pat_kill`, drops it (`ConnectionContext.dropByPats`). The Quack front door builds its handshake without `patOf` and still refuses tokens. `qod sql` sends `QOD_TOKEN` as the password of `token` when no SQL password is set.
 
 **Maximum token lifetime.** `PatLifetime` (`ondemand/auth/`) holds the rules: a token's maximum M
@@ -2378,7 +2440,7 @@ admin routes (`UserHandlers`' self guard, `FederatedSourceHandlers`, audit attri
 guard refuses such a token and both views agree. A handler a non-admin reaches on `/api` must read
 the API's view.
 
-Cookie attributes are configurable: `sessionCookieSecure` (env `QOD_SESSION_COOKIE_SECURE`, default `true`), `sessionCookiePath` (env `QOD_SESSION_COOKIE_PATH`, default `/api` -- override behind a path-rewriting reverse proxy). **Lifetime and the idle timeout.** A session lives at most `QOD_SESSION_MAX_LIFETIME_SEC` (`sessionMaxLifetimeSec`, 8 h; formerly `QOD_SESSION_IDLE_TTL_SEC`, which `checkRetiredSettings` now refuses when non-blank, since ignoring a shortened lifetime would lengthen every session) from its login, the `auth_time` claim. `mintWithScope` answers the canonical token, whose `exp` is that deadline: the login body's, and the one `ssoTicket` hands Starlake. The cookie holds `SessionTokenStore.browserToken` of it: the same claims and jti, `exp` at most `QOD_SESSION_BROWSER_IDLE_SEC` (default 1800, 0 off) away and never past the absolute deadline. The console renews it through `POST /api/auth/refresh` (cookie only, `AuthHandlers.refresh`, through `enrichSession` like whoami, not audited; on the profile and staff allowlists), at most once a minute and only on the user's own input (`ui/src/auth/idleSession.ts`: pointer, keyboard, wheel, touch, scroll, and input inside a same-origin framed console link), never on a request a page makes by itself, so a page that polls keeps no unattended session alive; at the deadline it asks whoami (`expiresInSec`), since another tab may have renewed the shared cookie, and on a 401 returns to the login form with a notice. An OIDC console then redirects to its identity provider, whose own session may sign the user straight back in. `SessionTokenStore.canonical` maps any form back to the canonical token byte for byte (HS256 over claims built in one order), so Starlake's back-channel logout, which names a session by its token's SHA-256, gets the hash of the canonical form whichever form the logout presented. `revoke` denylists the jti until the absolute deadline, not the presented form's `exp`, so a logout ends every form. A `qod login` token is the canonical one and has no idle timeout. The secret is resolved by `BootPreflight.withSessionSecret` (over `SessionSecretStore`, `ondemand/state/`) right after the Liquibase apply and before anything reads it: a non-empty (after trim) `QOD_SESSION_JWT_SECRET` wins, is used as given and is never written to the database; otherwise the first boot generates one and stores it in `qodstate_boot_secret` (Liquibase `0049`, row `session_jwt`; Postgres generates the value, 96 hex digits from three `gen_random_uuid()`, at least as strong as `SessionTokenStore.randomSecret()`, so it never travels as a bind parameter that statement logging would record), and every later boot and every HA replica reads it (`INSERT ... ON CONFLICT (name) DO NOTHING` then `SELECT`, so replicas booting together converge on one value). Sessions and password-reset links therefore survive restarts. While a value is configured the stored row is left untouched, so removing the env falls back to it. Boot prints one line naming the source (`from QOD_SESSION_JWT_SECRET (quack-on-demand.auth.management.sessionJwtSecret)`, `generated and stored in the control plane`, `stored in the control plane`), never the value (println, not the logger, so the default ERROR level can't swallow it); `/api/config` shows the configured key only as `(set)` / `(unset)`, and neither manifest export nor telemetry reads the table. Every consumer takes the resolved `mgrCfg`: `SessionTokenStore`, `ResetTokenStore`, the management `OidcStateCodec` and `SqlTokenOidcService`. Rotation: change `QOD_SESSION_JWT_SECRET`, or, for the stored one, `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and restart every replica; either way every session and outstanding reset link dies. Set a value only when another service verifies the sessions: Starflow (`qod start --with-starflow` generates one into the profile, Compose's `SESSION_JWT_SECRET` feeds both `QOD_SESSION_JWT_SECRET` and the `JWT_SECRET_KEY` bearer provider). **Trust boundary (read is not write):** a writer of the control-plane database (the Postgres admin, or anyone holding the control-plane login, nodes that inherit it included) gains nothing new, since it can already rewrite `qodstate_user`. A read-only holder (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) now also gets the management plane: on an install with no `QOD_SESSION_JWT_SECRET` it can forge a superuser session. That comes on top of the credentials the same database already stores, among them: each tenant-db's catalog `pgPassword` and duckdb-file `encryptionKey` (`qodstate_tenant_db.metastore_params`), its object-store keys (`object_store_params`), inline federation secrets (`qodstate_federated_secret.value`), the node-key secret (`qodstate_node_authz`), the manager's bearer to each node's `/quack` endpoint (`qodstate_node.token`), tenant OIDC client secrets (`qodstate_tenant.auth_client_secret`), tenant OPA tokens (`qodstate_tenant.opa_token`) and each user's own S3 keys (`qodstate_user_s3_credential.secret_access_key`, `session_token`). Protect control-plane backups and replicas like the secret itself; when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store: nothing is persisted then, and backups never carry it.
+Cookie attributes are configurable: `sessionCookieSecure` (env `QOD_SESSION_COOKIE_SECURE`, default `true`), `sessionCookiePath` (env `QOD_SESSION_COOKIE_PATH`, default `/api` -- override behind a path-rewriting reverse proxy). **Lifetime and the idle timeout.** A session lives at most `QOD_SESSION_MAX_LIFETIME_SEC` (`sessionMaxLifetimeSec`, 8 h; formerly `QOD_SESSION_IDLE_TTL_SEC`, which `checkRetiredSettings` now refuses when non-blank, since ignoring a shortened lifetime would lengthen every session) from its login, the `auth_time` claim. `mintWithScope` answers the canonical token, whose `exp` is that deadline: the login body's, and the one `ssoTicket` hands Starlake. The cookie holds `SessionTokenStore.browserToken` of it: the same claims and jti, `exp` at most `QOD_SESSION_BROWSER_IDLE_SEC` (default 1800, 0 off) away and never past the absolute deadline. The console renews it through `POST /api/auth/refresh` (cookie only, `AuthHandlers.refresh`, through `liveSession` like whoami, not audited; on the profile and staff allowlists), at most once a minute and only on the user's own input (`ui/src/auth/idleSession.ts`: pointer, keyboard, wheel, touch, scroll, and input inside a same-origin framed console link), never on a request a page makes by itself, so a page that polls keeps no unattended session alive; at the deadline it asks whoami (`expiresInSec`), since another tab may have renewed the shared cookie, and on a 401 returns to the login form with a notice. An OIDC console then redirects to its identity provider, whose own session may sign the user straight back in. `SessionTokenStore.canonical` maps any form back to the canonical token byte for byte (HS256 over claims built in one order), so Starlake's back-channel logout, which names a session by its token's SHA-256, gets the hash of the canonical form whichever form the logout presented. `revoke` denylists the jti until the absolute deadline, not the presented form's `exp`, so a logout ends every form. A `qod login` token is the canonical one and has no idle timeout. The secret is resolved by `BootPreflight.withSessionSecret` (over `SessionSecretStore`, `ondemand/state/`) right after the Liquibase apply and before anything reads it: a non-empty (after trim) `QOD_SESSION_JWT_SECRET` wins, is used as given and is never written to the database; otherwise the first boot generates one and stores it in `qodstate_boot_secret` (Liquibase `0049`, row `session_jwt`; Postgres generates the value, 96 hex digits from three `gen_random_uuid()`, at least as strong as `SessionTokenStore.randomSecret()`, so it never travels as a bind parameter that statement logging would record), and every later boot and every HA replica reads it (`INSERT ... ON CONFLICT (name) DO NOTHING` then `SELECT`, so replicas booting together converge on one value). Sessions and password-reset links therefore survive restarts. While a value is configured the stored row is left untouched, so removing the env falls back to it. Boot prints one line naming the source (`from QOD_SESSION_JWT_SECRET (quack-on-demand.auth.management.sessionJwtSecret)`, `generated and stored in the control plane`, `stored in the control plane`), never the value (println, not the logger, so the default ERROR level can't swallow it); `/api/config` shows the configured key only as `(set)` / `(unset)`, and neither manifest export nor telemetry reads the table. Every consumer takes the resolved `mgrCfg`: `SessionTokenStore`, `ResetTokenStore`, the management `OidcStateCodec` and `SqlTokenOidcService`. Rotation: change `QOD_SESSION_JWT_SECRET`, or, for the stored one, `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and restart every replica; either way every session and outstanding reset link dies. Set a value only when another service verifies the sessions: Starflow (`qod start --with-starflow` generates one into the profile, Compose's `SESSION_JWT_SECRET` feeds both `QOD_SESSION_JWT_SECRET` and the `JWT_SECRET_KEY` bearer provider). **Trust boundary (read is not write):** a writer of the control-plane database (the Postgres admin, or anyone holding the control-plane login, nodes that inherit it included) gains nothing new, since it can already rewrite `qodstate_user`. A read-only holder (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) now also gets the management plane: on an install with no `QOD_SESSION_JWT_SECRET` it can forge a superuser session. That comes on top of the credentials the same database already stores, among them: each tenant-db's catalog `pgPassword` and duckdb-file `encryptionKey` (`qodstate_tenant_db.metastore_params`), its object-store keys (`object_store_params`), inline federation secrets (`qodstate_federated_secret.value`), the node-key secret (`qodstate_node_authz`), the manager's bearer to each node's `/quack` endpoint (`qodstate_node.token`), tenant OIDC client secrets (`qodstate_tenant.auth_client_secret`), tenant OPA tokens (`qodstate_tenant.opa_token`) and each user's own S3 keys (`qodstate_user_s3_credential.secret_access_key`, `session_token`). Protect control-plane backups and replicas like the secret itself; when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store: nothing is persisted then, and backups never carry it.
 
 Forced password change: `qodstate_user.must_change_password` (set via `mustChangePassword`
 on `user/create` / `user/update`) makes `DatabaseAuthenticator` refuse the password on BOTH
@@ -2675,9 +2737,9 @@ tenant login never binds a staff row, and an identity holding an admin grant sig
 The session's role is `staff`, `LoginResponse.staff` and whoami's `staff` / `permissions` say so.
 Under system OIDC a staff user's QoD user name must equal the IdP's `preferred_username`: a row
 matched only by verified email signs in, then every request answers 401, as the live check looks the
-row up by name (it fails closed). Only staff sessions are checked live: an admin session whose row is
-demoted to staff keeps its REST superuser rights until its JWT expires (the known session revocation
-gap). Staff is read from a tenant-less row only: a session or PAT naming a tenant is never staff,
+row up by name (it fails closed). Every other session is checked too, but only for whether its
+account's rows are unchanged ("A session ends with its account" under "Session model"): its scope
+stays the one minted at login. Staff is read from a tenant-less row only: a session or PAT naming a tenant is never staff,
 whatever its role or kind reads (`ManagerServer.isStaffSession`, `PatAuthenticator.sessionOf`).
 
 **Guard.** `ManagerServer.apiKeyGuard` gives a staff session or PAT its own allowlist, everything

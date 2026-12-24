@@ -569,7 +569,7 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     rowRefused.foreach { f =>
       withClue(f.sql) {
         guarded(f.sql, rowEff) match
-          case GuardOutcome.Deny(reason) =>
+          case GuardOutcome.Deny(reason, _) =>
             reason should include(f.reason)
             reason should include("secret")
             // The node refuses a plain INSERT too: the refusal never says one is allowed.
@@ -584,8 +584,8 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     rowRefused.foreach { f =>
       withClue(f.sql) {
         piped(f.sql, rowEff) match
-          case Left(RouterFailure.AccessDenied(reason)) => reason should include(f.reason)
-          case other                                    => fail(s"expected a refusal, got $other")
+          case Left(RouterFailure.AccessDenied(reason, _)) => reason should include(f.reason)
+          case other => fail(s"expected a refusal, got $other")
       }
     }
 
@@ -612,7 +612,7 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     for e <- List(maskEff, denyEff); f <- colRefused do
       withClue(s"${e.columnPolicies.head.action}: ${f.sql}") {
         guarded(f.sql, e) match
-          case GuardOutcome.Deny(reason) =>
+          case GuardOutcome.Deny(reason, _) =>
             reason should include(f.reason)
             if f.reason != MethodScreen then reason should include("secret")
           case other => fail(s"expected a refusal, got $other")
@@ -623,8 +623,8 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     for e <- List(maskEff, denyEff); f <- colRefused do
       withClue(s"${e.columnPolicies.head.action}: ${f.sql}") {
         piped(f.sql, e) match
-          case Left(RouterFailure.AccessDenied(reason)) => reason should include(f.reason)
-          case other                                    => fail(s"expected a refusal, got $other")
+          case Left(RouterFailure.AccessDenied(reason, _)) => reason should include(f.reason)
+          case other => fail(s"expected a refusal, got $other")
       }
   }
 
@@ -653,18 +653,18 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
         "INSERT INTO secret VALUES (3, 'carol', 0, 0, 'c@x') ON CONFLICT (email) DO NOTHING",
         e
       ) match
-        case GuardOutcome.Deny(reason) => reason should include(ColWrite)
-        case other                     => fail(s"expected a refusal, got $other")
+        case GuardOutcome.Deny(reason, _) => reason should include(ColWrite)
+        case other                        => fail(s"expected a refusal, got $other")
   }
 
   "DDL on a policy table" should "be refused to a holder of a row or column policy on it" in {
     for e <- List(rowEff, maskEff, denyEff); d <- ddlRefused do
       withClue(s"${e.rowPolicies.size}/${e.columnPolicies.size}: ${d.sql}") {
         guarded(d.sql, e) match
-          case GuardOutcome.Deny(reason) => reason should include(DdlRefusal)
-          case other                     => fail(s"expected a refusal, got $other")
+          case GuardOutcome.Deny(reason, _) => reason should include(DdlRefusal)
+          case other                        => fail(s"expected a refusal, got $other")
         piped(d.sql, e) match
-          case Left(RouterFailure.AccessDenied(reason)) =>
+          case Left(RouterFailure.AccessDenied(reason, _)) =>
             reason should include(DdlRefusal)
             reason should include("secret")
           case other => fail(s"expected a refusal, got $other")
@@ -710,8 +710,8 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     List(oracle, copy).foreach { sql =>
       withClue(sql) {
         guarded(sql, ownerEff) match
-          case GuardOutcome.Deny(reason) => reason should include(Positional)
-          case other                     => fail(s"expected a refusal, got $other")
+          case GuardOutcome.Deny(reason, _) => reason should include(Positional)
+          case other                        => fail(s"expected a refusal, got $other")
         piped(sql, ownerEff) shouldBe a[Left[?, ?]]
       }
     }
@@ -749,10 +749,10 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
     do
       withClue(sql) {
         guarded(sql, e) match
-          case GuardOutcome.Deny(reason) => reason should include(SchemaRefusal)
-          case other                     => fail(s"expected a refusal, got $other")
+          case GuardOutcome.Deny(reason, _) => reason should include(SchemaRefusal)
+          case other                        => fail(s"expected a refusal, got $other")
         piped(sql, e) match
-          case Left(RouterFailure.AccessDenied(reason)) =>
+          case Left(RouterFailure.AccessDenied(reason, _)) =>
             reason.toLowerCase should include("schema s2")
           case other => fail(s"expected a refusal, got $other")
       }

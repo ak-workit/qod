@@ -44,6 +44,16 @@ class SqlLexerSpec extends AnyFlatSpec with Matchers:
     r.length shouldBe s.length
     SqlLexer.keptSpacesRestored("SELECT 1") shouldBe "SELECT 1"
 
+  it should "leave alone a character whose second half looks like a stand-in" in:
+    // U+1F400 to U+1F411, beside a kept NBSP.
+    for low <- '\uDC00' to '\uDC11' do
+      val s = s"SELECT 'a\u00A0\uD83D$low\u00A0b' AS \"\uD83D$low\""
+      SqlLexer.keptSpacesRestored(SqlLexer.engineView(s)) shouldBe s
+
+  it should "not make a whole character of half of one and a kept space" in:
+    val s = "SELECT 'a\uD83D\u00A0b'"
+    SqlLexer.keptSpacesRestored(SqlLexer.engineView(s)) shouldBe s
+
   "engineView" should "be a fixpoint on itself and on every slice, so a cut statement lexes as it did in place" in:
     samples.foreach { s =>
       val v = SqlLexer.engineView(s)

@@ -85,7 +85,7 @@ class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
       f.exec(ExecCaller.unrestricted("preview-acme", "superuser", superuserAdmissible = false))
     // Resolved through authorizeHandshake: the user has no grant on the pool, so it is denied
     // before the router, instead of running with the synthetic superuser set.
-    out.left.toOption.collect { case RouterFailure.AccessDenied(r) => r }.getOrElse("") should
+    out.left.toOption.collect { case RouterFailure.AccessDenied(r, _) => r }.getOrElse("") should
       include("no access to pool")
     f.routed shouldBe Nil
   }
@@ -117,7 +117,7 @@ class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
     val f   = new Fixture
     val out = f.exec(ExecCaller.unrestricted("preview-acme", "root", superuserAdmissible = false))
     // The same answer as an unknown user, so the refusal is no existence oracle.
-    out.left.toOption.collect { case RouterFailure.AccessDenied(r) => r }.getOrElse("") should
+    out.left.toOption.collect { case RouterFailure.AccessDenied(r, _) => r }.getOrElse("") should
       include("user 'root' is not registered in tenant 'acme'")
     f.routed shouldBe Nil
   }

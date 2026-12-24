@@ -1,0 +1,19 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0072-stmt-history-access-decision
+      author: qod
+      # No rollback block: Liquibase generates the drop of addColumn itself, and the release check
+      # reads a written drop as one way.
+      changes:
+        # Why the statement was allowed or refused. NULL when not recorded and on older rows. Purged
+        # with its row.
+        - addColumn:
+            tableName: qodstate_stmt_history
+            columns:
+              - column: { name: access_decision, type: jsonb }
+        # Whether the tenant's statements are recorded. NULL: as telemetry.accessDecisions says. Not
+        # on the tenant trigger's column list, so writing it moves no policy version.
+        - addColumn:
+            tableName: qodstate_tenant
+            columns:
+              - column: { name: access_decisions, type: BOOLEAN }

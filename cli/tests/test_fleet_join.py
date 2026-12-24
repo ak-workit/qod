@@ -336,13 +336,14 @@ def test_node_env_is_an_allowlist_and_sql_keys_come_only_from_the_assignment(tmp
     assert env["kind"] == "memory" and env["QOD_NODE_BIND"] == "10.0.0.7"
 
 
-SECRET_VALUES = {"pw", "tok", "hunter2", "fed-sql-secret", "store-sql-secret", "s3-key-id", "s3-secret",
-                 "az-conn", "ab" * 32}
+# Long enough to be in no other value of the environment by accident: the node's folder has a random name.
+SECRET_VALUES = {"node-token", "hunter2", "file-key", "fed-sql-secret", "store-sql-secret", "s3-key-id",
+                 "s3-secret", "az-conn", "ab" * 32}
 
 
 def secret_assignment():
-    return dict(assignment(1), env={"pgHost": "h", "pgPassword": "hunter2", "encryptionKey": "k3y"},
-                extraSetupSql="fed-sql-secret", objectStoreSql="store-sql-secret", token="tok",
+    return dict(assignment(1), env={"pgHost": "h", "pgPassword": "hunter2", "encryptionKey": "file-key"},
+                extraSetupSql="fed-sql-secret", objectStoreSql="store-sql-secret", token="node-token",
                 storeSecrets={"QOD_S3_ACCESS_KEY_ID": "s3-key-id", "QOD_S3_SECRET_ACCESS_KEY": "s3-secret",
                               "QOD_AZURE_CONNECTION_STRING": "az-conn"},
                 storeEnv={"QOD_S3_ENDPOINT": "minio:9000"})
@@ -358,12 +359,13 @@ def test_no_secret_value_reaches_the_node_env_or_command_line(tmp_path):
     http = FakeHttp([FakeResponse(200, {"heartbeatSec": 5, "assignment": secret_assignment()})])
     make_member(http, popen, tmp_path).run_once()
     cmd, env, secrets, dir_mode, file_modes = seen[0]
-    for value in SECRET_VALUES | {"k3y"}:
+    for value in SECRET_VALUES:
         assert value not in env.values() and value not in cmd, value
         assert not any(value in v for v in env.values()), value
     assert re.fullmatch(r"[0-9a-f]{32}", secrets.pop("QOD_INIT_NONCE"))
-    assert secrets == {"pgPassword": "hunter2", "encryptionKey": "k3y", "extraSetupSql": "fed-sql-secret",
-                       "objectStoreSql": "store-sql-secret", "QOD_NODE_TOKEN": "tok",
+    assert set(secrets.values()) == SECRET_VALUES
+    assert secrets == {"pgPassword": "hunter2", "encryptionKey": "file-key", "extraSetupSql": "fed-sql-secret",
+                       "objectStoreSql": "store-sql-secret", "QOD_NODE_TOKEN": "node-token",
                        "QOD_NODE_AUTHZ_KEY": "ab" * 32,
                        "QOD_S3_ACCESS_KEY_ID": "s3-key-id", "QOD_S3_SECRET_ACCESS_KEY": "s3-secret",
                        "QOD_AZURE_CONNECTION_STRING": "az-conn"}

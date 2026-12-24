@@ -79,10 +79,12 @@ object DataFolders:
           else if SchemeRe.matches(p) then Nil
           else local(p, sameHost, realPath)
 
-  /** Whether two data paths lie at, under or above one another, by whole segments. */
-  def overlap(a: String, b: String): Boolean =
+  /** Whether two data paths lie at, under or above one another, by whole segments, as written or by
+    * their real path (`realPath`).
+    */
+  def overlap(a: String, b: String, realPath: String => String = identity): Boolean =
     def folders(p: String) =
-      of(p, sameHost = true, identity)
+      of(p, sameHost = true, realPath)
         .filterNot(_ == Unplaced)
         .map(_.stripSuffix(NamePrefixMarker).stripSuffix("/") + "/")
     folders(a).exists(x => folders(b).exists(y => x.startsWith(y) || y.startsWith(x)))

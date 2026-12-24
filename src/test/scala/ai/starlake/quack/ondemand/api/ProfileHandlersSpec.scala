@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.PoolSupervisor
@@ -131,7 +132,7 @@ class ProfileHandlersSpec extends AnyFlatSpec with Matchers:
       role: String = "user",
       scope: SessionScope = SessionScope(superuser = false, manageableTenants = Set.empty)
   ): String =
-    tokens.mintWithScope(
+    tokens.mintFor(
       AuthenticatedProfile(
         username = user,
         role = role,

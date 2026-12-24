@@ -594,7 +594,13 @@ final case class TenantResponse(
     /** The maximum personal access token lifetime set on this row, in seconds; absent: none. */
     patMaxTtlSec: Option[Long] = None,
     /** Whether chat clients may sign in on MCP with OAuth for this tenant (the opt-out off). */
-    mcpOAuth: Boolean = true
+    mcpOAuth: Boolean = true,
+    /** Whether statement history records why this tenant's statements were allowed or refused:
+      * `on`, `off` or `default` (`telemetry.accessDecisions`).
+      */
+    accessDecisions: String = "default",
+    /** On the answer of a switch to `on`: this manager has no store to record them in. */
+    accessDecisionsWarning: Option[String] = None
 )
 final case class TenantListResponse(tenants: List[TenantResponse])
 final case class TenantOpRequest(name: String)
@@ -629,6 +635,11 @@ final case class SetTenantAclRequest(
     opaToken: Option[String] = None,
     sendStatementText: Option[Boolean] = None
 )
+
+/** `POST /api/tenant/setAccessDecisions`: `mode` is `on`, `off` or `default` (the manager's
+  * `telemetry.accessDecisions`).
+  */
+final case class SetAccessDecisionsRequest(tenant: String, mode: String)
 
 /** `POST /api/tenant/setPatMaxTtl`: the tenant's maximum personal access token lifetime in seconds,
   * `0` clearing it. `dryRun` writes nothing and only answers what the value would stop.
@@ -1356,7 +1367,11 @@ final case class StatementHistoryRowEntry(
     /** The client host of the OAuth grant of MCP that ran the statement (issue #496), while the
       * grant exists; None for any other statement.
       */
-    client: Option[String] = None
+    client: Option[String] = None,
+    /** Why the statement was allowed or refused ([[ai.starlake.quack.edge.authz.AccessLog]]), on
+      * the admin history list only, when recording is on for the tenant.
+      */
+    accessDecision: Option[io.circe.Json] = None
 )
 final case class StatementSearchResponse(
     statements: List[StatementHistoryRowEntry],
@@ -2399,6 +2414,7 @@ object Dtos:
   given Codec[ProfileAppsListRequest]         = deriveCodec
   given Codec[OAuthGrantRevokeRequest]        = deriveCodec
   given Codec[UserAppsListRequest]            = deriveCodec
+  given Codec[SetAccessDecisionsRequest]      = deriveCodec
   given Codec[SetTenantMcpOAuthRequest]       = deriveCodec
   given Codec[TenantMcpOAuthResponse]         = deriveCodec
   given Codec[SetPoolDisabledRequest]         = deriveCodec

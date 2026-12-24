@@ -188,9 +188,24 @@ qod serve ./sales.duckdb --tenant acme --name sales --pool bi
 qod serve s3://bucket/wh/ --table orders=s3://bucket/wh/orders/**/*.parquet
 ```
 
+In a directory, each parquet or csv file is a view, and so is each subdirectory: its
+view reads its parquet (`.parquet`, `.pq`) or its csv (`.csv`, `.tsv`, `.gz` of either) at
+any depth, in any letter case. One holding both is served as parquet, with a `warning:`
+line that names a csv file left out: move the csv to a folder of its own beside it to serve
+it too. A csv one with more csv under a `.` or `_` name (`.ipynb_checkpoints/`), which its
+view would read too, is refused. Entries of the directory itself starting with `.` or `_`
+are skipped.
+
+A quoted glob is one view. Without `--name` its database and view are named after the
+pattern: the file part without its wildcards (`'lake/sales_*.parquet'` is `sales`), else the
+nearest folder without one (`'lake/*.parquet'` is `lake`). Releases up to 0.19.0 used the
+first matching file's name: pass it as `--name` to reach a database made then. A path that
+exists is taken as a path, even with `[`, `*` or `?` in its name.
+
 Every step is ensure-semantics (create only what is missing, never delete), so
-re-running is safe and adds a second database beside the first rather than
-replacing it. On its own boot the manager provisions the tenant, database and
+re-running is safe. A second target is a second database beside the first, and needs its
+own `--pool`: pool names are unique in a tenant, and the default `bi` already serves the
+first. On its own boot the manager provisions the tenant, database and
 pool itself, from a spec file `qod serve` hands it, and reports the outcome in
 `serve-provision.outcome.json` beside that spec, in qod's data dir: an object
 that exists and matches is left alone, one that differs is refused, nothing is
@@ -201,7 +216,8 @@ with your own credential: `QOD_TOKEN`, the session that `qod login` saved, else 
 password prompt on a terminal; with none it refuses ("run qod login, set
 QOD_TOKEN, or run qod serve in a terminal"). As a tenant admin, naming a local
 target there is refused (`403 superuser_required`). A manager at a non-loopback URL is
-refused rather than attached to. Credentials for a
+refused rather than attached to. Another program answering on the manager's port stops
+`qod serve` at once ("is not a qod manager"). Credentials for a
 remote prefix come from `--access-key-id` /
 `--secret-access-key`, plus `--region` and (s3 only) `--endpoint` (flag-only,
 no env fallback); for an `s3://`/`s3a://`/`r2://` prefix these fall back to
@@ -734,7 +750,9 @@ qod database create --tenant acme --name tpch \
 # (s3://, s3a://, r2://, gs://, az://, azure://, abfss://), not its root, with their own keys in
 # --object-store, complete for its scheme; at, under or above a folder another database holds it answers
 # 409 data_path_taken, naming no one, for ten minutes after that database is dropped too. Any other path,
-# on any kind, is a superuser's to name: 403 superuser_required, nothing written. --object-store goes
+# on any kind, is a superuser's to name: 403 superuser_required, nothing written. A superuser's path is
+# 409 data_path_taken over another database's folder too, as maintenance on one would delete the other's
+# files; only two duckdb-file databases may share one. --object-store goes
 # only with such a remote path, as its own keys.
 #
 # Only a superuser names a Postgres server: pgHost, pgPort, pgUser, pgPassword and a DuckLake
@@ -2506,7 +2524,7 @@ Tenant admins see only their own tenant's rows. Superusers see everything, inclu
 | `QOD_AUDIT_RETENTION_DAYS` | `90` | Delete rows older than N days (hourly purge); set to `0` to keep forever |
 | `QOD_TELEMETRY_STORE` | `postgres` | `none` disables all recording, hides the Audit UI page, and keeps the drop counter at zero |
 | `QOD_AUDIT_SINK` | `none` | `stdout` also writes every audit and statement event to stdout as one JSON line (`qodEvent=audit` or `statement`) for a log shipper. The line is redacted: SQL literals become `'?'`, engine error text is scrubbed, and on a failed auth event the typed login name and tenant become a keyed hash. Needs `QOD_TELEMETRY_STORE=postgres`. Lines dropped under stdout backpressure count in `qod_journal_dropped_total{table="stdout"}`. `file` appends the same redacted lines to a file of their own instead (see "Audit to a file" below) |
-| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot |
+| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot. A folder that already exists keeps its permissions |
 | `QOD_AUDIT_FILE_MAX_BYTES` | `104857600` | Size at which the file rotates (1 MiB to 1 TiB) |
 | `QOD_AUDIT_FILE_MAX_FILES` | `10` | Rotated files kept (1 to 1000); at the cap the oldest is deleted |
 | `QOD_AUDIT_FILE_FSYNC_INTERVAL_SEC` | `1` | Seconds between forcing the file to disk (0 to 3600; `0` = after every line) |
@@ -2555,6 +2573,7 @@ Trend filters: `granularity` (required: `hour` or `day`), `tenant`, `pool`, `fro
 | Env var | Default | Effect |
 |---|---|---|
 | `QOD_STMT_HISTORY_RETENTION_DAYS` | `7` | Delete raw statement rows older than N days (hourly purge); set to `0` to keep forever |
+| `QOD_STMT_HISTORY_ACCESS_DECISIONS` | `false` | Default for tenants with no setting of their own (`qod tenant set-access-decisions <tenant> --mode on\|off\|default`). Records on each history row why the statement was allowed (roles, groups, grants, policies) or refused (rule, missing grants), read with `qod history statements --include-access-decision` by superusers and tenant admins. No node reuses a cached verdict for a recorded tenant |
 | `QOD_HOURLY_ROLLUP_RETENTION_DAYS` | `90` | Delete hourly rollup rows older than N days (hourly purge); set to `0` to keep forever |
 | `QOD_ROLLUP_INTERVAL_SEC` | `300` | How often the rollup job recomputes touched buckets (leader-gated in HA mode) |
 
@@ -3457,6 +3476,7 @@ The audit reads the answering replica's configuration and the shared control pla
 | `qod start` / `qod serve` (with or without `--demo`) print `warning: QOD_API_KEY is set` | The key is in your shell, or an earlier `qod setup` stored it in the `[start]` table of the CLI profile file; it is ignored and never passed to the manager | `unset QOD_API_KEY`, or `qod setup --unset QOD_API_KEY --non-interactive` (or delete the line from the `[start]` table of the file the message names) |
 | Manager refuses to boot: `the FlightSQL edge and the Quack front door have no authenticator: ...` | `QOD_AUTH_DB_ENABLED=false` and no other `quack-flightsql.auth` provider: the FlightSQL edge and the Quack front door would refuse every client. System-scope OIDC (`QOD_MGMT_OIDC_*`) does not count: it signs in to the admin UI and REST only | `QOD_AUTH_DB_ENABLED=true`, or a Keycloak or Azure password backend (`QOD_AUTH_KEYCLOAK_ENABLED=true` / `QOD_AUTH_AZURE_ENABLED=true` with their settings), or a bearer provider (`JWT_SECRET_KEY` or `JWT_PUBLIC_KEY_PATH`, `QOD_AUTH_GOOGLE_ENABLED=true`, `QOD_AUTH_AWS_ENABLED=true`) |
 | Manager refuses to boot: `nothing can sign in to this manager: ...`, naming `QOD_AUTH_DB_ENABLED` and `QOD_MGMT_IDENTITY_SOURCE` / `QOD_MGMT_OIDC_ISSUER_URL` / `QOD_MGMT_OIDC_CLIENT_ID` | FlightSQL has only a bearer provider, and there is no password backend (`QOD_AUTH_DB_ENABLED=false` and no Keycloak or Azure one) and no system-scope OIDC sign-in, which counts only with `QOD_MGMT_IDENTITY_SOURCE=oidc` and both the issuer and the client id set: nobody could ever log in | Turn database auth back on (`QOD_AUTH_DB_ENABLED=true`), or configure system-scope OIDC sign-in: `QOD_MGMT_IDENTITY_SOURCE=oidc` with `QOD_MGMT_OIDC_ISSUER_URL`, `QOD_MGMT_OIDC_CLIENT_ID` and `QOD_MGMT_OIDC_CLIENT_SECRET` |
+| Manager refuses to boot: `QOD_AUTH_<PROVIDER>_ENABLED is on without QOD_AUTH_<PROVIDER>_CLIENT_ID: ...` | Keycloak, Google, Azure or AWS sign-in is on with a blank client ID, so QoD could not tell its own tokens from those of another application | Set the client ID, and check that the tokens clients send carry it in `aud`: a Keycloak access token needs an audience mapper, and with AWS Cognito send the ID token |
 | `helm install` / `helm upgrade` fails: `apiKey was removed: the manager no longer accepts a static API key; use a personal access token` | The chart values still carry a non-empty `apiKey` (an all-empty block left from an older values file passes) | Delete `apiKey` from the values (and the Secret it named); give automation a personal access token |
 | `helm install` fails: `admin.password or admin.existingSecret is required: ...` | The chart needs an admin: without one nobody can log in | Set `admin.password`, or `admin.existingSecret` naming a Secret that holds the password under `admin.existingSecretKey` (default `adminPassword`) |
 | `qod serve` prints `qod serve: create tenant` / `create database` / `create pool` `failed: <reason>`, then `finish by hand: <command>` | The manager refused that boot provisioning step, for the reason a REST create would give (a name, a quota, encryption); the outcome is also in `serve-provision.outcome.json` in qod's data dir, and the manager log has it at ERROR. Provisioning is add-only, so nothing existing changed, and the manager keeps running | Fix the cause the reason names, then run the printed command, or re-run `qod serve` |
@@ -3502,7 +3522,7 @@ The audit reads the answering replica's configuration and the shared control pla
 | `400 catalog_database_missing` on `database create` | The database names another server, where QoD creates no database, and its catalog database is not there | Create the database the message names on that server, then create again |
 | `403 superuser_required` on `database create` or `update`, naming the data path | A tenant admin named a local path, a remote one without complete keys of their own, or `metastore.dataPath`, or an update removes such keys | Leave `--data-path` out and QoD places it, or name a remote path with `--object-store` keys for its scheme; any other path takes a superuser |
 | `403 superuser_required` on `database create` or `update`, naming `objectStore` | A create sent it with no remote path it completes, the database holds no complete keys of its own (one QoD placed, of managed storage, or a value that was never complete), or a change to its own keys came without the secret | Leave `--object-store` out, on a create send it with a remote `--data-path` and every key of its scheme, or on a change of a database's own keys send its secret too; a superuser may set anything else |
-| `409 data_path_taken` on `database create` | The folder QoD would place the database in, or the remote path a tenant admin named, overlaps one another database holds, held within the last ten minutes, or a managed prefix within retention | Choose another name, or another path |
+| `409 data_path_taken` on `database create`, or on `database update` moving `metastore.dataPath` | The folder QoD would place the database in, or the path named, overlaps one another database holds or a managed prefix within retention; for a tenant admin, also one held within the last ten minutes | Choose another name, or another path |
 | `400 invalid_contract` naming no default data path on `database create` | No path named, and the deployment has no default data path to place it by, or only a bucket's root | Use `--managed-storage`, or ask a superuser to name a path |
 | `database list`, `pool status` or `pool list` show no `pgHost`, `pgPort` or `pgUser` | Only a superuser is shown QoD's own Postgres server; a database on another server shows its own | Ask a superuser. Nothing needs them: a client connects through QoD |
 | An error reads `this error names QoD's Postgres server, which only a superuser is shown` | The failure's text named that host, port or user | Ask a superuser: the manager's log holds the text |

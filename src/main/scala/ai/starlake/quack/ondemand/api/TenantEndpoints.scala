@@ -98,6 +98,18 @@ object TenantEndpoints:
       .in(authToken)
       .out(jsonBody[TenantPatMaxTtlResponse])
 
+  val setAccessDecisions: PublicEndpoint[
+    (SetAccessDecisionsRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    TenantResponse,
+    Any
+  ] =
+    base.post
+      .in("tenant" / "setAccessDecisions")
+      .in(jsonBody[SetAccessDecisionsRequest])
+      .in(authToken)
+      .out(jsonBody[TenantResponse])
+
   val opaTest: PublicEndpoint[
     (OpaTestRequest, Option[String]),
     (sttp.model.StatusCode, ErrorResponse),
@@ -164,7 +176,7 @@ object TenantEndpoints:
           "gs, az, azure, abfss), not its root, with explicit keys of their own in objectStore, " +
           "complete for its scheme, and no metastore.dataPath: anything else is 403 " +
           "superuser_required, nothing written; a folder at, under or above one another database " +
-          "holds is 409 data_path_taken. An objectStore goes only with such a path: 403 " +
+          "holds is 409 data_path_taken, for a superuser too. An objectStore goes only with such a path: 403 " +
           "superuser_required otherwise. So is any " +
           "of pgHost, pgPort, pgUser, pgPassword or dbName (dbName stays free on kind=duckdb-file): " +
           "a superuser names a Postgres server. A database's Postgres server is trusted as far " +
@@ -217,7 +229,8 @@ object TenantEndpoints:
           "none of pgHost, pgPort, pgUser, pgPassword " +
           "or dbName (dbName stays free on kind=duckdb-file): 403 superuser_required otherwise, " +
           "nothing written. They stay as stored when sent back as the row holds them, with a " +
-          "password left out. An update that changes the metastore, objectStore or initSql " +
+          "password left out. A metastore.dataPath moved at, under or above another database's folder " +
+          "is 409 data_path_taken. An update that changes the metastore, objectStore or initSql " +
           "restarts the database's nodes. With QOD_NODE_ALLOW_LOCAL_FILES=false an update moving a " +
           "database onto a local data path is 400 local_files_off, nothing written."
       )

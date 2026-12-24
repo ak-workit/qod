@@ -220,6 +220,15 @@ object BootPreflight extends LazyLogging:
       "so anyone able to make the manager read such an answer can run it out of descriptors or " +
       "memory. Run the manager on JDK 25 or later."
 
+  /** What boot says on stderr when access decisions are asked for and there is no history to hold
+    * them.
+    */
+  def accessDecisionsWarning(accessDecisions: Boolean, storeEnabled: Boolean): Option[String] =
+    Option.when(accessDecisions && !storeEnabled)(
+      "WARNING: QOD_STMT_HISTORY_ACCESS_DECISIONS is on but telemetry has no Postgres store " +
+        "(QOD_TELEMETRY_STORE), so no access decision is recorded."
+    )
+
   /** Pure gate: a JDK below 21 cannot close what a client holds (`BoundedHttp.canShutdownNow`), and
     * the build can still compile on 17, so `scripts/run-jar.sh` does not refuse such a JDK. The
     * manager boots all the same, with this warning for `Main.bootManager` to print on stderr: the
@@ -287,6 +296,26 @@ object BootPreflight extends LazyLogging:
       "Quack front door as the superuser its user name claim names, past every grant and policy. " +
       "Whoever holds the signing key or runs the identity provider can then read and write every " +
       "tenant's data. Turn it off unless they are as trusted as a superuser."
+
+  /** Pure gate: a Keycloak, Google, Azure or AWS provider of the data plane needs its client id. It
+    * is the audience a token must carry; with none to compare, a token the same identity provider
+    * minted for any other application would sign in here.
+    */
+  def checkBearerClientIds(auth: AuthenticationConfig): Either[String, Unit] =
+    val missing = List(
+      ("KEYCLOAK", auth.keycloak.enabled, auth.keycloak.clientId),
+      ("GOOGLE", auth.google.enabled, auth.google.clientId),
+      ("AZURE", auth.azure.enabled, auth.azure.clientId),
+      ("AWS", auth.aws.enabled, auth.aws.clientId)
+    ).collect { case (name, true, id) if id.trim.isEmpty => name }
+    if missing.isEmpty then Right(())
+    else
+      Left(
+        s"${missing.map(n => s"QOD_AUTH_${n}_ENABLED").mkString(" and ")} is on without " +
+          s"${missing.map(n => s"QOD_AUTH_${n}_CLIENT_ID").mkString(" and ")}: QoD could not tell " +
+          "a token meant for it from one the same identity provider minted for another " +
+          "application. Set the client id QoD's tokens carry in their audience (aud)."
+      )
 
   /** `JWT_MAX_LIFETIME_SEC`: 0 (no bound) or a number of seconds. */
   def checkJwtMaxLifetime(v: Long): Either[String, Unit] =

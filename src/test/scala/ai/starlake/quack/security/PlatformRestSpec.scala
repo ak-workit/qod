@@ -414,9 +414,8 @@ class PlatformRestSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
         .hashToString(10, "root2pw".toCharArray),
       kind = "admin"
     )
-    val root2Id = fix.store.findUser(None, "root2").get.id
-    val root    = h.superuserSession()
-    // Minted before root2 is demoted: the still-live session is what the floor must hold.
+    val root2Id                         = fix.store.findUser(None, "root2").get.id
+    val root                            = h.superuserSession()
     val root2                           = h.mintToken("root2", "root2pw")
     def toStaff(id: String, as: String) =
       post(
@@ -427,7 +426,11 @@ class PlatformRestSpec extends AnyFlatSpec with Matchers with SecurityHttpHelper
       )
     val first = toStaff(root2Id, root)
     withClue(s"demote root2: ${first.body()}")(first.statusCode() shouldBe 200)
-    val last = toStaff(fix.rootUserId, root2)
+    // root2's session ended with its demotion. The last superuser's own SSO session names another
+    // user, so only the floor can refuse it.
+    toStaff(fix.rootUserId, root2).statusCode() shouldBe 401
+    val last =
+      toStaff(fix.rootUserId, h.ssoSuperuserSession("root.sso", SecurityFixtures.RootUsername))
     withClue(s"demote the last superuser: ${last.body()}") {
       last.statusCode() shouldBe 400
       errorCode(last.body()) should contain("last_superuser")

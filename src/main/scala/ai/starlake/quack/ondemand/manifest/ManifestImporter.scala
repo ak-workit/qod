@@ -427,6 +427,9 @@ object ManifestImporter extends LazyLogging:
     def ttlError(v: Long): Option[String] = PatLifetime.valueError(v, 0L).map(_._2)
     m.tenants.foreach { t =>
       t.patMaxTtlSec.flatMap(ttlError).foreach(msg => errs += s"tenant '${t.name}': $msg")
+      t.accessDecisions.filterNot(Tenant.AccessDecisionModes.contains).foreach { _ =>
+        errs += s"tenant '${t.name}': accessDecisions must be one of on, off, default"
+      }
     }
     m.users.foreach { u =>
       u.patMaxTtlSec.foreach { v =>
@@ -1095,6 +1098,10 @@ object ManifestImporter extends LazyLogging:
         mt.mcpOAuth.foreach(on =>
           revokedGrants ++= store.updateTenantMcpOAuthDisabled(tenantId, !on)
         )
+        // validate() refused any other mode.
+        mt.accessDecisions
+          .flatMap(Tenant.AccessDecisionModes.get)
+          .foreach(on => store.updateTenantAccessDecisions(tenantId, on))
 
         mt.locations.foreach(ls =>
           applyLocations(store, mt.name, tenantId, ls, tenantFilesRoot, errs)

@@ -5,6 +5,11 @@ import scala.collection.concurrent.TrieMap
 /** Leases node ports from [min, max]. Each node takes `width` consecutive ports from the one it is
   * leased: 1, or 2 when nodes also serve the distributed engine's exchange on the next one
   * ([[ExchangePort]]). Every method takes and gives back the whole run of a node's first port.
+  *
+  * A lease starts only at min, min + width, ..., so a port is always a node's own or always its
+  * exchange port. On Linux a port that just served one refuses the other for up to a minute after
+  * its node stopped (a connection in TIME_WAIT; the two listeners set different socket options),
+  * and a node that cannot listen exits at start.
   */
 final class PortAllocator(min: Int, max: Int, width: Int = 1):
   require(width >= 1, "a node takes at least one port")
@@ -13,7 +18,7 @@ final class PortAllocator(min: Int, max: Int, width: Int = 1):
   private def run(first: Int): Range = first until first + width
 
   def lease(): Option[Int] = synchronized {
-    (min to max - width + 1)
+    (min to max - width + 1 by width)
       .find(p => run(p).forall(q => !leased.contains(q) && free(q)))
       .map { p =>
         run(p).foreach(leased.put(_, ()))

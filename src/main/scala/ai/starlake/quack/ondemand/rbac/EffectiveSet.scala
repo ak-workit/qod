@@ -43,6 +43,12 @@ final case class EffectiveSet(
     // The roles granted to the user itself, as opposed to through a group (`roles` holds both).
     // Shown by the admin UI so its role editor adds and removes only these; no decision reads it.
     directRoles: List[RbacRole] = Nil,
+    // The roles each of `groups` carries, by group id. Statement history's access record names the
+    // groups a role came through. No decision reads it.
+    groupRoles: Map[String, Set[String]] = Map.empty,
+    // The groups a sign-in token's claims named and no stored membership does. Also only for the
+    // access record.
+    claimGroups: Set[String] = Set.empty,
     // The owner's role and group lists, as the set held them before a token narrowed it (set by
     // Attenuation, kept by every later attenuation; None when no token did). Row policy identity
     // tokens (`${roles}`, `${groups}`) are filled from these: a token narrows grants, never the

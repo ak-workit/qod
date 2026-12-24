@@ -145,7 +145,12 @@ final case class StatementEvent(
       * a run that started no task and a policy holder's run. Written with the row; read back only
       * by [[TelemetryStore.statementById]], never by [[TelemetryStore.searchStatements]].
       */
-    runProfile: Option[String] = None
+    runProfile: Option[String] = None,
+    /** Why the statement was allowed or refused, as JSON
+      * ([[ai.starlake.quack.edge.authz.AccessLog]]). None when recording is off for the tenant and
+      * on rows before 0072.
+      */
+    accessDecision: Option[String] = None
 )
 
 /** One measured one-node run of a pipeline breaker, as the shape statistics learn from it at boot.
@@ -181,7 +186,9 @@ final case class StatementQuery(
     /** Only the rows run with one of these personal access tokens (`pat_id`). A row a login session
       * ran has none, so an empty set matches nothing. None: whoever ran it.
       */
-    patIds: Option[Set[String]] = None
+    patIds: Option[Set[String]] = None,
+    /** Read each row's access record too. Left out otherwise. */
+    withAccessDecision: Boolean = false
 )
 
 /** One row returned by [[TelemetryStore.searchStatements]]. */

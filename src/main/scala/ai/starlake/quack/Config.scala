@@ -600,6 +600,13 @@ final case class TelemetryConfig(
         "Record refused FlightSQL and native Quack handshakes (a bad or missing credential, a user with no access to the pool) as auth.login.failure audit events, at most one per minute per front door, client address and user name. Off by default; the client is refused either way."
     )
     auditHandshakeFailures: Boolean = false,
+    @field
+    @ConfigField(
+      envVar = "QOD_STMT_HISTORY_ACCESS_DECISIONS",
+      description =
+        "Record on each statement-history row why the statement was allowed (the roles, groups, grants, row policies and column policies per table) or refused (the rule, and the grants missing), for every tenant with no setting of its own (`qod tenant set-access-decisions`). Off by default: when on, every statement is decided by the manager and no node reuses a cached verdict for it. Needs store=postgres."
+    )
+    accessDecisions: Boolean = false,
     auditFile: AuditFileConfig = AuditFileConfig()
 )
 
@@ -632,7 +639,7 @@ final case class AuditFileConfig(
     @field @ConfigField(
       envVar = "QOD_AUDIT_FILE_PATH",
       description =
-        "Absolute path of the audit file (auditSink=file). Rotated files are <path>.1 (newest) to <path>.<maxFiles>; nothing else may rotate them."
+        "Absolute path of the audit file (auditSink=file). Rotated files are <path>.1 (newest) to <path>.<maxFiles>; nothing else may rotate them. A folder that already exists keeps its permissions."
     )
     path: String = "",
     @field @ConfigField(

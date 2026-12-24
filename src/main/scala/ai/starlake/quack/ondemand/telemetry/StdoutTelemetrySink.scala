@@ -104,13 +104,14 @@ final class StdoutTelemetrySink(
     }
 
   /** A statement line carries no run profile: it is the console's (up to 256 KiB, cut bounds
-    * included), not an audit fact.
+    * included), not an audit fact. Nor the access record, whose predicates hold literals.
     */
   private def redact(e: StatementEvent): StatementEvent =
     e.copy(
       sql = AdminSqlParser.redactLiterals(e.sql),
       error = e.error.map(scrubError(_, e.sql)),
-      runProfile = None
+      runProfile = None,
+      accessDecision = None
     )
 
   private def redact(e: AuditEvent): AuditEvent =

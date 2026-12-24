@@ -513,7 +513,7 @@ class FlightHandshakeSecuritySpec extends AnyFlatSpec with Matchers:
         .unsafeRunSync()
         .isRight shouldBe true
       grants.current() match
-        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m)) =>
+        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m, _)) =>
           m should include(s"user '${SecurityFixtures.RootUsername}' is not registered in tenant")
         case other => fail(s"a demoted superuser's session ran its next statement: $other")
       grants.currentIO.unsafeRunSync().isLeft shouldBe true
@@ -528,7 +528,7 @@ class FlightHandshakeSecuritySpec extends AnyFlatSpec with Matchers:
         .unsafeRunSync()
         .isRight shouldBe true
       grants.current() match
-        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m)) =>
+        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m, _)) =>
           m should include(s"user '${SecurityFixtures.RootUsername}' is disabled")
         case other => fail(s"a disabled superuser's session ran its next statement: $other")
     }
@@ -539,7 +539,7 @@ class FlightHandshakeSecuritySpec extends AnyFlatSpec with Matchers:
       grants.current().map(_.user.tenant) shouldBe Right(None)
       sup.deleteUser(rootId(fix)).unsafeRunSync().isRight shouldBe true
       grants.current() match
-        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m)) =>
+        case Left(ai.starlake.quack.edge.RouterFailure.AccessDenied(m, _)) =>
           m should include(s"user '${SecurityFixtures.RootUsername}' is not registered in tenant")
         case other => fail(s"a deleted superuser's session ran its next statement: $other")
       grants.currentIO.unsafeRunSync().isLeft shouldBe true

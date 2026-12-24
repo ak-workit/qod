@@ -326,8 +326,8 @@ class FlightSqlRouterExecuteWithSpec extends AnyFlatSpec with Matchers:
       .unsafeRunSync()
     calls shouldBe 1
     out match
-      case Left(RouterFailure.AccessDenied(m)) => m should include("lacks grants on t")
-      case other                               => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(m, _)) => m should include("lacks grants on t")
+      case other                                  => fail(s"expected AccessDenied, got $other")
     fx.journal.drainNow()
     fx.store.events should have size 1
     fx.store.events.head.origin shouldBe "quack"

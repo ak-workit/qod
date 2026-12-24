@@ -4,7 +4,14 @@ import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.api.SessionTokenStore
 import ai.starlake.quack.ondemand.rbac.StaffPrincipal
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
-import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, RbacUser, UserGrant, UserStore}
+import ai.starlake.quack.ondemand.state.{
+  AccountRow,
+  LiquibaseRunner,
+  PatStore,
+  RbacUser,
+  UserGrant,
+  UserStore
+}
 import ai.starlake.quack.spi.PlatformCaller
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -12,6 +19,8 @@ import org.scalatest.matchers.should.Matchers
 import scala.util.Try
 
 class CredentialScopesSpec extends AnyFlatSpec with Matchers:
+
+  import TestAccounts.*
 
   private val sam                   = RbacUser("u-sam", None, "sam", "staff")
   private def profile(role: String) =
@@ -24,6 +33,14 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
       tenant = None
     )
 
+  /** Every account unchanged, unless a test is about one that changes. */
+  private def credentialScopes(
+      sessions: SessionTokenStore,
+      pats: Option[PatAuthenticator],
+      staffPrincipal: String => Option[StaffPrincipal],
+      standing: AccountStanding = TestAccounts.everyone()
+  ): CredentialScopes = new CredentialScopes(sessions, pats, staffPrincipal, standing)
+
   "SessionScope.has" should "be true for a superuser and for a held permission only" in {
     SessionScope.Superuser.has("m.x") shouldBe true
     SessionScope(false, Set.empty, Set("m.x")).has("m.x") shouldBe true
@@ -34,12 +51,12 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
   "CredentialScopes" should "fill a staff session's permissions live" in {
     val sessions = new SessionTokenStore()
     var perms    = Set("m.read")
-    val creds    = new CredentialScopes(
+    val creds    = credentialScopes(
       sessions,
       None,
       n => if n == "sam" then Some(StaffPrincipal(sam, perms)) else None
     )
-    val token = sessions.mintWithScope(profile("staff"), SessionScope.NoAccess)
+    val token = sessions.mintFor(profile("staff"), SessionScope.NoAccess)
     creds.scopeOf(Some(token)).platformPermissions shouldBe Set("m.read")
     perms = Set("m.read", "m.write")
     creds.scopeOf(Some(token)).platformPermissions shouldBe Set("m.read", "m.write")
@@ -48,24 +65,24 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
 
   it should "end a staff session whose row is gone, disabled or no longer staff" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => None)
-    val token    = sessions.mintWithScope(profile("staff"), SessionScope.NoAccess)
+    val creds    = credentialScopes(sessions, None, _ => None)
+    val token    = sessions.mintFor(profile("staff"), SessionScope.NoAccess)
     creds.sessionOf(token) shouldBe None
     creds.scopeOf(Some(token)) shouldBe SessionScope.NoAccess
   }
 
   it should "end a staff session that names a tenant, whatever the lookup says" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => Some(StaffPrincipal(sam, Set("m.x"))))
+    val creds    = credentialScopes(sessions, None, _ => Some(StaffPrincipal(sam, Set("m.x"))))
     val token    =
-      sessions.mintWithScope(profile("staff").copy(tenant = Some("acme")), SessionScope.NoAccess)
+      sessions.mintFor(profile("staff").copy(tenant = Some("acme")), SessionScope.NoAccess)
     creds.sessionOf(token) shouldBe None
   }
 
-  it should "leave other sessions unchanged" in {
+  it should "leave any other session whose account is unchanged as it is" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => fail("not a staff session"))
-    val token    = sessions.mintWithScope(profile("admin"), SessionScope.Superuser)
+    val creds    = credentialScopes(sessions, None, _ => fail("not a staff session"))
+    val token    = sessions.mintFor(profile("admin"), SessionScope.Superuser)
     creds.scopeOf(Some(token)) shouldBe SessionScope.Superuser
     creds.scopeOf(None) shouldBe SessionScope.NoAccess
     creds.scopeOf(Some("not-a-token")) shouldBe SessionScope.NoAccess
@@ -73,22 +90,107 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
 
   it should "build a staff session's scope from the row alone, whatever its JWT says" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => Some(StaffPrincipal(sam, Set("m.x"))))
+    val creds    = credentialScopes(sessions, None, _ => Some(StaffPrincipal(sam, Set("m.x"))))
     Seq(SessionScope.Superuser, SessionScope(superuser = true, manageableTenants = Set("acme")))
       .foreach { minted =>
-        val token = sessions.mintWithScope(profile("staff"), minted)
+        val token = sessions.mintFor(profile("staff"), minted)
         val scope = creds.scopeOf(Some(token))
         scope.superuser shouldBe false
         scope.manageableTenants shouldBe empty
         scope.platformPermissions shouldBe Set("m.x")
-        creds.enrich(sessions.get(token).get).map(_.scope) shouldBe Some(scope)
+        creds.live(sessions.get(token).get).map(_.scope) shouldBe Some(scope)
       }
+  }
+
+  // GHSA-4wr4-7rgg-v3fj: a session is good only while the account rows it was opened with are
+  // unchanged.
+
+  /** The accounts of a test, by tenant and name, which it may change. */
+  private final class Accounts(rows: ((Option[String], String), AccountRow)*):
+    var all: Map[(Option[String], String), AccountRow] = rows.toMap
+    var down: Boolean                                  = false
+    val standing                                       = new AccountStanding(
+      (t, n) =>
+        if down then throw new java.sql.SQLException("control plane down") else all.get((t, n)),
+      () => 0L
+    )
+
+  private val root = AccountRow("u-root", "admin", enabled = true, passwordHash = "h1")
+
+  private def rootSession(sessions: SessionTokenStore, accounts: Accounts): String =
+    val superuser = profile("admin").copy(username = "root")
+    val binding   = accounts.standing.bind("root", superuser, SessionScope.Superuser, None).get
+    sessions.mintWithScope(superuser, SessionScope.Superuser, binding)
+
+  "a session whose account changed" should "resolve to nothing, everywhere" in {
+    val sessions = new SessionTokenStore()
+    val accounts = new Accounts((None, "root") -> root)
+    val creds    = credentialScopes(sessions, None, _ => None, accounts.standing)
+    val token    = rootSession(sessions, accounts)
+    creds.sessionOf(token).map(_.scope) shouldBe Some(SessionScope.Superuser)
+    creds.platformCallerOf(Some(token)).map(_.superuser) shouldBe Some(true)
+
+    accounts.all = Map((None, "root") -> root.copy(enabled = false))
+    accounts.standing.invalidateAll()
+    creds.sessionOf(token) shouldBe None
+    creds.mcpSessionOf(token) shouldBe None
+    creds.scopeOf(Some(token)) shouldBe SessionScope.NoAccess
+    creds.mcpScopeOf(Some(token)) shouldBe SessionScope.NoAccess
+    creds.platformCallerOf(Some(token)) shouldBe None
+    creds.live(sessions.get(token).get) shouldBe None
+  }
+
+  it should "read as a revoked one, never as a token of somebody else's" in {
+    val sessions = new SessionTokenStore()
+    val accounts = new Accounts((None, "root") -> root)
+    val creds    = credentialScopes(sessions, None, _ => None, accounts.standing)
+    val token    = rootSession(sessions, accounts)
+    creds.lookupResult(token) shouldBe a[SessionTokenStore.LookupResult.Ok]
+
+    accounts.all = Map.empty
+    accounts.standing.invalidateAll()
+    creds.lookupResult(token) shouldBe SessionTokenStore.LookupResult.Revoked
+    creds.lookupResult("not-a-token") shouldBe SessionTokenStore.LookupResult.Invalid
+    creds.lookupResult("") shouldBe SessionTokenStore.LookupResult.NoSession
+  }
+
+  it should "include a staff session, whose password was reset" in {
+    val sessions = new SessionTokenStore()
+    val row      = AccountRow("u-sam", "staff", enabled = true, passwordHash = "h1")
+    val accounts = new Accounts((None, "sam") -> row)
+    val creds    = credentialScopes(
+      sessions,
+      None,
+      _ => Some(StaffPrincipal(sam, Set("m.x"))),
+      accounts.standing
+    )
+    val staff   = profile("staff")
+    val binding = accounts.standing.bind("sam", staff, SessionScope.NoAccess, None).get
+    val token   = sessions.mintWithScope(staff, SessionScope.NoAccess, binding)
+    creds.scopeOf(Some(token)).platformPermissions shouldBe Set("m.x")
+
+    accounts.all = Map((None, "sam") -> row.copy(passwordHash = "h2"))
+    accounts.standing.invalidateAll()
+    creds.sessionOf(token) shouldBe None
+    creds.platformCallerOf(Some(token)) shouldBe None
+  }
+
+  "a session that cannot be checked" should "be neither admitted nor ended" in {
+    val sessions = new SessionTokenStore()
+    val accounts = new Accounts((None, "root") -> root)
+    val creds    = credentialScopes(sessions, None, _ => None, accounts.standing)
+    val token    = rootSession(sessions, accounts)
+    accounts.down = true
+    a[java.sql.SQLException] should be thrownBy creds.sessionOf(token)
+    a[java.sql.SQLException] should be thrownBy creds.scopeOf(Some(token))
+    a[java.sql.SQLException] should be thrownBy creds.lookupResult(token)
+    a[java.sql.SQLException] should be thrownBy creds.platformCallerOf(Some(token))
   }
 
   "CredentialScopes.platformCallerOf" should "hold every permission for a superuser session" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => fail("not a staff session"))
-    val token    = sessions.mintWithScope(profile("admin"), SessionScope.Superuser)
+    val creds    = credentialScopes(sessions, None, _ => fail("not a staff session"))
+    val token    = sessions.mintFor(profile("admin"), SessionScope.Superuser)
     val caller   = creds.platformCallerOf(Some(token)).getOrElse(fail("no platform caller"))
     caller shouldBe PlatformCaller(None, "sam", superuser = true, Set.empty)
     caller.has("any.permission") shouldBe true
@@ -98,12 +200,12 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
   it should "give a staff session its row's live permissions and id" in {
     val sessions = new SessionTokenStore()
     var perms    = Set("m.read")
-    val creds    = new CredentialScopes(
+    val creds    = credentialScopes(
       sessions,
       None,
       n => if n == "sam" then Some(StaffPrincipal(sam, perms)) else None
     )
-    val token = sessions.mintWithScope(profile("staff"), SessionScope.NoAccess)
+    val token = sessions.mintFor(profile("staff"), SessionScope.NoAccess)
     creds.platformCallerOf(Some(token)) shouldBe Some(
       PlatformCaller(Some("u-sam"), "sam", superuser = false, Set("m.read"))
     )
@@ -117,14 +219,14 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
   it should "look a staff session's row up once" in {
     val sessions = new SessionTokenStore()
     var lookups  = 0
-    val creds    = new CredentialScopes(
+    val creds    = credentialScopes(
       sessions,
       None,
       n =>
         lookups += 1
         if n == "sam" then Some(StaffPrincipal(sam, Set("m.read"))) else None
     )
-    val token = sessions.mintWithScope(profile("staff"), SessionScope.NoAccess)
+    val token = sessions.mintFor(profile("staff"), SessionScope.NoAccess)
     creds.platformCallerOf(Some(token)) shouldBe Some(
       PlatformCaller(Some("u-sam"), "sam", superuser = false, Set("m.read"))
     )
@@ -133,19 +235,19 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
 
   it should "be None for a staff session whose row stopped qualifying" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => None)
-    val token    = sessions.mintWithScope(profile("staff"), SessionScope.NoAccess)
+    val creds    = credentialScopes(sessions, None, _ => None)
+    val token    = sessions.mintFor(profile("staff"), SessionScope.NoAccess)
     creds.platformCallerOf(Some(token)) shouldBe None
   }
 
   it should "be None for a tenant admin, a tenant user, no credential and garbage" in {
     val sessions = new SessionTokenStore()
-    val creds    = new CredentialScopes(sessions, None, _ => fail("not a staff session"))
-    val admin    = sessions.mintWithScope(
+    val creds    = credentialScopes(sessions, None, _ => fail("not a staff session"))
+    val admin    = sessions.mintFor(
       profile("admin").copy(tenant = Some("acme")),
       SessionScope(superuser = false, manageableTenants = Set("acme"))
     )
-    val user = sessions.mintWithScope(
+    val user = sessions.mintFor(
       profile("user").copy(tenant = Some("acme")),
       SessionScope(superuser = false, manageableTenants = Set.empty)
     )
@@ -177,7 +279,7 @@ class CredentialScopesSpec extends AnyFlatSpec with Matchers:
           u => List(UserGrant(u.tenant, u.kind)),
           tenantDisabled = _ => false
         )
-        val creds = new CredentialScopes(new SessionTokenStore(), Some(auth), _ => None)
+        val creds = credentialScopes(new SessionTokenStore(), Some(auth), _ => None)
         creds.sessionOf(dropAdmin).map(_.scope.superuser) shouldBe Some(false)
         creds.platformCallerOf(Some(dropAdmin)) shouldBe None
         creds.platformCallerOf(Some(plain)) shouldBe Some(

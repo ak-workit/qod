@@ -792,3 +792,69 @@ class RefusedFormsLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       Right(List("id", "v", "d", "ts"))
     gated.history.snapshot(50).exists(_.sql == "DESCRIBE acme_db.tpch1.t") shouldBe true
   }
+
+  private val Emoji = "\uD83D\uDE00"
+
+  /** Its second half is one of the lexer's own markers (`SqlLexer.keptSpacesRestored`). */
+  private val Rat = "\uD83D\uDC00"
+
+  /** `sql` as `who` on both front doors. */
+  private def onBothDoors(who: String, sql: String): List[Either[String, List[String]]] =
+    val viaFlight = flight(gated, who, sql)
+    val wire      = Wire(gatedPort, who)
+    try List(viaFlight, wire.run(sql))
+    finally wire.close()
+
+  "an emoji in a statement" should "be read in a literal, a comment, an alias and a result" in {
+    for sql <- List(
+        s"SELECT id, '$Emoji' FROM t WHERE id = 1",
+        s"SELECT id, chr(128512) /* $Emoji */ FROM t WHERE id = 1 AND v <> '$Emoji'",
+        s"""SELECT "$Emoji", '$Emoji' FROM (SELECT id AS "$Emoji" FROM t) WHERE "$Emoji" = 1"""
+      )
+    do
+      val rows = Right(List(s"1,$Emoji"))
+      withClue(s"$sql: ")(onBothDoors("alice", sql) shouldBe List(rows, rows))
+  }
+
+  it should "be kept by a statement the manager rewrites" in {
+    for e <- List(Emoji, Rat) do
+      val rows = Right(List(s"t,$e"))
+      val sql  = s"SELECT table_name, '$e' FROM information_schema.tables " +
+        s"WHERE table_name = 't' AND table_name <> '$e'"
+      withClue(s"$sql: ")(onBothDoors("alice", sql) shouldBe List(rows, rows))
+  }
+
+  it should "come back as a column name" in {
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    connections += 1
+    val out = gated
+      .execute(
+        s"c-$connections",
+        "alice",
+        poolKey,
+        s"""SELECT id AS "$Emoji" FROM t""",
+        Some(alice)
+      )
+      .unsafeRunSync()
+      .fold(f => fail(f.reason), identity)
+    try out.rows.getVectorSchemaRoot.getSchema.getFields.get(0).getName shouldBe Emoji
+    finally out.close()
+  }
+
+  it should "name a table, in the rows it holds and in the node's errors" in {
+    flight(
+      gated,
+      "root",
+      s"""CREATE TABLE acme_db.tpch1."$Emoji" AS SELECT '$Emoji' AS v"""
+    ).isRight shouldBe true
+    try
+      onBothDoors("root", s"""SELECT v FROM acme_db.tpch1."$Emoji" WHERE v = '$Emoji'""") shouldBe
+        List(Right(List(Emoji)), Right(List(Emoji)))
+      flight(gated, "bob", s"""SELECT v FROM "$Emoji"""") match
+        case Left(m) => m should include(s"acme_db.tpch1.$Emoji")
+        case other   => fail(s"expected a refusal, got $other")
+      flight(gated, "root", s"""SELECT * FROM "no$Emoji"""") match
+        case Left(m) => m should include(s"no$Emoji")
+        case other   => fail(s"expected an unknown table, got $other")
+    finally flight(gated, "root", s"""DROP TABLE acme_db.tpch1."$Emoji"""")
+  }
