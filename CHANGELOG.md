@@ -12,6 +12,12 @@
 
 ### Fixed
 
+- **Two databases can no longer share a data folder** (GHSA-r3h8-5p65-j58q). A superuser could give
+  a DuckLake database the data path of another one, or a path inside or above it. The orphan step of
+  one's maintenance then deleted the other's files. Such a create, or an update that moves
+  `metastore.dataPath` there, now answers `409 data_path_taken`, as it already did for a tenant
+  admin. Databases that overlap already are not changed, nor are those a manifest import writes: give
+  each one a folder of its own, and leave maintenance off until then.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:

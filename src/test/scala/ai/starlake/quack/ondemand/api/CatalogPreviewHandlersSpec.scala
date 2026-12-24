@@ -406,7 +406,7 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
         "files",
         TenantDbKind.DuckDbFile,
         Map("dbName" -> "filesdb", "schemaName" -> "main"),
-        "/tmp/qod-preview-test/files.db",
+        "/tmp/qod-preview-files/files.db",
         writerTrusted = true
       )
       .unsafeRunSync()
