@@ -71,6 +71,11 @@ final class PostgresTelemetryStore(
 
   private def orderOf(afterId: Option[Long]): String = if afterId.isDefined then "ASC" else "DESC"
 
+  /** `s` with each NUL, which Postgres refuses in any text, as U+FFFD. What a client sent lands in
+    * these rows, a refused statement's text included.
+    */
+  private def sanitize(s: String): String = s.replace('\u0000', '\uFFFD')
+
   override def appendAudit(events: List[AuditEvent]): Unit =
     if events.nonEmpty then
       serializedAppend(PostgresTelemetryStore.AuditAppendLock) { c =>
@@ -83,14 +88,14 @@ final class PostgresTelemetryStore(
           events.foreach { e =>
             ps.setTimestamp(1, Timestamp.from(e.ts))
             ps.setString(2, e.family)
-            ps.setString(3, e.actor)
+            ps.setString(3, sanitize(e.actor))
             ps.setString(4, e.actorRealm)
-            ps.setString(5, e.tenant.orNull)
+            ps.setString(5, e.tenant.map(sanitize).orNull)
             ps.setString(6, e.action)
-            ps.setString(7, e.target.orNull)
+            ps.setString(7, e.target.map(sanitize).orNull)
             ps.setString(8, e.outcome)
             ps.setString(9, e.origin)
-            ps.setString(10, e.detail.asJson.noSpaces)
+            ps.setString(10, e.detail.map((k, v) => sanitize(k) -> sanitize(v)).asJson.noSpaces)
             ps.setString(11, e.patId.orNull)
             ps.addBatch()
           }
@@ -239,11 +244,11 @@ final class PostgresTelemetryStore(
         try
           events.foreach { e =>
             ps.setTimestamp(1, Timestamp.from(e.ts))
-            ps.setString(2, e.username)
-            ps.setString(3, e.tenant)
-            ps.setString(4, e.pool)
+            ps.setString(2, sanitize(e.username))
+            ps.setString(3, sanitize(e.tenant))
+            ps.setString(4, sanitize(e.pool))
             ps.setString(5, e.nodeId)
-            ps.setString(6, e.sql)
+            ps.setString(6, sanitize(e.sql))
             ps.setString(7, e.status)
             ps.setLong(8, e.durationMs)
             ps.setObject(
@@ -251,9 +256,9 @@ final class PostgresTelemetryStore(
               e.prepareMs.map(java.lang.Long.valueOf).orNull,
               java.sql.Types.BIGINT
             )
-            ps.setString(10, e.error.orNull)
+            ps.setString(10, e.error.map(sanitize).orNull)
             ps.setString(11, e.patId.orNull)
-            ps.setString(12, e.tenantDb.orNull)
+            ps.setString(12, e.tenantDb.map(sanitize).orNull)
             ps.setString(13, e.shape.orNull)
             ps.setString(14, e.runMode)
             ps.setObject(
@@ -266,7 +271,7 @@ final class PostgresTelemetryStore(
               e.bytesRead.map(java.lang.Long.valueOf).orNull,
               java.sql.Types.BIGINT
             )
-            ps.setString(17, e.splitReason.orNull)
+            ps.setString(17, e.splitReason.map(sanitize).orNull)
             ps.setBoolean(18, e.pipelineBreaker)
             ps.setString(19, StatementTask.toJson(e.tasks).orNull)
             ps.setObject(

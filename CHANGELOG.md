@@ -26,6 +26,12 @@
   tokens your clients send carry it in `aud`. The ID token issued to that client does. A Keycloak
   access token does only with an audience mapper, and a Cognito access token has no `aud` by
   default: send the ID token. An install that sets the client ID already sees no change.
+- **A NUL character in a statement no longer removes other users' statements from the history**
+  (GHSA-94pw-2ff7-mqp9). Postgres refuses a NUL, and the whole batch of up to 500 statements was
+  lost with it, whoever ran them. Such a statement is now refused as soon as it arrives. A NUL that
+  reaches the history or the audit log's data-plane rows any other way is stored as U+FFFD. Rows
+  already lost cannot be brought back: look for `telemetry journal statement append failed` in the
+  manager's log.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
