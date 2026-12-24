@@ -188,9 +188,24 @@ qod serve ./sales.duckdb --tenant acme --name sales --pool bi
 qod serve s3://bucket/wh/ --table orders=s3://bucket/wh/orders/**/*.parquet
 ```
 
+In a directory, each parquet or csv file is a view, and so is each subdirectory: its
+view reads its parquet (`.parquet`, `.pq`) or its csv (`.csv`, `.tsv`, `.gz` of either) at
+any depth, in any letter case. One holding both is served as parquet, with a `warning:`
+line that names a csv file left out: move the csv to a folder of its own beside it to serve
+it too. A csv one with more csv under a `.` or `_` name (`.ipynb_checkpoints/`), which its
+view would read too, is refused. Entries of the directory itself starting with `.` or `_`
+are skipped.
+
+A quoted glob is one view. Without `--name` its database and view are named after the
+pattern: the file part without its wildcards (`'lake/sales_*.parquet'` is `sales`), else the
+nearest folder without one (`'lake/*.parquet'` is `lake`). Releases up to 0.19.0 used the
+first matching file's name: pass it as `--name` to reach a database made then. A path that
+exists is taken as a path, even with `[`, `*` or `?` in its name.
+
 Every step is ensure-semantics (create only what is missing, never delete), so
-re-running is safe and adds a second database beside the first rather than
-replacing it. On its own boot the manager provisions the tenant, database and
+re-running is safe. A second target is a second database beside the first, and needs its
+own `--pool`: pool names are unique in a tenant, and the default `bi` already serves the
+first. On its own boot the manager provisions the tenant, database and
 pool itself, from a spec file `qod serve` hands it, and reports the outcome in
 `serve-provision.outcome.json` beside that spec, in qod's data dir: an object
 that exists and matches is left alone, one that differs is refused, nothing is
@@ -201,7 +216,8 @@ with your own credential: `QOD_TOKEN`, the session that `qod login` saved, else 
 password prompt on a terminal; with none it refuses ("run qod login, set
 QOD_TOKEN, or run qod serve in a terminal"). As a tenant admin, naming a local
 target there is refused (`403 superuser_required`). A manager at a non-loopback URL is
-refused rather than attached to. Credentials for a
+refused rather than attached to. Another program answering on the manager's port stops
+`qod serve` at once ("is not a qod manager"). Credentials for a
 remote prefix come from `--access-key-id` /
 `--secret-access-key`, plus `--region` and (s3 only) `--endpoint` (flag-only,
 no env fallback); for an `s3://`/`s3a://`/`r2://` prefix these fall back to
