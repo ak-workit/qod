@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.SessionScope
 import com.nimbusds.jwt.SignedJWT
@@ -55,7 +56,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   "browserToken" should "end after the idle period while the login token stays valid" in {
     val (s, now, _) = fixture()
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     val browser     = s.browserToken(login).get
 
     advance(now, 29)
@@ -67,7 +68,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   it should "keep the session alive when renewed within the idle period" in {
     val (s, now, _) = fixture()
-    val first       = s.browserToken(s.mintWithScope(profile, scope)).get
+    val first       = s.browserToken(s.mintFor(profile, scope)).get
 
     advance(now, 20)
     val second = s.browserToken(first).get
@@ -78,7 +79,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   it should "never outlive the session's absolute lifetime" in {
     val (s, now, _) = fixture(maxLifetime = 60.minutes)
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
 
     advance(now, 50)
     val renewed = s.browserToken(login).get
@@ -89,14 +90,14 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   it should "answer the absolute deadline when the idle timeout is off" in {
     val (s, now, _) = fixture(browserIdle = None)
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     advance(now, 5)
     s.expiresAt(s.browserToken(login).get) shouldBe Some(T0.plusSeconds(60 * 60L))
   }
 
   it should "keep the session's jti and its login time" in {
     val (s, now, _) = fixture()
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     advance(now, 10)
     val renewed = s.browserToken(login).get
 
@@ -108,7 +109,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   it should "refuse a token that is expired, revoked or not a session" in {
     val (s, now, _) = fixture()
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     val browser     = s.browserToken(login).get
 
     s.browserToken("not-a-jwt") shouldBe None
@@ -117,14 +118,14 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
     advance(now, 31)
     s.browserToken(browser) shouldBe None
 
-    val other = s.mintWithScope(profile, scope)
+    val other = s.mintFor(profile, scope)
     s.revoke(other)
     s.browserToken(other) shouldBe None
   }
 
   "revoke" should "end every form of the session until its absolute deadline" in {
     val (s, now, revoked) = fixture()
-    val login             = s.mintWithScope(profile, scope)
+    val login             = s.mintFor(profile, scope)
     val browser           = s.browserToken(login).get
 
     advance(now, 5)
@@ -139,7 +140,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   "canonical" should "map every form of a session back to the login token" in {
     val (s, now, _) = fixture()
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     advance(now, 7)
     val browser = s.browserToken(login).get
     advance(now, 7)
@@ -152,7 +153,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   it should "map a revoked or expired session too, as logout names it after revoking" in {
     val (s, now, _) = fixture()
-    val login       = s.mintWithScope(profile, scope)
+    val login       = s.mintFor(profile, scope)
     val browser     = s.browserToken(login).get
     s.revoke(browser)
     s.canonical(browser) shouldBe login
@@ -165,13 +166,13 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
     s.canonical("not-a-jwt") shouldBe "not-a-jwt"
     val foreign = new SessionTokenStore(
       secret = "another-secret-padding-padding-padding-pad="
-    ).mintWithScope(profile, scope)
+    ).mintFor(profile, scope)
     s.canonical(foreign) shouldBe foreign
   }
 
   "expiresAt" should "read a token's deadline, None for one it cannot read" in {
     val (s, _, _) = fixture()
-    val login     = s.mintWithScope(profile, scope)
+    val login     = s.mintFor(profile, scope)
     s.expiresAt(login) shouldBe Some(T0.plusSeconds(60 * 60L))
     s.expiresAt(s.browserToken(login).get) shouldBe Some(T0.plusSeconds(30 * 60L))
     s.expiresAt("not-a-jwt") shouldBe None
@@ -179,7 +180,7 @@ class SessionTokenStoreBrowserIdleSpec extends AnyFlatSpec, Matchers:
 
   "secondsLeft" should "count down to the deadline and stop at zero" in {
     val (s, now, _) = fixture()
-    val browser     = s.browserToken(s.mintWithScope(profile, scope)).get
+    val browser     = s.browserToken(s.mintFor(profile, scope)).get
     s.secondsLeft(browser) shouldBe Some(30 * 60L)
     advance(now, 10)
     s.secondsLeft(browser) shouldBe Some(20 * 60L)

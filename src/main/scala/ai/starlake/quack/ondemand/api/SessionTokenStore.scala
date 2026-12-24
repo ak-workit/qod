@@ -30,6 +30,10 @@ import scala.jdk.CollectionConverters._
   * restart. For an absolute kill-all-sessions, rotate `secret`: change `QOD_SESSION_JWT_SECRET`,
   * or, when it is unset, delete the control plane's stored one (`SessionSecretStore`) and restart.
   *
+  * **Account.** A session also ends when an account row it was opened with is locked, deleted, or
+  * changes kind or password: the token carries a digest of those rows ([[SessionBinding]]), which
+  * `CredentialScopes` compares with the rows on every use. This store verifies tokens only.
+  *
   * **Transport.** [[ManagerServer]] admits requests via `X-API-Key` header OR a `qod_session`
   * cookie. [[AuthHandlers.login]] sets the cookie, holding the browser form, HttpOnly +
   * SameSite=Lax and with no `Max-Age`, so the browser drops it when it closes; CLI callers stay
@@ -60,6 +64,17 @@ object SessionTokenStore:
     */
   val AuthTimeClaim: String = "auth_time"
 
+  /** The claims of a [[SessionBinding]]. */
+  val AccountClaim: String  = "account"
+  val StandingClaim: String = "standing"
+
+  /** What a session stands on: the user name of its `qodstate_user` rows (the session's own user
+    * name, unless an SSO login matched the rows by their email) and the digest of those rows at the
+    * login (`AccountStanding`). A reset link carries a fingerprint of the password hash in the same
+    * way.
+    */
+  final case class SessionBinding(account: String, standing: String)
+
   /** Bundle of the claims a verified session token carries. Lives on the companion so the
     * [[LookupResult]] ADT can name it without a path-dependent type.
     */
@@ -72,7 +87,12 @@ object SessionTokenStore:
       /** The personal access token behind a PAT's session, for its response headers only (never
         * written into a JWT); None for a login.
         */
-      pat: Option[ai.starlake.quack.ondemand.auth.PatTokenLife] = None
+      pat: Option[ai.starlake.quack.ondemand.auth.PatTokenLife] = None,
+      /** What a login session stands on. None for a PAT's or an OAuth token's session, which its
+        * own row backs, and for a token minted before the binding existed, which no longer holds
+        * (`AccountStanding.holds`).
+        */
+      binding: Option[SessionBinding] = None
   )
 
   /** Differentiated outcome of a token lookup. The legacy `get`/`isAdmin`/etc. callers collapse
@@ -128,11 +148,16 @@ final class SessionTokenStore(
     */
   type Session = SessionTokenStore.Session
 
-  /** Mint a session carrying the profile + scope and answer its canonical token: `iat` and
-    * `auth_time` now, `exp` the absolute deadline. Returns the compact serialization, ready to drop
-    * into `X-API-Key`; the browser's cookie takes [[browserToken]] of it.
+  /** Mint a session carrying the profile, the scope and the account rows it stands on
+    * (`AccountStanding.bind`), and answer its canonical token: `iat` and `auth_time` now, `exp` the
+    * absolute deadline. Returns the compact serialization, ready to drop into `X-API-Key`; the
+    * browser's cookie takes [[browserToken]] of it.
     */
-  def mintWithScope(profile: AuthenticatedProfile, scope: SessionScope): String =
+  def mintWithScope(
+      profile: AuthenticatedProfile,
+      scope: SessionScope,
+      binding: SessionTokenStore.SessionBinding
+  ): String =
     val now = clock().truncatedTo(ChronoUnit.SECONDS)
     sign(
       SessionClaims(
@@ -143,7 +168,8 @@ final class SessionTokenStore(
         kind = profile.role,
         authMethod = profile.authMethod,
         superuser = scope.superuser,
-        manageableTenants = scope.manageableTenants.toList.sorted
+        manageableTenants = scope.manageableTenants.toList.sorted,
+        binding = Some(binding)
       ),
       issuedAt = now,
       expiresAt = deadlineOf(now)
@@ -189,9 +215,11 @@ final class SessionTokenStore(
   def secondsLeft(token: String): Option[Long] =
     expiresAt(token).map(exp => math.max(0L, exp.getEpochSecond - clock().getEpochSecond))
 
-  /** Resolve a token: verify the HMAC signature, check `exp`, check the denylist. Collapses every
-    * failure reason to `None`; callers that need to tell them apart (e.g. `AuthHandlers.whoami`)
-    * use [[lookupResult]] instead.
+  /** Resolve a token: verify the HMAC signature, check `exp`, check the denylist. The session as
+    * the token states it: whether its account still stands is `CredentialScopes`' to say, which
+    * every reader that admits a caller goes through. Collapses every failure reason to `None`;
+    * callers that need to tell them apart (e.g. `AuthHandlers.whoami`) use [[lookupResult]]
+    * instead.
     */
   def get(token: String): Option[Session] = lookup(token)
 
@@ -310,8 +338,15 @@ final class SessionTokenStore(
           .getOrElse(Set.empty)
       )
       val createdAt = SessionClaims.authTimeOf(claims).getOrElse(clock())
-      SessionTokenStore.Session(profile, scope, createdAt)
+      SessionTokenStore.Session(profile, scope, createdAt, binding = bindingOf(claims))
     }
+
+  /** The binding the claims carry, None unless both are there. */
+  private def bindingOf(claims: JWTClaimsSet): Option[SessionTokenStore.SessionBinding] =
+    for
+      account  <- Option(claims.getStringClaim(SessionTokenStore.AccountClaim))
+      standing <- Option(claims.getStringClaim(SessionTokenStore.StandingClaim))
+    yield SessionTokenStore.SessionBinding(account, standing)
 
   /** The session's absolute deadline, from its login time. */
   private def deadlineOf(authTime: Instant): Instant = authTime.plusSeconds(maxLifetime.toSeconds)
@@ -325,7 +360,8 @@ final class SessionTokenStore(
       kind: String,
       authMethod: String,
       superuser: Boolean,
-      manageableTenants: List[String]
+      manageableTenants: List[String],
+      binding: Option[SessionTokenStore.SessionBinding]
   )
 
   private object SessionClaims:
@@ -357,7 +393,8 @@ final class SessionTokenStore(
         superuser = Option(claims.getBooleanClaim("superuser")).exists(_.booleanValue),
         manageableTenants = Option(claims.getStringListClaim("manageableTenants"))
           .map(_.asScala.toList)
-          .getOrElse(Nil)
+          .getOrElse(Nil),
+        binding = bindingOf(claims)
       )
 
   /** Sign one form of a session. One builder, claims always in this order, so that the canonical
@@ -376,6 +413,8 @@ final class SessionTokenStore(
       .claim("superuser", c.superuser)
       .claim("manageableTenants", c.manageableTenants.asJava)
       .claim(SessionTokenStore.AuthTimeClaim, Date.from(c.authTime))
+      .claim(SessionTokenStore.AccountClaim, c.binding.map(_.account).orNull)
+      .claim(SessionTokenStore.StandingClaim, c.binding.map(_.standing).orNull)
       .build()
     val signed = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims)
     signed.sign(signer)

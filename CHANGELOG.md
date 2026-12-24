@@ -12,6 +12,20 @@
 
 ### Fixed
 
+- **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
+  rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
+  locked, demoted or deleted, or whose password had been reset, could go on administering, create
+  another admin, and as a superuser unlock their own account. A session now ends at once when its
+  user is locked, deleted, given another kind (`admin`, `user`, `staff`) or another password: on the
+  console, the API and the CLI (`qod login`), and for a SQL sign-in made with a session token. A
+  change made on another replica, or by `qod admin reset-password`, takes at most 5 s more. When the
+  control-plane database does not answer, such a request gets `503 auth_unavailable` instead of being
+  let in. After you change your own password in the console, it signs you in again with the new one.
+  Everyone signs in once more after the upgrade, `qod login` included, and under HA possibly again
+  until the last replica is upgraded. Personal access tokens are not affected. An install whose
+  `QOD_AUTH_DB_SYSTEM_QUERY` or `QOD_AUTH_DB_TENANT_QUERY` reads another table must also have the
+  user in QoD to sign in to the console: without one the login answers `403 not_provisioned`. A lock
+  or a new password in that other table does not end a session.
 - **Two databases can no longer share a data folder** (GHSA-r3h8-5p65-j58q). A superuser could give
   a DuckLake database the data path of another one, or a path inside or above it. The orphan step of
   one's maintenance then deleted the other's files. Such a create, or an update that moves

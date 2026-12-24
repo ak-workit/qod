@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.{SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, UserStore}
@@ -56,7 +57,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       val auditStore    = new RecordingTelemetryStore
       val h             = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
@@ -89,7 +90,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       var castCalls = 0
       val h         = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None,
         killStatements = _ => { killCalls += 1; 0 },
@@ -109,7 +110,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       val auditStore  = new RecordingTelemetryStore
       val h           = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
@@ -137,7 +138,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       var castCalls   = 0
       val h           = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None,
         audit = new AuditRecorder(auditStore, _ => None),
@@ -167,7 +168,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       val release     = new CountDownLatch(1)
       val h           = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         userById = _ => None,
         killStatements = _ => { killed.countDown(); 0 },
@@ -195,7 +196,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       val auditStore    = new RecordingTelemetryStore
       val h             = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         audit = new AuditRecorder(auditStore, _ => None),
         killStatements = ids => { killedSets += ids; 2 },
@@ -227,7 +228,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       var killCalls  = 0
       val h          = new PatHandlers(
         pats,
-        new SessionTokenStore(),
+        sessionOf = _ => None,
         userOf = (_, _) => None,
         audit = new AuditRecorder(auditStore, _ => None),
         killStatements = _ => { killCalls += 1; 0 },
@@ -268,7 +269,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
     val sessions   = new SessionTokenStore()
     val h          = new PatHandlers(
       pats,
-      sessions,
+      sessionOf = sessions.get,
       userOf = (tenant, username) => users.userIdOf(tenant, username).flatMap(users.userById),
       userById = _ => None,
       audit = new AuditRecorder(auditStore, _ => None)
@@ -292,7 +293,7 @@ class PatRevokeKillSpec extends AnyFlatSpec with Matchers:
       val (targets, rows) = refusedTargets(
         users,
         pats,
-        _.mintWithScope(
+        _.mintFor(
           AuthenticatedProfile("alice", "admin", Set.empty, Map.empty, "db"),
           SessionScope.Superuser
         ),

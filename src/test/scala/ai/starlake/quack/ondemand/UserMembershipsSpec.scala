@@ -3,10 +3,11 @@ package ai.starlake.quack.ondemand
 import ai.starlake.quack.edge.RouterFailure
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.admin.AdminStatementExecutor
+import ai.starlake.quack.edge.auth.DatabaseAuthenticator
 import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.api.{UserCreateRequest, UserHandlers}
-import ai.starlake.quack.ondemand.auth.SessionScope
+import ai.starlake.quack.ondemand.api.{SessionTokenStore, UserCreateRequest, UserHandlers}
+import ai.starlake.quack.ondemand.auth.{AccountStanding, SessionScope}
 import ai.starlake.quack.ondemand.rbac.{EffectiveSet, UserMemberships}
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
 import ai.starlake.quack.ondemand.state.{
@@ -147,6 +148,32 @@ class UserMembershipsSpec extends AnyFlatSpec with Matchers:
         create(sup, users, Some("acme"), UserMemberships.Requested(None, None)).toOption.get
       again.id shouldBe first.id
       names(store, first.id) shouldBe ((Set(BuiltinRbac.NoTables), Set(BuiltinRbac.NoPools)))
+    }
+
+  // GHSA-4wr4-7rgg-v3fj: the row's password and kind are written, so its open sessions end now.
+  it should "end the sessions of a user it re-creates, with no role or group named" in
+    withSup { (sup, store, users) =>
+      val standing = new AccountStanding(store.accountRow, () => sup.policyVersions.generation)
+      def open()   =
+        val profile = DatabaseAuthenticator.profileFor("bob", "user", Some("acme"))
+        val binding = standing.bind("bob", profile, SessionScope.NoAccess, before = None)
+        binding should not be empty
+        SessionTokenStore.Session(
+          profile,
+          SessionScope.NoAccess,
+          java.time.Instant.EPOCH,
+          binding = binding
+        )
+      val m = UserMemberships.Requested(None, None)
+      create(sup, users, Some("acme"), m).isRight shouldBe true
+      val before = open()
+      standing.holds(before) shouldBe true
+      sup
+        .createUser(Some("acme"), "bob", "other-pw", "user", users, m)
+        .unsafeRunSync()
+        .isRight shouldBe true
+      standing.holds(before) shouldBe false
+      standing.holds(open()) shouldBe true
     }
 
   it should "not resolve an omitted default for an existing user (no spurious unknown_*)" in

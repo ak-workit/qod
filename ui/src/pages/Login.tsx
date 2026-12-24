@@ -9,8 +9,9 @@ import { ApiError, api, errorMessage } from '../api/client';
 // branch this message on the outcome - see api.forgotPassword.
 const FORGOT_PASSWORD_NOTICE = 'If that account exists, a reset link has been emailed.';
 
-// Shown when the console signed out on its own: the session went unused for the idle timeout.
-const SESSION_ENDED_NOTICE = 'Your session ended after a period of inactivity. Sign in again.';
+// Shown when the server ended the session, which says no more than that it did.
+const SESSION_ENDED_NOTICE =
+  'Your session ended, after a period of inactivity or because your account changed. Sign in again.';
 
 // Tenant prefill: remember the tenant of the last successful sign-in so the
 // field comes back filled on the next visit. localStorage can throw (private

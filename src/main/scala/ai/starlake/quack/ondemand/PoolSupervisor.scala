@@ -6117,9 +6117,10 @@ final class PoolSupervisor(
                         }
                       withPlatform match
                         case Left(err) =>
-                          // The row's kind or platform roles may have moved (an upsert over a
-                          // staff row, or one becoming staff): drop the staff cache too.
-                          if staff || wasStaff then invalidateEffectiveCache()
+                          // The row's kind, password or platform roles may have moved (an upsert
+                          // over an existing row, or one becoming staff): what is cached of it goes,
+                          // its open sessions included.
+                          if !out.inserted || staff || wasStaff then invalidateEffectiveCache()
                           // User rows and edges live in two connection pools, so they cannot
                           // share a transaction: undo the user row we just inserted.
                           if out.inserted then
@@ -6133,9 +6134,12 @@ final class PoolSupervisor(
                           Left(err)
                         case Right((attachRoles, attachGroups)) =>
                           // A staff row, or one that was, also drops the staff cache: it may hold
-                          // a miss for this name, or the row's former permissions.
-                          if attachRoles.nonEmpty || attachGroups.nonEmpty || staff || wasStaff then
-                            invalidateEffectiveCache()
+                          // a miss for this name, or the row's former permissions. An upsert over
+                          // an existing row may have changed its kind and its password, which ends
+                          // its open sessions (AccountStanding).
+                          if !out.inserted || attachRoles.nonEmpty || attachGroups.nonEmpty ||
+                            staff || wasStaff
+                          then invalidateEffectiveCache()
                           val u = RbacUser(
                             out.id,
                             resolvedTenantId,

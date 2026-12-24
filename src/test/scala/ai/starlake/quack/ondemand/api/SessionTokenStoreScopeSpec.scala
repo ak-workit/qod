@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.SessionScope
 import org.scalatest.flatspec.AnyFlatSpec
@@ -18,7 +19,7 @@ class SessionTokenStoreScopeSpec extends AnyFlatSpec, Matchers:
 
   "mintWithScope" should "persist a superuser scope and expose isSuperuser=true" in {
     val s     = new SessionTokenStore
-    val token = s.mintWithScope(
+    val token = s.mintFor(
       baseProfile,
       SessionScope(superuser = true, manageableTenants = Set.empty)
     )
@@ -28,7 +29,7 @@ class SessionTokenStoreScopeSpec extends AnyFlatSpec, Matchers:
 
   it should "persist a multi-tenant scope and allow only listed tenants" in {
     val s     = new SessionTokenStore
-    val token = s.mintWithScope(
+    val token = s.mintFor(
       baseProfile.copy(tenant = None),
       SessionScope(superuser = false, manageableTenants = Set("t-a", "t-b"))
     )
@@ -41,8 +42,8 @@ class SessionTokenStoreScopeSpec extends AnyFlatSpec, Matchers:
   "isAdmin" should "stay true for any minted scope (UI is admin-only)" in {
     val s   = new SessionTokenStore
     val sup =
-      s.mintWithScope(baseProfile, SessionScope(superuser = true, manageableTenants = Set.empty))
-    val multi = s.mintWithScope(
+      s.mintFor(baseProfile, SessionScope(superuser = true, manageableTenants = Set.empty))
+    val multi = s.mintFor(
       baseProfile.copy(tenant = None),
       SessionScope(superuser = false, manageableTenants = Set("t-a"))
     )

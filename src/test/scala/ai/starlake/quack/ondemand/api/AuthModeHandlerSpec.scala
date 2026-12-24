@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts
 import ai.starlake.quack.edge.auth.{
   AuthFailure,
   AuthScope,
@@ -119,7 +120,8 @@ class AuthModeHandlerSpec extends AnyFlatSpec with Matchers:
       grantsForIdentity = noGrants,
       authModeResolver = new ManagementAuthModeResolver(tenants.get, systemMode),
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
 
   private def run(h: AuthHandlers, tenant: Option[String]) =

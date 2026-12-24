@@ -12,9 +12,12 @@ import ai.starlake.quack.edge.workload.{WorkloadRefusal, WorkloadSignIn}
 import ai.starlake.quack.mcp.oauth.OAuthTokens
 import ai.starlake.quack.model.{PoolKey, Tenant}
 import ai.starlake.quack.ondemand.api.SessionTokenStore
+import ai.starlake.quack.ondemand.auth.AccountStanding
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, AuthzRequest, HandshakeDenial}
 import ai.starlake.quack.ondemand.telemetry.{HandshakeAudit, HandshakeRefusal}
 import com.typesafe.scalalogging.LazyLogging
+
+import scala.util.Try
 
 /** Why a handshake was refused. `Unauthenticated` covers a bad or missing credential and an
   * unresolvable target; `Unauthorized` means the principal is real but holds no grant on the pool;
@@ -83,6 +86,10 @@ final case class HandshakeBound(
   * @param edge
   *   the front door's name (`flightsql`, `quack`), carried into the OPA input's `client.edge` and
   *   the origin of its audit rows.
+  * @param sessionLookup
+  *   the management session behind a bearer this manager signed, checked live
+  *   (`CredentialScopes.lookupResult`): one whose account changed is `Revoked`. A lookup that
+  *   throws (the control plane does not answer) is `HandshakeFailure.Unavailable`.
   * @param audit
   *   where a refused handshake is recorded (`auth.login.failure`, issue #202): a bad or missing
   *   credential, or a principal with no access to the pool. A handshake that could not be decided
@@ -497,14 +504,28 @@ final class EdgeHandshake(
             Left(unauthenticated("no credentials presented", HandshakeAudit.NoCredentials))
 
     // The bearer as a management session, when it is one this manager signed.
-    lazy val session    = bearer.map(sessionLookup)
-    lazy val ownSession = session.collect { case SessionTokenStore.LookupResult.Ok(s) => s }
+    lazy val sessionRead = bearer.map(b => Try(sessionLookup(b)))
+    lazy val session     = sessionRead.flatMap(_.toOption)
+    lazy val ownSession  = session.collect { case SessionTokenStore.LookupResult.Ok(s) => s }
 
     // The identity itself is refused, before any row is looked up or any JWT role or group is
     // resolved: an address its holder may have typed could name a superuser's row. The database
     // authenticator's profile carries no email claim, so it is never refused here.
     val named: Either[Refused, (Option[AuthenticatedProfile], Boolean)] =
       validation.flatMap {
+        case _ if sessionRead.exists(_.isFailure) =>
+          sessionRead
+            .flatMap(_.failed.toOption)
+            .foreach(e =>
+              logger.error(s"handshake: a session could not be checked: ${e.getMessage}", e)
+            )
+          Left(
+            EdgeHandshake.Refused(
+              HandshakeFailure.Unavailable(AccountStanding.Unreadable),
+              "",
+              asNamed
+            )
+          )
         case _ if session.exists(EdgeHandshake.signedOut) =>
           Left(unauthenticated(EdgeHandshake.SessionSignedOut, HandshakeAudit.SessionEnded))
         case (Some(p), _) if IdentityNaming.namesNoUser(p) =>
@@ -715,7 +736,9 @@ object EdgeHandshake:
     */
   private final case class Refused(failure: HandshakeFailure, reason: String, who: Who)
 
-  /** The refusal of a management session that was signed out or has expired. */
+  /** The refusal of a management session that was signed out, has expired, or whose account changed
+    * since it was opened.
+    */
   val SessionSignedOut: String = "this session has ended: sign in again"
 
   private def signedOut(result: SessionTokenStore.LookupResult): Boolean = result match

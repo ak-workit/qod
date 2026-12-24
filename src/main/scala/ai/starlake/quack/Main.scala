@@ -1131,13 +1131,20 @@ object Main extends IOApp with LazyLogging:
             )
     )
 
+    // Whether a session's account rows are still what they were at its login: one instance for the
+    // sign-in handlers, which bind a session to them, and for every check of a session.
+    val accountStanding = new ai.starlake.quack.ondemand.auth.AccountStanding(
+      store.accountRow,
+      () => sup.policyVersions.generation
+    )
     // The one credential resolver (session JWT, then PAT; in MCP's view only, then an OAuth access
-    // token of MCP, issue #496) behind every scope and session lookup below: it also ends a staff
-    // session whose row stopped qualifying (issue #274).
+    // token of MCP, issue #496) behind every scope and session lookup below: it also ends a session
+    // whose account was locked, deleted, or changed kind or password.
     val credentialScopes = new ai.starlake.quack.ondemand.auth.CredentialScopes(
       sessionTokens,
       Some(patAuthenticator),
       sup.staffPrincipal,
+      accountStanding,
       oauthSessionOf = t => mcpOAuthAuth.flatMap(_.sessionOf(t))
     )
     // A session JWT only, checked live like every other lookup: for the seams documented to
@@ -1149,7 +1156,7 @@ object Main extends IOApp with LazyLogging:
     // A PAT bearer must attribute to its real owner, not fall through to the
     // anonymous actor: session lookup first, PAT second, then an OAuth access token of MCP (issue
     // #496), as its grant's owner and id. Attribution only, so it reads the credential as
-    // presented, without the staff row check.
+    // presented, without the check of its account.
     // patIdOf feeds pat_id on every audit.rest(apiKey, ...) call site (dozens,
     // across the REST handlers the MCP admin tools curry the raw PAT bearer
     // into) with zero call-site changes.
@@ -1397,7 +1404,8 @@ object Main extends IOApp with LazyLogging:
       ssoTickets = ssoTicketStore,
       starlakeNotifier = starlakeNotifier,
       patSessionOf = patAuthenticator.sessionOf,
-      enrichSession = credentialScopes.enrich,
+      liveSession = credentialScopes.live,
+      standing = accountStanding,
       patMaximumFor = (tenant, username) =>
         userStore.userIdOf(tenant, username).flatMap(patStore.ownerMaximum),
       // The owner's row as pat/list resolves it (PatHandlers' userOf): a disabled account's
@@ -1433,7 +1441,8 @@ object Main extends IOApp with LazyLogging:
       mail = mailSender,
       // Same tenant resolution as login.
       resolveTenant = ai.starlake.quack.ondemand.api.HandlerResolvers.resolveTenantId(sup, _),
-      publicBaseUrl = mgrCfg.publicBaseUrl.trim
+      publicBaseUrl = mgrCfg.publicBaseUrl.trim,
+      onPasswordReset = () => accountStanding.invalidateAll()
     )
     // Ends a token's statements on the other replicas, over qod_pat_kill, after this replica's own
     // kill: a revoked PAT's, and a revoked OAuth grant's of MCP (a grant id stands where a token id
@@ -1451,7 +1460,7 @@ object Main extends IOApp with LazyLogging:
     // keys (and FKs) on.
     val patHandlers = new ai.starlake.quack.ondemand.api.PatHandlers(
       pats = patStore,
-      sessions = sessionTokens,
+      sessionOf = jwtSessionOf,
       // The whole row, not just its id: a disabled owner must be refused at MINT
       // time too, not only when the resulting token is used.
       userOf = (tenant, username) => store.findUser(tenant, username),
@@ -2134,7 +2143,7 @@ object Main extends IOApp with LazyLogging:
             authorizeForEdge,
             // The supervisor's policy versions: a session's grants follow them (SessionGrants).
             sup.policyVersions,
-            sessionTokens.lookupResult,
+            credentialScopes.lookupResult,
             // Refused handshakes, as auth.login.failure (issue #202).
             handshakeAudit,
             // A token session reads its token again before a statement, at most every 10 s.
@@ -2161,7 +2170,7 @@ object Main extends IOApp with LazyLogging:
             resolveTenantForEdge,
             authorizeForEdge,
             sup.policyVersions,
-            sessionTokens.lookupResult,
+            credentialScopes.lookupResult,
             handshakeAudit,
             edge = "quack"
           )
@@ -2907,7 +2916,8 @@ object Main extends IOApp with LazyLogging:
         s3Credentials = Some(s3CredentialHandlers),
         oauthGrants = Some(oauthGrantHandlers),
         mcpOAuthIssuer = mcpOAuth.map(_.issuer),
-        staffPrincipal = sup.staffPrincipal
+        staffPrincipal = sup.staffPrincipal,
+        accountStanding = accountStanding
       )
       // Nodes' verdict and credential calls: a listener of their own, bound with REST.
       val nodeInternal = new ai.starlake.quack.edge.authz.NodeInternalServer(
