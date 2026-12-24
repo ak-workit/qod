@@ -2500,7 +2500,7 @@ Tenant admins see only their own tenant's rows. Superusers see everything, inclu
 | `QOD_AUDIT_RETENTION_DAYS` | `90` | Delete rows older than N days (hourly purge); set to `0` to keep forever |
 | `QOD_TELEMETRY_STORE` | `postgres` | `none` disables all recording, hides the Audit UI page, and keeps the drop counter at zero |
 | `QOD_AUDIT_SINK` | `none` | `stdout` also writes every audit and statement event to stdout as one JSON line (`qodEvent=audit` or `statement`) for a log shipper. The line is redacted: SQL literals become `'?'`, engine error text is scrubbed, and on a failed auth event the typed login name and tenant become a keyed hash. Needs `QOD_TELEMETRY_STORE=postgres`. Lines dropped under stdout backpressure count in `qod_journal_dropped_total{table="stdout"}`. `file` appends the same redacted lines to a file of their own instead (see "Audit to a file" below) |
-| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot |
+| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot. A folder that already exists keeps its permissions |
 | `QOD_AUDIT_FILE_MAX_BYTES` | `104857600` | Size at which the file rotates (1 MiB to 1 TiB) |
 | `QOD_AUDIT_FILE_MAX_FILES` | `10` | Rotated files kept (1 to 1000); at the cap the oldest is deleted |
 | `QOD_AUDIT_FILE_FSYNC_INTERVAL_SEC` | `1` | Seconds between forcing the file to disk (0 to 3600; `0` = after every line) |
