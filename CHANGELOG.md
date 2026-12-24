@@ -12,6 +12,11 @@
 
 ### Fixed
 
+- **A NUL character in a statement no longer removes other users' statements from the history**
+  (GHSA-94pw-2ff7-mqp9). Postgres refuses a NUL, and the whole batch of up to 500 statements was
+  lost with it, whoever ran them. A NUL is now stored as U+FFFD. The audit log's data-plane rows had
+  the same gap. Rows already lost cannot be brought back: look for `telemetry journal statement
+  append failed` in the manager's log.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
