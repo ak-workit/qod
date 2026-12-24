@@ -632,7 +632,7 @@ final case class AuditFileConfig(
     @field @ConfigField(
       envVar = "QOD_AUDIT_FILE_PATH",
       description =
-        "Absolute path of the audit file (auditSink=file). Rotated files are <path>.1 (newest) to <path>.<maxFiles>; nothing else may rotate them."
+        "Absolute path of the audit file (auditSink=file). Rotated files are <path>.1 (newest) to <path>.<maxFiles>; nothing else may rotate them. A folder that already exists keeps its permissions."
     )
     path: String = "",
     @field @ConfigField(

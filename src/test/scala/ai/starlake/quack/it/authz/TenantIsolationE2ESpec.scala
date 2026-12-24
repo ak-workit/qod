@@ -1255,11 +1255,13 @@ class TenantIsolationE2ESpec extends AnyFlatSpec with Matchers with BeforeAndAft
     }
     rowOf(t, s"${t}_mine", token) shouldBe None
 
-    // Beside it, free. A superuser is not judged, and a folder the location rules still remember
-    // stays taken a while after its database is gone.
+    // Beside it, free. A superuser is refused the same, and a folder the location rules still
+    // remember stays taken a while after its database is gone.
     val (beside, mine, besideBody) = create(t, "mine", token, s"$shared/mine/")
     withClue(besideBody.take(300))(beside shouldBe 200)
-    createDb(t, "su", su, "dataPath" -> s(s"$shared/held/su/"))._1 shouldBe 200
+    val (suCode, _, suBody) = createDb(t, "su", su, "dataPath" -> s(s"$shared/held/su/"))
+    suCode shouldBe 409
+    errorOf(suBody) shouldBe "data_path_taken"
     // The next create reads the set, which then holds this folder.
     create(t, "next", token, s"$shared/next/")._1 shouldBe 200
     deleteDb(t, mine, token)._1 shouldBe 200

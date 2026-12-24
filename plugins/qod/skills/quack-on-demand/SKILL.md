@@ -734,7 +734,9 @@ qod database create --tenant acme --name tpch \
 # (s3://, s3a://, r2://, gs://, az://, azure://, abfss://), not its root, with their own keys in
 # --object-store, complete for its scheme; at, under or above a folder another database holds it answers
 # 409 data_path_taken, naming no one, for ten minutes after that database is dropped too. Any other path,
-# on any kind, is a superuser's to name: 403 superuser_required, nothing written. --object-store goes
+# on any kind, is a superuser's to name: 403 superuser_required, nothing written. A superuser's path is
+# 409 data_path_taken over another database's folder too, as maintenance on one would delete the other's
+# files; only two duckdb-file databases may share one. --object-store goes
 # only with such a remote path, as its own keys.
 #
 # Only a superuser names a Postgres server: pgHost, pgPort, pgUser, pgPassword and a DuckLake
@@ -2500,7 +2502,7 @@ Tenant admins see only their own tenant's rows. Superusers see everything, inclu
 | `QOD_AUDIT_RETENTION_DAYS` | `90` | Delete rows older than N days (hourly purge); set to `0` to keep forever |
 | `QOD_TELEMETRY_STORE` | `postgres` | `none` disables all recording, hides the Audit UI page, and keeps the drop counter at zero |
 | `QOD_AUDIT_SINK` | `none` | `stdout` also writes every audit and statement event to stdout as one JSON line (`qodEvent=audit` or `statement`) for a log shipper. The line is redacted: SQL literals become `'?'`, engine error text is scrubbed, and on a failed auth event the typed login name and tenant become a keyed hash. Needs `QOD_TELEMETRY_STORE=postgres`. Lines dropped under stdout backpressure count in `qod_journal_dropped_total{table="stdout"}`. `file` appends the same redacted lines to a file of their own instead (see "Audit to a file" below) |
-| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot |
+| `QOD_AUDIT_FILE_PATH` | (none) | Absolute path of the audit file for `QOD_AUDIT_SINK=file`; required with it. A path the manager cannot create or open refuses the boot. A folder that already exists keeps its permissions |
 | `QOD_AUDIT_FILE_MAX_BYTES` | `104857600` | Size at which the file rotates (1 MiB to 1 TiB) |
 | `QOD_AUDIT_FILE_MAX_FILES` | `10` | Rotated files kept (1 to 1000); at the cap the oldest is deleted |
 | `QOD_AUDIT_FILE_FSYNC_INTERVAL_SEC` | `1` | Seconds between forcing the file to disk (0 to 3600; `0` = after every line) |
@@ -3497,7 +3499,7 @@ The audit reads the answering replica's configuration and the shared control pla
 | `400 catalog_database_missing` on `database create` | The database names another server, where QoD creates no database, and its catalog database is not there | Create the database the message names on that server, then create again |
 | `403 superuser_required` on `database create` or `update`, naming the data path | A tenant admin named a local path, a remote one without complete keys of their own, or `metastore.dataPath`, or an update removes such keys | Leave `--data-path` out and QoD places it, or name a remote path with `--object-store` keys for its scheme; any other path takes a superuser |
 | `403 superuser_required` on `database create` or `update`, naming `objectStore` | A create sent it with no remote path it completes, the database holds no complete keys of its own (one QoD placed, of managed storage, or a value that was never complete), or a change to its own keys came without the secret | Leave `--object-store` out, on a create send it with a remote `--data-path` and every key of its scheme, or on a change of a database's own keys send its secret too; a superuser may set anything else |
-| `409 data_path_taken` on `database create` | The folder QoD would place the database in, or the remote path a tenant admin named, overlaps one another database holds, held within the last ten minutes, or a managed prefix within retention | Choose another name, or another path |
+| `409 data_path_taken` on `database create`, or on `database update` moving `metastore.dataPath` | The folder QoD would place the database in, or the path named, overlaps one another database holds or a managed prefix within retention; for a tenant admin, also one held within the last ten minutes | Choose another name, or another path |
 | `400 invalid_contract` naming no default data path on `database create` | No path named, and the deployment has no default data path to place it by, or only a bucket's root | Use `--managed-storage`, or ask a superuser to name a path |
 | `database list`, `pool status` or `pool list` show no `pgHost`, `pgPort` or `pgUser` | Only a superuser is shown QoD's own Postgres server; a database on another server shows its own | Ask a superuser. Nothing needs them: a client connects through QoD |
 | An error reads `this error names QoD's Postgres server, which only a superuser is shown` | The failure's text named that host, port or user | Ask a superuser: the manager's log holds the text |

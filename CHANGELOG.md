@@ -12,6 +12,12 @@
 
 ### Fixed
 
+- **Two databases can no longer share a data folder** (GHSA-r3h8-5p65-j58q). A superuser could give
+  a DuckLake database the data path of another one, or a path inside or above it. The orphan step of
+  one's maintenance then deleted the other's files. Such a create, or an update that moves
+  `metastore.dataPath` there, now answers `409 data_path_taken`, as it already did for a tenant
+  admin. Databases that overlap already are not changed, nor are those a manifest import writes: give
+  each one a folder of its own, and leave maintenance off until then.
 - **The manager refuses to start when a sign-in provider of the data plane has no client ID**
   (GHSA-x7v2-fr76-jmm8). With Keycloak, Google, Azure or AWS sign-in on and its client ID blank, a
   token the same identity provider had issued for another application was accepted. Before you
@@ -39,7 +45,16 @@
   other character beyond the first 65,536 of Unicode, anywhere in its text failed with `Invalid
   unicode detected in value construction`. It now runs, and such a character in a node's error
   message reads as it was written. A few of them, U+1F400 to U+1F411 among others, were also changed
-  in a statement the manager rewrites, for native Quack clients too. They are now kept.
+  in a statement the manager rewrites, for native Quack clients too. They are now kept. A statement
+  holding a NUL or half of such a character, which a JSON body on REST or MCP can spell, is refused
+  with that same error as soon as it arrives, before anything else reads it, and is not recorded.
+- **A failing rotation of the audit file no longer deletes a rotated file per line**
+  (`QOD_AUDIT_SINK=file`). While one of the renames kept failing, every line deleted the oldest file
+  again, so the older files were soon gone. A retry now fills the free number the failed rotation
+  left and deletes nothing more. Lines that do not fit are still dropped and counted until it
+  succeeds.
+- **Stopping the manager no longer breaks off a timed flush of the audit file.** The last flush could
+  then fail without a word. A stop now lets the running one finish.
 
 ## 0.19.0
 
