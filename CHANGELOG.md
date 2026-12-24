@@ -124,6 +124,11 @@
 - **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
   answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
   and `qod start --with-starflow` told you to stop a manager that was not there.
+- **A node on the manager's own host no longer fails to start on a port that just changed role.** Each
+  node takes two ports since 0.17.0, its own and one for distributed queries. On Linux, a new node
+  could get another node's old port as its second one, which the system refuses for up to a minute.
+  The node then exited at once: a pool started another one, but a branch merge waited two minutes
+  and failed (`did not accept connections within 120s`). A port now always keeps the same role.
 
 ## 0.19.0
 

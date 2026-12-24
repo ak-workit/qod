@@ -64,6 +64,20 @@ class PortAllocatorSpec extends AnyFlatSpec with Matchers:
     try a.lease() shouldBe Some(first + 2)
     finally leftover.close()
 
+  // A node that has just stopped can still answer on its own port. The pair must not start on its
+  // exchange port then: on Linux a port one node served SQL on refuses another node's exchange for
+  // up to a minute, and that node exits at start.
+  it should "never lease a pair that turns an exchange port into a node's own port" in:
+    val first    = freePorts(6)
+    val a        = new PortAllocator(first, first + 5, width = 2)
+    val stopping = new java.net.ServerSocket(first)
+    try
+      a.lease() shouldBe Some(first + 2)
+      a.lease() shouldBe Some(first + 4)
+      a.lease() shouldBe None
+    finally stopping.close()
+    a.lease() shouldBe Some(first)
+
   it should "adopt a node's pair and refuse one overlapping a leased pair" in:
     val a = new PortAllocator(22000, 22009, width = 2)
     a.tryLease(22004) shouldBe true
