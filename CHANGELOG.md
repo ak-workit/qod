@@ -28,6 +28,11 @@
   some of their running statements going on the other replicas. A statement kill could be lost the
   same way, and a logout could take until the next refresh. A replica now acts on every one of these
   messages, in order, and a node that does not answer a kill no longer holds up its tick.
+- **A statement can hold an emoji.** Over FlightSQL, REST and MCP, a statement with an emoji, or any
+  other character beyond the first 65,536 of Unicode, anywhere in its text failed with `Invalid
+  unicode detected in value construction`. It now runs, and such a character in a node's error
+  message reads as it was written. A few of them, U+1F400 to U+1F411 among others, were also changed
+  in a statement the manager rewrites, for native Quack clients too. They are now kept.
 
 ## 0.19.0
 
