@@ -2853,6 +2853,11 @@ paths:
         required: false
         schema:
           type: string
+      - name: includeAccessDecision
+        in: query
+        required: false
+        schema:
+          type: boolean
       - name: X-API-Key
         in: header
         required: false
@@ -2877,7 +2882,8 @@ paths:
             Invalid value for: query parameter status, Invalid value for: query parameter
             q, Invalid value for: query parameter limit, Invalid value for: query
             parameter before, Invalid value for: query parameter after, Invalid value
-            for: header X-API-Key, Invalid value for: cookie qod_session'
+            for: query parameter includeAccessDecision, Invalid value for: header
+            X-API-Key, Invalid value for: cookie qod_session'
           content:
             text/plain:
               schema:
@@ -8227,6 +8233,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/setAccessDecisions:
+    post:
+      operationId: postApiTenantSetaccessdecisions
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAccessDecisionsRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/tenant/setAcl:
     post:
       operationId: postApiTenantSetacl
@@ -12668,6 +12714,17 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SchemaDiffNullability'
+    SetAccessDecisionsRequest:
+      title: SetAccessDecisionsRequest
+      type: object
+      required:
+      - tenant
+      - mode
+      properties:
+        tenant:
+          type: string
+        mode:
+          type: string
     SetMaxConcurrentRequest:
       title: SetMaxConcurrentRequest
       type: object
@@ -13035,6 +13092,7 @@ components:
           format: int64
         client:
           type: string
+        accessDecision: {}
     StatementRunResponse:
       title: StatementRunResponse
       type: object
@@ -13402,6 +13460,7 @@ components:
       - policyVersion
       - deleteEnabled
       - mcpOAuth
+      - accessDecisions
       properties:
         name:
           type: string
@@ -13441,6 +13500,10 @@ components:
           format: int64
         mcpOAuth:
           type: boolean
+        accessDecisions:
+          type: string
+        accessDecisionsWarning:
+          type: string
     TrendBucketEntry:
       title: TrendBucketEntry
       type: object

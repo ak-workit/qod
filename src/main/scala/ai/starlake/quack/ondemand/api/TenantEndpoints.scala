@@ -98,6 +98,18 @@ object TenantEndpoints:
       .in(authToken)
       .out(jsonBody[TenantPatMaxTtlResponse])
 
+  val setAccessDecisions: PublicEndpoint[
+    (SetAccessDecisionsRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    TenantResponse,
+    Any
+  ] =
+    base.post
+      .in("tenant" / "setAccessDecisions")
+      .in(jsonBody[SetAccessDecisionsRequest])
+      .in(authToken)
+      .out(jsonBody[TenantResponse])
+
   val opaTest: PublicEndpoint[
     (OpaTestRequest, Option[String]),
     (sttp.model.StatusCode, ErrorResponse),

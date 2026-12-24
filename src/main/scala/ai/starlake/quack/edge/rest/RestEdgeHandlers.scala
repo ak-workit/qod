@@ -434,7 +434,7 @@ final class RestEdgeHandlers(
     * page failed (#236); any other refusal stays the 404, as the object may not exist there.
     */
   private def pinnedRefusal(rid: String)(f: RouterFailure): RestError = f match
-    case RouterFailure.AccessDenied(reason)
+    case RouterFailure.AccessDenied(reason, _)
         if ProtectedWriteGuard.isUnstableHistoryRefusal(reason) =>
       logger.info(s"rest [$rid] time-travel read refused: the table's name history is not stable")
       RestError.InvalidSelector(UnstableHistoryMessage)
@@ -695,7 +695,8 @@ final class RestEdgeHandlers(
     * ungranted object cannot be told from an absent one.
     */
   private def hiddenFailure(rid: String)(f: RouterFailure): RestError = f match
-    case RouterFailure.AccessDenied(_) | RouterFailure.NotFound(_) | RouterFailure.BadRequest(_) =>
+    case RouterFailure.AccessDenied(_, _) | RouterFailure.NotFound(_) |
+        RouterFailure.BadRequest(_) =>
       RestError.NotFound
     case other => common(rid, other)
 
@@ -706,7 +707,7 @@ final class RestEdgeHandlers(
     * arrives as VARCHAR): a 400, not an upstream failure.
     */
   private def dataFailure(rid: String, filtered: Boolean)(f: RouterFailure): RestError = f match
-    case RouterFailure.AccessDenied(reason) =>
+    case RouterFailure.AccessDenied(reason, _) =>
       logger.info(s"rest [$rid] data statement denied")
       logger.debug(s"rest [$rid] data statement denied: $reason")
       RestError.AclDenied("access denied")

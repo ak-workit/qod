@@ -26,7 +26,11 @@ package ai.starlake.quack.edge
   * removes a parse-the-string anti-pattern at the producer layer.
   */
 enum RouterFailure(val reason: String):
-  case AccessDenied(override val reason: String)  extends RouterFailure(reason)
+  /** `access` is the record of why, for the history row of a statement refused before it ran
+    * ([[ai.starlake.quack.edge.authz.AccessLog]]): never part of the answer.
+    */
+  case AccessDenied(override val reason: String, access: Option[String] = None)
+      extends RouterFailure(reason)
   case NotFound(override val reason: String)      extends RouterFailure(reason)
   case BadRequest(override val reason: String)    extends RouterFailure(reason)
   case Unavailable(override val reason: String)   extends RouterFailure(reason)

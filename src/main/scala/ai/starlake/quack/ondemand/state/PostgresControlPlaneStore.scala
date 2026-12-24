@@ -150,7 +150,7 @@ final class PostgresControlPlaneStore(
   private val SelectTenants: String =
     "SELECT id, display_name, disabled, auth_provider, auth_config, " +
       "acl_mode, opa_url, opa_policy_path, opa_token, opa_send_statement_text, " +
-      "auth_client_secret, pat_max_ttl_sec, mcp_oauth_disabled " +
+      "auth_client_secret, pat_max_ttl_sec, mcp_oauth_disabled, access_decisions " +
       "FROM qodstate_tenant ORDER BY display_name"
 
   def upsertTenant(t: Tenant): Unit = withConn { c =>
@@ -201,6 +201,18 @@ final class PostgresControlPlaneStore(
     val ps = c.prepareStatement("UPDATE qodstate_tenant SET pat_max_ttl_sec = ? WHERE id = ?")
     try
       bindPatMaxTtl(ps, 1, sec)
+      ps.setString(2, tenantId)
+      ps.executeUpdate()
+      ()
+    finally ps.close()
+  }
+
+  def updateTenantAccessDecisions(tenantId: String, on: Option[Boolean]): Unit = withConn { c =>
+    val ps = c.prepareStatement("UPDATE qodstate_tenant SET access_decisions = ? WHERE id = ?")
+    try
+      on match
+        case Some(v) => ps.setBoolean(1, v)
+        case None    => ps.setNull(1, java.sql.Types.BOOLEAN)
       ps.setString(2, tenantId)
       ps.executeUpdate()
       ()
@@ -560,7 +572,9 @@ final class PostgresControlPlaneStore(
       ),
       authClientSecret = Option(rs.getString("auth_client_secret")),
       patMaxTtlSec = Option(rs.getObject("pat_max_ttl_sec")).map(_.asInstanceOf[Number].longValue),
-      mcpOAuthDisabled = rs.getBoolean("mcp_oauth_disabled")
+      mcpOAuthDisabled = rs.getBoolean("mcp_oauth_disabled"),
+      accessDecisions = Option(rs.getObject("access_decisions", classOf[java.lang.Boolean]))
+        .map(_.booleanValue)
     )
 
   // ---------------- TenantDb ----------------

@@ -993,3 +993,21 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.replaceColumnPolicy(respelled) shouldBe true
     store.listColumnPolicies("r-1") shouldBe List(respelled)
   }
+
+  "a tenant's access decision setting" should
+    "round-trip, survive a tenant upsert and move no policy version" in withStore { store =>
+      store.upsertTenant(tenant)
+      def stored   = store.listTenants().find(_.id == tenant.id).flatMap(_.accessDecisions)
+      val versions = store.policyVersions()
+      stored shouldBe None
+      List(Some(true), Some(false)).foreach { on =>
+        store.updateTenantAccessDecisions(tenant.id, on)
+        stored shouldBe on
+        store.upsertTenant(tenant.copy(displayName = "renamed"))
+        stored shouldBe on
+      }
+      store.updateTenantAccessDecisions(tenant.id, None)
+      stored shouldBe None
+      store.updateTenantAccessDecisions("nope", Some(true))
+      store.policyVersions() shouldBe versions
+    }

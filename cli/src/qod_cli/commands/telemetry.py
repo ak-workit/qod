@@ -95,6 +95,7 @@ def usage(
         "limit": "--limit",
         "before": "--before",
         "after": "--after",
+        "includeAccessDecision": "--include-access-decision",
     },
 )
 def statements(
@@ -109,6 +110,9 @@ def statements(
     limit: int = typer.Option(None, "--limit"),
     before: str = typer.Option(None, "--before"),
     after: str = typer.Option(None, "--after", help="Rows after this id, oldest first."),
+    include_access_decision: bool = typer.Option(
+        False, "--include-access-decision", help="Why each statement was allowed or refused."
+    ),
 ):
     call(
         ctx,
@@ -118,6 +122,7 @@ def statements(
             "from": from_, "to": to, "tenant": tenant, "pool": pool, "user": user,
             "status": status, "q": q, "limit": limit, "before": before,
             "after": after,
+            "includeAccessDecision": True if include_access_decision else None,
         },
     )
 

@@ -82,3 +82,32 @@ class HistoryHandlersSpec extends AnyFlatSpec with Matchers:
     }
     run("engine t1", SessionScope.NoAccess) shouldBe Left(HistoryHandlers.NoRun)
   }
+
+  "history statements" should "answer the access record when asked, and the profile shape not" in {
+    val record = """{"decidedBy":"superuser"}"""
+    val one    = new RecordingTelemetryStore
+    one.appendStatements(List(event("t1", "SELECT 1").copy(accessDecision = Some(record))))
+    def answered(ask: Option[Boolean]) = new HistoryHandlers(one)
+      .statements(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("token"),
+        includeAccessDecision = ask
+      )(as(TenantAdmin))
+      .unsafeRunSync()
+      .getOrElse(fail("expected rows"))
+      .statements
+      .map(_.accessDecision)
+    answered(Some(true)) shouldBe List(io.circe.parser.parse(record).toOption)
+    answered(None) shouldBe List(None)
+    // What GET /api/profile/statements renders each row with.
+    one.searchStatements(StatementQuery()).map(HistoryHandlers.rowEntry(_).accessDecision) shouldBe
+      List(None)
+  }

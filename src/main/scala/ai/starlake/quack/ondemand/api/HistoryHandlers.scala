@@ -24,6 +24,8 @@ import sttp.model.StatusCode
   *
   * Rollup rows always carry a tenant value so there is no `includeNullTenant` concern.
   *
+  * A statement row's access record is read and answered only with `includeAccessDecision=true`.
+  *
   * Pagination for statements: `before` is an opaque cursor string (last row id from a prior
   * response). An invalid cursor is silently ignored. `limit` defaults to 50, clamped to [1, 500].
   *
@@ -100,9 +102,11 @@ final class HistoryHandlers(
       limit: Option[Int],
       before: Option[String],
       apiKey: Option[String],
-      after: Option[String] = None
+      after: Option[String] = None,
+      includeAccessDecision: Option[Boolean] = None
   )(scopeOf: SessionScope.Resolver): Out[StatementSearchResponse] = IO.blocking {
     val tenants = SessionScope.tenantsFilter(scopeOf(apiKey), tenant)
+    val access  = includeAccessDecision.contains(true)
 
     for
       f       <- QueryParams.instant(from, "from")
@@ -120,12 +124,13 @@ final class HistoryHandlers(
           to = t,
           limit = limit.getOrElse(50).max(1).min(500),
           beforeId = before.flatMap(_.toLongOption),
-          afterId = afterId
+          afterId = afterId,
+          withAccessDecision = access
         )
       )
       val clients = HistoryHandlers.clientsFor(rows, clientsOf)
       StatementSearchResponse(
-        statements = rows.map(HistoryHandlers.rowEntry(_, clients)),
+        statements = rows.map(HistoryHandlers.rowEntry(_, clients, withAccess = access)),
         nextAfter = afterId.map(a => rows.lastOption.map(_.id).getOrElse(a).toString),
         nextBefore = if afterId.isDefined then None else rows.lastOption.map(_.id.toString)
       )
@@ -171,11 +176,13 @@ object HistoryHandlers extends LazyLogging:
 
   /** A history row as the statement lists answer it, `clients` naming the client host of each OAuth
     * grant of the page ([[clientsFor]]): a row a grant ran carries its grant's, while the grant
-    * exists.
+    * exists. `withAccess` adds the access record, which names roles and policies: the admin list
+    * only.
     */
   def rowEntry(
       r: StatementRow,
-      clients: Map[String, String] = Map.empty
+      clients: Map[String, String] = Map.empty,
+      withAccess: Boolean = false
   ): StatementHistoryRowEntry =
     StatementHistoryRowEntry(
       id = r.id.toString,
@@ -197,7 +204,10 @@ object HistoryHandlers extends LazyLogging:
       splitReason = r.event.splitReason,
       tasks = r.event.tasks.map(t => StatementTaskEntry(t.node, t.mode, t.durationMs, t.status)),
       computeMs = r.event.computeMs,
-      client = r.event.patId.flatMap(clients.get)
+      client = r.event.patId.flatMap(clients.get),
+      accessDecision = r.event.accessDecision
+        .filter(_ => withAccess)
+        .flatMap(io.circe.parser.parse(_).toOption)
     )
 
   /** The one answer of a statement no caller may see the run of. */

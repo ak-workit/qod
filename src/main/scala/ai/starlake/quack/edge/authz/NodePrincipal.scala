@@ -58,16 +58,23 @@ object NodePrincipal:
     * handle's `ctx` digests it, and the decision endpoint judges the statement with it
     * ([[MintedHandles]]). The token restriction is the one the set was narrowed by
     * (`EffectiveSet.restriction`); `purpose` is why its statements are decided (a dry run's are
-    * never run). The system principal and an unbound statement carry none.
+    * never run). `recordAccess` gives the context a fresh [[AccessLog]]. The system principal and
+    * an unbound statement carry no context.
     */
   def of(
       effectiveSet: Option[EffectiveSet],
       poolKey: PoolKey,
-      purpose: DecidePurpose
+      purpose: DecidePurpose,
+      recordAccess: Boolean = false
   ): NodePrincipal =
     effectiveSet.filterNot(_.system) match
       case Some(e) =>
-        of(effectiveSet).copy(context = Some(DecideContext(e, poolKey, e.restriction, purpose)))
+        val log = Option.when(recordAccess && purpose == DecidePurpose.Live)(
+          new AccessLog(e.user.isSuperuser)
+        )
+        of(effectiveSet).copy(context =
+          Some(DecideContext(e, poolKey, e.restriction, purpose, log))
+        )
       case None => of(effectiveSet)
 
   /** The complete policy-bearing context. Token attenuation must not drop restrictions attached to

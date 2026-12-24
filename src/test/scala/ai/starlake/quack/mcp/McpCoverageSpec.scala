@@ -155,7 +155,8 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/user/apps/",
     "POST /api/user/pat/", // an admin's view of a user's tokens: REST, CLI and console only
     "POST /api/tenant/setMcpOAuth",
-    "POST /api/scim/", // IdP wire protocol
+    "POST /api/tenant/setAccessDecisions", // what the audit trail keeps: REST and CLI only
+    "POST /api/scim/",                     // IdP wire protocol
     "PUT /api/scim/",
     "PATCH /api/scim/",
     "DELETE /api/scim/"

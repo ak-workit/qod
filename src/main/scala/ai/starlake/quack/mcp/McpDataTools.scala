@@ -91,7 +91,7 @@ final class McpDataTools(
     // FIRST: an authorization-service outage (OPA down) is never rewritten into the
     // startup / resuming hints below, even when its cause text mentions them.
     case other if other.reason.startsWith("authorization service unavailable") => other.reason
-    case RouterFailure.AccessDenied(reason)                                    => reason
+    case RouterFailure.AccessDenied(reason, _)                                 => reason
     case RouterFailure.Unavailable(reason) if reason.contains("resuming")      =>
       "the pool is waking from suspend; retry in a few seconds"
     case other if other.reason.contains("ConnectException") =>

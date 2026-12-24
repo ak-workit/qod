@@ -63,6 +63,11 @@ trait ControlPlaneStore:
     * and audit them. Turned on, nothing is restored (Q17). A missing id writes nothing.
     */
   def updateTenantMcpOAuthDisabled(tenantId: String, disabled: Boolean): List[String]
+
+  /** Column-scoped write of whether the tenant's statements keep their access record (None: the
+    * manager's default). A missing id is a no-op.
+    */
+  def updateTenantAccessDecisions(tenantId: String, on: Option[Boolean]): Unit
   def listTenants(): List[Tenant]
 
   /** Every tenant's policy version (tenant id -> version), which Liquibase 0050's triggers bump on

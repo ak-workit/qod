@@ -9,6 +9,30 @@
   `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the
   tokens made from that one and their running statements, and is audited as the admin's. A token
   value is never shown.
+- **Statement history can record why each statement was allowed or refused.** Switch it on per
+  tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
+  (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows
+  `QOD_STMT_HISTORY_ACCESS_DECISIONS` (`telemetry.accessDecisions`, `false`). Superusers and tenant
+  admins read it with `qod history statements --include-access-decision`
+  (`GET /api/history/statements?includeAccessDecision=true`).
+  - An allowed statement lists, per table, the roles, groups and grants that cover it, its row
+    policies and the policies applied to the columns read (a column that only a row policy reads
+    counts), plus the file locations admitted. OPA and superuser rows only say who decided.
+  - A refused statement names the rule, and the missing grants or the refused location. A column
+    refusal by the node also names the deny policy when only one reached the node, except on a
+    connector scan. A node refusal QoD has no name for reads as `node`. The tables and files allowed before the refusal stay next
+    to it. That means allowed, not committed.
+  - URLs are stored without user info and query string (an Azure URL keeps its container). A record
+    holds at most 100 tables, 100 files and 32 KiB, and 1024 characters of a policy or location.
+    `truncated` says when any of it was cut.
+  - A few refusals come before a statement is routed, such as a token's pool or branch limit on MCP.
+    They write no row in statement history, as before.
+  - While a tenant has it on, the manager decides every statement of that tenant and no node reuses
+    a cached verdict. That adds calls (five identical queries made 10 decide calls instead of 2),
+    and a statement is refused if the manager cannot be reached.
+  - It needs the Postgres store: switching a tenant on without one answers with a warning. It is
+    best effort, is kept as long as the history row, and is not in the audit sink lines or the
+    console.
 
 ### Fixed
 

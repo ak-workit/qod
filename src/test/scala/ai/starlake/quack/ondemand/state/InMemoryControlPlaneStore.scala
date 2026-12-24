@@ -54,13 +54,14 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
           t.copy(
             acl = old.acl,
             patMaxTtlSec = old.patMaxTtlSec,
-            mcpOAuthDisabled = old.mcpOAuthDisabled
+            mcpOAuthDisabled = old.mcpOAuthDisabled,
+            accessDecisions = old.accessDecisions
           )
         )
       case None =>
         bumpPolicyVersion(t.id)
         // As the Postgres INSERT, which never writes pat_max_ttl_sec or mcp_oauth_disabled.
-        Some(t.copy(patMaxTtlSec = None, mcpOAuthDisabled = false))
+        Some(t.copy(patMaxTtlSec = None, mcpOAuthDisabled = false, accessDecisions = None))
     }
 
   def updateTenantAcl(tenantId: String, acl: TenantAcl): Unit =
@@ -69,6 +70,10 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
   // Mirrors Postgres: a value under 1 is stored as cleared, never 0.
   def updateTenantPatMaxTtl(tenantId: String, sec: Option[Long]): Unit =
     tenants.updateWith(tenantId)(_.map(_.copy(patMaxTtlSec = sec.filter(_ > 0))))
+    ()
+
+  def updateTenantAccessDecisions(tenantId: String, on: Option[Boolean]): Unit =
+    tenants.updateWith(tenantId)(_.map(_.copy(accessDecisions = on)))
     ()
 
   // Mirrors Postgres for the column; this store holds no grants, so it revokes none.

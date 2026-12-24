@@ -180,8 +180,8 @@ class SessionGrantsSpec extends AnyFlatSpec with Matchers:
     gates.next = () => ok(set(alice.copy(id = "u-2"), "other"))
     v.bump()
     g.current() match
-      case Left(RouterFailure.AccessDenied(m)) => m should include("no longer")
-      case other                               => fail(s"expected a refusal, got $other")
+      case Left(RouterFailure.AccessDenied(m, _)) => m should include("no longer")
+      case other                                  => fail(s"expected a refusal, got $other")
   }
 
   it should "be retryable UNAVAILABLE when the gates cannot run, never the stale set" in {

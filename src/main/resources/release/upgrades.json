@@ -302,7 +302,7 @@
     },
     {
       "version": "0.19.1",
-      "changesets": [],
+      "changesets": ["0072-stmt-history-access-decision"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

@@ -214,8 +214,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     // no effectiveSet: claimed, parsed, then denied by the executor - never forwarded
     val out = withAdmin.execute("c-adm", "alice", poolKey, "CREATE ROLE r1").unsafeRunSync()
     out match
-      case Left(RouterFailure.AccessDenied(reason)) => reason should include("admin_required")
-      case other                                    => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(reason, _)) => reason should include("admin_required")
+      case other                                       => fail(s"expected AccessDenied, got $other")
 
   it should "reject malformed claimed statements instead of forwarding" in:
     val (router, _, _) = setup()
@@ -809,7 +809,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         router
           .execute(id, "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
           .unsafeRunSync() match
-          case Left(RouterFailure.AccessDenied(reason)) =>
+          case Left(RouterFailure.AccessDenied(reason, _)) =>
             reason should startWith("access denied: ")
           case other => fail(s"expected AccessDenied, got $other")
         router.history.snapshot(1).head.status shouldBe "denied"
@@ -944,8 +944,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         val (router, _, node) =
           setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
         router.execute("c-node-denied", "alice", poolKey, "SELECT * FROM t").unsafeRunSync() match
-          case Left(RouterFailure.AccessDenied(reason)) => reason shouldBe s"access denied: $m"
-          case o                                        => fail(s"expected AccessDenied, got $o")
+          case Left(RouterFailure.AccessDenied(reason, _)) => reason shouldBe s"access denied: $m"
+          case o                                           => fail(s"expected AccessDenied, got $o")
         val latest = router.history.snapshot(1).head
         latest.status shouldBe "denied"
         latest.nodeId shouldBe node.nodeId
@@ -1838,7 +1838,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       val out = router.execute("pw-f20", "alice", poolKey, sql, Some(eff)).unsafeRunSync()
       withClue(sql) {
         out.left.toOption.get match
-          case RouterFailure.AccessDenied(reason) =>
+          case RouterFailure.AccessDenied(reason, _) =>
             reason should include("ambiguous two-part name")
           case other => fail(s"expected AccessDenied, got $other")
         capturedSql() shouldBe ""
@@ -3868,8 +3868,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         narrowing
           .execute(s"copy-unread-$i", "alice", poolKey, sql, effectiveSet = tableGrants)
           .unsafeRunSync() match
-          case Left(RouterFailure.AccessDenied(m)) => m should include("COPY")
-          case other                               => fail(s"expected AccessDenied, got $other")
+          case Left(RouterFailure.AccessDenied(m, _)) => m should include("COPY")
+          case other                                  => fail(s"expected AccessDenied, got $other")
         narrowingCaptured() shouldBe ""
       }
     }
@@ -3993,8 +3993,8 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     router
       .execute("cds-1", "alice", poolKey, ClientFedInsert, effectiveSet = Some(ordersWriter))
       .unsafeRunSync() match
-      case Left(RouterFailure.AccessDenied(m)) => m should include("scan_data_from_quack_client")
-      case other                               => fail(s"expected AccessDenied, got $other")
+      case Left(RouterFailure.AccessDenied(m, _)) => m should include("scan_data_from_quack_client")
+      case other                                  => fail(s"expected AccessDenied, got $other")
     // executeWith without the front door's flag refuses it too, whatever the audit source
     router
       .executeWith(
@@ -4034,7 +4034,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         router
           .execute("cds-x1", "alice", poolKey, ClientFedInsert, effectiveSet = eff)
           .unsafeRunSync() match
-          case Left(RouterFailure.AccessDenied(m)) =>
+          case Left(RouterFailure.AccessDenied(m, _)) =>
             m should include("scan_data_from_quack_client")
           case other => fail(s"expected AccessDenied, got $other")
         router
