@@ -357,6 +357,27 @@ class BootPreflightRefusalsSpec extends AnyFlatSpec with Matchers:
     do withClue(label)(BootPreflight.checkEdgeAuthAvailable(cfg) shouldBe Right(()))
   }
 
+  "checkBearerClientIds" should "admit providers that are off, and those with a client id" in {
+    for cfg <- List(emptyAuthConfig, databaseAuth, keycloakAuth, googleAuth, azureAuth, awsAuth)
+    do BootPreflight.checkBearerClientIds(cfg) shouldBe Right(())
+  }
+
+  it should "refuse a provider with a blank client id, naming what to set" in {
+    val k = keycloakAuth.copy(keycloak = keycloakAuth.keycloak.copy(clientId = ""))
+    val g = googleAuth.copy(google = googleAuth.google.copy(clientId = " "))
+    val z = azureAuth.copy(azure = azureAuth.azure.copy(clientId = ""))
+    val a = awsAuth.copy(aws = awsAuth.aws.copy(clientId = ""))
+    for (name, cfg) <- List("KEYCLOAK" -> k, "GOOGLE" -> g, "AZURE" -> z, "AWS" -> a) do
+      val msg = BootPreflight.checkBearerClientIds(cfg).left.getOrElse(fail(name))
+      msg should include(s"QOD_AUTH_${name}_CLIENT_ID")
+      List("KEYCLOAK", "GOOGLE", "AZURE", "AWS").filterNot(_ == name).foreach { other =>
+        msg should not include s"QOD_AUTH_$other"
+      }
+    val both = k.copy(google = g.google)
+    BootPreflight.checkBearerClientIds(both).left.getOrElse("") should
+      include("QOD_AUTH_KEYCLOAK_CLIENT_ID and QOD_AUTH_GOOGLE_CLIENT_ID")
+  }
+
   "AuthenticationService.configuresProvider" should "agree with the chains the service builds" in {
     // The boot check reads the config at the top of bootManager, before any socket; the handshake
     // reads the built chains. They must agree for every provider kind the service can build

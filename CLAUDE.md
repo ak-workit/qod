@@ -2002,7 +2002,9 @@ Every bearer token must carry `exp` (`JwtBearerAuthenticator.checkExpiry`,
 refuses one that expires more than `JWT_MAX_LIFETIME_SEC` (`jwt.maxLifetimeSec`, default 0, no
 bound; boot refuses a negative value, `BootPreflight.checkJwtMaxLifetime`) seconds from now; in the
 Starflow pairing keep it at 0 or at least `QOD_SESSION_MAX_LIFETIME_SEC`, a session's `exp` being
-its absolute deadline. `iss` and `aud` stay optional: boot warns on stderr, naming `JWT_ISSUER` /
+its absolute deadline. A Keycloak, Google, Azure or AWS provider needs its client ID, the `aud` it
+checks: boot refuses a blank one (`BootPreflight.checkBearerClientIds`). For the JWT provider `iss`
+and `aud` stay optional: boot warns on stderr, naming `JWT_ISSUER` /
 `JWT_AUDIENCE`, when the JWT provider is on and checks neither or one, except when `JWT_SECRET_KEY`
 equals the configured session secret (the pairing, whose sessions carry neither claim). In that
 pairing the key is the session secret: whoever holds it can sign a superuser's session, which this
