@@ -9,6 +9,12 @@
   `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the
   tokens made from that one and their running statements, and is audited as the admin's. A token
   value is never shown.
+- **A FlightSQL client can cancel a running read.** The `CancelFlightInfo` action, and the older
+  `CancelQuery`, answered `UNIMPLEMENTED`. They now stop the read on its node, or while it waits for
+  a suspended pool, and its stream ends with `CANCELLED`. A session can cancel only its own
+  statements, and two runs of the same SQL at once in one session both stop. A write or a request of
+  several statements is not stopped and answers `NOT_CANCELLABLE`. A statement the session is not
+  running answers `NOT_FOUND`. `GetSqlInfo` now says that the server supports cancelling.
 - **Statement history can record why each statement was allowed or refused.** Switch it on per
   tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
   (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows
@@ -71,6 +77,12 @@
 
 ### Fixed
 
+- **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
+  only its `ok` row, written when the node answers, as if every row had been taken. It now gets a
+  second row, `cancelled`, with the time from its start, as a kill part way adds `killed`. This holds
+  for a cancelled stream, a closed or reset connection and the new cancel action, never for a write
+  or a request of several statements, which may have committed. The stored history and the usage
+  counts keep the `ok` row alone, as they do for a kill part way.
 - **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
   rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
   locked, demoted or deleted, or whose password had been reset, could go on administering, create

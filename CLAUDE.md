@@ -140,7 +140,16 @@ which the cancel interrupts, a distributed run, which gets it as its kill) and s
 once its answer is handed out, whether or not a first batch has come, on DoGet and on both DoPut
 paths (an `EXPLAIN ANALYZE SELECT` sent as an update); a write is never stopped that way, as it may
 have committed. A `SELECT` with side effects (`SELECT * FROM ducklake_merge_adjacent_files(...)`)
-is a lone read and is stopped too. A `GetTables` with `include_schema` probes no further table once
+is a lone read and is stopped too. One left once the node answered keeps its `ok` row and gets a
+`cancelled` one beside it (`Routed.left`, called by the thread that read it, before the close), in
+the ring buffer only, as a kill's; an answer read to its end, one the node broke and one a kill took
+first get none. The cancel action (`FlightProducerImpl.cancelFlightInfo`, which
+Arrow's `CancelQuery` forwards to) takes the same path through `ClientGoneWatch.cancel`, and the
+DoGet ends with `RouterFailure.Cancelled` (Flight `CANCELLED`). `RunningStatements` finds the DoGet
+calls by session and ticket: a ticket names a statement, not one run, so two runs of one statement
+in a session both stop, and another session's answers `NOT_FOUND` as one that is not running does. A
+write or a batch is `NOT_CANCELLABLE`. The action waits `DefaultCancelWait` (5 s) for the end
+(`CANCELLED`), then answers `CANCELLING`. It is per replica, like the sessions. A `GetTables` with `include_schema` probes no further table once
 its client went away. The wake of a suspended pool runs on a fiber of its own
 (`resumePool(...).start` then `joinWithNever`), so a statement cancelled while it waits stops
 waiting and the wake goes on. gRPC learns of a cancel or a closed connection on its own server
