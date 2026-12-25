@@ -152,6 +152,8 @@
 - **`qod serve` takes a path with `[`, `]`, `*` or `?` in its name.** `data[1].parquet` was treated
   as a pattern. Such a file inside a served directory was worse: its view could read another file
   (`data1.parquet`).
+- **`qod` uses `JAVA_HOME` on Windows.** It looked for `java` there, where the file is `java.exe`, so
+  it used the Java on `PATH` or downloaded one.
 - **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
   answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
   and `qod start --with-starflow` told you to stop a manager that was not there.

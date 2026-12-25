@@ -196,12 +196,12 @@ def _which_java() -> str | None:
     return shutil.which("java")
 
 
-def find_java(min_major: int = MIN_JAVA_MAJOR) -> str | None:
+def find_java(min_major: int = MIN_JAVA_MAJOR, os_name: str = sys.platform) -> str | None:
     """A usable JVM (JAVA_HOME first, then PATH), or None if none is recent enough."""
     candidates = []
     java_home = os.environ.get("JAVA_HOME")
     if java_home:
-        candidates.append(Path(java_home) / "bin" / "java")
+        candidates.append(Path(java_home) / "bin" / ("java.exe" if os_name == "win32" else "java"))
     from_path = _which_java()
     if from_path:
         candidates.append(Path(from_path))
