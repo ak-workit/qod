@@ -214,7 +214,7 @@ object EmbeddedControlPlane:
     * unreadable, unparseable, or a pid that has since died). A dead pid deliberately returns None:
     * that is the crashed-run case, and Postgres recovers it from the WAL on the next start.
     */
-  private def livePostmaster(pgData: Path): Option[Long] =
+  private[boot] def livePostmaster(pgData: Path): Option[Long] =
     val pidFile = pgData.resolve("postmaster.pid")
     if !Files.exists(pidFile) then None
     else
