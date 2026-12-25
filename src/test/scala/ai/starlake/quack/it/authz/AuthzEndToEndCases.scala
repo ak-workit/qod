@@ -80,6 +80,7 @@ abstract class AuthzEndToEndCases(
   private val DavePw    = "dave-e2e-pw-1"
   private val ErinPw    = "erin-e2e-pw-1"
   private val OlgaPw    = "olga-e2e-pw-1"
+  private val WandaPw   = "wanda-e2e-pw-1"
   private val PetePw    = "pete-e2e-pw-1"
   private val FranPw    = "fran-e2e-pw-1"
   private val TessPw    = "tess-e2e-pw-1"
@@ -97,6 +98,7 @@ abstract class AuthzEndToEndCases(
     "dave"  -> DavePw,
     "erin"  -> ErinPw,
     "olga"  -> OlgaPw,
+    "wanda" -> WandaPw,
     "pete"  -> PetePw,
     "fran"  -> FranPw,
     "tess"  -> TessPw,
@@ -389,6 +391,20 @@ abstract class AuthzEndToEndCases(
         "password" -> s(OlgaPw),
         "kind"     -> s("user"),
         "roles"    -> Json.arr(s("e2e_one_table")),
+        "groups"   -> Json.arr(s("qod_all_pools"))
+      )
+    )
+    // ALL on the lake schema pen, and no other grant on the lake.
+    val pen = createRole("e2e_pen")
+    grant(lake, "pen", "*", "ALL", pen)
+    stack.post(
+      "/api/user/create",
+      obj(
+        "tenant"   -> s(Acme),
+        "username" -> s("wanda"),
+        "password" -> s(WandaPw),
+        "kind"     -> s("user"),
+        "roles"    -> Json.arr(s("e2e_pen")),
         "groups"   -> Json.arr(s("qod_all_pools"))
       )
     )
@@ -2403,12 +2419,13 @@ abstract class AuthzEndToEndCases(
       "SELECT * FROM json_execute_serialized_sql('{}')",
       s"DETACH $meta"
     ).foreach(sql => refused("bob", "lake", sql))
-    // A plain view's body is judged where it is read, from the expanded plan (spec Section 6): bob
-    // may create one over the metadata catalog in a schema he holds (the gateway refused that), and
-    // every read through it is refused.
-    val view = s"$lake.main.qod_e2e_meta"
+    // Creating a view needs what its query needs, and a view a superuser made over the metadata
+    // catalog is refused where it is read, from the expanded plan (spec Section 6).
+    val view   = s"$lake.main.qod_e2e_meta"
+    val create = s"CREATE OR REPLACE VIEW $view AS SELECT * FROM $dataFile"
+    refused("bob", "lake", create, node = "DuckLake catalog metadata")
     try
-      allowed("bob", "lake", s"CREATE OR REPLACE VIEW $view AS SELECT * FROM $dataFile")
+      admin("lake", create)
       refused("bob", "lake", s"SELECT count(*) FROM $view", node = "DuckLake catalog metadata")
       refused("erin", "lake", s"SELECT count(*) FROM $view", node = "DuckLake catalog metadata")
       refused(
@@ -2426,6 +2443,45 @@ abstract class AuthzEndToEndCases(
     finally admin("lake", s"DROP VIEW IF EXISTS $view")
     // The data tables stay readable with an ordinary grant.
     allowed("alice", "lake", s"SELECT count(*) FROM $lake.main.orders", Some(List("10")))
+  }
+
+  "a view" should "need its tables' grants to be created, and keep naming those tables" in {
+    ready()
+    admin("lake", s"CREATE SCHEMA IF NOT EXISTS $lake.pen")
+    val secret                        = s"$lake.main.secret"
+    def columns(view: String): String =
+      s"SELECT string_agg(column_name, ',') FROM duckdb_columns() WHERE table_name = '$view'"
+    try
+      // wanda: ALL on lake pen alone. DuckLake lists a view's columns by binding its query again.
+      List(
+        s"CREATE VIEW $lake.pen.w AS SELECT * FROM $secret",
+        s"CREATE VIEW $lake.pen.w AS SELECT * FROM secret",
+        s"CREATE VIEW $lake.pen.w WITH (DEFER_BINDING) AS SELECT * FROM $secret",
+        s"CREATE VIEW IF NOT EXISTS $lake.pen.w AS SELECT x FROM $secret",
+        s"CREATE VIEW $lake.pen.w AS WITH c AS (SELECT * FROM $secret) SELECT * FROM c",
+        s"CREATE TEMP VIEW w AS SELECT * FROM $secret"
+      ).foreach(sql => refused("wanda", "lake", sql, node = s"lacks grants on $secret:read"))
+      // A decoy of the table's name in wanda's schema, dropped once the view is made.
+      admin("lake", s"DROP TABLE IF EXISTS $lake.pen.secret")
+      allowed(
+        "wanda",
+        "lake",
+        s"CREATE OR REPLACE TABLE $lake.pen.secret (decoy INTEGER)"
+      )
+      allowed("wanda", "lake", s"CREATE OR REPLACE VIEW $lake.pen.d AS SELECT * FROM secret")
+      allowed("wanda", "lake", columns("d"), Some(List("decoy")))
+      admin("lake", s"DROP TABLE $lake.pen.secret")
+      doors.foreach { door =>
+        withClue(s"[$door] ") {
+          as(door, "wanda", "lake", columns("d")).toOption.get.mkString should not include "x"
+        }
+      }
+      // A view over tables its creator may read works as before.
+      allowed("wanda", "lake", s"CREATE OR REPLACE TABLE $lake.pen.own AS SELECT 7 AS id")
+      allowed("wanda", "lake", s"CREATE OR REPLACE VIEW $lake.pen.v AS SELECT own.id FROM own")
+      allowed("wanda", "lake", s"SELECT id FROM $lake.pen.v", Some(List("7")))
+      allowed("wanda", "lake", columns("v"), Some(List("id")))
+    finally admin("lake", s"DROP SCHEMA IF EXISTS $lake.pen CASCADE")
   }
 
   // ---------- DuckLake's change feed: the data diff and the branch change counts ----------

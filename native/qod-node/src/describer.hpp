@@ -98,6 +98,14 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
                    const std::vector<RowPolicy> *row_policies = nullptr,
                    const std::vector<ColumnPolicy> *column_policies = nullptr);
 
+//! Gives each table the query of a view `plan` creates names the schema it resolves to now, on the path DuckDB
+//! binds the view on: a view keeps its tables' names, and one stored without its schema reads whichever table
+//! the path gives when the view is read or its columns are listed, another than the one judged here once this
+//! one is gone. The view's own catalog stays out, as DuckDB stores it. For a principal that is neither superuser
+//! nor system, before Describe. Throws duckdb::PermissionException for a table whose schema it cannot write (a
+//! query() or query_table() literal, an AT clause).
+void QualifyViewTables(duckdb::ClientContext &context, duckdb::LogicalOperator &plan);
+
 //! A call a statement reaches: its name, lowercased, and its argument count as written.
 struct ReachedCall {
 	std::string name;

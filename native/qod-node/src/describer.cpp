@@ -322,6 +322,15 @@ bool BuiltIn(CatalogEntry &entry) {
 	return entry.internal && catalog == Text(Identifier::TempCatalog());
 }
 
+//! The path DuckDB binds the query of a view in `schema` on (Binder::BindView): the view's schema first.
+vector<CatalogSearchEntry> ViewPath(SchemaCatalogEntry &schema) {
+	auto &catalog = schema.ParentCatalog();
+	vector<CatalogSearchEntry> path;
+	path.emplace_back(catalog.GetName(), schema.name);
+	path.emplace_back(catalog.GetName(), Identifier::InvalidSchema(), true);
+	return path;
+}
+
 //! An unqualified name of `type` the body would resolve outside the system catalog.
 optional_ptr<CatalogEntry> Definition::Unqualified(CatalogType type, const QualifiedName &name,
                                                    const std::string &what) {
@@ -1031,10 +1040,7 @@ private:
 		}
 		path_.insert(entry.get());
 		CatalogEntryRetriever body(context_);
-		vector<CatalogSearchEntry> search;
-		search.emplace_back(view.ParentCatalog().GetName(), view.ParentSchema().name);
-		search.emplace_back(view.ParentCatalog().GetName(), Identifier::InvalidSchema(), true);
-		body.SetSearchPath(std::move(search));
+		body.SetSearchPath(ViewPath(view.ParentSchema()));
 		Query(*view.GetQuery().node, body,
 		      Rules {rules.secure || view.security_type == ViewSecurityType::SECURE_VIEW, false});
 		path_.erase(entry.get());
@@ -1646,10 +1652,7 @@ private:
 		}
 		path_.insert(entry.get());
 		CatalogEntryRetriever body(context_);
-		vector<CatalogSearchEntry> search;
-		search.emplace_back(view.ParentCatalog().GetName(), view.ParentSchema().name);
-		search.emplace_back(view.ParentCatalog().GetName(), Identifier::InvalidSchema(), true);
-		body.SetSearchPath(std::move(search));
+		body.SetSearchPath(ViewPath(view.ParentSchema()));
 		auto query = view.GetQuery().Copy();
 		Statement(*query, body);
 		path_.erase(entry.get());
@@ -1679,6 +1682,44 @@ private:
 	//! The views on the walk's current path, for cycles.
 	std::set<const CatalogEntry *> path_;
 };
+
+//! QualifyViewTables for one view of `schema`.
+void QualifyTables(ClientContext &context, SchemaCatalogEntry &schema, SelectStatement &query) {
+	auto reached = AllReachedNames(context, query);
+	if (!reached) {
+		Unsupported("a view whose tables cannot be listed");
+	}
+	CatalogEntryRetriever retriever(context);
+	retriever.SetSearchPath(ViewPath(schema));
+	for (auto &each : *reached) {
+		if (each.kind != ReachedName::Kind::RELATION || each.cte) {
+			continue;
+		}
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = retriever.GetEntry(
+			    EntryLookupInfo(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, each.name)),
+			    OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			// A name that resolves to nothing: the view's query does not bind either (Walker::ViewQuery).
+		}
+		if (entry && BuiltIn(*entry)) {
+			continue;
+		}
+		if (entry && each.table && !each.versioned) {
+			auto &standard = entry->Cast<InCatalogEntry>();
+			auto &catalog = standard.ParentCatalog();
+			auto own = &catalog == &schema.ParentCatalog();
+			each.table->SetQualifiedName(own ? Identifier() : catalog.GetName(), standard.ParentSchema().name,
+			                             each.name.Name());
+			continue;
+		}
+		if (each.name.Path().size() < 2) {
+			throw PermissionException("QoD: a view names the schema of each table it reads: write <schema>." +
+			                          Text(each.name.Name()));
+		}
+	}
+}
 
 class Walker {
 public:
@@ -1758,6 +1799,7 @@ private:
 	                         const std::string &via, const std::string &bound_name);
 	std::string SecureView(LogicalSecureView &view, const std::string &via);
 	void Create(LogicalCreate &create, const std::string &via);
+	void ViewQuery(CreateViewInfo &view, SchemaCatalogEntry &schema);
 	void CreateTable(LogicalCreateTable &create, const std::string &via);
 	void Alter(AlterInfo &info, const std::string &via);
 	void Drop(DropInfo &info, const std::string &via);
@@ -2708,6 +2750,42 @@ void Walker::Create(LogicalCreate &create, const std::string &via) {
 		auto &base = trigger.base_table->Cast<BaseTableRef>();
 		InSchema("table", "alter", *create.schema, Text(base.GetQualifiedName().Name()), {}, via);
 	}
+	if (create.type == LogicalOperatorType::LOGICAL_CREATE_VIEW && !Trusted()) {
+		ViewQuery(info.Cast<CreateViewInfo>(), *create.schema);
+	}
+}
+
+//! Describes what the query of a view being created reads, as if it ran: the plan holds nothing of it, and once
+//! the view exists DuckDB lists its columns by binding that query, whatever the reader may read. It is bound here
+//! whether or not DuckDB bound it: DuckDB skips that for WITH (DEFER_BINDING), and for IF NOT EXISTS over a view
+//! that may be gone when the statement runs. A secure view it reads is described as itself; the session's checks
+//! for one (CheckSession) are left to the statement that reads the new view, as this one runs nothing.
+void Walker::ViewQuery(CreateViewInfo &view, SchemaCatalogEntry &schema) {
+	if (!view.query) {
+		Unsupported("a view without its query");
+	}
+	auto binder = Binder::CreateBinder(context_);
+	binder->SetCanContainNulls(true);
+	binder->EntryRetriever().SetSearchPath(ViewPath(schema));
+	auto query = view.query->Copy();
+	BoundStatement bound;
+	try {
+		bound = binder->Bind(*query);
+	} catch (PermissionException &) {
+		throw;
+	} catch (std::exception &) {
+		throw PermissionException("QoD: the view's query does not bind, so the tables it reads could not be checked "
+		                          "against your grants");
+	}
+	Walker body(context_, principal_, statement_text_, *bound.plan);
+	body.Operator(*bound.plan, "");
+	body.LocationReads();
+	objects_.insert(body.objects_.begin(), body.objects_.end());
+	functions_.insert(body.functions_.begin(), body.functions_.end());
+	settings_.insert(body.settings_.begin(), body.settings_.end());
+	control_.insert(body.control_.begin(), body.control_.end());
+	written_.insert(body.written_.begin(), body.written_.end());
+	catalogs_.insert(body.catalogs_.begin(), body.catalogs_.end());
 }
 
 void Walker::CreateTable(LogicalCreateTable &create, const std::string &via) {
@@ -3754,6 +3832,19 @@ bool IsLockedSetting(const std::string &name) {
 	static const std::set<std::string> locked = {"debug_disable_optimizer", "disabled_optimizers", "enable_optimizer",
 	                                             "quack_authentication_function", "quack_authorization_function"};
 	return locked.count(duckdb::StringUtil::Lower(name)) != 0;
+}
+
+void QualifyViewTables(ClientContext &context, LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+		auto &create = plan.Cast<LogicalCreate>();
+		auto &view = create.info->Cast<CreateViewInfo>();
+		if (create.schema && view.query) {
+			QualifyTables(context, *create.schema, *view.query);
+		}
+	}
+	for (auto &child : plan.children) {
+		QualifyViewTables(context, *child);
+	}
 }
 
 Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan, const Principal &principal,

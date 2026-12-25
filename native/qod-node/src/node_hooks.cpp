@@ -1295,6 +1295,7 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		// them here, and leave later refusals to Enforce so every refusal increments once.
 		try {
 			if (!privileged) {
+				QualifyViewTables(context, *statement.plan);
 				ApplyColumnPolicies(context, input.binder, statement.plan, installed.column_policies);
 				ApplyRowPolicies(context, statement.plan, installed.row_policies,
 							 [&](const RowPolicy &p, const std::string &cause) {
