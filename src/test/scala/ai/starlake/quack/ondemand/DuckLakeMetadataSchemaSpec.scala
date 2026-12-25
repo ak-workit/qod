@@ -181,6 +181,35 @@ class DuckLakeMetadataSchemaSpec extends AnyFlatSpec with Matchers:
       ) shouldBe Set("public")
   }
 
+  it should "block a catalog whose data path another catalog of its database records" in withLake {
+    l =>
+      l.duck(Some("lake_metadata"), "a", "CREATE TABLE lake.main.orders (id INTEGER)")
+      l.init(Some("lake_metadata"), "a")
+      // What a node of an earlier release does: it ignores the key, attaches public and DuckLake
+      // creates an empty catalog there holding the lake's data path.
+      l.duck(None, "a")
+      l.catalogs() shouldBe Set("public", "lake_metadata")
+      val shared = the[DuckLakeInitializer.SharedDataPathException] thrownBy
+        l.init(Some("lake_metadata"), "a")
+      shared.others shouldBe List("public")
+      shared.getMessage should include("'public'")
+      shared.fix should include("drop its ducklake_* tables")
+      shared.forTenant should not include "public"
+      shared.forTenant should not include l.root.toString
+      // Maintenance reads the same thing on whichever replica runs it.
+      val reader = DuckLakeCatalogReader(l.meta(Some("lake_metadata"), "a"))
+      try reader.catalogsSharingDataPath() shouldBe List("public")
+      finally reader.close()
+      // Removed, the block lifts; a catalog of the database over another data path is no reason
+      // to refuse (two lakes, one Postgres database).
+      l.pg(_.createStatement().execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+      l.duck(None, "b")
+      l.init(Some("lake_metadata"), "a")
+      val again = DuckLakeCatalogReader(l.meta(Some("lake_metadata"), "a"))
+      try again.catalogsSharingDataPath() shouldBe Nil
+      finally again.close()
+  }
+
   it should "attach a catalog another client made, in the exact case of its schema" in withLake {
     l =>
       l.duck(Some("Lake_Meta"), "a", "CREATE TABLE lake.main.orders (id INTEGER)")

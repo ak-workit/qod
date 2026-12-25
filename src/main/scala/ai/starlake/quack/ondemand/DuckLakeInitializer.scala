@@ -217,6 +217,7 @@ object DuckLakeInitializer extends LazyLogging:
             // spawns) holds the same lock around its ATTACH, so what is read here is what the
             // ATTACH below will find.
             guardCatalogPresent(pgConn, dbName, metadataSchema)
+            guardSharedDataPath(pgConn, dbName, dataPath, target)
             val state = readCatalogState(pgConn, Some(target))
             val plan  = migrationPlan(
               state.version,
@@ -843,6 +844,85 @@ object DuckLakeInitializer extends LazyLogging:
     */
   final case class MissingCatalogException(message: String, forTenant: String)
       extends PreInitMismatchException(message)
+
+  /** Raised by [[guardSharedDataPath]]. `others` are the schemas holding the other catalogs;
+    * `forTenant` is the message without them or the data path.
+    */
+  final case class SharedDataPathException(
+      message: String,
+      fix: String,
+      others: List[String],
+      forTenant: String
+  ) extends PreInitMismatchException(message)
+
+  /** The schemas of the database, other than `own`, holding a DuckLake catalog whose recorded
+    * `data_path` is `dataPath` (a trailing `/` aside). Two catalogs over one data path each take
+    * the other's files for orphans. A manager, node or script of an earlier release ignores
+    * `metadataSchema` and attaches `public`, where DuckLake then creates an empty catalog holding
+    * the real lake's data path: this is how that catalog is found. A schema whose table the login
+    * may not read is not looked at.
+    */
+  private[ondemand] def catalogsSharingDataPath(
+      pgConn: java.sql.Connection,
+      own: String,
+      dataPath: String
+  ): List[String] =
+    val wanted  = dataPath.stripSuffix("/")
+    val schemas =
+      val st = pgConn.prepareStatement(
+        """SELECT n.nspname FROM pg_catalog.pg_class c
+          |JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          |WHERE c.relname = 'ducklake_metadata' AND c.relkind IN ('r', 'p')
+          |  AND n.nspname <> ? AND has_table_privilege(c.oid, 'SELECT')
+          |ORDER BY n.nspname""".stripMargin
+      )
+      try
+        st.setString(1, own)
+        val rs = st.executeQuery()
+        try Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList
+        finally rs.close()
+      finally st.close()
+    if wanted.isEmpty then Nil
+    else
+      schemas.filter { schema =>
+        val st = pgConn.prepareStatement(
+          s"SELECT value FROM ${quoteIdent(schema)}.ducklake_metadata " +
+            "WHERE key = 'data_path' LIMIT 1"
+        )
+        try
+          val rs = st.executeQuery()
+          try rs.next() && Option(rs.getString(1)).exists(_.stripSuffix("/") == wanted)
+          finally rs.close()
+        finally st.close()
+      }
+
+  /** Refuses a catalog whose data path another catalog of its database records
+    * ([[catalogsSharingDataPath]]): blocked, so no pool of the row starts, until that catalog is
+    * removed.
+    */
+  private def guardSharedDataPath(
+      pgConn: java.sql.Connection,
+      dbName: String,
+      dataPath: String,
+      target: String
+  ): Unit =
+    val others = catalogsSharingDataPath(pgConn, target, dataPath)
+    if others.nonEmpty then
+      val named        = others.map(s => s"'$s'").mkString(", ")
+      val (them, hold) = if others.size == 1 then ("schema", "holds") else ("schemas", "hold")
+      throw SharedDataPathException(
+        s"tenant-db $dbName: the Postgres $them $named of its database $hold another DuckLake " +
+          s"catalog recording the data path of its own catalog in '$target' ($dataPath). A " +
+          "manager, node image, fleet server or spawn script of an earlier release, which ignores " +
+          "metadataSchema, creates such a catalog, and the writes it served went to that catalog",
+        s"upgrade every manager replica, node image and fleet server to this release, check what " +
+          s"the catalog in $named holds, then drop its ducklake_* tables (and the schema when it " +
+          "holds nothing else), then update the database via POST /api/database/update or " +
+          "restart the manager",
+        others,
+        s"tenant-db $dbName: another DuckLake catalog of its Postgres database records the same " +
+          "data path. Ask a superuser to remove it."
+      )
 
   /** Refuses an ATTACH that would not open the catalog meant. A named `metadataSchema` opens one
     * that is already there. With none named, `public` is not filled while another schema of the

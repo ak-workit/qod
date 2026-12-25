@@ -172,7 +172,8 @@ final case class PoolResponse(
     minNodes: Option[Int] = None,
     maxNodes: Option[Int] = None,
     // Fleet: slots the distribution wants that no node fills yet, and why the last spawn attempt
-    // left them pending ("none_free" | "none_fits" | "none_match", the most pressing of a batch);
+    // left them pending ("none_free" | "none_upgraded" | "none_fits" | "none_match", the most
+    // pressing of a batch);
     // 0 / None on every other backend. A dead node kept on its unreachable server because no
     // other is free is a node, not a pending slot: it does not count in `pending`, but
     // `pendingReason` still says why it was not moved. That kept-dead record is replica-local
@@ -423,7 +424,10 @@ final case class FleetHeartbeatRequest(
     cpus: Option[Int],
     memoryBytes: Option[Long],
     node: FleetNodeReportDto,
-    labels: Option[Map[String, String]] = None
+    labels: Option[Map[String, String]] = None,
+    // The node protocol of the qod-node the join process runs; None from an earlier release, whose
+    // server the manager then neither claims nor hands an assignment.
+    nodeProtocol: Option[Int] = None
 )
 final case class FleetPoolKeyDto(tenant: String, tenantDb: String, pool: String)
 

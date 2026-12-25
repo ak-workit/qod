@@ -1075,6 +1075,14 @@ class QuackHttpAdapterSpec extends AnyFlatSpec with Matchers:
       w should include("check clock sync")
       w should not include "QOD_NODE_KEY_SECRET"
 
+  it should "name an older release for a handle of a version the node does not read" in:
+    val answer = "qod-node: session handle refused: unsupported handle version"
+    val w      = new HandleRefusalWarnings().warning("n-1", ProbeVerdict.HandleRefused(answer)).get
+    w should include(answer)
+    w should include("another node protocol")
+    w should include("node image on Kubernetes or upgrading qod fleet join")
+    w should not include "QOD_NODE_KEY_SECRET"
+
   it should "pass any other refusal on as the node words it" in:
     val answer = "qod-node: session handle refused: it was already used"
     new HandleRefusalWarnings().warning("n-1", ProbeVerdict.HandleRefused(answer)) shouldBe Some(

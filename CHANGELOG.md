@@ -2,6 +2,16 @@
 
 ## 0.19.1
 
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 16 (session handle version
+  14).** A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts, and the pool listing names it as a node of
+  another release. On Kubernetes pull this release's node image. Fleet servers need this release's
+  `qod fleet join`: its heartbeat now reports the node protocol, and the manager starts no new node
+  on, and hands no assignment to, a server that reports another one or none. Such a server's slots
+  stay pending with the reason `none_upgraded`, which names the servers and the release each runs.
+
 ### Added
 
 - **Admins can list and revoke a user's personal access tokens.** A tenant admin does so for their
@@ -46,9 +56,12 @@
   own. QoD upgrades an older catalog when it opens it, and an older DuckLake client can then no
   longer open it. Do not set the key behind PgBouncer in transaction mode: QoD can then read the
   wrong catalog, for any database that shares the pooler.
-  **Upgrade everything before you set it, and do not roll back while it is set.** An older manager
-  (an older replica beside a new one included), node image, fleet server or CLI spawn script
-  ignores the key and uses `public`, so it can send writes to the wrong catalog and lose data.
+  **Upgrade every manager replica before you set it, and do not roll back while it is set.** An
+  older manager ignores the key and uses `public`, so it can send writes to the wrong catalog and
+  lose data. An older node image or fleet server is kept out: this release's handles are refused by
+  an older node, and no fleet server of an earlier release gets a node. A database whose data path
+  another catalog of its Postgres database records (one an older release made in `public`) is
+  blocked, with the fix in the boot banner and the pool listing, and no maintenance runs on it.
 
 ### Changed
 

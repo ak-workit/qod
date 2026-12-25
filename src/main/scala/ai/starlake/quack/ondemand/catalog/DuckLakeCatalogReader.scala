@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.catalog
 
 import ai.starlake.quack.model.TenantDb
-import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
+import ai.starlake.quack.ondemand.{DuckLakeInitializer, PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.api.{
   CatalogColumnEntry,
   CatalogDataFileEntry,
@@ -1359,6 +1359,22 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
       map: ResultSet => A
   ): List[A] =
     DuckLakeCatalogReader.boundedQuery(ds, timeoutSec, sql, params*)(map)
+
+  /** The other schemas of the catalog's database holding a DuckLake catalog that records this one's
+    * data path ([[DuckLakeInitializer.catalogsSharingDataPath]]); empty when this catalog has
+    * recorded none. Maintenance runs on no such lake: its orphan step would delete the other
+    * catalog's files.
+    */
+  def catalogsSharingDataPath(): List[String] =
+    val c = ds.getConnection()
+    try
+      // The connection's schema is the row's metadataSchema, else public's catalog is the row's.
+      val own = Option(ds.getSchema).getOrElse("public")
+      DuckLakeInitializer.readMetadata(c, "data_path", Some(own)) match
+        case DuckLakeInitializer.MetadataRead.Value(path) =>
+          DuckLakeInitializer.catalogsSharingDataPath(c, own, path)
+        case _ => Nil
+    finally c.close()
 
   def close(): Unit = ds.close()
 

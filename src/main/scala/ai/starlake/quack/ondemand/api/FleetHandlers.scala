@@ -132,6 +132,7 @@ final class FleetHandlers(
         report,
         sourceAddr = source.map(_.getHostAddress),
         autoApprove = autoOk,
+        nodeProtocol = req.nodeProtocol,
         labels = req.labels
       )
       // A refusal writes nothing, so the row read right after it is the one that decided it.
@@ -182,10 +183,14 @@ final class FleetHandlers(
                   // re-address racing a drain); the reply must not leak it then. Likewise only
                   // to the source the approval is bound to: the row is read afresh here, after
                   // the store's check, so a concurrent rebind must not hand the assignment to
-                  // the old source.
+                  // the old source. And only to a join process reporting this manager's node
+                  // protocol: one of another release (a server downgraded, or replaced under its
+                  // name, after its claim) may not know what the assignment carries, and its
+                  // spawn script would ignore a metastore key it does not know.
                   row
                     .filter(r =>
-                      r.approved && r.approvedSource.forall(b => hb.sourceAddr.contains(b))
+                      r.approved && r.approvedSource.forall(b => hb.sourceAddr.contains(b)) &&
+                        req.nodeProtocol.contains(FleetServerStore.RequiredNodeProtocol)
                     )
                     .flatMap(_.assignment)
                     .map(a =>

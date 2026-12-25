@@ -101,7 +101,9 @@ class SetMaxConcurrentPostgresSpec extends AnyFlatSpec with Matchers:
             None,
             NodeReport(0, None, "none", None, None, None),
             sourceAddr = Some("10.0.0.1"),
-            autoApprove = true
+            autoApprove = true,
+            nodeProtocol =
+              Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
           )
         )
         val sup = new PoolSupervisor(new ClaimingBackend(store), new NodeLoadTracker, store)

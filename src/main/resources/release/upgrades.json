@@ -302,7 +302,7 @@
     },
     {
       "version": "0.19.1",
-      "changesets": ["0072-stmt-history-access-decision"],
+      "changesets": ["0072-stmt-history-access-decision", "0073-fleet-heartbeat-node-protocol"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
@@ -310,7 +310,8 @@
       "steps": [
         { "when": "before", "boot_refuses_until_done": true, "text": "Set the client ID of every FlightSQL sign-in provider that is on (QOD_AUTH_KEYCLOAK_CLIENT_ID, QOD_AUTH_GOOGLE_CLIENT_ID, QOD_AUTH_AZURE_CLIENT_ID, QOD_AUTH_AWS_CLIENT_ID): a manager that finds one blank refuses to start. If it was blank, clients must then send a token that carries it in aud: the ID token, or a Keycloak access token with an audience mapper." },
         { "when": "before", "boot_refuses_until_done": false, "text": "Check any client or proxy that writes its HTTP headers itself: the manager's port and the Quack front door now answer 400, and close the connection, to a request that carries both Content-Length and Transfer-Encoding, two different lengths, or one they cannot read." },
-        { "when": "after", "boot_refuses_until_done": false, "text": "Sign in again: every console session and qod login token opened before the upgrade ends with it. Where QOD_SESSION_JWT_SECRET is shared with Starflow, its users sign in again too. Personal access tokens keep working." }
+        { "when": "after", "boot_refuses_until_done": false, "text": "Sign in again: every console session and qod login token opened before the upgrade ends with it. Where QOD_SESSION_JWT_SECRET is shared with Starflow, its users sign in again too. Personal access tokens keep working." },
+        { "when": "after", "boot_refuses_until_done": false, "text": "Restart every node so it runs node protocol 16: a node an earlier release started refuses this manager's handles (version 14) and is never routed to. On Kubernetes pull this release's node image. Fleet servers need this release's qod fleet join: the manager gives no node to a server that reports another node protocol, or none, and its pool shows the slot pending with reason none_upgraded." }
       ]
     }
   ]

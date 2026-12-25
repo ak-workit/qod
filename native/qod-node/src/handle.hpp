@@ -206,8 +206,11 @@ struct Handle {
 //! protocol 15's: PRAGMA show_tables and show_tables_expanded are refused to every principal but a superuser
 //! and the system one, and a bare word is never a table function's string argument, and a protocol 14 node
 //! admits both (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare word>)`),
-//! so such a node never serves.
-constexpr int64_t kHandleVersion = 13;
+//! so such a node never serves. Version 14 is protocol 16's: the spawn script that starts the node attaches a
+//! catalog kept in its own Postgres schema (the metastore's metadataSchema) there and nowhere else, and a
+//! protocol 15 node's script ignores that key and attaches the database's public schema, where DuckLake then
+//! creates an empty catalog holding the real lake's data path, so such a node never serves.
+constexpr int64_t kHandleVersion = 14;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

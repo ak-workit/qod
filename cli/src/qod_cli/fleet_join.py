@@ -32,6 +32,7 @@ import httpx
 
 from . import __version__
 from .fix_actions import action_lines
+from .qod_node import NODE_PROTOCOL
 
 STOP_GRACE_S = 60
 START_GRACE_S = 60
@@ -768,7 +769,11 @@ class FleetMember:
     def _heartbeat(self) -> float:
         cpus, mem = self.capacity()
         body = {"name": self.name, "advertiseHost": self.advertise_host, "nodePort": self.node_port,
-                "qodVersion": __version__, "os": f"{sys.platform}-{platform.machine()}",
+                # The node protocol of the qod-node this process runs (qod fleet join refuses one of
+                # another): the manager claims no server reporting another, so a node an older
+                # release starts never takes a database this release added a key for.
+                "qodVersion": __version__, "nodeProtocol": NODE_PROTOCOL,
+                "os": f"{sys.platform}-{platform.machine()}",
                 "duckdbVersion": self.duckdb_version, "cpus": cpus, "memoryBytes": mem, "labels": self.labels,
                 "node": self._report()}
         try:

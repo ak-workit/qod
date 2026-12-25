@@ -116,7 +116,8 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             approvedSource = if hb.autoApprove then hb.sourceAddr else None,
             nodeAction = hb.node.action,
             nodeTokenSha256 = hb.node.tokenSha256,
-            labels = hb.labels.getOrElse(Map.empty)
+            labels = hb.labels.getOrElse(Map.empty),
+            nodeProtocol = hb.nodeProtocol
           )
         )
         HeartbeatOutcome.Joined
@@ -165,6 +166,7 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             nodeAction = hb.node.action,
             nodeTokenSha256 = hb.node.tokenSha256,
             labels = hb.labels.getOrElse(r.labels),
+            nodeProtocol = hb.nodeProtocol,
             approved = keepsApproval || hb.autoApprove,
             approvedAt = if keepsApproval then r.approvedAt else Option.when(hb.autoApprove)(now),
             approvedBy =
@@ -206,13 +208,16 @@ final class InMemoryFleetServerStore(clock: () => Instant = () => Instant.now())
             Duration.between(r.lastHeartbeatAt, now).getSeconds < reachableWithinSec
         )
         .toList
-      // Mirrors Postgres: labels @> selector (exact pairs), then fewest labels outside the
-      // selector's keys, then the oldest join.
-      val matching = free.filter(r => selector.toSet.subsetOf(r.labels.toSet))
+      // Mirrors Postgres: the node protocol, then labels @> selector (exact pairs), then fewest
+      // labels outside the selector's keys, then the oldest join.
+      val upgraded =
+        free.filter(_.nodeProtocol.contains(FleetServerStore.RequiredNodeProtocol))
+      val matching = upgraded.filter(r => selector.toSet.subsetOf(r.labels.toSet))
       val fit      =
         matching.filter(r => requiredMemoryBytes.forall(need => r.memoryBytes.forall(_ >= need)))
       fit.sortBy(r => ((r.labels.keySet -- selector.keySet).size, r.joinedAt)).headOption match
         case None if free.isEmpty     => Left(ClaimMiss.NoneFree)
+        case None if upgraded.isEmpty => Left(ClaimMiss.NoneUpgraded)
         case None if matching.isEmpty => Left(ClaimMiss.NoneMatch)
         case None                     => Left(ClaimMiss.NoneFits)
         case Some(_) if rows.values.exists(_.assignedNodeId.contains(a.nodeId)) =>

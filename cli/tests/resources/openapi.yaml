@@ -10610,6 +10610,9 @@ components:
           $ref: '#/components/schemas/FleetNodeReportDto'
         labels:
           $ref: '#/components/schemas/Map_String'
+        nodeProtocol:
+          type: integer
+          format: int32
     FleetHeartbeatResponse:
       title: FleetHeartbeatResponse
       type: object

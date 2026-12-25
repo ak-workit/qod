@@ -246,7 +246,8 @@ final class PoolSupervisor(
   private val pools = TrieMap.empty[PoolKey, PoolState]
   // PoolKey -> pool.id, so per-node mutations know the FK to qodstate_pool.
   private val poolIdByKey = TrieMap.empty[PoolKey, String]
-  // Why the last spawn attempt left a slot pending (`none_free` | `none_fits` | `none_match`), fed
+  // Why the last spawn attempt left a slot pending (`none_free` | `none_upgraded` | `none_fits` |
+  // `none_match`), fed
   // by NoFreeServer. Replica-local: it explains this replica's last attempt, which under HA is the
   // leader's reconcile or the replica that served the scale call. Read via pendingReason.
   private final case class PendingCause(reason: String, detail: Option[String])
@@ -2214,6 +2215,8 @@ final class PoolSupervisor(
             )
           case m: DuckLakeInitializer.MissingCatalogException =>
             PoolSupervisor.BlockReason(m.message, Nil, Some(m.forTenant))
+          case m: DuckLakeInitializer.SharedDataPathException =>
+            PoolSupervisor.BlockReason(m.message, List(m.fix), Some(m.forTenant))
           case other => PoolSupervisor.BlockReason(other.getMessage, Nil)
         settle {
           dataPathBlocked.put(td.id, block)

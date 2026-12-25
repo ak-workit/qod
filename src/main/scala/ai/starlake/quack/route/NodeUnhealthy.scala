@@ -123,6 +123,15 @@ object NodeUnhealthy:
         "then restart the node"
     )
 
+  /** The handle refusal says the node reads another handle version: it runs another release. */
+  val HandleVersion: Cause =
+    Cause(
+      "handle_refused",
+      "the node refuses the manager's session handles: it runs a release of another node " +
+        "protocol; restart it with this release, pulling this release's node image on Kubernetes " +
+        "or upgrading qod fleet join on a fleet server"
+    )
+
   /** The handle refusal says the manager's and the node's clocks disagree. */
   val HandleClock: Cause =
     Cause(

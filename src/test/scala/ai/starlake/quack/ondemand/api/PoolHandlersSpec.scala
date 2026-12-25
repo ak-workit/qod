@@ -1061,7 +1061,8 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
         // Needs an approved row to exercise liveness display; the source must be known for an
         // auto-approval to be constructible.
         sourceAddr = Some("10.0.0.1"),
-        autoApprove = true
+        autoApprove = true,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
     fleet.backdate("srv-1", 100)
