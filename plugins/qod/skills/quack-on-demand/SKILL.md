@@ -1234,7 +1234,8 @@ qod tenant set-acl acme --mode qod
 ```
 
 Manager envs: `QOD_ACL_MODE` (default mode, `qod`), `QOD_OPA_URL` (fallback URL),
-`QOD_OPA_TIMEOUT_MS` (2000), `QOD_OPA_CACHE_TTL_SEC` (5, 0 disables). Behaviour to know:
+`QOD_OPA_TIMEOUT_MS` (2000), `QOD_OPA_CACHE_TTL_SEC` (5, 0 disables), `QOD_OPA_PRIVATE_HOSTS`
+(empty). Behaviour to know:
 
 - Fail closed: only `{"result": {"allow": true}}` allows; an undefined rule, a non-boolean
   `allow`, or `row_filter` / `masks` in the result deny with "policy error".
@@ -1243,6 +1244,10 @@ Manager envs: `QOD_ACL_MODE` (default mode, `qod`), `QOD_OPA_URL` (fallback URL)
   permission error. Check the OPA server, not the grants: the cause (host, port, status) is only
   in the manager log, as a WARN `OPA <connect|statement> error for tenant=<id>: ...`;
   `qod tenant opa-test` run as a superuser shows it too.
+- A tenant's own OPA URL on a private, loopback or link-local address is not asked, and reads as
+  unreachable, until the operator lists its host in `QOD_OPA_PRIVATE_HOSTS` on every replica (host
+  names, comma-separated, no scheme or port) and restarts the manager. The manager log says so at
+  ERROR: `a tenant's OPA server was not asked: host ...`. `QOD_OPA_URL` is not checked.
 - `400 opa_url_required`: set `--opa-url` or `QOD_OPA_URL` before `--mode opa`.
 - `opa-test --sql` runs the statement through a node of the pool, as the named tenant user, and
   reports the exact input that node's decision sends OPA (`client.edge` `node`, each access with

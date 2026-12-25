@@ -64,9 +64,8 @@ class OpaRealServerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   override def afterAll(): Unit = proc.foreach(_.destroy())
 
   private def authz =
-    new OpaAuthorizer(
-      OpaConfig(defaultMode = "qod", url = "", timeoutMs = 2000, cacheTtlSec = 0),
-      new OpaClient(2000, OpaClient.jdkPost(2000)),
+    OpaAuthorizer.live(
+      OpaConfig("qod", url = "", timeoutMs = 2000, cacheTtlSec = 0, privateHosts = "127.0.0.1"),
       new OpaDecisionCache(0),
       OpaInstruments.noop
     )
