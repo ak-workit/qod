@@ -36,6 +36,21 @@
 
 ### Changed
 
+- **`qod serve` runs PostgreSQL 18, and moves your data folder to it.** The PostgreSQL bundled in the
+  jar goes from 14.25 to 18.7, as version 14 no longer gets fixes. The first `qod serve` after the
+  upgrade copies the control plane and every DuckLake catalog to the new version, checks the copy and
+  starts on it, with nothing to type. An external Postgres is not touched.
+  - The old folder stays beside the new one as `pgdata-14`. Delete it once you are satisfied: it holds
+    passwords and keys, like the current one.
+  - It needs free disk for a second copy plus 512 MB, and downloads the PostgreSQL 14 programs (27 to
+    97 MB), deleted afterwards. Without network access, or on a Linux with a glibc older than 2.34,
+    install PostgreSQL 14 and set `QOD_PG14_BIN` to its `bin` folder.
+  - If it fails or you press Ctrl-C, the old folder is as it was: run the same command again, or go on
+    with the previous release.
+  - Settings changed by hand in `postgresql.conf` or `pg_hba.conf`, and settings or rights on a
+    database itself, are not copied. The command names those it finds.
+  - To go back to an earlier release, run `qod stop`, rename `pgdata` to another name and `pgdata-14`
+    to `pgdata`. Every change made since the upgrade is lost, commits to DuckLake tables included.
 - **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
   the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
   is `lake`, after its folder. A database served from a glob without `--name` under the old name is
