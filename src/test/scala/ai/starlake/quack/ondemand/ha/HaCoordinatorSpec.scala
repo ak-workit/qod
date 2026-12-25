@@ -188,7 +188,8 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     def login(user: String): String =
       peer.mintWithScope(
         AuthenticatedProfile(user, "admin", Set.empty, Map.empty, "db", Some("acme")),
-        SessionScope(superuser = false, Set("acme"))
+        SessionScope(superuser = false, Set("acme")),
+        SessionTokenStore.SessionBinding(user, "0123456789abcdef")
       )
     def live(tokens: List[String]): List[Boolean] = tokens.map(here.get(_).isDefined)
     try
