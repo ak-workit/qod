@@ -96,6 +96,10 @@ on:
       - "native/quackwire/thirdparty/duckdb-quack"
   workflow_dispatch:
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 concurrency:
   group: iceberg-${{ github.ref }}
   cancel-in-progress: true

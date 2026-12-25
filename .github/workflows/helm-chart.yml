@@ -18,6 +18,10 @@ on:
       - scripts/ci/chart-checks.sh
       - .github/workflows/helm-chart.yml
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 jobs:
   render:
     name: chart render checks

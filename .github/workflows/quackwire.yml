@@ -55,6 +55,10 @@ on:
       - '.github/workflows/quackwire.yml'
   workflow_dispatch:
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 concurrency:
   group: quackwire-${{ github.ref }}
   cancel-in-progress: true
