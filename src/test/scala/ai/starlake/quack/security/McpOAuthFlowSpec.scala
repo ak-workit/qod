@@ -146,13 +146,15 @@ class McpOAuthFlowSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       resolver = new OidcEndpointResolver(
         loadTenant = id => sup.getTenantById(id),
         secrets = SecretRefResolver.fromEnv(Map("SSO" -> "resolved-secret").get),
-        discovery = idp.discovery
+        discovery = idp.discovery,
+        tenantDiscovery = idp.discovery
       ),
       mgmt = ManagementOidcConfig(),
       codec = new OidcStateCodec("mcp-oauth-flow-state-secret", 600_000L),
       roleClaim = "role",
       publicBaseUrlOf = () => "http://127.0.0.1",
       httpExchange = idp.exchange,
+      tenantHttpExchange = idp.exchange,
       buildValidator = idp.validator
     )
 

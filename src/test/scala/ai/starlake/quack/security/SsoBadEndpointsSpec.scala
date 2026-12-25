@@ -91,7 +91,12 @@ class SsoBadEndpointsSpec extends AnyFlatSpec with Matchers with SecurityHttpHel
           fix.store,
           oidcOf = Some(sup =>
             ManagementAuthWiring
-              .build(managerConfig, AuthenticationConfig.disabled, id => sup.getTenantById(id))
+              .build(
+                managerConfig,
+                // The stub IdP listens on loopback, so it is listed like an internal provider.
+                AuthenticationConfig.disabled.copy(privateIssuerHosts = "127.0.0.1,localhost"),
+                id => sup.getTenantById(id)
+              )
               .oidcSso
               .getOrElse(fail("no SSO service"))
           ),
