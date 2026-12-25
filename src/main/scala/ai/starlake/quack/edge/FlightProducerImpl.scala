@@ -117,7 +117,9 @@ final class FlightProducerImpl(
       /** Whether a claimed admin statement may run as the SQL admin dialect
         * ([[ConnectionContext.Entry.adminDialect]]).
         */
-      adminDialect: Boolean
+      adminDialect: Boolean,
+      /** [[ConnectionContext.Entry.skipSchemaProbe]]. */
+      skipSchemaProbe: Boolean
   )
 
   /** Zero-field schema: the "dispatch through executeUpdate" marker, and the `parameter_schema`
@@ -556,7 +558,8 @@ final class FlightProducerImpl(
                 datasetSchema = p.datasetSchema,
                 exec = p,
                 patId = e.patId,
-                adminDialect = e.adminDialect
+                adminDialect = e.adminDialect,
+                skipSchemaProbe = e.skipSchemaProbe
               )
             }
           case _ =>
@@ -661,7 +664,7 @@ final class FlightProducerImpl(
 
     liveSession(peer, noContext(peer)) match
       case Right(
-            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
+            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _, _), eff)
           ) =>
         // Registers the handle and answers the Prepare with the advertised schema (None: absent).
         // `answered` is what the Prepare result itself says, when it differs from `schema`.
@@ -727,7 +730,12 @@ final class FlightProducerImpl(
             case scala.util.Failure(t) =>
               listener.onError(internalError("createPreparedStatement", t))
 
-        strategyOf(sql) match
+        val strategy = strategyOf(sql) match
+          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.FullExecute
+              if entry.skipSchemaProbe =>
+            PrepareStrategy.Unprobed
+          case chosen => chosen
+        strategy match
           case PrepareStrategy.SkipExecute =>
             // No node call; advertise countSchema (see its doc for the ADBC why), except a claimed
             // SQL admin mutation, which always delivers (status, detail) - advertise
@@ -773,20 +781,24 @@ final class FlightProducerImpl(
     * policy version moved). A probed statement whose session's set is no longer the one it was
     * probed under is probed again under the current one, unrecorded like the Prepare's probe, so a
     * grant revoked since the Prepare refuses the schema as it refuses the Execute; the new schema
-    * is kept for the next call. SkipExecute and Unprobed schemas follow from the text alone.
+    * is kept for the next call. SkipExecute and Unprobed schemas follow from the text alone. In a
+    * `schema-probe=false` session a read's schema is absent, and probed (never kept) only when
+    * `asked` for by GetSchema.
     */
   private def currentPreparedSchema(
       handle: String,
       context: FlightProducer.CallContext,
-      use: String
+      use: String,
+      asked: Boolean
   ): Either[Throwable, Option[Schema]] =
     resolvePreparedCall(handle, context, use).flatMap { call =>
       val probe = strategyOf(call.sql) match
+        case _ if call.skipSchemaProbe && !asked => None
         case PrepareStrategy.ProbeWrap(probeSql) => Some(probeSql)
         case PrepareStrategy.FullExecute         => Some(call.sql)
         case _                                   => None
       probe match
-        case Some(probeSql) if call.effectiveSet != call.exec.probedUnder =>
+        case Some(probeSql) if call.skipSchemaProbe || call.effectiveSet != call.exec.probedUnder =>
           executeWatched(probeSql)(
             router
               .execute(
@@ -804,11 +816,12 @@ final class FlightProducerImpl(
               val schema =
                 try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
-              preparedStatements.replace(
-                handle,
-                call.exec,
-                call.exec.copy(datasetSchema = Some(schema), probedUnder = call.effectiveSet)
-              )
+              if !call.skipSchemaProbe then
+                preparedStatements.replace(
+                  handle,
+                  call.exec,
+                  call.exec.copy(datasetSchema = Some(schema), probedUnder = call.effectiveSet)
+                )
               Right(Some(schema))
             case scala.util.Success(Left(f)) =>
               router.recordRefusedProbe(call.user, call.poolKey, call.sql, call.effectiveSet, f)
@@ -828,7 +841,7 @@ final class FlightProducerImpl(
       descriptor: FlightDescriptor
   ): SchemaResult =
     val handle = command.getPreparedStatementHandle.toStringUtf8
-    currentPreparedSchema(handle, context, "getSchema") match
+    currentPreparedSchema(handle, context, "getSchema", asked = true) match
       case Right(schema) => new SchemaResult(schema.getOrElse(emptySchema))
       case Left(err)     => throw err
 
@@ -838,7 +851,7 @@ final class FlightProducerImpl(
       descriptor: FlightDescriptor
   ): FlightInfo =
     val handle = command.getPreparedStatementHandle.toStringUtf8
-    currentPreparedSchema(handle, context, "getFlightInfo") match
+    currentPreparedSchema(handle, context, "getFlightInfo", asked = false) match
       case Left(err)            => throw err
       case Right(datasetSchema) =>
         val ticket   = new Ticket(ProtoAny.pack(command).toByteArray)
@@ -1013,7 +1026,7 @@ final class FlightProducerImpl(
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
     liveSession(peer, noContext(peer)) match
       case Right(
-            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
+            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _, _), eff)
           ) =>
         val tablesAttempt = executeWatched(listSql)(
           router.execute(
@@ -1369,7 +1382,7 @@ final class FlightProducerImpl(
           noContext(peer, _ => "no pool bound to session; authenticate first")
         ) match
           case Right(
-                (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
+                (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _, _), eff)
               ) =>
             logger.debug(s"acceptPutStatement pool=$poolKey sql='${loggableSql(sql)}'")
             ackWatched(sql, ackStream, "acceptPutStatement")(
@@ -1886,10 +1899,11 @@ final class FlightProducerImpl(
     // ADBC's FlightInfo.schema == DoGet stream guard. A claimed SQL admin mutation is DDL
     // too (probes None the same way) but actually delivers (status, detail), not Count - see
     // adminStatusSchema's doc for the incident this mirrors on the prepared path. An unprobed
-    // statement advertises no schema (null): the DoGet stream carries it.
+    // statement advertises no schema (null): the DoGet stream carries it. So does a read in a
+    // `schema-probe=false` session.
     val sql    = command.getQuery
-    val schema = probeStatementSchema(peer, sql).getOrElse(
-      if strategyOf(sql) == PrepareStrategy.Unprobed then null
+    val schema = probeStatementSchema(peer, sql, asked = false).getOrElse(
+      if strategyOf(sql) != PrepareStrategy.SkipExecute then null
       else if ai.starlake.quack.edge.admin.AdminSqlParser.claims(sql) then adminStatusSchema
       else countSchema
     )
@@ -1903,18 +1917,21 @@ final class FlightProducerImpl(
 
   /** Probe the result schema for a literal statement (same PrepareStrategy split as
     * createPreparedStatement): Some for queries, None for DML/DDL and for an unprobed statement,
-    * which never reaches a node. recordExecution = false keeps the probe out of history and load
-    * metrics. Throws a Flight exception on auth / router failure.
+    * which never reaches a node. None too for any statement of a `schema-probe=false` session,
+    * unless the client `asked` for the schema with GetSchema. recordExecution = false keeps the
+    * probe out of history and load metrics. Throws a Flight exception on auth / router failure.
     */
   private def probeStatementSchema(
       peer: String,
-      sql: String
+      sql: String,
+      asked: Boolean
   ): Option[Schema] =
     liveSession(peer, noContext(peer)) match
       case Right(
-            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
+            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _, _), eff)
           ) =>
         val probeSqlOpt: Option[String] = strategyOf(sql) match
+          case _ if entry.skipSchemaProbe && !asked                   => None
           case PrepareStrategy.SkipExecute | PrepareStrategy.Unprobed => None
           case PrepareStrategy.ProbeWrap(probe)                       => Some(probe)
           case PrepareStrategy.FullExecute                            => Some(sql)
@@ -1955,7 +1972,9 @@ final class FlightProducerImpl(
       descriptor: FlightDescriptor
   ): SchemaResult =
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
-    new SchemaResult(probeStatementSchema(peer, command.getQuery).getOrElse(emptySchema))
+    new SchemaResult(
+      probeStatementSchema(peer, command.getQuery, asked = true).getOrElse(emptySchema)
+    )
 
   override def getStreamStatement(
       ticket: FlightSql.TicketStatementQuery,
@@ -1985,7 +2004,7 @@ final class FlightProducerImpl(
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
     liveSession(peer, noContext(peer)) match
       case Right(
-            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
+            (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _, _), eff)
           ) =>
         logger.debug(s"runStatement pool=$poolKey sql='${loggableSql(sql)}'")
         serveWatched(sql, later = false, run = statement.map((peer, _)))(
