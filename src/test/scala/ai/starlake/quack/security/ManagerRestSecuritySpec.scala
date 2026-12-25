@@ -1803,31 +1803,49 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
-  it should "limit a body however the client frames it" in {
+  it should "limit a body announced by its length, and refuse chunked framing unread" in {
     val fix = SecurityFixtures.freshStore()
     val h   =
       ManagerServerHarness.boot(fix.store, restLimits = RestLimitsConfig(maxPublicBodyBytes = 16))
     try
-      val body = "x" * 32
-      List(
-        s"Content-Length: 32\r\n\r\n$body",
-        s"Content-Length: +32\r\n\r\n$body",
-        s"Content-Length: 0\r\nContent-Length: 32\r\n\r\n$body"
-      ).foreach { framing =>
-        val (status, _) = raw(h.baseUrl, s"POST /api/auth/login HTTP/1.1\r\nHost: l\r\n$framing")
-        withClue(framing.takeWhile(_ != '\r'))(status should include("413"))
-      }
+      val body      = "x" * 32
+      val (long, _) = raw(
+        h.baseUrl,
+        s"POST /api/auth/login HTTP/1.1\r\nHost: l\r\nContent-Length: 32\r\n\r\n$body"
+      )
+      long should include("413")
       // Chunked framing costs CPU per read before a limit counts anything: refused unread.
-      val chunked = s"\r\n\r\n20\r\n$body\r\n0\r\n\r\n"
-      List("chunked", "foo, chunked", "xchunked").foreach { coding =>
-        val (status, head) =
-          raw(
-            h.baseUrl,
-            s"POST /api/auth/login HTTP/1.1\r\nHost: l\r\nTransfer-Encoding: $coding$chunked"
-          )
+      List("chunked", "CHUNKED").foreach { coding =>
+        val (status, head) = raw(
+          h.baseUrl,
+          s"POST /api/auth/login HTTP/1.1\r\nHost: l\r\nTransfer-Encoding: $coding\r\n\r\n" +
+            s"20\r\n$body\r\n0\r\n\r\n"
+        )
         withClue(coding) {
           status should include("411")
           head should include("connection: close")
+        }
+      }
+    finally h.shutdown()
+  }
+
+  it should "refuse a request whose framing headers disagree, on every kind of route" in {
+    val fix = SecurityFixtures.freshStore()
+    val h   = ManagerServerHarness.boot(fix.store)
+    try
+      List(
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: foo, chunked\r\n\r\n0\r\n\r\n",
+        "Content-Length: 5\r\nContent-Length: 0\r\n\r\nhello",
+        "Content-Length: +5\r\n\r\nhello"
+      ).foreach { framing =>
+        List("/ui/", "/api/config/client", "/data/v1/x").foreach { path =>
+          val answer = rawAll(h.baseUrl, s"GET $path HTTP/1.1\r\nHost: l\r\n$framing")
+          withClue(s"$path ${framing.takeWhile(_ != '\r')}: ") {
+            answer.text should startWith("HTTP/1.1 400")
+            answer.text.split("HTTP/1.1 ", -1).length shouldBe 2
+            answer.closed shouldBe true
+          }
         }
       }
     finally h.shutdown()
@@ -1845,18 +1863,6 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
           s"Transfer-Encoding: chunked\r\n\r\n20\r\n$body\r\n0\r\n\r\n"
       )
       status should include("413")
-    finally h.shutdown()
-  }
-
-  it should "answer 408 when a body the headers hide stops arriving" in {
-    val fix = SecurityFixtures.freshStore()
-    val h = ManagerServerHarness.boot(fix.store, restLimits = RestLimitsConfig(bodyTimeoutSec = 1))
-    try
-      val (status, _) = raw(
-        h.baseUrl,
-        "POST /api/auth/login HTTP/1.1\r\nHost: l\r\nContent-Length: +100\r\n\r\n{"
-      )
-      status should include("408")
     finally h.shutdown()
   }
 
@@ -1899,21 +1905,18 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
-  it should "leave unread a refused body whose length it cannot trust" in {
+  it should "leave unread a refused body announced twice" in {
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(fix.store)
     try
-      List("Content-Length: 1\r\nContent-Length: 100", "Content-Length: +100").foreach { framing =>
-        val start          = System.nanoTime()
-        val (status, head) =
-          raw(h.baseUrl, s"POST /api/tenant/list HTTP/1.1\r\nHost: l\r\n$framing\r\n\r\n{")
-        withClue(framing) {
-          status should include("401")
-          head should include("connection: close")
-          // A drain would wait its 5 s for a body that never comes.
-          (System.nanoTime() - start) / 1000000000L should be < 4L
-        }
-      }
+      val twice          = "Content-Length: 100\r\nContent-Length: 100"
+      val start          = System.nanoTime()
+      val (status, head) =
+        raw(h.baseUrl, s"POST /api/tenant/list HTTP/1.1\r\nHost: l\r\n$twice\r\n\r\n{")
+      status should include("401")
+      head should include("connection: close")
+      // A drain would wait its 5 s for a body that never comes.
+      (System.nanoTime() - start) / 1000000000L should be < 4L
     finally h.shutdown()
   }
 
@@ -2207,11 +2210,9 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
     finally h.shutdown()
   }
 
-  it should "answer an error it does not match as Ember does, a bare 500" in {
-    // The request fails to parse with an error that is not the limit's: the client hangs up in
-    // the middle of its headers, or sends a Content-Length that is no number. Ember applies a
-    // partial error handler to it with no guard: one that matched only the limit would drop the
-    // connection with no answer, where Ember with no handler answers 500.
+  it should "answer a request it cannot parse, then close" in {
+    // Ember's own answers: 500 to a client that hangs up in the middle of its headers, 400 to a
+    // Content-Length that is no number.
     val fix = SecurityFixtures.freshStore()
     val h   = ManagerServerHarness.boot(fix.store)
     try
@@ -2221,7 +2222,7 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
       hungUp.closed shouldBe true
       val unreadable =
         rawAll(h.baseUrl, "GET /health HTTP/1.1\r\nHost: l\r\nContent-Length: abc\r\n\r\n")
-      unreadable.text should startWith("HTTP/1.1 500")
+      unreadable.text should startWith("HTTP/1.1 400")
       unreadable.closed shouldBe true
     finally h.shutdown()
   }
