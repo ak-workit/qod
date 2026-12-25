@@ -22,8 +22,12 @@ final case class TenantAcl(
     */
   def isOpa(managerDefault: String): Boolean = effectiveMode(managerDefault) != TenantAcl.Qod
 
-  def effectiveUrl(managerUrl: String): Option[String] =
-    opaUrl.orElse(Option(managerUrl).map(_.trim).filter(_.nonEmpty))
+  def effectiveUrl(managerUrl: String): Option[OpaUrl] =
+    opaUrl
+      .map(OpaUrl(_, byTenant = true))
+      .orElse(
+        Option(managerUrl).map(_.trim).filter(_.nonEmpty).map(OpaUrl(_, byTenant = false))
+      )
 
   def effectivePolicyPath: String = opaPolicyPath.getOrElse(TenantAcl.DefaultPolicyPath)
 
@@ -58,6 +62,12 @@ object TenantAcl:
 
   /** The one invalid-URL message. Never echoes the value: a rejected URL may carry credentials. */
   val InvalidUrlMessage: String = "opaUrl must be an absolute http(s) URL without credentials"
+
+/** An OPA URL and who chose it: the tenant's own (`byTenant`, even one that equals the manager's),
+  * or the operator's `QOD_OPA_URL`. The manager asks a tenant's own only at an address the operator
+  * allows ([[ai.starlake.quack.edge.opa.TenantOpaGuard]]).
+  */
+final case class OpaUrl(text: String, byTenant: Boolean)
 
 /** A partial update of [[TenantAcl]]: an omitted field (None) keeps the stored value, `Some("")`
   * clears it (mode `""` = the manager default, opaToken `""` = no token).

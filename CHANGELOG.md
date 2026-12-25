@@ -157,6 +157,13 @@
   `QOD_AUTH_KEYCLOAK_BASE_URL` too. Host names only, comma-separated, with no scheme or port:
   `QOD_AUTH_PRIVATE_ISSUER_HOSTS=keycloak,sso.corp.internal`. If the manager reaches the internet
   only through a proxy and cannot resolve a public provider's name itself, list that host as well.
+- **If a tenant has an OPA URL of its own on your network, set `QOD_OPA_PRIVATE_HOSTS` before
+  upgrading**, on every replica, or every connection and statement of that tenant's users is refused.
+  Look at each `opaUrl` in `qod --json tenant list`: a host that resolves to a private, loopback,
+  link-local or other non-public address must be listed, also when it is the host of `QOD_OPA_URL`.
+  Host names only, comma-separated, with no scheme or port:
+  `QOD_OPA_PRIVATE_HOSTS=opa.acme.internal`. A tenant with no URL of its own uses `QOD_OPA_URL` and
+  needs nothing.
 
 ### Security
 
@@ -168,6 +175,12 @@
   sign-in fails as for an unreachable provider, and the manager's log names the host and the
   setting. The manager-wide providers (`QOD_MGMT_OIDC_*`, `QOD_AUTH_KEYCLOAK_*` and the other
   `QOD_AUTH_*` ones) are not affected.
+- **A tenant's own OPA server must be on a public address, unless you list its host**
+  (GHSA-4pm8-8p3r-wmjq). A tenant admin picks the URL, and the manager sent its requests to any
+  address, its own network and cloud metadata included. It now asks only hosts that resolve to
+  public addresses or are listed in `QOD_OPA_PRIVATE_HOSTS` (empty by default). Otherwise the
+  tenant's users are refused as when OPA is unreachable, and the manager's log names the host and
+  the setting. `QOD_OPA_URL` is not affected.
 
 ## 0.19.0
 

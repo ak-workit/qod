@@ -3,7 +3,7 @@ package ai.starlake.quack.edge.opa
 import ai.starlake.acl.model.TableRef
 import ai.starlake.acl.parser.TableAccess
 import ai.starlake.quack.edge.config.OpaConfig
-import ai.starlake.quack.model.{PoolKey, Tenant}
+import ai.starlake.quack.model.{OpaUrl, PoolKey, Tenant}
 import ai.starlake.quack.ondemand.rbac.{EffectiveSet, HandshakeDenial, OpaPoolAccess}
 import ai.starlake.quack.ondemand.state.RbacUser
 import ai.starlake.quack.observability.metrics.OpaInstruments
@@ -158,9 +158,9 @@ final class OpaAuthorizer(
     val digest = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8))
     digest.map(b => f"${b & 0xff}%02x").mkString
 
-  private def fingerprint(tenant: Tenant, url: String): String =
+  private def fingerprint(tenant: Tenant, url: OpaUrl): String =
     val tokenFp = tenant.acl.opaToken.map(t => sha256Hex(t).take(16)).getOrElse("")
-    s"$url|${tenant.acl.effectivePolicyPath}|$tokenFp|${tenant.acl.sendStatementText}"
+    s"${url.text}|${tenant.acl.effectivePolicyPath}|$tokenFp|${tenant.acl.sendStatementText}"
 
   private def run(
       tenant: Tenant,
@@ -223,6 +223,11 @@ final class OpaAuthorizer(
         decision
 
 object OpaAuthorizer:
+
+  /** The authorizer that asks OPA servers over HTTP, as `cfg` says. */
+  def live(cfg: OpaConfig, cache: OpaDecisionCache, metrics: OpaInstruments): OpaAuthorizer =
+    val post = OpaClient.jdkPost(cfg.timeoutMs, new TenantOpaGuard(cfg.privateHosts))
+    new OpaAuthorizer(cfg, new OpaClient(cfg.timeoutMs, post), cache, metrics)
 
   /** What a client sees when OPA cannot decide (unreachable, timed out, a non-2xx status, a body
     * over 1 MiB, no URL configured). The tenant admin chooses the OPA URL, so the transport detail

@@ -1694,12 +1694,8 @@ object Main extends IOApp with LazyLogging:
       // The leader duties, once per leadership term (see haRuntime below), and their gauges:
       // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
       haWiring.bindMetrics(metricsReg.composite)
-      val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
+      val opaAuthorizer = ai.starlake.quack.edge.opa.OpaAuthorizer.live(
         opaCfg,
-        new ai.starlake.quack.edge.opa.OpaClient(
-          opaCfg.timeoutMs,
-          ai.starlake.quack.edge.opa.OpaClient.jdkPost(opaCfg.timeoutMs)
-        ),
         opaDecisions,
         new ai.starlake.quack.observability.metrics.OpaInstruments(metricsReg.composite)
       )

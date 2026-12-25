@@ -2,7 +2,7 @@ package ai.starlake.quack.security
 
 import ai.starlake.quack.edge.adapter.{QuackResponse, TestArrow}
 import ai.starlake.quack.edge.config.OpaConfig
-import ai.starlake.quack.edge.opa.{OpaAuthorizer, OpaClient, OpaDecisionCache}
+import ai.starlake.quack.edge.opa.{OpaAuthorizer, OpaDecisionCache}
 import ai.starlake.quack.model.{Pool, RoleDistribution, TenantAcl}
 import ai.starlake.quack.observability.metrics.OpaInstruments
 import ai.starlake.quack.ondemand.InProcessDuckDb
@@ -97,9 +97,9 @@ object OpaEdgeFixtures:
       ttlSec: Int = OpaConfig.default.cacheTtlSec,
       timeoutMs: Int = 2000
   ): OpaAuthorizer =
-    new OpaAuthorizer(
-      OpaConfig("qod", "", timeoutMs, ttlSec),
-      new OpaClient(timeoutMs, OpaClient.jdkPost(timeoutMs)),
+    // The OPA of a spec is on loopback, so the operator lists it.
+    OpaAuthorizer.live(
+      OpaConfig("qod", "", timeoutMs, ttlSec, privateHosts = "localhost,127.0.0.1"),
       new OpaDecisionCache(ttlSec),
       OpaInstruments.noop
     )

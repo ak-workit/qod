@@ -14,10 +14,11 @@ class OpaConfigSpec extends AnyFlatSpec with Matchers:
   it should "read camelCase keys" in:
     val src = ConfigSource.fromConfig(
       ConfigFactory.parseString(
-        """defaultMode = "opa", url = "http://m:8181", timeoutMs = 750, cacheTtlSec = 0"""
+        """defaultMode = "opa", url = "http://m:8181", timeoutMs = 750, cacheTtlSec = 0
+          |privateHosts = "opa.internal"""".stripMargin
       )
     )
-    src.loadOrThrow[OpaConfig] shouldBe OpaConfig("opa", "http://m:8181", 750, 0)
+    src.loadOrThrow[OpaConfig] shouldBe OpaConfig("opa", "http://m:8181", 750, 0, "opa.internal")
 
   "OpaConfig.validate" should "refuse an unknown mode, a bad URL and non-positive timeout" in:
     OpaConfig.validate(OpaConfig.default.copy(defaultMode = "x")).isLeft shouldBe true
