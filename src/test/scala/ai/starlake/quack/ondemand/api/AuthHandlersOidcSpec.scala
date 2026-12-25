@@ -101,7 +101,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       case _ => None
     },
     secrets = secrets,
-    discovery = discovery
+    discovery = discovery,
+    tenantDiscovery = discovery
   )
 
   private val mgmt = ManagementOidcConfig(
@@ -152,6 +153,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right("""{"id_token":"x"}"""),
+      tenantHttpExchange = (_, _) => Right("""{"id_token":"x"}"""),
       buildValidator = stubValidator(nonce, identity),
       nowMillis = () => System.currentTimeMillis()
     )
@@ -1239,6 +1241,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right(s"""{"id_token":"$idToken"}"""),
+      tenantHttpExchange = (_, _) => Right(s"""{"id_token":"$idToken"}"""),
       buildValidator = stubValidator(nonce, StubIdentity())
     )
 

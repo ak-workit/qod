@@ -76,3 +76,39 @@ class ClientGoneWatchSpec extends AnyFlatSpec with Matchers:
       .ofCurrentCall(watching = false)
       .cancelling(IO.pure("answer"), Gone)
       .unsafeRunSync() shouldBe "answer"
+
+  it should "tell a client that asked from one that went away, whichever came first" in:
+    val (_, asked) = watchedCall()
+    asked.cancel()
+    asked.gone shouldBe true
+    asked.failure shouldBe RouterFailure.Cancelled(ClientGoneWatch.AskedReason)
+    val (call, left) = watchedCall()
+    call.cancel(new RuntimeException("the client went away"))
+    left.cancel()
+    left.failure shouldBe RouterFailure.Unavailable(ClientGoneWatch.WentAway)
+
+  it should "stop an answer handed over after the client asked, and leave one read to its end" in:
+    val inFlight   = new AtomicInteger(0)
+    val (_, watch) = watchedCall()
+    watch.cancel()
+    val late = new StoppableReader(new NodeAnswer(inFlight))
+    watch.stopping(late)
+    val deadline = System.nanoTime() + 5000000000L
+    while late.stoppedWith.isEmpty && System.nanoTime() < deadline do Thread.sleep(20)
+    late.stoppedWith shouldBe Some(RouterFailure.Cancelled(ClientGoneWatch.AskedReason))
+    val (_, second) = watchedCall()
+    val read        = new StoppableReader(new NodeAnswer(inFlight))
+    second.stopping(read)
+    read.loadNextBatch() shouldBe false
+    second.cancel()
+    Thread.sleep(200)
+    read.stoppedWith shouldBe None
+
+  it should "run nothing for a client that asks once the watch is closed" in:
+    val ran        = new AtomicInteger(0)
+    val (_, watch) = watchedCall()
+    watch.whenGone { () => ran.incrementAndGet(); () }
+    watch.close()
+    watch.cancel()
+    Thread.sleep(200)
+    ran.get shouldBe 0

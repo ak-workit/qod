@@ -17,7 +17,9 @@ final case class OidcEndpoints(
     issuer: String,
     clientId: String,
     clientSecret: String,
-    scopes: String
+    scopes: String,
+    /** The issuer is a tenant admin's, so its URLs go through [[TenantIssuerGuard]]. */
+    tenantChosen: Boolean
 )
 
 /** Stable error codes surfaced to the UI as `/ui/?error=<code>` or as a 400 body. */

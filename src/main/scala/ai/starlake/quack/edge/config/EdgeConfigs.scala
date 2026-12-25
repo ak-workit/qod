@@ -31,11 +31,22 @@ case class OpaConfig(
       envVar = "QOD_OPA_CACHE_TTL_SEC",
       description = "Seconds an OPA allow/deny decision is cached (0 disables the cache)."
     )
-    cacheTtlSec: Int
+    cacheTtlSec: Int,
+    @field @ConfigField(
+      envVar = "QOD_OPA_PRIVATE_HOSTS",
+      description =
+        "Comma-separated host names (no scheme or port) a tenant's own OPA URL may use " +
+          "although they resolve to a non-public address, such as an internal OPA. Empty by " +
+          "default: a tenant's OPA must resolve to public addresses only. QOD_OPA_URL is not " +
+          "limited by it."
+    )
+    privateHosts: String = ""
 )
 object OpaConfig:
   given ConfigReader[OpaConfig] =
-    ConfigReader.forProduct4("defaultMode", "url", "timeoutMs", "cacheTtlSec")(OpaConfig.apply)
+    ConfigReader.forProduct5("defaultMode", "url", "timeoutMs", "cacheTtlSec", "privateHosts")(
+      OpaConfig.apply
+    )
 
   val default: OpaConfig = OpaConfig("qod", "", 2000, 5)
 

@@ -2,16 +2,6 @@
 
 ## 0.19.1
 
-### Upgrading
-
-- **Restart every node after upgrading: this release speaks node protocol 16 (session handle version
-  14).** A node an earlier release started refuses this manager's handles, the health probe's
-  included, so it is never routed to until it restarts, and the pool listing names it as a node of
-  another release. On Kubernetes pull this release's node image. Fleet servers need this release's
-  `qod fleet join`: its heartbeat now reports the node protocol, and the manager starts no new node
-  on, and hands no assignment to, a server that reports another one or none. Such a server's slots
-  stay pending with the reason `none_upgraded`, which names the servers and the release each runs.
-
 ### Added
 
 - **Admins can list and revoke a user's personal access tokens.** A tenant admin does so for their
@@ -19,6 +9,12 @@
   `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the
   tokens made from that one and their running statements, and is audited as the admin's. A token
   value is never shown.
+- **A FlightSQL client can cancel a running read.** The `CancelFlightInfo` action, and the older
+  `CancelQuery`, answered `UNIMPLEMENTED`. They now stop the read on its node, or while it waits for
+  a suspended pool, and its stream ends with `CANCELLED`. A session can cancel only its own
+  statements, and two runs of the same SQL at once in one session both stop. A write or a request of
+  several statements is not stopped and answers `NOT_CANCELLABLE`. A statement the session is not
+  running answers `NOT_FOUND`. `GetSqlInfo` now says that the server supports cancelling.
 - **Statement history can record why each statement was allowed or refused.** Switch it on per
   tenant with `qod tenant set-access-decisions <tenant> --mode on|off|default`
   (`POST /api/tenant/setAccessDecisions`, manifest `tenants[].accessDecisions`). `default` follows
@@ -65,6 +61,21 @@
 
 ### Changed
 
+- **`qod serve` runs PostgreSQL 18, and moves your data folder to it.** The PostgreSQL bundled in the
+  jar goes from 14.25 to 18.7, as version 14 no longer gets fixes. The first `qod serve` after the
+  upgrade copies the control plane and every DuckLake catalog to the new version, checks the copy and
+  starts on it, with nothing to type. An external Postgres is not touched.
+  - The old folder stays beside the new one as `pgdata-14`. Delete it once you are satisfied: it holds
+    passwords and keys, like the current one.
+  - It needs free disk for a second copy plus 512 MB, and downloads the PostgreSQL 14 programs (27 to
+    97 MB), deleted afterwards. Without network access, or on a Linux with a glibc older than 2.34,
+    install PostgreSQL 14 and set `QOD_PG14_BIN` to its `bin` folder.
+  - If it fails or you press Ctrl-C, the old folder is as it was: run the same command again, or go on
+    with the previous release.
+  - Settings changed by hand in `postgresql.conf` or `pg_hba.conf`, and settings or rights on a
+    database itself, are not copied. The command names those it finds.
+  - To go back to an earlier release, run `qod stop`, rename `pgdata` to another name and `pgdata-14`
+    to `pgdata`. Every change made since the upgrade is lost, commits to DuckLake tables included.
 - **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
   the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
   is `lake`, after its folder. A database served from a glob without `--name` under the old name is
@@ -89,6 +100,12 @@
 
 ### Fixed
 
+- **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
+  only its `ok` row, written when the node answers, as if every row had been taken. It now gets a
+  second row, `cancelled`, with the time from its start, as a kill part way adds `killed`. This holds
+  for a cancelled stream, a closed or reset connection and the new cancel action, never for a write
+  or a request of several statements, which may have committed. The stored history and the usage
+  counts keep the `ok` row alone, as they do for a kill part way.
 - **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
   rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
   locked, demoted or deleted, or whose password had been reset, could go on administering, create
@@ -123,6 +140,18 @@
   reaches the history or the audit log's data-plane rows any other way is stored as U+FFFD. Rows
   already lost cannot be brought back: look for `telemetry journal statement append failed` in the
   manager's log.
+- **A query on a table you have no grant on no longer shows its columns** (GHSA-wfqh-gcg5-q34m).
+  DuckDB checks names before QoD checks grants, so `select nope from t` answered with `t`'s real
+  column names, and a real name answered "lacks grants". Both now answer "lacks grants". So do
+  struct fields, argument type errors, joins, writes, `EXPLAIN` and `PREPARE`. You still get
+  DuckDB's own error on tables you may use, except for a mistyped column in a time travel read, which
+  gets a general refusal. The fix needs the new node, with either manager version.
+- **Creating a view now needs the grants its query needs** (GHSA-64hv-xq5p-893m). A user with a
+  schema of their own could create a view over a table they had no grant on. Reading it was refused,
+  but listing its columns showed the table's column names and types. Creating it now answers "lacks
+  grants". A view also keeps the exact tables it was made on: `select * from t` is stored as
+  `select * from main.t`. Superusers' views are stored as written, and existing views are not
+  changed. The fix needs the new node, with either manager version.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:
@@ -158,6 +187,8 @@
 - **`qod serve` takes a path with `[`, `]`, `*` or `?` in its name.** `data[1].parquet` was treated
   as a pattern. Such a file inside a served directory was worse: its view could read another file
   (`data1.parquet`).
+- **`qod` uses `JAVA_HOME` on Windows.** It looked for `java` there, where the file is `java.exe`, so
+  it used the Java on `PATH` or downloaded one.
 - **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
   answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
   and `qod start --with-starflow` told you to stop a manager that was not there.
@@ -166,6 +197,49 @@
   could get another node's old port as its second one, which the system refuses for up to a minute.
   The node then exited at once: a pool started another one, but a branch merge waited two minutes
   and failed (`did not accept connections within 120s`). A port now always keeps the same role.
+
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 16 (session handle version
+  14).** A node an earlier release started refuses this manager's handles, the health probe's
+  included, so it is never routed to until it restarts, and the pool listing names it as a node of
+  another release. On Kubernetes pull this release's node image. Fleet servers need this release's
+  `qod fleet join`: its heartbeat now reports the node protocol, and the manager starts no new node
+  on, and hands no assignment to, a server that reports another one or none. Such a server's slots
+  stay pending with the reason `none_upgraded`, which names the servers and the release each runs.
+- **If a tenant signs in through an identity provider on your own network, set
+  `QOD_AUTH_PRIVATE_ISSUER_HOSTS` before upgrading**, on every replica, or that tenant's SSO and
+  bearer sign-ins stop working. Look at each tenant's `issuerUrl` and, for keycloak, `baseUrl`: a
+  host that resolves to a private, loopback, link-local or other non-public address must be listed.
+  List also the hosts its discovery document names in `token_endpoint` and `jwks_uri`, and any host
+  its key set redirects to. This holds for a tenant using the same Keycloak as
+  `QOD_AUTH_KEYCLOAK_BASE_URL` too. Host names only, comma-separated, with no scheme or port:
+  `QOD_AUTH_PRIVATE_ISSUER_HOSTS=keycloak,sso.corp.internal`. If the manager reaches the internet
+  only through a proxy and cannot resolve a public provider's name itself, list that host as well.
+- **If a tenant has an OPA URL of its own on your network, set `QOD_OPA_PRIVATE_HOSTS` before
+  upgrading**, on every replica, or every connection and statement of that tenant's users is refused.
+  Look at each `opaUrl` in `qod --json tenant list`: a host that resolves to a private, loopback,
+  link-local or other non-public address must be listed, also when it is the host of `QOD_OPA_URL`.
+  Host names only, comma-separated, with no scheme or port:
+  `QOD_OPA_PRIVATE_HOSTS=opa.acme.internal`. A tenant with no URL of its own uses `QOD_OPA_URL` and
+  needs nothing.
+
+### Security
+
+- **A tenant's identity provider must be on a public address, unless you list its host**
+  (GHSA-3r9m-mg32-7pj6). A tenant admin picks `issuerUrl` (and, for keycloak, `baseUrl`), and the
+  manager fetched it, and the URLs its discovery document names, from any address, its own network
+  and cloud metadata included. These fetches, redirects included, now go only to hosts that resolve
+  to public addresses or are listed in `QOD_AUTH_PRIVATE_ISSUER_HOSTS` (empty by default). The
+  sign-in fails as for an unreachable provider, and the manager's log names the host and the
+  setting. The manager-wide providers (`QOD_MGMT_OIDC_*`, `QOD_AUTH_KEYCLOAK_*` and the other
+  `QOD_AUTH_*` ones) are not affected.
+- **A tenant's own OPA server must be on a public address, unless you list its host**
+  (GHSA-4pm8-8p3r-wmjq). A tenant admin picks the URL, and the manager sent its requests to any
+  address, its own network and cloud metadata included. It now asks only hosts that resolve to
+  public addresses or are listed in `QOD_OPA_PRIVATE_HOSTS` (empty by default). Otherwise the
+  tenant's users are refused as when OPA is unreachable, and the manager's log names the host and
+  the setting. `QOD_OPA_URL` is not affected.
 
 ## 0.19.0
 

@@ -6,7 +6,7 @@ import cats.effect.unsafe.implicits.global
 import com.google.protobuf.{Any => ProtoAny, ByteString}
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.arrow.flight.*
-import org.apache.arrow.flight.sql.NoOpFlightSqlProducer
+import org.apache.arrow.flight.sql.{FlightSqlUtils, NoOpFlightSqlProducer}
 import org.apache.arrow.flight.sql.FlightSqlProducer.Schemas
 import org.apache.arrow.flight.sql.impl.FlightSql
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
@@ -16,6 +16,7 @@ import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** Minimal FlightSqlProducer that forwards SQL to the [[FlightSqlRouter]]. The router talks to the
@@ -37,11 +38,14 @@ final class FlightProducerImpl(
     preparedIdleTtlSec: Long,
     maxPutDrains: Int = FlightProducerImpl.DefaultMaxPutDrains,
     maxPutDrainBytes: Long = FlightProducerImpl.DefaultMaxPutDrainBytes,
-    putDrainTimeoutMs: Long = FlightProducerImpl.DefaultPutDrainTimeoutMs
+    putDrainTimeoutMs: Long = FlightProducerImpl.DefaultPutDrainTimeoutMs,
+    cancelWait: FiniteDuration = FlightProducerImpl.DefaultCancelWait
 ) extends NoOpFlightSqlProducer
     with LazyLogging:
 
   private val allocator: BufferAllocator = new RootAllocator()
+
+  private val running = new RunningStatements
 
   private val putDrainSlots = new java.util.concurrent.Semaphore(maxPutDrains)
 
@@ -188,6 +192,9 @@ final class FlightProducerImpl(
   /** Visible for tests. */
   private[edge] def preparedCount: Int = preparedStatements.size
 
+  /** Visible for tests: the statements of DoGet calls under way. */
+  private[edge] def runningCount: Int = running.size
+
   /** Serialize an Arrow schema as a single IPC `Schema` message. */
   private def serializeSchema(schema: org.apache.arrow.vector.types.pojo.Schema): ByteString =
     val baos = new java.io.ByteArrayOutputStream()
@@ -290,6 +297,83 @@ final class FlightProducerImpl(
       )
     super.getStream(context, ticket, listener)
 
+  /** Arrow's list of the Flight SQL actions leaves out CancelFlightInfo, which is Flight's own. */
+  override def listActions(
+      context: FlightProducer.CallContext,
+      listener: FlightProducer.StreamListener[ActionType]
+  ): Unit =
+    FlightSqlUtils.FLIGHT_SQL_ACTIONS.forEach(action => listener.onNext(action))
+    listener.onNext(FlightConstants.CANCEL_FLIGHT_INFO)
+    listener.onCompleted()
+
+  /** The cancel action, and the older CancelQuery that Arrow forwards here: stops the DoGet calls
+    * that run the statement of `request`'s FlightInfo in the calling session, as when their client
+    * goes away ([[ClientGoneWatch]]), and each ends with Flight `CANCELLED`. A write or a batch is
+    * not stopped, as part of it may have committed: `NOT_CANCELLABLE`, like a metadata call.
+    *
+    * A statement that this session does not run now is `NOT_FOUND`, as Flight asks: one that has
+    * not started, has ended, or runs in another session, which this answer does not tell apart. A
+    * cancel sent before its DoGet is therefore not kept. The call waits up to `cancelWait` for the
+    * statement to end, on no thread, then answers `CANCELLING`.
+    *
+    * Sessions are per replica, so a cancel must reach the replica that runs the statement.
+    */
+  override def cancelFlightInfo(
+      request: CancelFlightInfoRequest,
+      context: FlightProducer.CallContext,
+      listener: FlightProducer.StreamListener[CancelStatus]
+  ): Unit =
+    refuseAnonymous(context, Array.emptyByteArray)
+    val peer   = Option(context.peerIdentity()).getOrElse("anonymous")
+    val status = statementOf(request.getInfo) match
+      case None            => IO.pure(Some(CancelStatus.NOT_CANCELLABLE))
+      case Some(statement) => running.cancel(peer, statement, cancelWait)
+    status
+      .flatMap {
+        case Some(s) =>
+          IO {
+            listener.onNext(s)
+            listener.onCompleted()
+          }
+        case None =>
+          IO(
+            listener.onError(
+              CallStatus.NOT_FOUND
+                .withDescription("this session is not running such a statement")
+                .toRuntimeException()
+            )
+          )
+      }
+      // The client of the action may be gone by now.
+      .handleError(t => logger.debug("could not answer a cancel action", t))
+      .unsafeRunAndForget()
+
+  /** The statement `info`'s one ticket names, None for a metadata call's. Throws INVALID_ARGUMENT
+    * when the edge gave no such FlightInfo.
+    */
+  private def statementOf(info: FlightInfo): Option[RunningStatements.Statement] =
+    import RunningStatements.Statement
+    def parsed = info.getEndpoints.asScala.toList match
+      case endpoint :: Nil =>
+        val command = ProtoAny.parseFrom(endpoint.getTicket.getBytes)
+        if command.is(classOf[FlightSql.TicketStatementQuery]) then
+          val ticket = command.unpack(classOf[FlightSql.TicketStatementQuery])
+          Some(Some(Statement.Literal(ticket.getStatementHandle)))
+        else if command.is(classOf[FlightSql.CommandPreparedStatementQuery]) then
+          val prepared = command.unpack(classOf[FlightSql.CommandPreparedStatementQuery])
+          Some(Some(Statement.Prepared(prepared.getPreparedStatementHandle)))
+        else Option.when(command.getTypeUrl.startsWith(FlightProducerImpl.FlightSqlCommands))(None)
+      case _ => None
+    scala.util
+      .Try(parsed)
+      .toOption
+      .flatten
+      .getOrElse(
+        throw CallStatus.INVALID_ARGUMENT
+          .withDescription("not a FlightInfo of this server")
+          .toRuntimeException()
+      )
+
   /** Map a typed [[RouterFailure]] to its Flight `CallStatus` so connectors can branch on the
     * status code without parsing the description string.
     */
@@ -302,6 +386,7 @@ final class FlightProducerImpl(
       case RouterFailure.Internal(_)        => CallStatus.INTERNAL
       case RouterFailure.AlreadyExists(_)   => CallStatus.ALREADY_EXISTS
       case RouterFailure.TimedOut(_)        => CallStatus.TIMED_OUT
+      case RouterFailure.Cancelled(_)       => CallStatus.CANCELLED
     status.withDescription(f.reason).toRuntimeException()
 
   /** INTERNAL Flight exception for an unexpected throwable. The raw message may leak SQL, hostnames
@@ -484,9 +569,6 @@ final class FlightProducerImpl(
                 .toRuntimeException()
             )
 
-  private val clientWentAway: Either[RouterFailure, QueryResult] =
-    Left(RouterFailure.Unavailable(ClientGoneWatch.WentAway))
-
   /** `execution` for `sql`, waited for on this thread: a lone read is cancelled, its node call
     * interrupted, when the client of this call goes away.
     */
@@ -494,40 +576,72 @@ final class FlightProducerImpl(
       execution: IO[Either[RouterFailure, QueryResult]]
   ): scala.util.Try[Either[RouterFailure, QueryResult]] =
     scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql)))(watch =>
-      scala.util.Try(watch.cancelling(execution, clientWentAway).unsafeRunSync())
+      scala.util.Try(watch.cancelling(execution, Left(watch.failure)).unsafeRunSync())
     )
+
+  /** Records in history that the client left before the end of `result`, when it did (`left`).
+    * Before its close, which ends the registration. For a lone read only: a write or a batch may
+    * have committed.
+    */
+  private def recordLeft(result: QueryResult, left: Boolean): Unit =
+    result.rows match
+      case answer: StoppableReader if left && answer.cutShort => result.left()
+      case _                                                  => ()
 
   /** What a streaming call does with the outcome of `execution` for `sql`, run under a watch of
     * this call: a lone read is cancelled while the router works on it, and stopped in place while
     * it is read, when its client goes away. `stream` gets an answer, `refused` the router's
     * failure, `failed` what the execution threw; the answer is closed once `stream` returns, and
-    * the watch before it on every end. `later`: the execution runs on its own and the outcome is
-    * handed over when it ends, the calling thread returning at once; else it is waited for on this
-    * thread.
+    * the watch before it on every end. `run`: the session and the statement that a cancel action
+    * finds this call by, from here to its end; none for a metadata call. `later`: the execution
+    * runs on its own and the outcome is handed over when it ends, the calling thread returning at
+    * once; else it is waited for on this thread. `clientLeft`: whether the stream was cancelled,
+    * which the thread sending it may see before the watch does.
     */
-  private def serveWatched(sql: String, later: Boolean)(
+  private def serveWatched(
+      sql: String,
+      later: Boolean,
+      run: Option[(String, RunningStatements.Statement)]
+  )(
       execution: IO[Either[RouterFailure, QueryResult]]
   )(
       stream: QueryResult => Unit,
       refused: RouterFailure => Unit,
-      failed: Throwable => Unit
+      failed: Throwable => Unit,
+      clientLeft: () => Boolean
   ): Unit =
-    val watch = ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql))
+    val loneRead = router.isLoneRead(sql)
+    val watch    = ClientGoneWatch.ofCurrentCall(loneRead)
+    val started  = run.map((peer, statement) => running.start(peer, statement, watch, loneRead))
+    def ended(by: Option[RouterFailure]): Unit =
+      val cancelled = by.exists {
+        case RouterFailure.Cancelled(_) => true
+        case _                          => false
+      }
+      started.foreach(running.end(_, cancelled))
     def answer(outcome: scala.util.Try[Either[RouterFailure, QueryResult]]): Unit =
       outcome match
         case scala.util.Success(Right(result)) =>
           watch.stopping(result.rows)
           try stream(result)
           finally
-            watch.close()
-            result.close()
+            try recordLeft(result, loneRead && (watch.gone || clientLeft()))
+            finally
+              watch.close()
+              try result.close()
+              finally
+                ended(result.rows match
+                  case stoppable: StoppableReader => stoppable.stoppedWith
+                  case _                          => None)
         case scala.util.Success(Left(f)) =>
           watch.close()
+          ended(Some(f))
           refused(f)
         case scala.util.Failure(t) =>
           watch.close()
+          ended(None)
           failed(t)
-    val watched = watch.cancelling(execution, clientWentAway)
+    val watched = watch.cancelling(execution, Left(watch.failure))
     if later then
       watched.unsafeToFuture().onComplete(answer)(using scala.concurrent.ExecutionContext.global)
     else answer(scala.util.Try(watched.unsafeRunSync()))
@@ -753,7 +867,11 @@ final class FlightProducerImpl(
     resolvePreparedCall(handle, context) match
       case Left(err) => listener.error(err)
       case Right(p)  =>
-        serveWatched(p.sql, later = true)(
+        val run = (
+          p.exec.ownerPeer,
+          RunningStatements.Statement.Prepared(command.getPreparedStatementHandle)
+        )
+        serveWatched(p.sql, later = true, run = Some(run))(
           router.execute(
             p.connId,
             p.user,
@@ -777,7 +895,8 @@ final class FlightProducerImpl(
                 listener.error(commitConflictOrInternal("streaming Arrow batches", t))
           },
           refused = f => listener.error(toFlightException(f)),
-          failed = t => listener.error(internalError("getStreamPreparedStatement re-execute", t))
+          failed = t => listener.error(internalError("getStreamPreparedStatement re-execute", t)),
+          clientLeft = () => listener.isCancelled()
         )
 
   // -----------------------------------------------------------------
@@ -1311,9 +1430,16 @@ final class FlightProducerImpl(
       label: String
   )(execution: IO[Either[RouterFailure, QueryResult]]): Unit =
     scala.util.Using.resource(ClientGoneWatch.ofCurrentCall(router.isLoneRead(sql))) { watch =>
-      val outcome = scala.util.Try(watch.cancelling(execution, clientWentAway).unsafeRunSync())
+      val outcome = scala.util.Try(watch.cancelling(execution, Left(watch.failure)).unsafeRunSync())
       outcome.foreach(_.foreach(result => watch.stopping(result.rows)))
-      ackUpdateResult(outcome, ackStream, label)
+      val recorded = outcome.map(_.map { result =>
+        result.copy(close =
+          () =>
+            try recordLeft(result, watch.gone)
+            finally result.close()
+        )
+      })
+      ackUpdateResult(recorded, ackStream, label)
     }
 
   /** Shared tail of the two update entrypoints: outcome -> DoPutUpdateResult ack or typed error on
@@ -1524,7 +1650,7 @@ final class FlightProducerImpl(
       .withFlightSqlServerTransaction(
         SqlSupportedTransaction.SQL_SUPPORTED_TRANSACTION_NONE
       )
-      .withFlightSqlServerCancel(false)
+      .withFlightSqlServerCancel(true)
       // ---- DDL surface ----
       .withSqlDdlCatalog(true)
       .withSqlDdlSchema(true)
@@ -1837,7 +1963,12 @@ final class FlightProducerImpl(
   ): Unit =
     // Mirrors the encoding in getFlightInfoStatement: handle bytes are UTF-8 SQL.
     val sql = ticket.getStatementHandle.toStringUtf8
-    runStatement(sql, context, listener)
+    runStatement(
+      sql,
+      context,
+      listener,
+      statement = Some(RunningStatements.Statement.Literal(ticket.getStatementHandle))
+    )
 
   /** Shared body of getStreamStatement / getStreamPreparedStatement. Resolves the per-peer context
     * (tenant/pool/connection), forwards the SQL through the router and streams the resulting Arrow
@@ -1847,7 +1978,8 @@ final class FlightProducerImpl(
       sql: String,
       context: FlightProducer.CallContext,
       listener: FlightProducer.ServerStreamListener,
-      announced: Option[Schema] = None
+      announced: Option[Schema] = None,
+      statement: Option[RunningStatements.Statement] = None
   ): Unit =
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
     liveSession(peer, noContext(peer)) match
@@ -1855,7 +1987,7 @@ final class FlightProducerImpl(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
         logger.debug(s"runStatement pool=$poolKey sql='${loggableSql(sql)}'")
-        serveWatched(sql, later = false)(
+        serveWatched(sql, later = false, run = statement.map((peer, _)))(
           router.execute(
             connId,
             user,
@@ -1883,7 +2015,8 @@ final class FlightProducerImpl(
             logger.warn(s"router.execute Left: ${f.productPrefix}: ${f.reason}")
             listener.error(toFlightException(f))
           },
-          failed = t => listener.error(internalError("router.execute", t))
+          failed = t => listener.error(internalError("router.execute", t)),
+          clientLeft = () => listener.isCancelled()
         )
 
       case Left(err) =>
@@ -2065,9 +2198,15 @@ object FlightProducerImpl:
       new VectorSchemaRoot(announced, root.getFieldVectors, 0)
     else root
 
+  /** The type of every command a Flight SQL ticket holds starts so. */
+  private val FlightSqlCommands: String = "type.googleapis.com/arrow.flight.protocol.sql."
+
   val DefaultMaxPutDrains: Int       = 128
   val DefaultMaxPutDrainBytes: Long  = 16777216L
   val DefaultPutDrainTimeoutMs: Long = 30000L
+
+  /** How long a cancel action waits for the statement it stops to end. */
+  val DefaultCancelWait: FiniteDuration = 5.seconds
 
   /** The least a batch counts for, so that empty batches are bounded too. */
   private val MinBatchBytes: Long = 1024L

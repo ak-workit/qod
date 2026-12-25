@@ -452,6 +452,18 @@ class DecideRouteSpec extends AnyFlatSpec with Matchers:
     v.get[Boolean]("retryable") shouldBe Right(true)
   }
 
+  it should "not ask OPA about a statement that did not bind" in {
+    val f       = new Fixture(opaTenant = true)
+    val text    = f.handle(AliceDry)
+    val unbound = new String(plan(List(read("orders"))), UTF_8)
+      .replaceFirst("\"statement\":\"[^\"]*\"", "\"statement\":\"UNBOUND\"")
+    val v = verdict(f.call(request(text, "plan", unbound.getBytes(UTF_8)))._2)
+    v.get[String]("reason") shouldBe Right(AuthzDecider.DryRunReason)
+    v.get[Boolean]("retryable") shouldBe Right(true)
+    f.opaPosts.get() shouldBe 0
+    f.dryRuns.take(f.nonceOf(text)) shouldBe None
+  }
+
   it should "record what an OPA tenant's policy was asked and answered, past the decision cache" in {
     val f = new Fixture(
       opaTenant = true,
