@@ -90,6 +90,12 @@
   reaches the history or the audit log's data-plane rows any other way is stored as U+FFFD. Rows
   already lost cannot be brought back: look for `telemetry journal statement append failed` in the
   manager's log.
+- **A query on a table you have no grant on no longer shows its columns** (GHSA-wfqh-gcg5-q34m).
+  DuckDB checks names before QoD checks grants, so `select nope from t` answered with `t`'s real
+  column names, and a real name answered "lacks grants". Both now answer "lacks grants". So do
+  struct fields, argument type errors, joins, writes, `EXPLAIN` and `PREPARE`. You still get
+  DuckDB's own error on tables you may use, except for a mistyped column in a time travel read, which
+  gets a general refusal. The fix needs the new node, with either manager version.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:

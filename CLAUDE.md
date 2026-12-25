@@ -539,6 +539,23 @@ front door transaction the evaluation runs on the transaction's own link, and a 
 NULL or a non-text value aborts the transaction, as DuckDB would; a gateway refusal of it leaves the
 transaction open).
 
+**A statement that does not bind.** DuckDB binds before `post_bind`, and a binder error quotes the
+columns and types of the tables it names. So on a binder error, and on a plan the replica or the
+node itself refused (a refusal made after binding says that every column named exists), qod-node
+asks the plan decision on the tables and views the statement's text names (`DescribeUnbound`,
+description `statement` `UNBOUND`, no columns) and throws that refusal (`CheckUnboundGrants`, from
+`OnPlanningError`): a real and an unknown column answer alike, and DuckDB's error reaches only a
+principal allowed every table named. The refusals that need no verdict (a read-only or reserved
+catalog, a write to a table under a policy) come first for both. The check does not replace a
+refusal when a name cannot be followed. Plain views are followed into their bodies, a secure view is
+checked as itself, a CTE's name is not a table. When a name cannot be followed (a time travel read
+above all, whose table at the snapshot may not be today's) a binder error becomes `QoD: the
+statement failed, and the tables it reads could not be checked against your grants`, but for
+DuckLake's `No snapshot found at`, which quotes nothing of a table. A plan the replica gave no
+verdict on is not asked about again. A dry run keeps DuckDB's error: the replica does not ask OPA
+about an `UNBOUND` description. Not covered: DuckDB's "Did you mean" for a table that does not exist
+can name any table.
+
 **One session path.** A pool's unqualified table names resolve in one place,
 `FlightSqlRouter.sessionPath`: `<catalog alias>.<schema>`, the alias being `TenantDb.catalogAlias` of
 the resolved metastore (`catalogAlias`, else `dbName`, which `effectiveMetastoreFor` fills with the

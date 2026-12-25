@@ -64,8 +64,9 @@ bool IsPlainExtensionName(const std::string &name);
 struct ReachedName {
 	//! VALUE_CALL: an unqualified column name DuckDB binds as a call of no arguments when no column has it
 	//! (SqlValueFunction), under that call's name; only the facts call reads it.
+	//! FEED_RELATION: the table a DuckLake change feed call names in literals.
 	enum class Kind { CALL, TABLE_CALL, WINDOW_CALL, RELATION, INSERT_TARGET, UPDATE_TARGET, DELETE_TARGET,
-		              MERGE_TARGET, VALUE_CALL };
+		              MERGE_TARGET, VALUE_CALL, FEED_RELATION };
 	Kind kind;
 	duckdb::QualifiedName name;
 	//! Whether `scope` is set: a table on whose search path DuckDB may bind this name too.
@@ -76,6 +77,12 @@ struct ReachedName {
 	bool literal = false;
 	//! A call's argument count as written (the facts call's age(x) rule); 0 for a relation or a target.
 	duckdb::idx_t arguments = 0;
+	//! A relation whose unqualified name is a CTE in scope here: no table is read.
+	bool cte = false;
+	//! A relation read with an AT clause.
+	bool versioned = false;
+	//! A write target's verbs, as a plan's description would name them.
+	std::vector<std::string> accesses;
 };
 
 //! Every name the screen's walk reaches in `statement` and the query() literals it holds, for the
