@@ -309,6 +309,7 @@
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.19.1/CHANGELOG.md",
       "steps": [
         { "when": "before", "boot_refuses_until_done": true, "text": "Set the client ID of every FlightSQL sign-in provider that is on (QOD_AUTH_KEYCLOAK_CLIENT_ID, QOD_AUTH_GOOGLE_CLIENT_ID, QOD_AUTH_AZURE_CLIENT_ID, QOD_AUTH_AWS_CLIENT_ID): a manager that finds one blank refuses to start. If it was blank, clients must then send a token that carries it in aud: the ID token, or a Keycloak access token with an audience mapper." },
+        { "when": "before", "boot_refuses_until_done": false, "text": "Check any client or proxy that writes its HTTP headers itself: the manager's port and the Quack front door now answer 400, and close the connection, to a request that carries both Content-Length and Transfer-Encoding, two different lengths, or one they cannot read." },
         { "when": "after", "boot_refuses_until_done": false, "text": "Sign in again: every console session and qod login token opened before the upgrade ends with it. Where QOD_SESSION_JWT_SECRET is shared with Starflow, its users sign in again too. Personal access tokens keep working." }
       ]
     }

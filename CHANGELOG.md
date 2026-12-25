@@ -49,6 +49,10 @@
   such as `orders/` and `orders.parquet`: rename one. If you already serve a directory whose views
   change, running the same command again is refused (`initSql differs`): serve it under another
   `--name` and another `--pool`.
+- **A request with contradictory length headers gets a 400.** On the manager's port and the Quack
+  front door, a request that carries both `Content-Length` and `Transfer-Encoding`, two different
+  lengths, or one that cannot be read is now answered `400` and its connection closed. HTTP clients
+  and proxies normally never send one: check only those that write their headers themselves.
 
 ### Fixed
 
