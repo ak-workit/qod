@@ -2028,3 +2028,49 @@ def test_serve_with_a_target_keeps_its_store_flags(runner, wired):
         "--access-key-id", "K", "--secret-access-key", "S",
     )
     assert result.exit_code == 0, result.output
+
+
+# --- the embedded Postgres' data folder (embedded_pg.py) ----------------------
+
+
+def test_serve_stops_when_the_data_folder_cannot_be_used(runner, wired, tmp_path, monkeypatch):
+    from qod_cli import embedded_pg
+
+    def refuse(*args, **kwargs):
+        raise embedded_pg.EmbeddedPgError("no room")
+
+    monkeypatch.setattr(embedded_pg, "prepare", refuse)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 1
+    assert "error: no room" in result.output
+    assert "cmd" not in wired
+
+
+def test_a_move_finished_at_start_is_no_first_boot(runner, wired, tmp_path, monkeypatch):
+    # The last rename was interrupted: pgdata appears only once the jar has done it.
+    from qod_cli import embedded_pg
+
+    _first_boot(wired)
+
+    def finish(root, *args, **kwargs):
+        assert root == tmp_path / "state" / "pg"
+        (root / "pgdata").mkdir()
+
+    monkeypatch.setattr(embedded_pg, "prepare", finish)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 0, result.output  # a first boot would refuse without a password
+    assert "cmd" in wired
+
+
+def test_a_relative_data_folder_is_the_one_the_manager_opens(runner, wired, tmp_path, monkeypatch):
+    # The manager runs in the state folder, so a relative one is read against that.
+    monkeypatch.setenv("QOD_PG_EMBEDDED_DATA_DIR", "pg")
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 0, result.output
+    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == str(tmp_path / "state" / "pg")

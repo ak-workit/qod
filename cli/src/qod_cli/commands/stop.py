@@ -197,18 +197,21 @@ def sweep_orphaned_embedded_postgres(
     process_name = process_name if process_name is not None else _process_name
     terminate = terminate if terminate is not None else _terminate_pid
     echo = echo if echo is not None else typer.echo
-    pid = _read_postmaster_pid(_embedded_pgdata_dir())
-    if pid is None or not is_alive(pid):
-        return
-    try:
-        name = process_name(pid)
-    except Exception:
-        name = None
-    if not _is_postmaster_name(name):
-        echo(f"pid {pid} from postmaster.pid is now {name or 'unknown'}; not touching it")
-        return
-    echo(f"stopping orphaned embedded postgres (pid {pid})")
-    terminate(pid)
+    pgdata = _embedded_pgdata_dir()
+    # Besides the folder in use, the copy a killed `qod serve` was making of it (embedded_pg.py).
+    for folder in [pgdata, *sorted(pgdata.parent.glob("pgdata-*.partial"))]:
+        pid = _read_postmaster_pid(folder)
+        if pid is None or not is_alive(pid):
+            continue
+        try:
+            name = process_name(pid)
+        except Exception:
+            name = None
+        if not _is_postmaster_name(name):
+            echo(f"pid {pid} from postmaster.pid is now {name or 'unknown'}; not touching it")
+            continue
+        echo(f"stopping orphaned embedded postgres (pid {pid})")
+        terminate(pid)
 
 
 def stop():
