@@ -87,14 +87,26 @@ class DemoPostgresSpec extends AnyFlatSpec with Matchers:
   // is the invariant. An assembled classpath merges them all into one jar with no version in the
   // path and yields none, which is not a failure.
   it should "resolve every embedded Postgres binary from a single binaries version" in {
-    val loader   = classOf[DemoPostgres].getClassLoader
-    val stamped  = raw"embedded-postgres-binaries-[a-z0-9-]+-(\d+\.\d+\.\d+)\.jar".r
-    val versions = demoPgBinaries
+    binariesVersions.size should be <= 1
+  }
+
+  it should "name that version in /postgres/VERSION, which the qod CLI reads too" in {
+    val in = classOf[DemoPostgres].getResourceAsStream("/postgres/VERSION")
+    in should not be null
+    val stamped =
+      try new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+      finally in.close()
+    stamped should fullyMatch regex """\d+\.\d+\.\d+"""
+    binariesVersions.foreach(_ shouldBe stamped)
+  }
+
+  private def binariesVersions: List[String] =
+    val loader  = classOf[DemoPostgres].getClassLoader
+    val stamped = raw"embedded-postgres-binaries-[a-z0-9-]+-(\d+\.\d+\.\d+)\.jar".r
+    demoPgBinaries
       .flatMap: name =>
         loader
           .getResources(name)
           .asScala
           .flatMap(url => stamped.findFirstMatchIn(url.toString).map(_.group(1)))
       .distinct
-    versions.size should be <= 1
-  }
