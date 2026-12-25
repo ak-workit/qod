@@ -12,6 +12,7 @@ platform-conditional exclusion to keep the dependency set light enough for
 
 from __future__ import annotations
 
+import errno
 import glob as _glob
 import os
 import re
@@ -216,46 +217,68 @@ def _table_views(tables: list[str]) -> list[str]:
     return stmts
 
 
+def _is_tools_own(name: str) -> bool:
+    """Whether a file or folder inside a served folder is some tool's own, not data: its name
+    starts with `.` or `_`. `_year=2024` is a partition, as it is to Spark."""
+    return name.startswith(".") or (name.startswith("_") and "=" not in name)
+
+
 def _folder_view(name: str, folder: Path) -> tuple[str | None, list[str]]:
     """A hive-partitioned view over the parquet `folder` holds at any depth, else over its
-    csv, None when it holds neither; and the warnings to print. The node's glob is case-sensitive and fails on a pattern that matches nothing, so there
-    is one pattern per suffix found, as it is spelled. That takes every file name, but no
-    look at a file itself: a folder can hold very many."""
+    csv, None when it holds neither; and the warnings to print. The node's glob is
+    case-sensitive and fails on a pattern that matches nothing, so there is one pattern per
+    suffix found, as it is spelled. That takes every file name, but no look at a file itself: a
+    folder can hold very many. A tool's own parquet decides neither the format nor a pattern,
+    unless there is nothing else: a rerun refuses a directory whose views changed, so one left in
+    a served folder must not change its view."""
     parquet: set[str] = set()
     csv: set[str] = set()
     csv_files = 0
-    first_csv = hidden_csv = hidden_parquet = ""
+    first_csv = hidden_csv = ""
+    hidden_parquet: dict[str, list[str]] = {}
     unreadable: list[OSError] = []
     for base, subfolders, files in os.walk(folder, onerror=unreadable.append):
         subfolders.sort()  # the walk follows this order: the file a message names is stable
+        if files and not os.access(base, os.X_OK):
+            # Its names can be listed but no file in it opened: the node's glob skips them.
+            unreadable.append(PermissionError(errno.EACCES, os.strerror(errno.EACCES), base))
         inside = Path(base).relative_to(folder)
+        hidden_folder = any(map(_is_tools_own, inside.parts))
         for filename in sorted(files):
             reader = _reader_for(filename)
             if reader is None:
                 continue
-            hidden = any(part.startswith((".", "_")) for part in (*inside.parts, filename))
+            suffix = _data_suffix(filename)
+            hidden = hidden_folder or _is_tools_own(filename)
             if reader == "read_parquet":
-                parquet.add(_data_suffix(filename))
                 if hidden:
-                    hidden_parquet = hidden_parquet or (inside / filename).as_posix()
+                    path = (inside / filename).as_posix()
+                    hidden_parquet.setdefault(suffix, []).append(path)
+                else:
+                    parquet.add(suffix)
             elif hidden:
-                # A csv under a `.` or `_` name is some tool's own file, not data to serve.
                 hidden_csv = hidden_csv or (inside / filename).as_posix()
             else:
-                csv.add(_data_suffix(filename))
+                csv.add(suffix)
                 csv_files += 1
                 first_csv = first_csv or (inside / filename).as_posix()
-    warnings = [
-        f"{error.filename} cannot be read ({error.strerror}): its files are not served"
-        for error in unreadable
-    ]
+    if not parquet and not csv:
+        parquet = set(hidden_parquet)
+    warnings = []
+    if unreadable:
+        warnings.append(
+            f"{len(unreadable)} folder(s) cannot be read, such as {unreadable[0].filename} "
+            f"({unreadable[0].strerror}): their files are not served"
+        )
     if not parquet and not csv:
         return None, warnings
-    if hidden_parquet:
-        # Leaving it out would change the view, and a rerun refuses a directory whose views changed.
+    also_read = [path for suffix in parquet for path in hidden_parquet.get(suffix, [])]
+    if also_read:
         warnings.append(
-            f'the view "{name}" also reads {hidden_parquet!r} in {folder}. A name starting with '
-            "'.' or '_' is usually a tool's own file: if it is not data, move or delete it"
+            f'the view "{name}" also reads {len(also_read)} parquet file(s) under a name starting '
+            f"with '.' or '_', such as {min(also_read)!r} in {folder}: usually a tool's own, not "
+            "data. Delete what a finished job left there, but never a _delta_log/, which its "
+            "Delta table needs: serve that table's data files with --table"
         )
     if parquet and csv:
         warnings.append(
@@ -308,9 +331,9 @@ def _views_for_directory(root: Path) -> tuple[list[str], list[str]]:
             stmts.append(view)
     if not stmts:
         raise TargetError(
-            "".join(f"{warning}. " for warning in warnings)
-            + f"no parquet or csv files found under {root}. Point qod serve at a directory "
+            f"no parquet or csv files found under {root}. Point qod serve at a directory "
             "holding .parquet/.csv files, at a single such file, or at a .duckdb file."
+            + "".join(f" Note that {warning}." for warning in warnings)
         )
     return stmts, warnings
 

@@ -555,6 +555,9 @@ def test_a_subdirectory_that_cannot_be_entered_is_no_crash(tmp_path):
     finally:
         orders.chmod(0o755)
     assert 'VIEW "orders"' in t.init_sql
+    # The node's glob skips the files of such a folder, so its rows are missing.
+    [warning] = t.warnings
+    assert f"1 folder(s) cannot be read, such as {orders} (Permission denied)" in warning
 
 
 @pytest.mark.skipif(
@@ -570,7 +573,7 @@ def test_a_subdirectory_that_cannot_be_read_is_named(tmp_path):
         folder.chmod(0)
     try:
         t = resolve(str(data), data_root=tmp_path)
-        with pytest.raises(TargetError, match=r"b cannot be read .*no parquet or csv files"):
+        with pytest.raises(TargetError, match=r"no parquet or csv files.*b \(Permission denied\)"):
             only = tmp_path / "only"
             (only / "b").mkdir(parents=True)
             (only / "b").chmod(0)
@@ -581,7 +584,7 @@ def test_a_subdirectory_that_cannot_be_read_is_named(tmp_path):
             folder.chmod(0o755)
     assert 'VIEW "orders"' in t.init_sql
     assert 'VIEW "regions"' not in t.init_sql
-    assert [w.split(" cannot be read")[0] for w in t.warnings] == [str(f) for f in locked[:2]]
+    assert [f"such as {f} (" in w for f, w in zip(locked, t.warnings)] == [True, True]
 
 
 @pytest.mark.parametrize(
@@ -598,7 +601,30 @@ def test_a_parquet_under_a_hidden_name_is_named_and_does_not_change_the_view(tmp
     after = resolve(str(tmp_path / "data"), data_root=tmp_path)
     assert after.init_sql == before.init_sql
     [warning] = after.warnings
-    assert f'the view "orders" also reads {stray!r}' in warning
+    assert 'the view "orders" also reads 1 parquet file(s)' in warning
+    assert f"such as {stray!r}" in warning
+    assert "never a _delta_log/" in warning
+
+
+@pytest.mark.parametrize("data", ["a.csv", "a.parquet"])
+def test_a_leftover_the_view_does_not_read_changes_nothing(tmp_path, data):
+    # Another format or suffix than the data's: it must not take the view over, nor join it.
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / data)
+    before = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    _touch(orders / "_temporary" / "0" / "part.pq")
+    after = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert after.init_sql == before.init_sql
+    assert after.warnings == ()
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "csv"])
+def test_a_partition_whose_key_starts_with_an_underscore_is_data(tmp_path, suffix):
+    orders = tmp_path / "data" / "orders"
+    _touch(orders / "_year=2024" / f"a.{suffix}", orders / f"b.{suffix}")
+    t = resolve(str(tmp_path / "data"), data_root=tmp_path)
+    assert f"/orders/**/*.{suffix}" in t.init_sql
+    assert t.warnings == ()
 
 
 def test_stray_files_in_a_parquet_subdirectory_are_left_alone(tmp_path):

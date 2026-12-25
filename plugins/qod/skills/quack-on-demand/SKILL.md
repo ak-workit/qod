@@ -193,10 +193,12 @@ view reads its parquet (`.parquet`, `.pq`) or its csv (`.csv`, `.tsv`, `.gz` of 
 any depth, in any letter case. One holding both is served as parquet, with a `warning:`
 line that names a csv file left out: move the csv to a folder of its own beside it to serve
 it too. A csv one with more csv under a `.` or `_` name (`.ipynb_checkpoints/`), which its
-view would read too, is refused. A parquet one is served with a `warning:` line: its view reads
-that file too (`_delta_log/`, `_temporary/`), so move or delete it if it is not data. A
-subdirectory that cannot be read gets a `warning:` line as well. Entries of the directory
-itself starting with `.` or `_` are skipped.
+view would read too, is refused. A parquet one is served with a `warning:` line, as its view
+reads such files too: delete what a finished job left (`_temporary/`), but never a
+`_delta_log/`, which the Delta table needs: serve that table's data files with
+`--table NAME=/path/*.parquet`. `_year=2024/` is a partition, not such a name. A subdirectory
+that cannot be read gets a `warning:` line as well. Entries of the directory itself starting
+with `.` or `_` are skipped.
 
 A quoted glob is one view. Without `--name` its database and view are named after the
 pattern: the file part without its wildcards (`'lake/sales_*.parquet'` is `sales`), else the

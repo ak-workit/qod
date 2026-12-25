@@ -120,9 +120,10 @@
   lowercase was read, and the rest was left out without a word.
 - **`qod serve` warns about parquet files that are probably not data, and about a subdirectory it
   cannot read.** The view of a subdirectory reads every parquet file under it. A leftover in
-  `_temporary/` added its rows, and a Delta checkpoint in `_delta_log/` made every query on the view
-  fail, both without a word. They are still read: move or delete the file the warning names. A
-  subdirectory without read permission was left out in silence.
+  `_temporary/` added its rows, and a Delta checkpoint in `_delta_log/` made queries on the view
+  fail or count too many rows, both without a word. They are still read. Delete what a finished job
+  left, but never a `_delta_log/`: the Delta table needs it, so serve its data files with `--table`.
+  A subdirectory without read permission was left out in silence.
 - **`qod serve` takes a path with `[`, `]`, `*` or `?` in its name.** `data[1].parquet` was treated
   as a pattern. Such a file inside a served directory was worse: its view could read another file
   (`data1.parquet`).
