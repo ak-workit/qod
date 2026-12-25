@@ -100,12 +100,21 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
     entries.get(id).flatMap { e =>
       e.synchronized {
         val handle = e.handle.get()
-        if handle.fence() then entries.remove(id).map(_ => (e.info, handle.cancel)) else None
+        if entries.contains(id) && handle.fence() then
+          entries.remove(id)
+          Some((e.info, handle.cancel))
+        else None
       }
     }
 
+  /** Removes `id`. Locked on the entry, as [[take]] is: a statement its fence stopped is always
+    * returned by the stop, even when the client that saw the stop ends it at the same moment.
+    */
+  private def remove(id: String): Option[ActiveStatement] =
+    entries.get(id).flatMap(e => e.synchronized(entries.remove(id))).map(_.info)
+
   def deregister(id: String): Unit =
-    entries.remove(id)
+    remove(id)
     expired.remove(id)
     ()
 
@@ -115,7 +124,7 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
   /** Removes `id` for a client that left before its answer's end, and returns it to be recorded.
     * None when a kill, its deadline or its own end removed it first.
     */
-  def leave(id: String): Option[ActiveStatement] = entries.remove(id).map(_.info)
+  def leave(id: String): Option[ActiveStatement] = remove(id)
 
   def list(): List[ActiveStatement] =
     entries.values.map(_.info).filter(_.listed).toList.sortBy(_.startedAt).reverse

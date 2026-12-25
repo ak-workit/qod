@@ -239,3 +239,27 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
     attached.countDown()
     killing.join(5000)
     registeredAfterAttach shouldBe false
+
+  "deregister" should "not take a statement from the stop that fenced it" in:
+    val now = Instant.parse("2026-01-01T00:00:00Z")
+    // Each fence gives a client that ends the statement at that moment time to do so.
+    def fencedAsItEnds(end: (ActiveStatementRegistry, String) => Unit) =
+      val r  = new ActiveStatementRegistry()
+      val id = r.register("u1", "t", "p", "n1", "INSERT", deadline = Some(now))
+      r.attachCancel(
+        id,
+        () => (),
+        fence = () => {
+          val client = new Thread(() => end(r, id))
+          client.start()
+          client.join(300)
+          true
+        }
+      )
+      (r, id)
+    val (killed, killedId) = fencedAsItEnds(_.deregister(_))
+    killed.kill(killedId).map(_.id) shouldBe Some(killedId)
+    val (expired, _) = fencedAsItEnds(_.deregister(_))
+    expired.takeOverdue(now) should have size 1
+    val (left, leftId) = fencedAsItEnds { (r, id) => r.leave(id); () }
+    left.kill(leftId).map(_.id) shouldBe Some(leftId)
