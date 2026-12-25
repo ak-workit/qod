@@ -108,7 +108,7 @@ final class QuackFrontDoor(
     f.header.msgType match
       case Type.PrepareRequest => s.mutex.lock.surround(prepare(s, f))
       case Type.DataRequest    => forwardToCurrent(s, f, encodeError("No active data stream"))
-      case Type.FetchRequest   => forwardToCurrent(s, f, encodeError("Result has been closed"))
+      case Type.FetchRequest   => forwardToCurrent(s, f, lateFetch(s))
       case Type.CancelRequest | Type.Acknowledgement =>
         forwardToCurrent(s, f, encodeSuccess())
       case Type.HeartbeatRequest =>
@@ -231,6 +231,7 @@ final class QuackFrontDoor(
         // transaction's link the node ends it when the new statement arrives there, and an
         // interrupt would abort the transaction.
         finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction) *> {
+          s.endedWith.set(None)
           s.txAborted.get() match
             case Some(answer) => fenced(s, f, prep, answer)
             case None         =>
@@ -1049,17 +1050,32 @@ final class QuackFrontDoor(
       }
     else IO.pure(None)
 
-  private def forwardToCurrent(s: QuackSession, f: Frame, onNone: Array[Byte]): IO[Array[Byte]] =
+  /** What a FETCH reads once its statement is over: the error that ended it, if one did. A client
+    * fetches from several threads and shows the first error any of them gets.
+    */
+  private def lateFetch(s: QuackSession): Array[Byte] =
+    s.endedWith.get().getOrElse(encodeError("Result has been closed"))
+
+  /** Keeps `answer` for [[lateFetch]], unless the client has moved on to another statement. */
+  private def endWith(s: QuackSession, st: QuackStatement, answer: Array[Byte]): Array[Byte] =
+    if !st.finished.get() then s.endedWith.compareAndSet(None, Some(answer))
+    answer
+
+  private def forwardToCurrent(s: QuackSession, f: Frame, onNone: => Array[Byte]): IO[Array[Byte]] =
     s.current.get() match
       case None     => IO.pure(onNone)
       case Some(st) =>
         val isFetch = f.header.msgType == Type.FetchRequest
         st.link.forward(f).flatMap {
+          // Another thread's FETCH was answered with the error that ended the statement.
+          case _ if isFetch && st.finished.get() && s.endedWith.get().isDefined =>
+            IO.pure(lateFetch(s))
           case Left(fail) if isFetch && !s.txLink.get().exists(_._2 eq st.link) =>
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where
             // that would abort the transaction: there it stays registered, within reach of both.
-            val answer = answerFailed(st, errorOf(fail), encodeError(fail.message))
+            val answer =
+              endWith(s, st, answerFailed(st, errorOf(fail), encodeError(fail.message)))
             finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction)
               .as(answer)
           case Left(fail)   => IO.pure(encodeError(fail.message))
@@ -1070,8 +1086,10 @@ final class QuackFrontDoor(
               // link itself stays open for the drain grace (late fetches from the client's other
               // threads must still reach the node), the sweeper releases it.
               commitPending(st).flatMap {
-                case Some(err) => finishStatement(s, st, commit = false).as(encodeError(err))
-                case None      =>
+                case Some(err) =>
+                  val answer = endWith(s, st, encodeError(err))
+                  finishStatement(s, st, commit = false).as(answer)
+                case None =>
                   // Served in full: its registration ends (no kill or time limit reaches a
                   // statement that ran to its end), and its link stays for the drain grace.
                   IO {
@@ -1087,7 +1105,8 @@ final class QuackFrontDoor(
               // must stay within reach of a kill.
               if isFetch || FlightSqlRouter.readsAsRefusal(FlightSqlRouter.plainRefusal(error))
               then
-                val answer = answerFailed(st, QuackError.Permanent(error), resp)
+                val answer =
+                  endWith(s, st, answerFailed(st, QuackError.Permanent(error), resp))
                 finishStatement(s, st, commit = false).as(answer)
               else IO.pure(resp)
             else IO.pure(resp)

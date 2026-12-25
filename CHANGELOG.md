@@ -215,6 +215,10 @@
   off before the statement is recorded. A write whose commit has already started is left to finish:
   it is not recorded `killed` or `timeout`, and a kill on the replica that runs it answers
   `already-completed`.
+- **On the native Quack front door, an error past the first rows reaches the user.** A DuckDB client
+  reads a result from several threads. The first to meet the error got it, the others got `Result has
+  been closed`, and the client could show either. A read refused part way often did not say access
+  was denied. Every thread now gets the error that ended the statement.
 
 ### Upgrading
 

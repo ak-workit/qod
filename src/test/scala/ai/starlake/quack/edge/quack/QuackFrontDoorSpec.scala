@@ -114,6 +114,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var abortsTx: Boolean               = false
     @volatile var fetchChunksBeforeEnd: Int       = 1
     @volatile var fetchReply: Option[Array[Byte]] = None
+
+    /** Runs once, while the next FETCH is on its way to the node. */
+    @volatile var duringFetch: Option[() => Unit] = None
     @volatile var dataReply: Option[Array[Byte]]  = None
 
     /** Fails every FETCH in transport. */
@@ -145,6 +148,10 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val hung                                    = new java.util.concurrent.CountDownLatch(1)
 
     def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+      if messageType(body) == Type.FetchRequest then
+        val now = duringFetch
+        duringFetch = None
+        now.foreach(_())
       val hangs = frame(body).toOption
         .filter(_.header.msgType == Type.PrepareRequest)
         .flatMap(f => decodePrepareRequest(f).toOption.map(r => Prepared(r.sql, uri, "")))
@@ -1006,9 +1013,34 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       List(("sql.denied", "quack", "denied"))
     fx.router.registry.list() shouldBe empty
     fx.sessions.get(connId).get.current.get() shouldBe None
-    // A client fetches from several threads: the others find the result closed.
-    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+    // A client fetches from several threads and shows the first error any of them gets.
+    errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
     outcomes(fx) should have size 2
+    // Not past the next statement.
+    fx.transport.fetchReply = None
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+
+  it should "not be read for the client's next statement" in:
+    val (fx, connId) = answering(Batch)
+    fx.transport.duringFetch = Some { () =>
+      fx.transport.prepareNeedsMore = false
+      prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+      fx.transport.fetchReply = Some(encodeError("connection closed"))
+    }
+    errorText(fetch(fx, connId)) shouldBe "connection closed"
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+
+  it should "be what a FETCH already on its way reads too" in:
+    val (fx, connId) = answering(Batch)
+    fx.transport.duringFetch = Some { () =>
+      fx.transport.fetchReply = Some(encodeError(Refusal))
+      errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
+      fx.transport.fetchReply = Some(encodeError("Result has been closed"))
+    }
+    errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
+    outcomes(fx) shouldBe List("ok" -> None, "denied" -> Some(Refusal))
 
   it should "be recorded whatever the client cancels" in:
     val (fx, connId) = answering(Batch)

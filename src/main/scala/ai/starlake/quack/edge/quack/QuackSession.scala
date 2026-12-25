@@ -66,6 +66,11 @@ final class QuackSession(
     */
   val statementText: AtomicReference[String] = new AtomicReference("")
 
+  /** The error answer that ended the latest statement, until the next PREPARE: what a late FETCH
+    * from another of the client's threads reads.
+    */
+  val endedWith: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
+
   /** A fresh link a node answered a statement on, between the router's Ok and the front door
     * storing the statement: the PREPARE releases it if it ends before then (cancelled), so the link
     * and its hold on the node are never orphaned.

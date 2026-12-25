@@ -179,7 +179,9 @@ calls it from `StoppableReader`, which raises `StatementStopped` with the refusa
 node answered with an error, for a failed deferred COMMIT, for a FETCH lost in transport outside a
 client transaction, and for a SEND_DATA only when its error reads as a refusal, as a client can cause
 any other while its statement runs on. Whatever hands an answer out must wire it, and a door that
-relays the node's messages must call it before `close`. The access log therefore lives until the
+relays the node's messages must call it before `close`. The native front door keeps the answer that
+ended a statement (`QuackSession.endedWith`) for the client's other threads, whose FETCH comes later,
+until the next PREPARE. The access log therefore lives until the
 answer is closed. Residual: a client that stops reading before the error arrives leaves no row for
 it, and has read nothing of it.
 Each statement has one deadline, from its arrival (`execute`'s `arrivedAt`, stamped by
