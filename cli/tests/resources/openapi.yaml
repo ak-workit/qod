@@ -14020,6 +14020,7 @@ components:
       - initSql
       - managedStorage
       - encrypted
+      - readOnly
       properties:
         tenant:
           type: string
@@ -14045,6 +14046,8 @@ components:
           type: boolean
         encryptionKey:
           type: string
+        readOnly:
+          type: boolean
     TenantDbResponse:
       title: TenantDbResponse
       type: object
@@ -14062,6 +14065,7 @@ components:
       - effectiveDataPath
       - encrypted
       - initSqlTrusted
+      - readOnly
       properties:
         id:
           type: string
@@ -14101,6 +14105,8 @@ components:
           type: boolean
         initSqlWarning:
           type: string
+        readOnly:
+          type: boolean
     TenantExportDestinationAddRequest:
       title: TenantExportDestinationAddRequest
       type: object
