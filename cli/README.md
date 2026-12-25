@@ -60,7 +60,11 @@ no external Postgres), use `qod serve <target>`.
 of them, a quoted glob or a remote prefix. In a directory, each file and each
 subdirectory becomes a view. A subdirectory's view reads its parquet or its csv
 files at any depth. One holding both is served as parquet, with a warning that
-names a csv file left out.
+names a csv file left out. It also warns about parquet files it reads under a
+name starting with `.` or `_` (`_temporary/`, `_delta_log/`), other than a
+partition such as `_year=2024/`, and about a subdirectory it cannot read. Never
+delete a `_delta_log/`: the Delta table needs it. Serve that table's data files
+with `--table` instead.
 
 Without `--name`, a glob is named after its pattern: `'lake/sales_*.parquet'` is
 `sales`, `'lake/*.parquet'` is `lake`. A path that exists is always taken as a
