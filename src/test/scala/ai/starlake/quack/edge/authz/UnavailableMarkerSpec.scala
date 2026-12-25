@@ -37,7 +37,7 @@ class UnavailableMarkerSpec extends AnyFlatSpec with Matchers:
         NodeHandles.unavailableMac(NodeHandles.nodeKey(Secret, Node), golden("nonce"))
       )
     )
-    NodeHandles.withoutUnavailableMarkers(s"QoD: authorization unavailable, retry$marker") shouldBe
+    NodeHandles.withoutMarkers(s"QoD: authorization unavailable, retry$marker") shouldBe
       "QoD: authorization unavailable, retry"
   }
 

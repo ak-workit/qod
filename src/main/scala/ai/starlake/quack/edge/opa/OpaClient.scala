@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.opa
 
 import ai.starlake.acl.parser.TableAccess
 import ai.starlake.quack.edge.BoundedHttp
+import ai.starlake.quack.model.OpaUrl
 import io.circe.Json
 
 import java.net.URI
@@ -20,14 +21,14 @@ import java.time.Duration
   */
 final class OpaClient(timeoutMs: Int, post: OpaClient.Post):
 
-  def query(url: String, token: Option[String], input: Json, accesses: Set[TableAccess]): Decision =
+  def query(url: OpaUrl, token: Option[String], input: Json, accesses: Set[TableAccess]): Decision =
     post(url, input.noSpaces, token) match
       case Left(err)                                        => Decision.Error(err)
       case Right((code, body)) if code >= 200 && code < 300 => OpaDecision.parse(body, accesses)
       case Right((code, _)) => Decision.Error(s"OPA returned HTTP $code")
 
 object OpaClient:
-  type Post = (String, String, Option[String]) => Either[String, (Int, String)]
+  type Post = (OpaUrl, String, Option[String]) => Either[String, (Int, String)]
 
   /** Hard cap on the response body a `Post` implementation may hand back: an OPA policy misbehaving
     * (or a compromised OPA) should not be able to force unbounded heap growth on the manager.
@@ -43,17 +44,27 @@ object OpaClient:
     */
   val exchanges: BoundedHttp.Exchanges = new BoundedHttp.Exchanges(ExchangeLimit)
 
-  def endpoint(base: String, policyPath: String, rule: String): String =
-    s"${base.stripSuffix("/")}/v1/data/$policyPath/$rule"
+  def endpoint(base: OpaUrl, policyPath: String, rule: String): OpaUrl =
+    base.copy(text = s"${base.text.stripSuffix("/")}/v1/data/$policyPath/$rule")
 
   /** The default transport. A failure's text never carries the bearer token: the JDK echoes an
     * invalid header value in its IllegalArgumentException, so a token holding a control character
     * would otherwise reach the manager log and a superuser's dry-run answer, and a server can echo
     * the token into a malformed status line, which the JDK quotes. [[BoundedHttp]] masks it in the
     * text before it cuts the text.
+    *
+    * A URL the tenant chose is asked only where `tenantHosts` admits its host, with the same
+    * permits. It has no default: a caller that left it out would let a tenant admin make the
+    * manager post to any address it reaches.
     */
-  def jdkPost(timeoutMs: Int, through: BoundedHttp.Exchanges = exchanges): Post =
-    (url, body, token) => send(timeoutMs, through, url, body, token)
+  def jdkPost(
+      timeoutMs: Int,
+      tenantHosts: TenantOpaGuard,
+      through: BoundedHttp.Exchanges = exchanges
+  ): Post =
+    val guarded = tenantHosts.guarded(through)
+    (url, body, token) =>
+      send(timeoutMs, if url.byTenant then guarded else through, url.text, body, token)
 
   private def send(
       timeoutMs: Int,

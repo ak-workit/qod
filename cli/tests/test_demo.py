@@ -55,18 +55,27 @@ def test_parse_java_major_garbage_is_none():
     assert launcher.parse_java_major("no version here") is None
 
 
-def test_find_java_prefers_java_home(tmp_path, monkeypatch):
-    java = tmp_path / "bin" / "java"
+JAVA = "java.exe" if sys.platform == "win32" else "java"
+
+
+@pytest.mark.parametrize(
+    "os_name, program", [("linux", "java"), ("darwin", "java"), ("win32", "java.exe")]
+)
+def test_find_java_prefers_java_home(tmp_path, monkeypatch, os_name, program):
+    java = tmp_path / "bin" / program
     java.parent.mkdir(parents=True)
     java.write_text("")
     java.chmod(0o755)
+    other = tmp_path / "on-path"
+    other.write_text("")
     monkeypatch.setenv("JAVA_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "_which_java", lambda: str(other))
     monkeypatch.setattr(launcher, "java_major", lambda p: 25)
-    assert launcher.find_java() == str(java)
+    assert launcher.find_java(os_name=os_name) == str(java)
 
 
 def test_find_java_rejects_too_old(tmp_path, monkeypatch):
-    java = tmp_path / "bin" / "java"
+    java = tmp_path / "bin" / JAVA
     java.parent.mkdir(parents=True)
     java.write_text("")
     java.chmod(0o755)
@@ -91,7 +100,7 @@ def test_find_java_falls_back_to_path(tmp_path, monkeypatch):
 
 
 def test_find_java_floor_is_25(tmp_path, monkeypatch):
-    java = tmp_path / "bin" / "java"
+    java = tmp_path / "bin" / JAVA
     java.parent.mkdir(parents=True)
     java.write_text("")
     java.chmod(0o755)
@@ -122,7 +131,8 @@ def test_ensure_jar_cache_hit_no_network(tmp_path):
 
 
 @respx.mock
-def test_ensure_jar_downloads_and_verifies(tmp_path):
+def test_ensure_jar_downloads_and_verifies(tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher, "jar_platform", lambda: None)  # the full jar
     payload = b"jarbytes"
     sha = hashlib.sha256(payload).hexdigest()
     respx.get(URL_037).mock(return_value=httpx.Response(200, content=payload))
@@ -135,7 +145,8 @@ def test_ensure_jar_downloads_and_verifies(tmp_path):
 
 
 @respx.mock
-def test_ensure_jar_sha_mismatch_refuses_and_deletes(tmp_path):
+def test_ensure_jar_sha_mismatch_refuses_and_deletes(tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher, "jar_platform", lambda: None)  # the full jar
     respx.get(URL_037).mock(return_value=httpx.Response(200, content=b"tampered"))
     respx.get(URL_037 + ".sha256").mock(
         return_value=httpx.Response(200, text="0" * 64 + f"  {JAR_037}\n")

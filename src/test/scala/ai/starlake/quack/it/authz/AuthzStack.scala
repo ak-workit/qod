@@ -138,6 +138,7 @@ final class AuthzStack(
          |  host = "127.0.0.1"
          |  port = $flightPort
          |  tlsEnabled = false
+         |  opa.privateHosts = "127.0.0.1"
          |}
          |quack-native { enabled = true, host = "127.0.0.1", port = $quackPort }
          |$extraConfig

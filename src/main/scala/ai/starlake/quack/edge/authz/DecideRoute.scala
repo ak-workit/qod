@@ -119,6 +119,10 @@ final class DecideRoute(
                 why => malformed(entry, why),
                 plan =>
                   entry match
+                    // The node asks this of a statement that did not bind: its binder error is what
+                    // a dry run reports, so OPA is not asked.
+                    case Some(_) if dryRun && plan.statement == UnboundStatement =>
+                      Decision.Refuse(AuthzDecider.DryRunReason)
                     case Some(e) if dryRun => judgeDryRun(h.nonce, who, e.context, plan)
                     case _                 => decider.decidePlan(recording(who, plan), plan)
               )
@@ -251,6 +255,9 @@ final class DecideRoute(
 object DecideRoute:
 
   val Path: String = "/api/internal/authz/decide"
+
+  /** qod-node's `statement` for a statement that did not bind (`kUnboundStatement`). */
+  val UnboundStatement: String = "UNBOUND"
 
   /** A decision that threw (a store read failed mid-decision): retryable. */
   val DecisionFailed: String = "authorization decision unavailable; retry"

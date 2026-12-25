@@ -98,7 +98,11 @@ object EmbeddedControlPlane:
             .getOrElse(Paths.get(home, ".local", "share", "qod"))
       base.resolve("pg")
 
-  /** Start (or restart onto an existing data directory) the embedded server. */
+  /** Start (or restart onto an existing data directory) the embedded server. A folder of another
+    * PostgreSQL major, or one whose move is not finished, is refused and never moved here: the copy
+    * can take long, and a manager would sit in it with no REST port and no explanation. `qod serve`
+    * moves it first ([[EmbeddedMigration]]).
+    */
   def start(cfg: EmbeddedPostgresConfig): EmbeddedControlPlane =
     val root   = resolveDataDir(cfg.dataDir)
     val pgData = root.resolve("pgdata")
@@ -109,6 +113,9 @@ object EmbeddedControlPlane:
           s"$pid) - stop it first, or point QOD_PG_EMBEDDED_DATA_DIR elsewhere"
       )
     )
+    EmbeddedDataFolder
+      .refusal(new EmbeddedDataFolder(root, EmbeddedDataFolder.bundledMajor))
+      .foreach(sys.error(_))
     val instance =
       try
         EmbeddedPostgres
@@ -214,7 +221,7 @@ object EmbeddedControlPlane:
     * unreadable, unparseable, or a pid that has since died). A dead pid deliberately returns None:
     * that is the crashed-run case, and Postgres recovers it from the WAL on the next start.
     */
-  private def livePostmaster(pgData: Path): Option[Long] =
+  private[boot] def livePostmaster(pgData: Path): Option[Long] =
     val pidFile = pgData.resolve("postmaster.pid")
     if !Files.exists(pidFile) then None
     else

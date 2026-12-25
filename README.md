@@ -225,7 +225,8 @@ uvx qod@latest serve                         # a fresh, empty DuckLake to load i
 One command provisions a tenant, a database, and a pool around the target, then
 prints the JDBC / ADBC / ODBC strings. The control plane runs on a bundled
 embedded Postgres under your user data dir, and it persists: restart and
-everything is still there. To add a second database beside the first, give it its
+everything is still there. After an upgrade that bundles a newer PostgreSQL, the
+first start moves it there and keeps the old folder beside it. To add a second database beside the first, give it its
 own pool, since the default one, `bi`, already serves the first:
 `qod serve ./other.duckdb --pool other`.
 

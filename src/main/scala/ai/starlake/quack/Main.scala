@@ -181,7 +181,8 @@ object Main extends IOApp with LazyLogging:
   import MetricsConfigCodec.given
 
   /** Runs the subcommand `args` names (`manifest export`, `manifest import`, `admin
-    * reset-password`, `demo`), or boots the manager when they name none.
+    * reset-password`, `embedded-postgres migrate`, `demo`), or boots the manager when they name
+    * none.
     */
   def run(args: List[String]): IO[ExitCode] =
     // Route JUL through slf4j: grpc-netty logs via JUL directly, and without the
@@ -216,6 +217,9 @@ object Main extends IOApp with LazyLogging:
         IO.blocking(
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
+      case "embedded-postgres" :: rest =>
+        IO.blocking(ai.starlake.quack.cli.EmbeddedMigrateCli.run(rest, System.out, System.err))
+          .map(ExitCode(_))
       case "demo" :: rest =>
         onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
       case _ =>
@@ -1099,7 +1103,10 @@ object Main extends IOApp with LazyLogging:
     // quack-flightsql.auth.<provider> block.
     val tenantOidcRegistry = new ai.starlake.quack.edge.auth.TenantOidcRegistry(
       loadTenant = id => sup.getTenantById(id),
-      roleClaim = authCfg.roleClaim
+      roleClaim = authCfg.roleClaim,
+      tenantKeys = ai.starlake.quack.edge.auth.OidcBearerAuthenticator.tenantJwksRetriever(
+        new ai.starlake.quack.edge.auth.TenantIssuerGuard(authCfg.privateIssuerHosts)
+      )
     )
     val authService = new AuthenticationService(
       authCfg,
@@ -1125,7 +1132,10 @@ object Main extends IOApp with LazyLogging:
         // revoke(); the local in-process denylist stays authoritative.
         try
           store.insertRevokedJti(jti, exp)
-          store.notifyListeners("qod_revocation", s"$jti|${exp.getEpochSecond}")
+          store.notifyListeners(
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.Channel,
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.encode(jti, exp)
+          )
         catch
           case t: Throwable =>
             logger.warn(
@@ -1320,14 +1330,10 @@ object Main extends IOApp with LazyLogging:
           meta("pgPassword"),
           haLockSession,
           handlers = Map(
-            "qod_topology"   -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
-            "qod_rbac"       -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
-            "qod_revocation" -> HaCoordinator.Handler.Every { payload =>
-              payload.split('|') match
-                case Array(jti, epoch) =>
-                  sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
-                case _ => refreshFromStore()
-            },
+            "qod_topology" -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            "qod_rbac"     -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.Channel -> HaCoordinator.Handler
+              .Every(sessionTokens.onRevocationBroadcast(_, () => refreshFromStore())),
             ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> HaCoordinator.Handler.Every(
               activeStmtHandlers.onKillBroadcast
             ),
@@ -1691,12 +1697,8 @@ object Main extends IOApp with LazyLogging:
       // The leader duties, once per leadership term (see haRuntime below), and their gauges:
       // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
       haWiring.bindMetrics(metricsReg.composite)
-      val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
+      val opaAuthorizer = ai.starlake.quack.edge.opa.OpaAuthorizer.live(
         opaCfg,
-        new ai.starlake.quack.edge.opa.OpaClient(
-          opaCfg.timeoutMs,
-          ai.starlake.quack.edge.opa.OpaClient.jdkPost(opaCfg.timeoutMs)
-        ),
         opaDecisions,
         new ai.starlake.quack.observability.metrics.OpaInstruments(metricsReg.composite)
       )

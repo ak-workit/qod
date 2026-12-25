@@ -13,7 +13,8 @@ import ai.starlake.quack.edge.auth.{
   OidcEndpoints,
   OidcSsoService,
   OidcStateCodec,
-  SqlTokenOidcService
+  SqlTokenOidcService,
+  TenantIssuerGuard
 }
 import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.model.Tenant
@@ -99,8 +100,29 @@ object ManagementAuthWiring extends LazyLogging:
     * alone, and any other failure by one fixed text ([[BoundedHttp.tokenExchange]]), never by the
     * provider's answer or the JDK's exception, which may quote what the provider was sent.
     */
-  private[boot] def tokenExchange(url: String, form: String): Either[String, String] =
-    BoundedHttp.tokenExchange(url, form, code => s"token endpoint HTTP $code")
+  private[boot] def tokenExchange(
+      url: String,
+      form: String,
+      exchanges: BoundedHttp.Exchanges = BoundedHttp.idpExchanges
+  ): Either[String, String] =
+    BoundedHttp.tokenExchange(url, form, code => s"token endpoint HTTP $code", exchanges)
+
+  /** [[discoveryGet]] for a tenant's issuer: a URL the guard refuses is not asked. */
+  private[boot] def tenantDiscoveryGet(
+      guard: TenantIssuerGuard,
+      url: String,
+      exchanges: BoundedHttp.Exchanges = BoundedHttp.idpExchanges
+  ): Either[String, String] =
+    discoveryGet(url, guard.guarded(exchanges))
+
+  /** [[tokenExchange]] for a tenant's issuer, likewise. */
+  private[boot] def tenantTokenExchange(
+      guard: TenantIssuerGuard,
+      url: String,
+      form: String,
+      exchanges: BoundedHttp.Exchanges = BoundedHttp.idpExchanges
+  ): Either[String, String] =
+    tokenExchange(url, form, guard.guarded(exchanges))
 
   def build(
       mgrCfg: ManagerConfig,
@@ -149,6 +171,9 @@ object ManagementAuthWiring extends LazyLogging:
     * `QOD_MGMT_OIDC_CLIENT_ID` are set. Nothing is fetched here: discovery runs on the first login
     * of each issuer.
     *
+    * A tenant's issuer, and every URL its document names, is fetched through [[TenantIssuerGuard]];
+    * the manager-wide one is the operator's choice and is not.
+    *
     * Discovery and the token exchange go through [[BoundedHttp]] (HTTP/1.1, a client for each
     * exchange, a bound on the exchanges in flight); id_token validation reuses
     * OidcBearerAuthenticator against the discovered jwks_uri. redirect_uri is built from the public
@@ -161,10 +186,12 @@ object ManagementAuthWiring extends LazyLogging:
       loadTenant: String => Option[Tenant]
   ): OidcSsoService =
     val discovery = new OidcDiscovery(httpGet = url => discoveryGet(url))
+    val guard     = new TenantIssuerGuard(authCfg.privateIssuerHosts)
     val resolver  = new OidcEndpointResolver(
       loadTenant = loadTenant,
       secrets = SecretRefResolver.default,
-      discovery = discovery
+      discovery = discovery,
+      tenantDiscovery = new OidcDiscovery(httpGet = url => tenantDiscoveryGet(guard, url))
     )
     val codec = new OidcStateCodec(mgrCfg.auth.management.sessionJwtSecret, 600000L)
     // Warn only where the bare /ui/ login is SSO, so a db-mode boot stays quiet.
@@ -178,13 +205,15 @@ object ManagementAuthWiring extends LazyLogging:
     val publicBaseUrlOf = () =>
       val base = mgrCfg.auth.management.publicBaseUrl
       if base.trim.nonEmpty then base.trim else s"http://localhost:${mgrCfg.port}"
+    val tenantKeys     = OidcBearerAuthenticator.tenantJwksRetriever(guard)
     val buildValidator = (ep: OidcEndpoints) =>
       new OidcBearerAuthenticator(
         ep.provider,
         ep.jwksUrl,
         ep.issuer,
         ep.clientId,
-        authCfg.roleClaim
+        authCfg.roleClaim,
+        retriever = if ep.tenantChosen then tenantKeys else OidcBearerAuthenticator.jwksRetriever
       )
     // The System scope (bare /ui/) follows identitySource: in db mode it gets no client, even when
     // QOD_MGMT_OIDC_* are set, so its start, callback and logout never use the manager-wide one.
@@ -197,7 +226,8 @@ object ManagementAuthWiring extends LazyLogging:
       codec = codec,
       roleClaim = authCfg.roleClaim,
       publicBaseUrlOf = publicBaseUrlOf,
-      httpExchange = tokenExchange,
+      httpExchange = (url, form) => tokenExchange(url, form),
+      tenantHttpExchange = (url, form) => tenantTokenExchange(guard, url, form),
       buildValidator = buildValidator
     )
 

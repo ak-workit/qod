@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -79,12 +80,30 @@ def unsupported_host(
     return ROSETTA_PYTHON if on_arm else INTEL_MAC_UNSUPPORTED
 
 
-def jar_name(version: str) -> str:
-    return f"quack-on-demand-assembly-{version}.jar"
+# The platforms a release publishes a jar of their own for, beside the full jar that holds every
+# platform's native files (PLATFORMS in scripts/release/platform_jars.py, which cuts them).
+JAR_PLATFORMS = ("linux-x86_64", "linux-aarch64", "osx-aarch64", "windows")
 
 
-def jar_url(version: str) -> str:
-    return f"https://github.com/{GITHUB_REPO}/releases/download/v{version}/{jar_name(version)}"
+def jar_platform(os_name: str = sys.platform, machine: str | None = None) -> str | None:
+    """Which of JAR_PLATFORMS this host runs, or None for one no jar is cut for. Windows has one jar
+    for both architectures."""
+    import platform
+
+    if os_name == "win32":
+        return "windows"
+    os_part = {"linux": "linux", "darwin": "osx"}.get(os_name)
+    name = f"{os_part}-{_CANONICAL_ARCH.get((machine or platform.machine()).lower())}"
+    return name if name in JAR_PLATFORMS else None
+
+
+def jar_name(version: str, platform: str | None = None) -> str:
+    """The jar's file name: `platform`'s own jar, or the full one."""
+    return f"quack-on-demand-assembly-{version}{f'-{platform}' if platform else ''}.jar"
+
+
+def jar_url(version: str, platform: str | None = None) -> str:
+    return f"https://github.com/{GITHUB_REPO}/releases/download/v{version}/{jar_name(version, platform)}"
 
 
 # Releases before this one predate the jar's demo subcommand: they silently
@@ -103,7 +122,10 @@ def version_lt(a: str, b: str) -> bool:
 
 # Matches only a fully-downloaded, version-addressed jar: `.jar.partial` files
 # (an interrupted download) must never be offered as a runnable fallback.
-_CACHED_JAR_RE = re.compile(r"^quack-on-demand-assembly-(\d+(?:\.\d+)*)\.jar$")
+# A release's jar: the version, then the platform of a platform's own jar.
+_CACHED_JAR_RE = re.compile(
+    rf"^quack-on-demand-assembly-(\d+(?:\.\d+)*)(?:-({'|'.join(JAR_PLATFORMS)}))?\.jar$"
+)
 
 
 def jar_cache_dir(cache_dir: Path | None = None) -> Path:
@@ -116,11 +138,17 @@ def jar_cache_dir(cache_dir: Path | None = None) -> Path:
 
 
 def cached_jar_versions(cache_dir: Path | None = None) -> list[str]:
-    """Manager versions already in the jar cache, oldest first."""
+    """Manager versions already in the jar cache that this host can run (as its own platform's jar
+    or as the full one), oldest first."""
     d = jar_cache_dir(cache_dir)
     if not d.is_dir():
         return []
-    found = [m.group(1) for p in d.iterdir() if (m := _CACHED_JAR_RE.match(p.name))]
+    runnable = (None, jar_platform())
+    found = {
+        m.group(1)
+        for p in d.iterdir()
+        if (m := _CACHED_JAR_RE.match(p.name)) and m.group(2) in runnable
+    }
     return sorted(found, key=_version_key)
 
 
@@ -195,12 +223,12 @@ def _which_java() -> str | None:
     return shutil.which("java")
 
 
-def find_java(min_major: int = MIN_JAVA_MAJOR) -> str | None:
+def find_java(min_major: int = MIN_JAVA_MAJOR, os_name: str = sys.platform) -> str | None:
     """A usable JVM (JAVA_HOME first, then PATH), or None if none is recent enough."""
     candidates = []
     java_home = os.environ.get("JAVA_HOME")
     if java_home:
-        candidates.append(Path(java_home) / "bin" / "java")
+        candidates.append(Path(java_home) / "bin" / ("java.exe" if os_name == "win32" else "java"))
     from_path = _which_java()
     if from_path:
         candidates.append(Path(from_path))
@@ -394,20 +422,27 @@ def _download(url: str, dest: Path, label: str) -> str:
 def ensure_jar(version: str, cache_dir: Path | None = None) -> Path:
     """The manager jar for `version`, downloading and sha256-verifying it into
     the version-addressed cache on first use. `JAR_CACHE_DIR` (a run-jar.sh
-    convention) overrides the cache location."""
+    convention) overrides the cache location. The host's own platform's jar is
+    preferred; the full jar is taken when it is already cached, or when the
+    release has no platform jar (a 404: a release made before there were any)."""
     cache_dir = jar_cache_dir(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    jar = cache_dir / jar_name(version)
-    if jar.is_file():
-        return jar
+    platform = jar_platform()
+    for cached in (cache_dir / jar_name(version, platform), cache_dir / jar_name(version)):
+        if cached.is_file():
+            return cached
 
-    sha_resp = httpx.get(jar_url(version) + ".sha256", follow_redirects=True, timeout=30)
+    sha_resp = httpx.get(jar_url(version, platform) + ".sha256", follow_redirects=True, timeout=30)
+    if platform is not None and sha_resp.status_code == 404:
+        platform = None
+        sha_resp = httpx.get(jar_url(version) + ".sha256", follow_redirects=True, timeout=30)
     sha_resp.raise_for_status()
     expected = parse_sha256(sha_resp.text)
 
+    jar = cache_dir / jar_name(version, platform)
     partial = jar.with_suffix(".jar.partial")
     try:
-        actual = _download(jar_url(version), partial, jar.name)
+        actual = _download(jar_url(version, platform), partial, jar.name)
         if actual != expected:
             raise IntegrityError(
                 f"sha256 mismatch for {jar.name}: expected {expected}, got {actual}"
@@ -625,8 +660,8 @@ def _duckdb_dir(kind: str, cache_dir: Path | None) -> Path:
 
 
 def _extract_tar_gz(archive: Path, dest: Path) -> None:
-    """Unpack a DuckDB 2.x release asset (a flat .tar.gz) into `dest`, refusing
-    members that would land outside it."""
+    """Unpack a release asset (a .tar.gz) into `dest`, refusing members, links
+    included, that would land outside it."""
     import tarfile
 
     with tarfile.open(archive, "r:gz") as t:
@@ -636,7 +671,13 @@ def _extract_tar_gz(archive: Path, dest: Path) -> None:
             root = dest.resolve()
             for m in t.getmembers():
                 target = (dest / m.name).resolve()
-                if not (m.isfile() or m.isdir()) or not target.is_relative_to(root):
+                inside = target.is_relative_to(root)
+                if m.issym():
+                    # A shared library's version links (libpq.so.5): inside `dest` too.
+                    inside = inside and (target.parent / m.linkname).resolve().is_relative_to(root)
+                elif not (m.isfile() or m.isdir()):
+                    inside = False
+                if not inside:
                     raise RuntimeError(f"unexpected member {m.name!r} in {archive.name}")
             t.extractall(dest)
 
@@ -934,6 +975,158 @@ def ensure_weed(
         shutil.rmtree(scratch, ignore_errors=True)
         archive.unlink(missing_ok=True)
     return exe
+
+
+# PostgreSQL 14, which `qod serve` runs once to move a data folder that a release bundling it made
+# (embedded_pg.py). Fetched only when such a folder is found, and deleted once it is moved: the jar's
+# own packages hold no pg_dump. Pinned with a checksum per package.
+POSTGRES14_VERSION = "14.25.0"
+_POSTGRES14_BASE_URL = (
+    f"https://github.com/theseus-rs/postgresql-binaries/releases/download/{POSTGRES14_VERSION}"
+)
+# (os, canonical arch) -> (target, sha256, download size in MB).
+_POSTGRES14_ASSETS = {
+    ("darwin", "aarch64"): (
+        "aarch64-apple-darwin",
+        "35e191e6a20a86f9eb2a1b9d091ba0b6b5cad51fcbf5627080055194b1418871",
+        27,
+    ),
+    ("linux", "x86_64"): (
+        "x86_64-unknown-linux-gnu",
+        "1eec1ed02ee719ba18ebcfbcb536eea76fa543c0f21b1e5cc4c9b089bd7e44bb",
+        29,
+    ),
+    ("linux", "aarch64"): (
+        "aarch64-unknown-linux-gnu",
+        "c18314d8ff6f44b7b2f2558bd4faec70026d396e04722e8b97f9178ace0ad45c",
+        29,
+    ),
+    ("win32", "x86_64"): (
+        "x86_64-pc-windows-msvc",
+        "5545e016cc4d88d56595434bd54c1b3492c3cd12231ac0caa50cdf7548481859",
+        97,
+    ),
+    # Windows on ARM runs x64 programs.
+    ("win32", "aarch64"): (
+        "x86_64-pc-windows-msvc",
+        "5545e016cc4d88d56595434bd54c1b3492c3cd12231ac0caa50cdf7548481859",
+        97,
+    ),
+}
+# What the Linux packages are linked against.
+_POSTGRES14_GLIBC = (2, 34)
+_POSTGRES14_PROGRAMS = ("postgres", "pg_ctl", "pg_dump", "pg_dumpall", "psql")
+# Beside a package that was unpacked to its end and answered as PostgreSQL 14.
+_POSTGRES14_WHOLE = "whole"
+
+
+class Postgres14Unavailable(RuntimeError):
+    """The PostgreSQL 14 programs cannot be had for this host."""
+
+
+def _postgres14_problem(bin_dir: Path, os_name: str) -> str | None:
+    """Why the programs of `bin_dir` cannot read a PostgreSQL 14 folder, or None when they can."""
+    suffix = ".exe" if os_name == "win32" else ""
+    missing = [p for p in _POSTGRES14_PROGRAMS if not (bin_dir / f"{p}{suffix}").is_file()]
+    if missing:
+        return f"no {', '.join(missing)} in {bin_dir}"
+    postgres = bin_dir / f"postgres{suffix}"
+    try:
+        # A minute: macOS checks a program it never ran before.
+        proc = subprocess.run(
+            [str(postgres), "--version"], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{postgres} does not run: {e}"
+    said = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+    first = said[0] if said else f"exit code {proc.returncode}"
+    if proc.returncode != 0 or not re.search(r"\(PostgreSQL\) 14\.", first):
+        return f"{postgres} is not a PostgreSQL 14 that runs here: {first}"
+    return None
+
+
+def _postgres14_folder(cache_dir: Path | None) -> Path:
+    return (cache_dir if cache_dir is not None else default_cache_dir()) / "postgres14"
+
+
+def _glibc_version() -> tuple[int, ...] | None:
+    """This host's glibc version, or None on another C library."""
+    import platform
+
+    name, version = platform.libc_ver()
+    if name != "glibc":
+        return None
+    return tuple(int(n) for n in re.findall(r"\d+", version)[:2])
+
+
+def ensure_postgres14(
+    cache_dir: Path | None = None,
+    os_name: str = sys.platform,
+    arch: str | None = None,
+    echo=print,
+) -> Path:
+    """The folder holding PostgreSQL 14's `postgres`, `pg_ctl`, `pg_dump`, `pg_dumpall` and `psql`:
+    `QOD_PG14_BIN` when set (no network, a Linux too old for the packages), else the cached copy,
+    else downloaded and checked against its pinned sha256 before it is unpacked."""
+    import platform
+
+    override = os.environ.get("QOD_PG14_BIN", "").strip()
+    if override:
+        problem = _postgres14_problem(Path(override), os_name)
+        if problem:
+            raise Postgres14Unavailable(f"QOD_PG14_BIN: {problem}")
+        return Path(override).absolute()
+
+    machine = (arch if arch is not None else platform.machine()).lower()
+    asset = _POSTGRES14_ASSETS.get((os_name, _CANONICAL_ARCH.get(machine, machine)))
+    own = (
+        "install PostgreSQL 14 (from your distribution or postgresql.org), then run the same "
+        "command with QOD_PG14_BIN set to its bin folder"
+    )
+    if asset is None:
+        raise Postgres14Unavailable(f"no PostgreSQL 14 package for {os_name}/{machine}: {own}")
+    if os_name == "linux":
+        glibc = _glibc_version()
+        if glibc is None or glibc < _POSTGRES14_GLIBC:
+            has = "another C library" if glibc is None else ".".join(map(str, glibc))
+            need = ".".join(map(str, _POSTGRES14_GLIBC))
+            raise Postgres14Unavailable(
+                f"the PostgreSQL 14 package needs glibc {need} and this host has {has}: {own}"
+            )
+
+    target, sha256, megabytes = asset
+    name = f"postgresql-{POSTGRES14_VERSION}-{target}"
+    base = _postgres14_folder(cache_dir)
+    for whole in base.glob(f"*/{_POSTGRES14_WHOLE}"):
+        bin_dir = whole.parent / name / "bin"
+        if _postgres14_problem(bin_dir, os_name) is None:
+            return bin_dir
+    # Unpacked where it stays, the marker of a whole package written last. Not renamed into place:
+    # Windows refuses to rename a folder while a virus scanner reads a program just unpacked in it.
+    # Nor made by mkdtemp: there only its owner and administrators can read such a folder, and
+    # pg_ctl starts the server without an administrator's rights.
+    folder = base / f"{POSTGRES14_VERSION}-{uuid.uuid4().hex[:8]}"
+    folder.mkdir(parents=True)
+    try:
+        echo(f"qod: downloading PostgreSQL 14.25 to read it ({megabytes} MB)")
+        archive = folder / f"{name}.tar.gz"
+        actual = _download(f"{_POSTGRES14_BASE_URL}/{archive.name}", archive, "PostgreSQL 14.25")
+        if actual != sha256:
+            raise IntegrityError(f"{archive.name}: sha256 {actual} is not the pinned {sha256}")
+        _extract_tar_gz(archive, folder)
+        problem = _postgres14_problem(folder / name / "bin", os_name)
+        if problem:
+            raise Postgres14Unavailable(f"the downloaded package does not work: {problem}")
+        (folder / _POSTGRES14_WHOLE).touch()
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder / name / "bin"
+
+
+def discard_postgres14(cache_dir: Path | None = None) -> None:
+    """Delete the downloaded PostgreSQL 14. Never what QOD_PG14_BIN names: that is the user's."""
+    shutil.rmtree(_postgres14_folder(cache_dir), ignore_errors=True)
 
 
 _WINDOWS_ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}

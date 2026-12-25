@@ -302,15 +302,20 @@
     },
     {
       "version": "0.19.1",
-      "changesets": ["0072-stmt-history-access-decision"],
+      "changesets": ["0072-stmt-history-access-decision", "0073-fleet-heartbeat-node-protocol"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.19.1/CHANGELOG.md",
       "steps": [
         { "when": "before", "boot_refuses_until_done": true, "text": "Set the client ID of every FlightSQL sign-in provider that is on (QOD_AUTH_KEYCLOAK_CLIENT_ID, QOD_AUTH_GOOGLE_CLIENT_ID, QOD_AUTH_AZURE_CLIENT_ID, QOD_AUTH_AWS_CLIENT_ID): a manager that finds one blank refuses to start. If it was blank, clients must then send a token that carries it in aud: the ID token, or a Keycloak access token with an audience mapper." },
+        { "when": "before", "boot_refuses_until_done": false, "text": "If a tenant signs in through an identity provider on your own network, list its host in QOD_AUTH_PRIVATE_ISSUER_HOSTS on every replica, with the hosts its discovery document names in token_endpoint and jwks_uri. Without it that tenant's SSO and bearer sign-ins stop working." },
+        { "when": "before", "boot_refuses_until_done": false, "text": "If a tenant has an OPA URL of its own on your network, list its host in QOD_OPA_PRIVATE_HOSTS on every replica, also when it is the host of QOD_OPA_URL. Without it every connection and statement of that tenant's users is refused. A tenant that uses QOD_OPA_URL needs nothing." },
         { "when": "before", "boot_refuses_until_done": false, "text": "Check any client or proxy that writes its HTTP headers itself: the manager's port and the Quack front door now answer 400, and close the connection, to a request that carries both Content-Length and Transfer-Encoding, two different lengths, or one they cannot read." },
-        { "when": "after", "boot_refuses_until_done": false, "text": "Sign in again: every console session and qod login token opened before the upgrade ends with it. Where QOD_SESSION_JWT_SECRET is shared with Starflow, its users sign in again too. Personal access tokens keep working." }
+        { "when": "before", "boot_refuses_until_done": false, "text": "qod serve only: the first qod serve moves its data folder from PostgreSQL 14 to 18 and keeps the old one beside it as pgdata-14. Have free disk for a second copy plus 512 MB, and network access for the PostgreSQL 14 programs (27 to 97 MB); without it, or on a Linux with a glibc older than 2.34, set QOD_PG14_BIN to the bin folder of a PostgreSQL 14. A manager you start yourself with QOD_PG_EMBEDDED=true refuses the old folder: run qod serve on it once first. An external Postgres is not touched." },
+        { "when": "after", "boot_refuses_until_done": false, "text": "Sign in again: every console session and qod login token opened before the upgrade ends with it. Where QOD_SESSION_JWT_SECRET is shared with Starflow, its users sign in again too. Personal access tokens keep working." },
+        { "when": "after", "boot_refuses_until_done": false, "text": "Upgrade the node image and fleet servers with the manager, and restart every node: this release runs node protocol 16 (session handle version 14), and a node an earlier release started refuses this manager's handles, so it is never routed to until it restarts. On Kubernetes pull this release's node image. Fleet servers need this release's qod fleet join: the manager gives no node to a server that reports another node protocol, or none, and its pool shows the slot pending with reason none_upgraded." },
+        { "when": "after", "boot_refuses_until_done": false, "text": "qod serve only: delete pgdata-14 once you are satisfied, as it holds passwords and keys. To go back to an earlier release instead, run qod stop, rename pgdata to another name and pgdata-14 to pgdata, then run that release; without the renames it fails with 'embedded Postgres failed to start'. Every change made since the upgrade is lost, commits to DuckLake tables included, so decide early." }
       ]
     }
   ]

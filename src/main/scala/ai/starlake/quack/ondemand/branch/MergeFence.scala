@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.branch
 
-import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
+import ai.starlake.quack.model.TenantDb
+import ai.starlake.quack.ondemand.{DuckLakeInitializer, PgJdbcUrl, PgTls}
 import com.typesafe.scalalogging.LazyLogging
 
 import java.sql.{Connection, DriverManager}
@@ -99,10 +100,11 @@ object TableCommitFence:
 /** [[MergeFence]] and [[TableCommitFence]] over the catalog's Postgres database (metastore `pgHost`
   * / `pgPort` / `pgUser` / `pgPassword` / `dbName`, the credentials DuckLake created its tables
   * with, so they own `ducklake_snapshot_changes`). Objects live in their own schema,
-  * [[FenceSchema]], so [[BranchCloner]] (which copies the metadata schema only) never carries them
-  * into a branch. The trigger is installed once per catalog and left in place: it lets through
-  * every commit whose message has no fence row, unless a live hold names its tables, and
-  * re-creating it on each merge would take a lock that stalls the tenant's commits.
+  * [[FenceSchema]], or one of the same prefix for a row with a `metadataSchema`, so
+  * [[BranchCloner]] (which copies the metadata schema only) never carries them into a branch. The
+  * trigger is installed once per catalog and left in place: it lets through every commit whose
+  * message has no fence row, unless a live hold names its tables, and re-creating it on each merge
+  * would take a lock that stalls the tenant's commits.
   */
 class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
     extends MergeFence
@@ -110,6 +112,19 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
     with LazyLogging:
 
   val FenceSchema: String = "qod_merge_fence"
+
+  /** The fence schema of `meta`'s catalog. Table and snapshot ids repeat across the catalogs of one
+    * database, so one in a schema of its own gets a fence of its own. The name is hashed to fit in
+    * Postgres's 63 characters.
+    */
+  private[branch] def fenceSchemaOf(meta: Map[String, String]): String =
+    TenantDb.metadataSchema(meta).filterNot(_ == "public") match
+      case None    => FenceSchema
+      case Some(s) =>
+        val hash = java.security.MessageDigest
+          .getInstance("SHA-256")
+          .digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        s"${FenceSchema}_${hash.take(8).map(b => f"${b & 0xff}%02x").mkString}"
 
   private def q(ident: String): String = "\"" + ident.replace("\"", "\"\"") + "\""
 
@@ -126,18 +141,7 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
       meta.getOrElse("pgPassword", "")
     )
 
-  private def metaSchema(c: Connection): Option[String] =
-    val ps = c.prepareStatement(
-      "SELECT table_schema FROM information_schema.tables WHERE table_name = 'ducklake_metadata' " +
-        "ORDER BY (table_schema = 'public') DESC LIMIT 1"
-    )
-    try
-      val rs = ps.executeQuery()
-      try if rs.next() then Some(rs.getString(1)) else None
-      finally rs.close()
-    finally ps.close()
-
-  private def triggerInstalled(c: Connection, schema: String): Boolean =
+  private def triggerInstalled(c: Connection, schema: String, fence: String): Boolean =
     val ps = c.prepareStatement(
       "SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid " +
         "JOIN pg_namespace n ON n.oid = r.relnamespace " +
@@ -145,7 +149,7 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
     )
     try
       ps.setString(1, schema)
-      ps.setString(2, FenceSchema)
+      ps.setString(2, fence)
       val rs = ps.executeQuery()
       try rs.next()
       finally rs.close()
@@ -168,21 +172,21 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
   private val AddedColumns =
     List("table_id" -> "BIGINT", "table_ids" -> "BIGINT[]", "hold_until" -> "TIMESTAMPTZ")
 
-  private def fenceColumns(c: Connection): Set[String] =
+  private def fenceColumns(c: Connection, fence: String): Set[String] =
     val ps = c.prepareStatement(
       "SELECT a.attname FROM pg_attribute a JOIN pg_class r ON r.oid = a.attrelid " +
         "JOIN pg_namespace n ON n.oid = r.relnamespace " +
         "WHERE n.nspname = ? AND r.relname = 'fence' AND a.attnum > 0 AND NOT a.attisdropped"
     )
     try
-      ps.setString(1, FenceSchema)
+      ps.setString(1, fence)
       val rs = ps.executeQuery()
       try Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toSet
       finally rs.close()
     finally ps.close()
 
-  private def install(c: Connection, schema: String): Unit =
-    val fs = q(FenceSchema)
+  private def install(c: Connection, schema: String, fence: String): Unit =
+    val fs = q(fence)
     val ms = q(schema)
     val st = c.createStatement()
     try
@@ -194,7 +198,7 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
       )
       // ALTER takes ACCESS EXCLUSIVE even for a column that exists, and the trigger reads this table
       // on every commit: asked on every arm, one stuck reader would queue them all behind it.
-      val present = fenceColumns(c)
+      val present = fenceColumns(c, fence)
       AddedColumns
         .filterNot((name, _) => present.contains(name))
         .foreach((name, kind) =>
@@ -244,7 +248,7 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
            |  RETURN NEW;
            |END $$$$ LANGUAGE plpgsql""".stripMargin
       )
-      if !triggerInstalled(c, schema) then
+      if !triggerInstalled(c, schema, fence) then
         st.execute(
           s"CREATE TRIGGER $fs BEFORE INSERT ON $ms.ducklake_snapshot_changes " +
             s"FOR EACH ROW EXECUTE FUNCTION $fs.check_commit()"
@@ -279,12 +283,13 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
     try
       val c = connect(meta)
       try
-        metaSchema(c) match
+        val fence = fenceSchemaOf(meta)
+        DuckLakeInitializer.catalogSchema(c, Some(TenantDb.catalogSchema(meta))) match
           case None         => Left("catalog has no DuckLake metadata")
           case Some(schema) =>
-            install(c, schema)
+            install(c, schema, fence)
             val ps = c.prepareStatement(
-              s"INSERT INTO ${q(FenceSchema)}.fence " +
+              s"INSERT INTO ${q(fence)}.fence " +
                 "(commit_message, base_snapshot, table_id, table_ids, hold_until) " +
                 "VALUES (?, ?, ?, ?, CASE WHEN ?::int IS NULL THEN NULL " +
                 "ELSE clock_timestamp() + make_interval(secs => ?::int) END) " +
@@ -319,8 +324,8 @@ class PostgresMergeFence(tls: PgTls = PgTls.fromEnv())
     try
       val c = connect(parentMeta)
       try
-        val ps =
-          c.prepareStatement(s"DELETE FROM ${q(FenceSchema)}.fence WHERE commit_message = ?")
+        val fence = q(fenceSchemaOf(parentMeta))
+        val ps    = c.prepareStatement(s"DELETE FROM $fence.fence WHERE commit_message = ?")
         try
           ps.setString(1, message)
           ps.executeUpdate(): Unit

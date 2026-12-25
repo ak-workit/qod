@@ -77,6 +77,32 @@ private trait SpawnScriptCatalogSecretCases extends Matchers with SpawnScriptTem
         )
     }
 
+    it should "name the metadata schema on the DuckLake ATTACH only, and none by default" in {
+      ducklake().exists(_.contains("METADATA_SCHEMA")) shouldBe false
+      List("false", "true").foreach { encrypted =>
+        val lines = ducklake("metadataSchema" -> "lake_metadata", "encrypted" -> encrypted)
+        val lake  = lines.indexWhere(_.startsWith("ATTACH 'ducklake:postgres:"))
+        lines(lake + 1) should include(", METADATA_SCHEMA 'lake_metadata',")
+        lines.count(_.contains("METADATA_SCHEMA")) shouldBe 1
+        // The schema inside the lake is its own setting.
+        lines should contain("USE \"acme_lake\".\"main\";")
+      }
+    }
+
+    it should "let DuckLake create a catalog only with no schema named, in a database with none" in {
+      def attach(extra: (String, String)*) = {
+        val lines = ducklake(extra*)
+        lines(lines.indexWhere(_.startsWith("ATTACH 'ducklake:postgres:")) + 1)
+      }
+      attach("metadataSchema" -> "lake_metadata") should include("CREATE_IF_NOT_EXISTS false")
+      attach() should include("CREATE_IF_NOT_EXISTS getvariable('qod_create_catalog')")
+      ducklake().exists(_.contains("WHERE relname = ''ducklake_metadata''")) shouldBe true
+    }
+
+    it should "double an apostrophe in the metadata schema" in {
+      ducklake("metadataSchema" -> "a'b").mkString("\n") should include("METADATA_SCHEMA 'a''b'")
+    }
+
 class SpawnScriptCatalogSecretSpec extends AnyFlatSpec with SpawnScriptCatalogSecretCases:
   protected val command            = Seq("bash", "scripts/spawn-quack-node.sh", "21999")
   protected def assumeHost(): Unit = ()

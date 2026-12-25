@@ -27,9 +27,11 @@ object Versions {
   val embeddedPostgres = "2.0.7"
   // The PostgreSQL `qod serve` and the demo run, for every platform: Dependencies.scala adds the arm64
   // binaries, build.sbt holds the others `embeddedPostgres` pulls to the same version (DemoPostgresSpec
-  // fails when they drift). Stay on major 14: `qod serve` keeps its data folder across upgrades, and
-  // another major cannot open it.
-  val embeddedPostgresBinaries = "14.25.0"
+  // fails when they drift) and stamps it into the jar as /postgres/VERSION. `qod serve` keeps its data
+  // folder across upgrades, and a server opens only a folder of its own major. So a minor bump is
+  // free, and a major one must move the folders of the majors released before it: EmbeddedMigration
+  // moves 14 to this one.
+  val embeddedPostgresBinaries = "18.7.0"
   val wireMock                 = "3.9.2"
   val blobstore                = "0.10.1"
   val starlakeJdbc             = "0.7"

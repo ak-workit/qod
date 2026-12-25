@@ -27,7 +27,10 @@ class HaRuntimeMainWiringSpec extends AnyFlatSpec with Matchers:
     includes("val haWiring = HaRuntimeWiring { onAcquired => Option.when(haOn) {")
     includes("onAcquired = onAcquired")
     // A channel whose payload is the data must get every one of them (#493).
-    includes("\"qod_revocation\" -> HaCoordinator.Handler.Every {")
+    includes(
+      "RevocationBroadcast.Channel -> HaCoordinator.Handler" +
+        ".Every(sessionTokens.onRevocationBroadcast(_, () => refreshFromStore()))"
+    )
     includes(
       "KillBroadcast.Channel -> HaCoordinator.Handler.Every(activeStmtHandlers.onKillBroadcast)"
     )

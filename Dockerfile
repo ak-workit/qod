@@ -66,8 +66,8 @@ cp distrib/quack-on-demand-assembly-*.jar /quack-on-demand.jar
 apt-get update
 apt-get install -y --no-install-recommends zip unzip
 case "${TARGETARCH:-amd64}" in
-  amd64) keep=libduckdb_java.so_linux_amd64 ;;
-  arm64) keep=libduckdb_java.so_linux_arm64 ;;
+  amd64) keep=libduckdb_java.so_linux_amd64; keep_pg=postgres-linux-x86_64.txz ;;
+  arm64) keep=libduckdb_java.so_linux_arm64; keep_pg=postgres-linux-arm_64.txz ;;
   *)     echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;;
 esac
 unzip -Z1 /quack-on-demand.jar | grep -qx "$keep" \
@@ -76,6 +76,11 @@ drop="$(unzip -Z1 /quack-on-demand.jar | grep '^libduckdb_java\.so_' | grep -vx 
 # The jar's qod-node of every platform goes too: the image runs /opt/qod-node through QOD_NODE_BIN
 # (the runtime stage below), so QodNodeBinary never reads them.
 drop="$drop $(unzip -Z1 /quack-on-demand.jar | grep '^qod-node/' || true)"
+# So do the PostgreSQL packages of the other platforms, and Alpine's (saves ~125MB): only the demo
+# role and the embedded control plane start one, and on this image's Ubuntu they read $keep_pg.
+unzip -Z1 /quack-on-demand.jar | grep -qx "$keep_pg" \
+  || { echo "the embedded PostgreSQL in the jar has no $keep_pg" >&2; exit 1; }
+drop="$drop $(unzip -Z1 /quack-on-demand.jar | grep '^postgres-.*\.txz$' | grep -vx "$keep_pg" || true)"
 if [ -n "${drop# }" ]; then
   # shellcheck disable=SC2086  # one entry name per word
   zip -dq /quack-on-demand.jar $drop

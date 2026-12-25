@@ -114,13 +114,9 @@ object ManagerServerHarness:
   private def stubBackend: QuackBackend = StubQuackBackend.noop()
 
   private def defaultOpaAuthorizer: ai.starlake.quack.edge.opa.OpaAuthorizer =
-    val cfg = ai.starlake.quack.edge.config.OpaConfig.default.copy(timeoutMs = 500, cacheTtlSec = 0)
-    new ai.starlake.quack.edge.opa.OpaAuthorizer(
-      cfg,
-      new ai.starlake.quack.edge.opa.OpaClient(
-        cfg.timeoutMs,
-        ai.starlake.quack.edge.opa.OpaClient.jdkPost(cfg.timeoutMs)
-      ),
+    ai.starlake.quack.edge.opa.OpaAuthorizer.live(
+      ai.starlake.quack.edge.config.OpaConfig.default
+        .copy(timeoutMs = 500, cacheTtlSec = 0, privateHosts = "localhost,127.0.0.1"),
       new ai.starlake.quack.edge.opa.OpaDecisionCache(0),
       ai.starlake.quack.observability.metrics.OpaInstruments.noop
     )

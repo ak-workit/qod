@@ -291,12 +291,7 @@ open class QuackHttpClient(
     logger.debug(
       s"native query failed: ${ai.starlake.quack.edge.authz.NodeHandles.refusalText(String.valueOf(t.getMessage))}"
     )
-    t match
-      case e: QuackWireError.Transient      => QuackError.Transient(e.msg, notSent = !sent)
-      case e: QuackWireError.Permanent      => QuackError.Permanent(e.msg)
-      case e: QuackHttpClient.HandleRefused => QuackError.Transient(e.getMessage, notSent = !sent)
-      case other                            =>
-        QuackError.Permanent(Option(other.getMessage).getOrElse(other.toString))
+    QuackError.of(t, notSent = !sent)
 
   /** `statements` in order as separate PREPAREs on ONE wire connection (= one server-side DuckDB
     * session), each after a fresh session handle from `authorize`, each result read and dropped. A
@@ -546,7 +541,7 @@ object QuackHttpClient:
     val Prefix: String = "the node refused the statement's session handle: "
 
     private def shown(nodeError: String): String =
-      NodeHandles.withoutUnavailableMarkers(NodeHandles.refusalText(nodeError))
+      NodeHandles.withoutMarkers(NodeHandles.refusalText(nodeError))
 
     /** The node's answer when `err` is a refused session handle, which [[QuackHttpClient.query]]
       * fails as Transient (another node may take the statement): the health probe tells it apart

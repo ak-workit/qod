@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.HandshakeBound
+import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.adapter.QuackError
 import ai.starlake.quack.model.StatementKind
 import cats.effect.IO
 import cats.effect.std.Mutex
@@ -22,7 +23,8 @@ import scala.collection.concurrent.TrieMap
   * ([[ai.starlake.quack.edge.policy.StatementExcerpt]]). `retire` ends the router's registration of
   * a statement served in full (its kill handle and its deadline) and leaves the link open for the
   * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
-  * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q).
+  * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q). `failed` tells the router of
+  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]).
   */
 final case class QuackStatement(
     link: QuackNodeLink,
@@ -31,7 +33,8 @@ final case class QuackStatement(
     clientQueryId: Long,
     close: () => Unit,
     excerptWithheld: Boolean,
-    retire: () => Unit = () => ()
+    retire: () => Unit = () => (),
+    failed: QuackError => Option[RouterFailure] = _ => None
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val pendingCommit: AtomicBoolean                = new AtomicBoolean(false)

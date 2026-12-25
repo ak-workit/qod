@@ -56,7 +56,10 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
       name: String,
       host: String = "10.0.0.1",
       memoryBytes: Option[Long] = Some(64L << 30),
-      labels: Map[String, String] = Map.empty
+      labels: Map[String, String] = Map.empty,
+      protocol: Option[Int] = Some(
+        ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol
+      )
   ):
     @volatile var reportAs: String = "running"
     // An agent older than the token digest reports none.
@@ -108,6 +111,7 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
           // unbound approval that the next heartbeat refuses (approval_unbound).
           sourceAddr = Some(host),
           autoApprove = true,
+          nodeProtocol = protocol,
           labels = Some(labels)
         )
       )
@@ -320,6 +324,24 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
         "qod fleet join --label disktype=ssd on a server, or restart a free one with that label"
     )
     store.get("plain").get.assignedNodeId shouldBe None
+  }
+
+  it should "raise NoFreeServer with none_upgraded when no free server runs this release" in {
+    val (store, backend, _, _) = fixture()
+    val old                    = new FakeAgent(store, "old", protocol = Some(1)); old.beat()
+    val silent                 = new FakeAgent(store, "silent", protocol = None); silent.beat()
+    val miss                   = the[NoFreeServer] thrownBy backend
+      .start(spec("n1"))
+      .timeout(10.seconds)
+      .unsafeRunSync()
+    miss.reason shouldBe "none_upgraded"
+    val wanted = ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol
+    miss.detail shouldBe Some(
+      s"no free server runs this release's qod fleet join (node protocol $wanted): old (qod t, " +
+        "node protocol 1), silent (qod t, node protocol not reported): upgrade qod on a server " +
+        "and restart its qod fleet join, or join a server that runs this release"
+    )
+    store.list().flatMap(_.assignedNodeId) shouldBe Nil
   }
 
   // Review Focus 5: a pool exported from Kubernetes with tolerations and no nodeSelector runs on

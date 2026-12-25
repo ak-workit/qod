@@ -1,0 +1,14 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0073-fleet-heartbeat-node-protocol
+      author: qod
+      # No rollback block: Liquibase generates the drop of addColumn itself, and the release check
+      # reads a written drop as one way.
+      changes:
+        # The node protocol the server's qod fleet join reports, the one of the qod-node it runs.
+        # NULL from a join process that sends none (an earlier release). A server is claimed only
+        # when it reports the manager's own.
+        - addColumn:
+            tableName: qodstate_fleet_heartbeat
+            columns:
+              - column: { name: node_protocol, type: integer }

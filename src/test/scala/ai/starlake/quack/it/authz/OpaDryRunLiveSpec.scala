@@ -98,14 +98,7 @@ class OpaDryRunLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
           .flight(sql, "admin", "admin", Tenant, "p", superuser = true)
           .fold(e => throw new IllegalStateException(s"$sql: $e"), identity)
       }
-      stack.post(
-        "/api/tenant/setAcl",
-        obj(
-          "name"   -> s(Tenant),
-          "mode"   -> s("opa"),
-          "opaUrl" -> s(s"http://127.0.0.1:${opa.port()}")
-        )
-      )
+      askOpaAt("127.0.0.1")
 
   override def afterAll(): Unit =
     try if stack != null then stack.stop()
@@ -117,6 +110,17 @@ class OpaDryRunLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
           try tree.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
           finally tree.close()
         }
+
+  /** The tenant's OPA URL names the server by `host`. */
+  private def askOpaAt(host: String): Unit =
+    stack.post(
+      "/api/tenant/setAcl",
+      obj(
+        "name"   -> s(Tenant),
+        "mode"   -> s("opa"),
+        "opaUrl" -> s(s"http://$host:${opa.port()}")
+      )
+    )
 
   /** OPA answers every statement question with `body` (HTTP `status`) and allows every connect. */
   private def stub(body: String, status: Int = 200): Unit =
@@ -230,6 +234,22 @@ class OpaDryRunLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val c = answered("SELECT id FROM t")
     c.get[String]("outcome") shouldBe Right("error")
     c.get[String]("reason") shouldBe Right("OPA returned HTTP 500")
+  }
+
+  it should "ask nothing at a private address the operator did not list, and refuse the user" in {
+    assume(stack != null, "needs the test Postgres and a qod-node build")
+    stub("""{"result":{"allow":true}}""")
+    // The operator lists 127.0.0.1, by which every other case names the same server.
+    askOpaAt("localhost")
+    try
+      val c = answered("SELECT id FROM t")
+      c.get[String]("outcome") shouldBe Right("error")
+      c.get[String]("reason").getOrElse("") should include("QOD_OPA_PRIVATE_HOSTS")
+      val refused = stack.flight("SELECT id FROM t", "ana", Pw, Tenant, "p").left.getOrElse("")
+      refused should include("OPA unreachable or returned an error")
+      refused should not include "localhost"
+      opa.findAll(anyRequestedFor(anyUrl())).asScala shouldBe empty
+    finally askOpaAt("127.0.0.1")
   }
 
   it should "ask OPA again for the same statement: no cache answers a dry run" in {

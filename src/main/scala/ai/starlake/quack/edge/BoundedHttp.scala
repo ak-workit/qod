@@ -183,21 +183,24 @@ object BoundedHttp extends LazyLogging:
     * At most [[Exchanges.MaxOrigins]] shares are kept, and one left unused for 10 minutes goes,
     * since a tenant admin chooses the origins.
     */
-  final class Exchanges(limit: Int):
-    private val all = new Semaphore(limit)
+  final class Exchanges private (
+      limit: Int,
+      all: Semaphore,
+      origins: Cache[Origin, Semaphore],
+      check: Option[URI => Either[String, Unit]]
+  ):
+    def this(limit: Int) = this(limit, new Semaphore(limit), Exchanges.shares(), None)
 
     // At least 1: with a limit of 1 an origin may still have its one.
     private val perOrigin = math.max(1, limit / 2)
 
-    /** An origin's share of the limit. Expiring one with an exchange still running can only let
-      * that origin run a little over its share, and `all` still holds.
+    /** These exchanges, the same permits, each one started only once `check` admits its URL: for a
+      * URL someone else chose ([[ai.starlake.quack.edge.auth.TenantIssuerGuard]]). `check` may look
+      * a name up, which takes as long as its DNS server likes, so it runs under the exchange's
+      * permit and its time counts against the exchange's deadline. A `Left` is for the log only.
       */
-    private val origins: Cache[Origin, Semaphore] = Caffeine
-      .newBuilder()
-      .maximumSize(Exchanges.MaxOrigins.toLong)
-      .expireAfterAccess(Duration.ofMinutes(10))
-      .executor(task => task.run())
-      .build[Origin, Semaphore]()
+    def checkedBy(check: URI => Either[String, Unit]): Exchanges =
+      new Exchanges(limit, all, origins, Some(check))
 
     /** The exchange of `request` in a client of its own: a permit of the origin's share and one of
       * all, taken with `tryAcquire` and given back when the exchange ended, however it ended; none
@@ -240,7 +243,21 @@ object BoundedHttp extends LazyLogging:
           val share = shareOf(origin)
           if !share.tryAcquire() then Ended.Refused
           else
-            try BoundedHttp.inOwnClient(request, capBytes, timeoutMs, what, redirects)
+            try
+              val started = System.nanoTime()
+              check
+                .flatMap(c => BoundedHttp.unadmitted(c, request.uri, timeoutMs, what))
+                .getOrElse {
+                  // What the check left of the deadline; at least 1 ms, as a client takes no 0.
+                  val spentMs = (System.nanoTime() - started) / 1000000L
+                  BoundedHttp.inOwnClient(
+                    request,
+                    capBytes,
+                    math.max(1L, timeoutMs - spentMs),
+                    what,
+                    redirects
+                  )
+                }
             finally share.release()
         finally all.release()
 
@@ -272,6 +289,16 @@ object BoundedHttp extends LazyLogging:
 
     /** How many origins' shares are kept, whatever the number of origins asked. */
     val MaxOrigins: Int = 128
+
+    /** Each origin's share of a limit. Expiring one with an exchange still running can only let
+      * that origin run a little over its share, and the permits of all still hold.
+      */
+    private def shares(): Cache[Origin, Semaphore] = Caffeine
+      .newBuilder()
+      .maximumSize(MaxOrigins.toLong)
+      .expireAfterAccess(Duration.ofMinutes(10))
+      .executor(task => task.run())
+      .build[Origin, Semaphore]()
 
   /** The permits of the exchanges with identity providers: discovery, token exchange, key sets. */
   val idpExchanges: Exchanges = new Exchanges(IdpExchangeLimit)
@@ -315,10 +342,28 @@ object BoundedHttp extends LazyLogging:
       secret: Option[String]
   ): Either[String, (Int, String)] =
     exchanges.run(request, capBytes, timeoutMs, what, redirects) match
-      case Ended.Answered(status, _, body) => Right((status, body))
-      case Ended.Limited(text)             => Left(text)
-      case Ended.Raised(error)             => Left(describe(error, secret))
-      case Ended.Refused                   => Left(Busy)
+      case Ended.Answered(status, _, _, body) => Right((status, body))
+      case Ended.Limited(text)                => Left(text)
+      case Ended.Denied(why)                  => Left(why)
+      case Ended.Raised(error)                => Left(describe(error, secret))
+      case Ended.Refused                      => Left(Busy)
+
+  /** [[send]] without a secret, for a caller that judges each hop of a redirect itself: none is
+    * followed, and the answer's `Location` comes back with it.
+    */
+  private[edge] def sendHop(
+      request: HttpRequest,
+      capBytes: Int,
+      timeoutMs: Long,
+      what: String,
+      exchanges: Exchanges
+  ): Either[String, (Int, Option[String], String)] =
+    exchanges.run(request, capBytes, timeoutMs, what, HttpClient.Redirect.NEVER) match
+      case Ended.Answered(status, _, location, body) => Right((status, location, body))
+      case Ended.Limited(text)                       => Left(text)
+      case Ended.Denied(why)                         => Left(why)
+      case Ended.Raised(error)                       => Left(describe(error))
+      case Ended.Refused                             => Left(Busy)
 
   /** A server's answer as [[fetch]] gives it: the status, the `Content-Type` the server sent, and
     * the body read within the cap.
@@ -346,10 +391,11 @@ object BoundedHttp extends LazyLogging:
       exchanges: Exchanges
   ): Either[Unanswered, Answer] =
     exchanges.run(request, capBytes, timeoutMs, what, HttpClient.Redirect.NEVER) match
-      case Ended.Answered(status, contentType, body) => Right(Answer(status, contentType, body))
-      case Ended.Limited(text)                       => Left(Unanswered.Limited(text))
-      case Ended.Raised(_)                           => Left(Unanswered.Failed)
-      case Ended.Refused                             => Left(Unanswered.Busy)
+      case Ended.Answered(status, contentType, _, body) =>
+        Right(Answer(status, contentType, body))
+      case Ended.Limited(text)               => Left(Unanswered.Limited(text))
+      case Ended.Raised(_) | Ended.Denied(_) => Left(Unanswered.Failed)
+      case Ended.Refused                     => Left(Unanswered.Busy)
 
   /** A code-to-token exchange: `form` POSTed to the token endpoint `url`, and the body of its
     * answer when the status is 200, else why not. It is read like any identity provider's answer,
@@ -387,10 +433,13 @@ object BoundedHttp extends LazyLogging:
         )
       catch case NonFatal(e) => Ended.Raised(e)
     ended match
-      case Ended.Answered(200, _, body) => Right(body)
-      case Ended.Answered(code, _, _)   => Left(refused(code))
-      case Ended.Limited(text)          =>
+      case Ended.Answered(200, _, _, body) => Right(body)
+      case Ended.Answered(code, _, _, _)   => Left(refused(code))
+      case Ended.Limited(text)             =>
         logger.warn(s"token exchange failed: $text")
+        Left(TokenEndpointFailed)
+      case Ended.Denied(why) =>
+        logger.warn(s"token exchange refused: $why")
         Left(TokenEndpointFailed)
       case Ended.Raised(error) =>
         logger.warn(s"token exchange failed: ${error.getClass.getSimpleName}")
@@ -418,18 +467,46 @@ object BoundedHttp extends LazyLogging:
   /** How an exchange ended. */
   private enum Ended:
     /** The server answered, within the limits. */
-    case Answered(status: Int, contentType: Option[String], body: String)
+    case Answered(
+        status: Int,
+        contentType: Option[String],
+        location: Option[String],
+        body: String
+    )
 
     /** A limit of this object's was passed (the cap, the deadline): the text is its own, and holds
       * nothing a server chose.
       */
     case Limited(text: String)
 
+    /** The check of [[Exchanges.checkedBy]] refused the URL: nothing was sent. For the log only. */
+    case Denied(why: String)
+
     /** The JDK raised this. Its message can quote what the server sent. */
     case Raised(error: Throwable)
 
     /** No permit was free: nothing was started. */
     case Refused
+
+  /** How an exchange ends before it starts: `check` refused its URL, or took all of `timeoutMs`.
+    * None when it was admitted. The JDK cannot interrupt a name lookup, so one that outlives the
+    * deadline is left to end by itself on its thread, as the JDK client leaves its own.
+    */
+  private def unadmitted(
+      check: URI => Either[String, Unit],
+      uri: URI,
+      timeoutMs: Long,
+      what: String
+  ): Option[Ended] =
+    val checked = CompletableFuture.supplyAsync(() => check(uri), exchangeThreads)
+    try checked.get(timeoutMs, TimeUnit.MILLISECONDS).left.toOption.map(Ended.Denied(_))
+    catch
+      case _: TimeoutException =>
+        Some(Ended.Limited(s"$what request timed out after $timeoutMs ms, resolving its host"))
+      case e: ExecutionException   => Some(Ended.Raised(Option(e.getCause).getOrElse(e)))
+      case e: InterruptedException =>
+        Thread.currentThread().interrupt()
+        Some(Ended.Raised(e))
 
   /** The exchange itself, in a client built for it and shut down when it ended, however it ended
     * (see the object). A client that cannot be built is a failure like any other.
@@ -472,6 +549,7 @@ object BoundedHttp extends LazyLogging:
           Ended.Answered(
             resp.statusCode(),
             Option(resp.headers().firstValue("Content-Type").orElse(null)),
+            Option(resp.headers().firstValue("Location").orElse(null)),
             bodyText
           )
     catch

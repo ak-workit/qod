@@ -395,6 +395,8 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
           node,
           sourceAddr = Some(host),
           autoApprove = autoApprove,
+          nodeProtocol =
+            Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol),
           labels = Some(labels)
         )
       )

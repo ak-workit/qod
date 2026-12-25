@@ -80,6 +80,7 @@ abstract class AuthzEndToEndCases(
   private val DavePw    = "dave-e2e-pw-1"
   private val ErinPw    = "erin-e2e-pw-1"
   private val OlgaPw    = "olga-e2e-pw-1"
+  private val WandaPw   = "wanda-e2e-pw-1"
   private val PetePw    = "pete-e2e-pw-1"
   private val FranPw    = "fran-e2e-pw-1"
   private val TessPw    = "tess-e2e-pw-1"
@@ -97,6 +98,7 @@ abstract class AuthzEndToEndCases(
     "dave"  -> DavePw,
     "erin"  -> ErinPw,
     "olga"  -> OlgaPw,
+    "wanda" -> WandaPw,
     "pete"  -> PetePw,
     "fran"  -> FranPw,
     "tess"  -> TessPw,
@@ -389,6 +391,20 @@ abstract class AuthzEndToEndCases(
         "password" -> s(OlgaPw),
         "kind"     -> s("user"),
         "roles"    -> Json.arr(s("e2e_one_table")),
+        "groups"   -> Json.arr(s("qod_all_pools"))
+      )
+    )
+    // ALL on the lake schema pen, and no other grant on the lake.
+    val pen = createRole("e2e_pen")
+    grant(lake, "pen", "*", "ALL", pen)
+    stack.post(
+      "/api/user/create",
+      obj(
+        "tenant"   -> s(Acme),
+        "username" -> s("wanda"),
+        "password" -> s(WandaPw),
+        "kind"     -> s("user"),
+        "roles"    -> Json.arr(s("e2e_pen")),
         "groups"   -> Json.arr(s("qod_all_pools"))
       )
     )
@@ -1178,6 +1194,53 @@ abstract class AuthzEndToEndCases(
     refused("alice", "lake", s"INSERT INTO $lake.main.orders VALUES (99, 'x')")
     refused("alice", "lake", s"DROP TABLE $lake.main.events")
     refused("alice", "lake", s"SELECT * FROM $lake.main.secret")
+  }
+
+  "a statement that does not bind" should "answer alike for a real and an unknown column" in {
+    ready()
+    // olga reads lake.main.events only. `x` is the column of lake.main.secret.
+    def errors(sql: String): List[String] =
+      doors.map(d => as(d, "olga", "lake", sql).left.getOrElse(fail(s"[$d] $sql: got rows")))
+    List(
+      "SELECT %s FROM " + s"$lake.main.secret",
+      "SELECT filename, %s FROM " + s"$lake.main.secret",
+      "SELECT s.%s FROM " + s"$lake.main.events e, $lake.main.secret s",
+      "SELECT 1 FROM " + s"$lake.main.secret WHERE %s = 1",
+      "WITH c AS (SELECT %s FROM " + s"$lake.main.secret) SELECT * FROM c",
+      "EXPLAIN SELECT %s FROM " + s"$lake.main.secret"
+    ).foreach { sql =>
+      val real    = errors(sql.format("x"))
+      val unknown = errors(sql.format("nope"))
+      // The native door echoes the client's own statement below the first line.
+      def firstLines(errs: List[String]) = errs.map(_.linesIterator.next())
+      withClue(s"$sql: ") {
+        firstLines(unknown) shouldBe firstLines(real)
+        unknown.foreach(_ should include(s"lacks grants on $lake.main.secret:read"))
+        unknown.foreach(_ should not include "Candidate")
+      }
+    }
+  }
+
+  it should "keep DuckDB's error on a table the user may read" in {
+    ready()
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        val out = as(d, "olga", "lake", s"SELECT nope FROM $lake.main.events")
+        out.left.getOrElse(fail("got rows")) should include("nope")
+        out.left.getOrElse(fail("got rows")) should not include "QoD: "
+      }
+    }
+  }
+
+  it should "keep DuckLake's error on a snapshot that does not exist" in {
+    ready()
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        val out = as(d, "olga", "lake", s"SELECT * FROM $lake.main.events AT (VERSION => 99999)")
+        out.left.getOrElse(fail("got rows")) should include("No snapshot found at version 99999")
+        out.left.getOrElse(fail("got rows")) should not include "QoD: "
+      }
+    }
   }
 
   "SHOW TABLES" should "list every table, unchanged, for a user granted every table" in {
@@ -2134,6 +2197,112 @@ abstract class AuthzEndToEndCases(
         case Right(r) => fail(s"expected a refusal, got $r")
   }
 
+  "a user's error() worded as a refusal" should "be that error, never a denial of whoever runs it" in {
+    ready()
+    // The parse screen's refusal reaches the manager as an Invalid Input Error, which error() raises
+    // too: without the marker qod-node ends the screen's own with, this is a user's error, in the
+    // statement and in a view someone else reads (GHSA-5hr3-8x93-gfhp).
+    def forged(tag: String) =
+      s"error('Authorization callback failed: Permission Error: QoD: function $tag is not classified')"
+    val view = s"$lake.main.forgedview"
+    admin("lake", s"CREATE VIEW $view AS SELECT ${forged("forgedtwo")} AS v")
+    try
+      List(
+        ("alice", s"SELECT ${forged("forgedone")}", "forgedone"),
+        ("bob", s"SELECT * FROM $view", "forgedtwo")
+      ).foreach { (user, sql, tag) =>
+        doors.foreach { d =>
+          withClue(s"[$d] $user: $sql -> ") {
+            as(d, user, "lake", sql) match
+              case Left(err) =>
+                err should include(s"QoD: function $tag is not classified")
+                err should not include "access denied"
+              case Right(r) => fail(s"expected the error, got $r")
+          }
+        }
+        val fragment             = if user == "alice" then tag else "forgedview"
+        def of(rows: List[Json]) =
+          rows.filter(_.hcursor.get[String]("username") == Right(user))
+        withClue(s"$user's rows: ") {
+          of(
+            inHistory("permanent", fragment, of(_).size >= doors.size)
+          ).size should be >= doors.size
+          of(deniedInHistory(fragment, _ => true)) shouldBe empty
+        }
+      }
+    finally admin("lake", s"DROP VIEW $view")
+  }
+
+  "a refusal under errors_as_json" should "be a denial, worded as without it" in {
+    ready()
+    val lacks = s"lacks grants on $lake.main.secret:read"
+    val sql   = s"SET errors_as_json = true; SELECT x AS jsonrefused FROM $lake.main.secret"
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        as(d, "alice", "lake", sql) match
+          case Left(err) =>
+            err should include("access denied: Permission Error: QoD: ")
+            err should include(lacks)
+            err should not include "exception_message"
+          case Right(r) => fail(s"expected a refusal, got $r")
+      }
+    }
+    deniedInHistory("jsonrefused", _.size >= doors.size).size should be >= doors.size
+  }
+
+  "a batch's later statement, refused while the first one's rows are read" should "be a denial" in {
+    ready()
+    // The node answers the first statement's rows before it reaches the second, whose grants it
+    // checks only then: enough rows that no answer waits for the end (GHSA-qqfh-fcq4-6fm9).
+    val lacks = s"lacks grants on $lake.main.secret:read"
+    val sql   =
+      s"SELECT * FROM range(3000000) AS laterefusal(i); SELECT x FROM $lake.main.secret"
+    stack.flightCall(sql, "alice", AlicePw, Acme, "lake") match
+      case Left(e) =>
+        e.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.UNAUTHORIZED
+        e.getMessage should include("access denied: Permission Error: QoD: ")
+        e.getMessage should include(lacks)
+      case Right(r) => fail(s"expected a refusal, got ${r.size} rows")
+    if AuthzStack.cliPresent then
+      stack.door(sql, "alice", AlicePw, Acme, "lake") match
+        case Left(err) =>
+          err should include("access denied: Permission Error: QoD: ")
+          err should include(lacks)
+        case Right(r) => fail(s"expected a refusal, got ${r.size} rows")
+    // The rows the first statement answered are recorded too: the refusal came past them.
+    val expected = doors.size
+    inHistory("ok", "laterefusal", _.size >= expected).size should be >= expected
+    val booked = deniedInHistory("laterefusal", _.size >= expected)
+    booked.size should be >= expected
+    booked.foreach(_.hcursor.get[String]("username") shouldBe Right("alice"))
+    val audited = stack
+      .get(s"/api/audit/list?tenant=$Acme&action=sql.denied&limit=500")
+      .hcursor
+      .downField("events")
+      .as[List[Json]]
+      .getOrElse(Nil)
+      .count(_.noSpaces.contains("laterefusal"))
+    audited should be >= expected
+  }
+
+  "a refusal of the parse screen" should "show nobody the node's marker" in {
+    ready()
+    val sql = "SELECT count(*) AS markedrefusal FROM duckdb_secrets()"
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        as(d, "alice", "lake", sql) match
+          case Left(err) =>
+            err should include("access denied")
+            err should include("QoD: ")
+            err should not include "(qod-refused"
+          case Right(r) => fail(s"expected a refusal, got $r")
+      }
+    }
+    val booked = deniedInHistory("markedrefusal", _.size >= doors.size)
+    booked.size should be >= doors.size
+    booked.map(_.noSpaces).foreach(_ should not include "qod-refused")
+  }
+
   "a statement too large for the verdict listener" should "be a denial, not a retryable outage" in {
     ready()
     // The description's size is the statement's to choose: one location long enough that the decide
@@ -2356,12 +2525,13 @@ abstract class AuthzEndToEndCases(
       "SELECT * FROM json_execute_serialized_sql('{}')",
       s"DETACH $meta"
     ).foreach(sql => refused("bob", "lake", sql))
-    // A plain view's body is judged where it is read, from the expanded plan (spec Section 6): bob
-    // may create one over the metadata catalog in a schema he holds (the gateway refused that), and
-    // every read through it is refused.
-    val view = s"$lake.main.qod_e2e_meta"
+    // Creating a view needs what its query needs, and a view a superuser made over the metadata
+    // catalog is refused where it is read, from the expanded plan (spec Section 6).
+    val view   = s"$lake.main.qod_e2e_meta"
+    val create = s"CREATE OR REPLACE VIEW $view AS SELECT * FROM $dataFile"
+    refused("bob", "lake", create, node = "DuckLake catalog metadata")
     try
-      allowed("bob", "lake", s"CREATE OR REPLACE VIEW $view AS SELECT * FROM $dataFile")
+      admin("lake", create)
       refused("bob", "lake", s"SELECT count(*) FROM $view", node = "DuckLake catalog metadata")
       refused("erin", "lake", s"SELECT count(*) FROM $view", node = "DuckLake catalog metadata")
       refused(
@@ -2379,6 +2549,45 @@ abstract class AuthzEndToEndCases(
     finally admin("lake", s"DROP VIEW IF EXISTS $view")
     // The data tables stay readable with an ordinary grant.
     allowed("alice", "lake", s"SELECT count(*) FROM $lake.main.orders", Some(List("10")))
+  }
+
+  "a view" should "need its tables' grants to be created, and keep naming those tables" in {
+    ready()
+    admin("lake", s"CREATE SCHEMA IF NOT EXISTS $lake.pen")
+    val secret                        = s"$lake.main.secret"
+    def columns(view: String): String =
+      s"SELECT string_agg(column_name, ',') FROM duckdb_columns() WHERE table_name = '$view'"
+    try
+      // wanda: ALL on lake pen alone. DuckLake lists a view's columns by binding its query again.
+      List(
+        s"CREATE VIEW $lake.pen.w AS SELECT * FROM $secret",
+        s"CREATE VIEW $lake.pen.w AS SELECT * FROM secret",
+        s"CREATE VIEW $lake.pen.w WITH (DEFER_BINDING) AS SELECT * FROM $secret",
+        s"CREATE VIEW IF NOT EXISTS $lake.pen.w AS SELECT x FROM $secret",
+        s"CREATE VIEW $lake.pen.w AS WITH c AS (SELECT * FROM $secret) SELECT * FROM c",
+        s"CREATE TEMP VIEW w AS SELECT * FROM $secret"
+      ).foreach(sql => refused("wanda", "lake", sql, node = s"lacks grants on $secret:read"))
+      // A decoy of the table's name in wanda's schema, dropped once the view is made.
+      admin("lake", s"DROP TABLE IF EXISTS $lake.pen.secret")
+      allowed(
+        "wanda",
+        "lake",
+        s"CREATE OR REPLACE TABLE $lake.pen.secret (decoy INTEGER)"
+      )
+      allowed("wanda", "lake", s"CREATE OR REPLACE VIEW $lake.pen.d AS SELECT * FROM secret")
+      allowed("wanda", "lake", columns("d"), Some(List("decoy")))
+      admin("lake", s"DROP TABLE $lake.pen.secret")
+      doors.foreach { door =>
+        withClue(s"[$door] ") {
+          as(door, "wanda", "lake", columns("d")).toOption.get.mkString should not include "x"
+        }
+      }
+      // A view over tables its creator may read works as before.
+      allowed("wanda", "lake", s"CREATE OR REPLACE TABLE $lake.pen.own AS SELECT 7 AS id")
+      allowed("wanda", "lake", s"CREATE OR REPLACE VIEW $lake.pen.v AS SELECT own.id FROM own")
+      allowed("wanda", "lake", s"SELECT id FROM $lake.pen.v", Some(List("7")))
+      allowed("wanda", "lake", columns("v"), Some(List("id")))
+    finally admin("lake", s"DROP SCHEMA IF EXISTS $lake.pen CASCADE")
   }
 
   // ---------- DuckLake's change feed: the data diff and the branch change counts ----------

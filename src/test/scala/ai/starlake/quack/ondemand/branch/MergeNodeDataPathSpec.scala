@@ -15,7 +15,10 @@ import org.scalatest.matchers.should.Matchers
   */
 class MergeNodeDataPathSpec extends AnyFlatSpec with Matchers:
 
-  private def fresh(dataPath: String): PoolSupervisor =
+  private def fresh(
+      dataPath: String,
+      extra: Map[String, String] = Map.empty
+  ): PoolSupervisor =
     val sup =
       new PoolSupervisor(new StubQuackBackend, new NodeLoadTracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -30,7 +33,7 @@ class MergeNodeDataPathSpec extends AnyFlatSpec with Matchers:
           "pgUser"     -> "u",
           "pgPassword" -> "p",
           "schemaName" -> "main"
-        ),
+        ) ++ extra,
         dataPath = dataPath,
         writerTrusted = true
       )
@@ -54,4 +57,32 @@ class MergeNodeDataPathSpec extends AnyFlatSpec with Matchers:
       .extraSetupSql
     sql should include("DATA_PATH '/var/lake__br_ab12cd34/', READ_ONLY,")
     sql should not include "OVERRIDE_DATA_PATH"
+  }
+
+  it should "attach the branch by its own metadata schema, and name none without one" in {
+    def branchSql(parent: Map[String, String], branch: Option[String]) =
+      val sup = fresh("/var/lake", parent)
+      val row = sup.findTenantDb("acme", "acme_lake").get
+      sup
+        .registerBranchTenantDb(
+          row.copy(
+            id = "td-branch",
+            name = "acme_lake__br_ab12cd34",
+            metastore = branch.fold(row.metastore - "metadataSchema")(
+              row.metastore.updated("metadataSchema", _)
+            ),
+            dataPath = "/var/lake__br_ab12cd34/",
+            branchOf = Some(row.id)
+          )
+        )
+        .isRight shouldBe true
+      sup
+        .mergeNodeSpec("acme", "acme_lake", "acme_lake__br_ab12cd34", "/var/lake__br_ab12cd34/")
+        .get
+        .extraSetupSql
+    val parent = Map("metadataSchema" -> "lake_metadata")
+    branchSql(parent, Some("branch_metadata")) should
+      include("READ_ONLY, METADATA_SCHEMA 'branch_metadata', CREATE_IF_NOT_EXISTS false,")
+    // Cloned from public before the parent named a schema.
+    branchSql(parent, None) should not include "METADATA_SCHEMA"
   }

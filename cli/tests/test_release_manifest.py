@@ -60,6 +60,14 @@ def released(tmp_path):
     return jar, exes
 
 
+@pytest.fixture
+def platform_jars(tmp_path):
+    return {
+        platform: _published(tmp_path, f"quack-on-demand-assembly-{VERSION}-{platform}.jar", platform.encode())
+        for platform in ("windows", "linux-x86_64")
+    }
+
+
 def _fake_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     repo = tmp_path / "repo"
     for rel in PIN_FILES:
@@ -120,6 +128,26 @@ def test_build_manifest_refuses_a_companion_naming_another_sha256(tmp_path, rele
     jar = _published(tmp_path, f"quack-on-demand-assembly-{VERSION}.jar", b"jar bytes", companion="0" * 64)
     with pytest.raises(release_manifest.ManifestError, match="does not state the sha256"):
         release_manifest.build_manifest(release_manifest.read_pins(), VERSION, "c", jar, exes, _pypi())
+
+
+def test_build_manifest_lists_each_platforms_jar(released, platform_jars):
+    jar, exes = released
+    manifest = release_manifest.build_manifest(
+        release_manifest.read_pins(), VERSION, "abc123", jar, exes, _pypi(), platform_jars
+    )
+    assets = f"https://github.com/{launcher.GITHUB_REPO}/releases/download/v{VERSION}"
+    assert [(j["platform"], j["url"], j["sha256"]) for j in manifest["platform_jars"]] == [
+        (p, f"{assets}/quack-on-demand-assembly-{VERSION}-{p}.jar", hashlib.sha256(p.encode()).hexdigest())
+        for p in ("linux-x86_64", "windows")
+    ]
+    assert manifest["jar"]["name"] == jar.name
+
+
+def test_build_manifest_refuses_a_jar_of_another_platform(released, platform_jars):
+    jar, exes = released
+    swapped = {"windows": platform_jars["linux-x86_64"]}
+    with pytest.raises(release_manifest.ManifestError, match=f"not quack-on-demand-assembly-{VERSION}-windows.jar"):
+        release_manifest.build_manifest(release_manifest.read_pins(), VERSION, "c", jar, exes, _pypi(), swapped)
 
 
 def test_build_manifest_refuses_another_releases_jar(tmp_path, released):
@@ -276,7 +304,7 @@ def test_read_pins_refuses_a_dockerfile_it_cannot_read_as_the_clis_pins(tmp_path
         release_manifest.read_pins(repo)
 
 
-def test_main_writes_release_json(tmp_path, released, capsys):
+def test_main_writes_release_json(tmp_path, released, platform_jars, capsys):
     jar, exes = released
     pypi = tmp_path / "pypi.json"
     pypi.write_text(json.dumps(_pypi()))
@@ -284,9 +312,12 @@ def test_main_writes_release_json(tmp_path, released, capsys):
     argv = ["--version", VERSION, "--commit", "c0ffee", "--jar", str(jar), "--pypi-json", str(pypi), "--out", str(out)]
     for arch, path in exes.items():
         argv += ["--qod-node-exe", f"{arch}={path}"]
+    for platform, path in platform_jars.items():
+        argv += ["--platform-jar", f"{platform}={path}"]
     assert release_manifest.main(argv) == 0
     manifest = json.loads(out.read_text())
     assert manifest["commit"] == "c0ffee"
+    assert [j["platform"] for j in manifest["platform_jars"]] == ["linux-x86_64", "windows"]
     assert len(manifest["qod_node_windows"]) == 2
 
     pypi.write_text(json.dumps(_pypi(version="0.0.1")))

@@ -10,7 +10,7 @@
 #   QOD_SECRETS_DIR          - read-only Secret volume: token, pgPassword, encryptionKey,
 #                              federation / object-store SQL, object-store credentials
 #                              (one file per key; never env vars)
-#   pgHost / pgPort / pgUser / dbName / schemaName / dataPath
+#   pgHost / pgPort / pgUser / dbName / schemaName / metadataSchema / dataPath
 #                            - merged from defaultMetastore + spec.metastore
 #   QOD_S3_ENDPOINT / _REGION / _URL_STYLE / _USE_SSL - optional object-store settings
 #   QOD_AZURE_ACCOUNT_NAME / QOD_AZURE_CREDENTIAL_CHAIN - optional Azure credential chain
@@ -29,7 +29,7 @@ ARG DUCKDB_VERSION=2.0.1
 # The node protocol of this build (QOD_NODE_PROTOCOL in native/qod-node/CMakeLists.txt, which
 # QodNodeBinarySpec pins): a staged qod-node of another protocol fails the build. Pods never pass
 # through the manager's QodNodeBinary check, so this is theirs.
-ARG QOD_NODE_PROTOCOL=15
+ARG QOD_NODE_PROTOCOL=16
 
 RUN <<EOF
 set -eu

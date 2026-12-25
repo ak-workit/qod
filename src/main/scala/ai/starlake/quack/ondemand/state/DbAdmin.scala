@@ -32,6 +32,9 @@ trait DbAdmin:
     */
   def holdsAnything(name: String): Either[String, Boolean]
 
+  /** The schemas of database `name` that hold a DuckLake catalog; none when it does not exist. */
+  def catalogSchemas(name: String): Either[String, List[String]] = Right(Nil)
+
 /** Test fixture that never touches a real server. */
 object NoopDbAdmin extends DbAdmin:
   def createDatabase(name: String): Either[String, Unit]   = Right(())
@@ -103,6 +106,25 @@ final class PostgresDbAdmin(
         finally target.close()
     catch case t: Throwable => Left(t.getMessage)
 
+  override def catalogSchemas(name: String): Either[String, List[String]] =
+    try
+      val conn = DriverManager.getConnection(jdbcUrl, user, password)
+      val here =
+        try exists(conn, name)
+        finally conn.close()
+      if !here then Right(Nil)
+      else
+        val url    = PgJdbcUrl.build(host, port, name, tls)
+        val target = DriverManager.getConnection(url, user, password)
+        try
+          val st = target.createStatement()
+          try
+            val rs = st.executeQuery(PostgresDbAdmin.CatalogSchemasSql)
+            Right(Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList)
+          finally st.close()
+        finally target.close()
+    catch case t: Throwable => Left(t.getMessage)
+
   private def exists(conn: Connection, name: String): Boolean =
     val ps = conn.prepareStatement("SELECT 1 FROM pg_database WHERE datname = ?")
     try
@@ -127,6 +149,13 @@ final class PostgresDbAdmin(
   private def escapeIdent(s: String): String = s.replace("\"", "\"\"")
 
 object PostgresDbAdmin:
+
+  /** The schemas holding a `ducklake_metadata` table, whatever the login may read in them. */
+  private[ondemand] val CatalogSchemasSql: String =
+    """SELECT n.nspname FROM pg_catalog.pg_class c
+      |JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      |WHERE c.relname = 'ducklake_metadata' AND c.relkind IN ('r', 'p')
+      |ORDER BY n.nspname""".stripMargin
 
   /** A fresh database holds only Postgres's own schemas, `public` empty, and `plpgsql`. */
   private val HoldsAnythingSql: String =

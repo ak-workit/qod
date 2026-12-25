@@ -4,6 +4,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
 
@@ -185,3 +186,80 @@ class ActiveStatementRegistrySpec extends AnyFlatSpec with Matchers:
     r.isRegistered(probe) shouldBe true
     r.expire(t0).map(_.id) shouldBe List(probe)
     r.killByPats(Set("pat-a")).map(_.id) shouldBe List(revoked)
+
+  "a fence that refuses" should "leave the statement neither killed nor timed out" in:
+    val r  = new ActiveStatementRegistry()
+    val t0 = Instant.parse("2026-01-01T00:00:00Z")
+    val id = r.register("u1", "t", "p", "n1", "INSERT", patId = Some("pat-a"), deadline = Some(t0))
+    val calls = new AtomicInteger(0)
+    r.attachCancel(id, () => { calls.incrementAndGet(); () }, fence = () => false)
+    r.kill(id) shouldBe None
+    r.killByPats(Set("pat-a")) shouldBe Nil
+    r.takeOverdue(t0) shouldBe Nil
+    r.expireIfOverdue(id, t0) shouldBe false
+    r.timedOut(id) shouldBe false
+    r.isRegistered(id) shouldBe true
+    calls.get() shouldBe 0
+
+  "kill" should "fence before it returns, whenever the cancel handle runs" in:
+    val r      = new ActiveStatementRegistry()
+    val id     = r.register("u1", "t", "p", "n1", "INSERT")
+    val fenced = new AtomicInteger(0)
+    val ran    = new AtomicInteger(0)
+    r.attachCancel(
+      id,
+      () => { ran.incrementAndGet(); () },
+      fence = () => { fenced.incrementAndGet(); true }
+    )
+    val held = scala.collection.mutable.ListBuffer.empty[() => Unit]
+    r.kill(id, (stop: () => Unit) => { held += stop; () }) shouldBe defined
+    fenced.get() shouldBe 1
+    ran.get() shouldBe 0
+    r.kill(id) shouldBe None
+    fenced.get() shouldBe 1
+    held.foreach(_())
+    ran.get() shouldBe 1
+
+  "attachCancel" should "not swap the handle between a kill's fence and its removal" in:
+    val r        = new ActiveStatementRegistry()
+    val id       = r.register("u1", "t", "p", "n1", "INSERT")
+    val fencing  = new CountDownLatch(1)
+    val attached = new CountDownLatch(1)
+    r.attachCancel(
+      id,
+      () => (),
+      // Gives the attach below time to run in the middle of the kill, if anything lets it.
+      fence = () => { fencing.countDown(); attached.await(500, TimeUnit.MILLISECONDS); true }
+    )
+    val killing = new Thread(() => { r.kill(id); () })
+    killing.start()
+    fencing.await(5, TimeUnit.SECONDS) shouldBe true
+    r.attachCancel(id, () => ())
+    val registeredAfterAttach = r.isRegistered(id)
+    attached.countDown()
+    killing.join(5000)
+    registeredAfterAttach shouldBe false
+
+  "deregister" should "not take a statement from the stop that fenced it" in:
+    val now = Instant.parse("2026-01-01T00:00:00Z")
+    // Each fence gives a client that ends the statement at that moment time to do so.
+    def fencedAsItEnds(end: (ActiveStatementRegistry, String) => Unit) =
+      val r  = new ActiveStatementRegistry()
+      val id = r.register("u1", "t", "p", "n1", "INSERT", deadline = Some(now))
+      r.attachCancel(
+        id,
+        () => (),
+        fence = () => {
+          val client = new Thread(() => end(r, id))
+          client.start()
+          client.join(300)
+          true
+        }
+      )
+      (r, id)
+    val (killed, killedId) = fencedAsItEnds(_.deregister(_))
+    killed.kill(killedId).map(_.id) shouldBe Some(killedId)
+    val (expired, _) = fencedAsItEnds(_.deregister(_))
+    expired.takeOverdue(now) should have size 1
+    val (left, leftId) = fencedAsItEnds { (r, id) => r.leave(id); () }
+    left.kill(leftId).map(_.id) shouldBe Some(leftId)

@@ -113,7 +113,9 @@ final case class FleetServerRow(
     // (`node_token_sha256`, Liquibase 0063); None from a join process that does not send it.
     nodeTokenSha256: Option[String] = None,
     // What the server says about itself (Liquibase 0040), matched against a cohort nodeSelector.
-    labels: Map[String, String] = Map.empty
+    labels: Map[String, String] = Map.empty,
+    // The node protocol its latest heartbeat reported (Liquibase 0073); None when it sent none.
+    nodeProtocol: Option[Int] = None
 )
 
 /** Heartbeat upsert input: everything the join process reports. */
@@ -133,6 +135,10 @@ final case class Heartbeat(
     // server that is not approved yet; ignored for an approved one. Required: a default would
     // silently decide approval for the caller.
     autoApprove: Boolean,
+    // The node protocol the join process reports, None when it sends none (an earlier release).
+    // Required: a server is claimed only when it reports the manager's own, so a default would
+    // decide that for the caller.
+    nodeProtocol: Option[Int],
     // None leaves the stored labels alone (an older agent); Some replaces them, Some(empty) clears.
     labels: Option[Map[String, String]] = None
 ):
@@ -163,9 +169,10 @@ enum ApproveResult:
 
 /** Why a claim found nothing. */
 enum ClaimMiss:
-  case NoneFree  // no reachable, schedulable, unassigned server
-  case NoneFits  // some free, none with memory_bytes >= the requested memory
-  case NoneMatch // some free, none whose labels contain the selector
+  case NoneFree     // no reachable, schedulable, unassigned server
+  case NoneUpgraded // some free, none reporting this manager's node protocol
+  case NoneFits     // some free, none with memory_bytes >= the requested memory
+  case NoneMatch    // some free, none whose labels contain the selector
 
 trait FleetServerStore:
   /** First contact inserts the server row (joined_at from the DB clock). Every call upserts the
@@ -197,7 +204,8 @@ trait FleetServerStore:
   def recordHeartbeat(hb: Heartbeat): HeartbeatOutcome
 
   /** Atomically claim one free server: approved, unassigned, schedulable, heartbeat within
-    * `reachableWithinSec` of the DB clock, and (when `requiredMemoryBytes` is set) either no
+    * `reachableWithinSec` of the DB clock, whose latest heartbeat reports
+    * [[FleetServerStore.RequiredNodeProtocol]], and (when `requiredMemoryBytes` is set) either no
     * reported capacity or capacity >= the requirement, and whose labels contain every pair of
     * `selector` (exact, case-sensitive key and value; an empty selector matches every server).
     * Among those, the server with the fewest labels outside the selector's keys comes first, then
@@ -207,8 +215,9 @@ trait FleetServerStore:
     * argument are ignored. Only the server row is locked (FOR UPDATE OF s SKIP LOCKED); heartbeats
     * never block it.
     *
-    * A miss is `NoneFree` when nothing is free, else `NoneMatch` when no free server carries the
-    * selector, else `NoneFits` when none of the matching ones has the memory.
+    * A miss is `NoneFree` when nothing is free, else `NoneUpgraded` when no free server reports the
+    * node protocol, else `NoneMatch` when none of those carries the selector, else `NoneFits` when
+    * none of the matching ones has the memory.
     */
   def claim(
       assignment: FleetAssignment,
@@ -277,6 +286,13 @@ trait FleetServerStore:
   def delete(name: String): Boolean // heartbeat row cascades
 
 object FleetServerStore:
+  /** The node protocol a server must report to be claimed: this manager's, the protocol of the
+    * qod-node its own release ships. A server whose qod fleet join reports another, or none, runs a
+    * release that may not know what an assignment carries (an older spawn script ignores a
+    * metastore key it does not know), so it gets no new node until it is upgraded.
+    */
+  val RequiredNodeProtocol: Int = ai.starlake.quack.ondemand.runtime.QodNodeBinary.Protocol
+
   /** The stale rule both implementations share: a `none` or `stopped` report is stored as is; any
     * other report is stored as `stale` unless both its epoch and its node id match the server
     * row's. The node id matters because epochs restart at 0 after `delete` + re-join, so a server

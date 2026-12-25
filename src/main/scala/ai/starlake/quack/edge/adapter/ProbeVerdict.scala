@@ -70,6 +70,7 @@ object ProbeVerdict:
         Some(
           if nodeText.contains(NodeHandles.KeyMismatchRefusal) then NodeUnhealthy.HandleKeyMismatch
           else if NodeHandles.ClockRefusals.exists(nodeText.contains) then NodeUnhealthy.HandleClock
+          else if nodeText.contains(NodeHandles.VersionRefusal) then NodeUnhealthy.HandleVersion
           else NodeUnhealthy.HandleRefused
         )
       case Unenforced               => Some(NodeUnhealthy.Unenforced)
@@ -135,6 +136,10 @@ object ProbeVerdict:
     else if NodeHandles.ClockRefusals.exists(nodeText.contains) then
       s"$refusal: the manager's and the node's clocks disagree by about the handle lifetime " +
         s"(${NodeHandles.LifetimeMs / 1000} s) or more; check clock sync"
+    else if nodeText.contains(NodeHandles.VersionRefusal) then
+      s"$refusal: it runs a release of another node protocol than this manager's; restart it " +
+        "with this release, pulling this release's node image on Kubernetes or upgrading qod " +
+        "fleet join on a fleet server"
     else refusal
 
 /** Names why a node refuses the manager's session handles once per node, until a probe of it passes

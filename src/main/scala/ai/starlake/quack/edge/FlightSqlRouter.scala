@@ -30,7 +30,13 @@ import ai.starlake.quack.split.{
   SplitRequest,
   SplitRunResult
 }
-import ai.starlake.quack.split.engine.{EnginePlanned, EngineRun, EngineRunRequest, EngineRunning}
+import ai.starlake.quack.split.engine.{
+  EnginePlanned,
+  EngineReasons,
+  EngineRun,
+  EngineRunRequest,
+  EngineRunning
+}
 import ai.starlake.sql.{SqlCommentStripper, SqlTrivia, TooDeep}
 
 import ai.starlake.quack.observability.metrics.StatementInstruments
@@ -41,13 +47,14 @@ import scala.concurrent.duration.*
 
 /** Streaming result; the caller MUST invoke `close()` once all batches are consumed. `nodeId` lets
   * the Flight producer soft-pin a prepared Execute to the Prepare node; `durationMs` is the
-  * node-call latency (becomes prepareDurationMs on the Execute record).
+  * node-call latency (becomes prepareDurationMs on the Execute record). `left`: see [[Routed]].
   */
 final case class QueryResult(
     rows: org.apache.arrow.vector.ipc.ArrowReader,
     close: () => Unit,
     nodeId: String,
-    durationMs: Long
+    durationMs: Long,
+    left: () => Unit = () => ()
 )
 
 object QueryResults:
@@ -56,9 +63,14 @@ object QueryResults:
     * the write rolls back with its connection. Nothing for any other answer.
     */
   def disarm(answer: Any): Unit =
+    tryDisarm(answer)
+    ()
+
+  /** [[disarm]], false when the answer's COMMIT was already taken. */
+  def tryDisarm(answer: Any): Boolean =
     answer match
-      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
-      case _                                               => ()
+      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.tryDisarm()
+      case _                                               => true
 
   /** Releases `qr` without letting it take effect: a stamped write's reader is disarmed before the
     * close, so the connection goes without its COMMIT and the write rolls back. For a caller that
@@ -75,14 +87,22 @@ object QueryResults:
   */
 /** A routed statement's answer. `close` releases it and ends its registration; `retire` ends only
   * the registration (its kill handle and deadline), for an answer its front door has served in full
-  * but keeps open a while (the native front door's drain grace).
+  * but keeps open a while (the native front door's drain grace). `left` ends the registration for a
+  * client that went away before the answer's end and records it `cancelled`; nothing when a kill or
+  * the deadline ended it first, which has its own row. `failed` takes the error a node ended the
+  * answer with, records it (nothing, likewise, after a kill or the deadline) and gives what the
+  * statement answers instead when the node refused it, None when the node's own error stands. A
+  * front door that relays the node's messages calls it, before `close`; an Arrow answer's reader
+  * does by itself ([[StoppableReader.onFailure]]).
   */
 final case class Routed[A](
     value: A,
     close: () => Unit,
     nodeId: String,
     durationMs: Long,
-    retire: () => Unit = () => ()
+    retire: () => Unit = () => (),
+    left: () => Unit = () => (),
+    failed: QuackError => Option[RouterFailure] = _ => None
 )
 
 /** Routing core extracted from the Arrow Flight surface so it can be unit-tested. The Flight
@@ -192,24 +212,52 @@ final class FlightSqlRouter(
     if registry.timedOut(id) then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
     else RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
 
-  /** The registry cancel of `answer`, the node's answer to the statement registered as `id`, once
-    * it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped in
-    * place: the node interrupts the statement and the thread reading it gets the stop's failure,
-    * never a clean end, and closes it; one nobody reads is closed with `closeUnread` past
-    * [[StoppableReader.UnreadGrace]]. Any other answer (the native front door's relay, which has
-    * its own) is disarmed and closed with `release`, as a stamped write's must not COMMIT.
+  /** [[Routed.left]] of the statement registered as `id`. Its `ok` row stands, as for a kill of an
+    * answer being read: this adds one, with the time from its start.
     */
-  private def answerStop[B](
+  private def clientLeft(id: String): () => Unit = () =>
+    registry.leave(id).filter(_.listed).foreach { s =>
+      val now = java.time.Instant.now()
+      history.record(
+        StatementRecord(
+          ts = now,
+          user = s.user,
+          tenant = s.tenant,
+          pool = s.pool,
+          nodeId = s.nodeId,
+          sql = s.sql,
+          durationMs = math.max(0L, java.time.Duration.between(s.startedAt, now).toMillis),
+          status = FlightSqlRouter.CancelledStatus,
+          error = None
+        )
+      )
+    }
+
+  /** Attaches the registry stop of `answer`, the node's answer to the statement registered as `id`,
+    * once it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped
+    * in place: fenced at once, then the node interrupts the statement and the thread reading it
+    * gets the stop's failure, never a clean end, and closes it; one nobody reads is closed with
+    * `closeUnread` past [[StoppableReader.UnreadGrace]]. Any other answer (the native front door's
+    * relay, which has its own) is disarmed at once and closed with `release`. An Arrow answer the
+    * node ends with an error tells `failed` ([[Routed]]).
+    */
+  private def attachAnswerStop[B](
       id: String,
       limit: Option[FiniteDuration],
       answer: B,
       release: () => Unit,
-      closeUnread: () => Unit
-  ): () => Unit =
+      closeUnread: () => Unit,
+      failed: QuackError => Option[RouterFailure]
+  ): Unit =
     answer match
       case reader: StoppableReader =>
-        () => StoppableReader.stopAndCloseUnread(reader, stopFailure(id, limit), closeUnread)
-      case _ => () => { QueryResults.disarm(answer); release() }
+        reader.onFailure(failed)
+        registry.attachCancel(
+          id,
+          () => StoppableReader.interruptAndCloseUnread(reader, closeUnread),
+          fence = () => reader.fence(stopFailure(id, limit))
+        )
+      case _ => registry.attachCancel(id, release, fence = () => QueryResults.tryDisarm(answer))
 
   /** A node call of the statement registered as `id`, handed an interrupt that a kill or the
     * statement's deadline completes (the entry's cancel while the call is in flight), so the node
@@ -679,7 +727,7 @@ final class FlightSqlRouter(
               commitMessage = commitMessage,
               timeout = timeout,
               arrivedAt = arrivedAt
-            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs)))
+            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs, r.left)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
             // closed it. No transaction outlives a request here.
@@ -1519,6 +1567,42 @@ final class FlightSqlRouter(
             catch case scala.util.control.NonFatal(_) => ()
           )
 
+    // [[Routed.failed]] of the statement registered as `id`, whose answer node `nodeId` just gave
+    // (GHSA-qqfh-fcq4-6fm9): a node runs a request's statements in order and answers before it
+    // reached the last, whose grants it checks only then, so a refusal can come once the first `ok`
+    // row is written. That row stands, as for a kill of an answer being read, and this adds one,
+    // which counts the time since: usage adds the two. `ran`: the distributed run whose final stage
+    // answered; its tasks stay on the first row alone.
+    def failedLate(ran: Option[FlightSqlRouter.SplitRan] = None)(
+        id: String,
+        nodeId: String
+    ): QuackError => Option[RouterFailure] =
+      import FlightSqlRouter.NodeError
+      val answeredAt = System.nanoTime()
+      error =>
+        val (status, text, failure) = error match
+          case QuackError.Transient(m, _) => ("transient", Some(m), None)
+          // A kill and the deadline interrupt it too, and have their own row: this is the client's.
+          case QuackError.Permanent(raw) if EngineReasons.interrupted(raw) =>
+            (FlightSqlRouter.CancelledStatus, None, None)
+          case QuackError.Permanent(raw) =>
+            readNodeError(nodeId, principal, raw, excerptWithheld) match
+              case (NodeError.Other, m) => (nodeErrorStatus(NodeError.Other), Some(m), None)
+              case (refusal, m)         =>
+                val f = classifyPermanent(m, FlightSqlRouter.isMultiStatement(sql), refusal)
+                (nodeErrorStatus(refusal), Some(m), Some(shownTo(effectiveSet, clientSql)(f)))
+        val ofRun = ran.exists(_.runMode == EngineRun.RunMode) && failure.isEmpty
+        if registry.leave(id).isDefined then
+          maybeRecord(
+            nodeId,
+            (System.nanoTime() - answeredAt) / 1000000L,
+            status,
+            if ofRun then text.map(_ => FlightSqlRouter.FinalStageFailed) else text,
+            prepMs = None,
+            ran = ran.map(r => r.copy(record = SplitRecord(r.record.fragments, Nil)))
+          )
+        failure
+
     // Whether the split decision is asked of this statement (plan C's rule): never for a probe, the
     // manager's own reads, a dry run or the system principal, nor on a pool whose split is off.
     // Such a statement, outside a client transaction, holds its slot on its node from the pick
@@ -1725,11 +1809,9 @@ final class FlightSqlRouter(
             }
             // The kill's handle first, then the check: a kill landing between the two closes the
             // answer itself. A later kill, or the statement's limit, stops the answer in place,
-            // as on one node (answerStop).
-            registry.attachCancel(
-              stmtId,
-              answerStop(stmtId, limit, value, closeOnce, closeAndDeregister)
-            )
+            // as on one node (attachAnswerStop).
+            val failed = failedLate(ran)(stmtId, coordinator.nodeId)
+            attachAnswerStop(stmtId, limit, value, closeOnce, closeAndDeregister, failed)
             if !registry.isRegistered(stmtId) then
               // Killed while the combine ran: its answer goes no further.
               closeOnce()
@@ -1755,7 +1837,9 @@ final class FlightSqlRouter(
                     closeAndDeregister,
                     coordinator.nodeId,
                     ms,
-                    () => registry.deregister(stmtId)
+                    () => registry.deregister(stmtId),
+                    clientLeft(stmtId),
+                    failed
                   )
                 )
               )
@@ -2260,18 +2344,17 @@ final class FlightSqlRouter(
                                       // A kill stops the statement: the node interrupts it and a
                                       // stamped write's reader is disarmed, so it never COMMITs
                                       // what the admin killed; the reader then ends with the stop
-                                      // (answerStop). The handle first, then the check: a kill or
-                                      // a deadline landing between the two is seen here, the
-                                      // answer then released unread.
-                                      registry.attachCancel(
+                                      // (attachAnswerStop). The handle first, then the check: a
+                                      // kill or a deadline landing between the two is seen here,
+                                      // the answer then released unread.
+                                      val failed = failedLate(ran)(stmtId, nodeId)
+                                      attachAnswerStop(
                                         stmtId,
-                                        answerStop(
-                                          stmtId,
-                                          limit,
-                                          reader,
-                                          closeOnce,
-                                          closeAndDeregister
-                                        )
+                                        limit,
+                                        reader,
+                                        closeOnce,
+                                        closeAndDeregister,
+                                        failed
                                       )
                                       if !registry.isRegistered(stmtId) then
                                         IO.blocking {
@@ -2312,7 +2395,9 @@ final class FlightSqlRouter(
                                               closeAndDeregister,
                                               nodeId,
                                               latency,
-                                              () => registry.deregister(stmtId)
+                                              () => registry.deregister(stmtId),
+                                              clientLeft(stmtId),
+                                              failed
                                             )
                                           )
                                         )
@@ -2379,6 +2464,7 @@ final class FlightSqlRouter(
                                           excerptWithheld = excerptWithheld,
                                           recordOutcome = (n, l, st, e) =>
                                             maybeRecord(n, l, st, e, split = split, ran = ran),
+                                          failedLate = failedLate(ran),
                                           handOut = close => handedOut.set(Some(close)),
                                           limit = limit,
                                           deadline = deadline
@@ -2386,14 +2472,14 @@ final class FlightSqlRouter(
 
                                     case Right(NodeOutcome.Permanent(raw, latency)) =>
                                       registry.deregister(stmtId)
-                                      val (unavailable, m) =
+                                      val (error, m) =
                                         readNodeError(nodeId, principal, raw, excerptWithheld)
                                       // The node's own refusal is a denial, journaled like the
                                       // gateway's.
                                       maybeRecord(
                                         nodeId,
                                         latency,
-                                        nodeErrorStatus(m, unavailable),
+                                        nodeErrorStatus(error),
                                         Some(m),
                                         split = split,
                                         ran = ran
@@ -2403,7 +2489,7 @@ final class FlightSqlRouter(
                                           classifyPermanent(
                                             m,
                                             FlightSqlRouter.isMultiStatement(finalSql),
-                                            unavailable
+                                            error
                                           )
                                         )
                                       )
@@ -2457,6 +2543,16 @@ final class FlightSqlRouter(
       .map {
         case Left(RouterFailure.AccessDenied(why, None)) =>
           Left(RouterFailure.AccessDenied(why, refusedFor.get))
+        // The node can still have a later statement of the request decided while the answer is read
+        // (`failedLate`), so the access log lives until its close.
+        case Right(routed) if accessLog.isDefined && !internal =>
+          Right(
+            routed.copy(close =
+              () =>
+                try routed.close()
+                finally accessLog.foreach(_.release())
+            )
+          )
         case other => other
       }
       .flatTap(r => IO(emitEnded(r.isRight)))
@@ -2476,11 +2572,17 @@ final class FlightSqlRouter(
         handedOut.getAndSet(None).foreach(close => close())
         recordCancelled()
       })
-      // Every row of the statement is written by now, a retry's and a cancel's included.
-      .guarantee(IO {
-        if internal then for log <- accessLog; read <- readFirst do read.absorb(log)
-        accessLog.foreach(_.release())
-      })
+      // Every row of the statement is written by now, a retry's and a cancel's included, but for
+      // the end of an answer still to be read.
+      .guaranteeCase { outcome =>
+        def release(answer: Option[Either[RouterFailure, Routed[A]]]) = IO {
+          if internal then for log <- accessLog; read <- readFirst do read.absorb(log)
+          if internal || !answer.exists(_.isRight) then accessLog.foreach(_.release())
+        }
+        outcome match
+          case cats.effect.kernel.Outcome.Succeeded(answer) => answer.flatMap(a => release(Some(a)))
+          case _                                            => release(None)
+      }
 
   /** Prepend `USE <dbName>.<schema>;` so unqualified and 2-part names resolve in the remote
     * session, where `schema` is the tenant-db's `defaultSchema` when set and its metastore
@@ -2707,6 +2809,8 @@ final class FlightSqlRouter(
       patId: Option[String],
       excerptWithheld: Boolean,
       recordOutcome: (String, Long, String, Option[String]) => Unit,
+      // [[Routed.failed]] of the statement registered as the first, answered by the second, a node.
+      failedLate: (String, String) => QuackError => Option[RouterFailure],
       // Takes the close of the answer the retry node built, as the first try's `handedOut.set`
       // does, so a cancel dropping that answer on its way out of the router closes it. Its caller
       // never had the answer, so a stamped write's is disarmed first: no COMMIT.
@@ -2772,10 +2876,8 @@ final class FlightSqlRouter(
                       }
                       // As on the primary path: a kill sends no COMMIT and ends the reader with
                       // the stop, and the handle goes first.
-                      registry.attachCancel(
-                        stmtId,
-                        answerStop(stmtId, limit, reader, closeOnce, closeAndDeregister)
-                      )
+                      val failed = failedLate(stmtId, nodeId)
+                      attachAnswerStop(stmtId, limit, reader, closeOnce, closeAndDeregister, failed)
                       if !registry.isRegistered(stmtId) then
                         try
                           QueryResults.disarm(reader)
@@ -2799,7 +2901,9 @@ final class FlightSqlRouter(
                             closeAndDeregister,
                             nodeId,
                             latency,
-                            () => registry.deregister(stmtId)
+                            () => registry.deregister(stmtId),
+                            clientLeft(stmtId),
+                            failed
                           )
                         )
                     case Right(NodeOutcome.Transient(m, latency, notSent)) =>
@@ -2812,15 +2916,15 @@ final class FlightSqlRouter(
                       else Left(FlightSqlRouter.outcomeUnknown(s"retry failed (transient): $m"))
                     case Right(NodeOutcome.Permanent(raw, latency)) =>
                       registry.deregister(stmtId)
-                      val (unavailable, m) = readNodeError(nodeId, principal, raw, excerptWithheld)
+                      val (error, m) = readNodeError(nodeId, principal, raw, excerptWithheld)
                       // Booked against the node that answered, as on the first try: a refusal on
                       // the retry node is a denial too.
-                      recordOutcome(nodeId, latency, nodeErrorStatus(m, unavailable), Some(m))
+                      recordOutcome(nodeId, latency, nodeErrorStatus(error), Some(m))
                       Left(
                         classifyPermanent(
                           m,
                           FlightSqlRouter.isMultiStatement(sql),
-                          unavailable,
+                          error,
                           context = "retry failed: "
                         )
                       )
@@ -2834,70 +2938,74 @@ final class FlightSqlRouter(
   private def noFallback(cause: String): String =
     s"no fallback node available after a transient failure: $cause"
 
-  /** Whether `message`, node `nodeId`'s error for a statement of `principal`, is its refusal for a
-    * decision it could not get: [[FlightSqlRouter.NodeAuthzUnavailable]] in a shape the node raises
-    * it ([[FlightSqlRouter.claimsNodeAuthzUnavailable]]) AND the marker qod-node computed for this
-    * statement's handle under this node's key ([[QuackHttpAdapter.marksUnavailable]]). The words
-    * alone are not enough: a refusal that echoes a user's text (a file location) can spell them,
-    * and would keep a denial out of the audit.
-    */
-  private def nodeAuthzUnavailable(
-      nodeId: String,
-      principal: NodePrincipal,
-      message: String
-  ): Boolean =
-    FlightSqlRouter.claimsNodeAuthzUnavailable(message) &&
-      adapter.marksUnavailable(nodeId, principal, message)
-
   /** Node `nodeId`'s permanent error `raw` for a statement of `principal`, read once for both the
-    * first try and the retry: whether it is a verified "authorization unavailable"
-    * ([[nodeAuthzUnavailable]]), and the text the history records and the client reads: without its
-    * markers when it is, and without DuckDB's excerpt of the statement when `excerptWithheld` (a
-    * principal with column or row policies, whose statement the gateway rewrote:
-    * [[ai.starlake.quack.edge.policy.StatementExcerpt]]).
+    * first try and the retry: what it is ([[FlightSqlRouter.NodeError]]), and the text the history
+    * records and the client reads.
+    *
+    * What a text says is not enough, since a user can spell most of it: "authorization unavailable"
+    * counts only in a shape the node raises it ([[FlightSqlRouter.claimsNodeAuthzUnavailable]]) and
+    * with the marker qod-node computed for this statement's handle under this node's key
+    * ([[QuackHttpAdapter.marksUnavailable]]), as a refusal that echoes a file location could spell
+    * the words and stay out of the audit; a parse screen's refusal counts only with that screen's
+    * marker ([[FlightSqlRouter.isNodeRefusal]]), as a user's `error()` could spell it and put a
+    * denial in the audit that never was. Both are read from the text as the node worded it,
+    * whatever `errors_as_json` made of it ([[FlightSqlRouter.plainRefusal]]).
+    *
+    * A refusal loses its verified markers and that JSON; any other error stays as the node sent it.
+    * Both lose DuckDB's excerpt of the statement when `excerptWithheld` (a principal with column or
+    * row policies: [[ai.starlake.quack.edge.policy.StatementExcerpt]]).
     */
   private def readNodeError(
       nodeId: String,
       principal: NodePrincipal,
       raw: String,
       excerptWithheld: Boolean
-  ): (Boolean, String) =
-    val unavailable = nodeAuthzUnavailable(nodeId, principal, raw)
-    val text        = if unavailable then NodeHandles.withoutUnavailableMarkers(raw) else raw
-    (unavailable, ai.starlake.quack.edge.policy.StatementExcerpt.shownTo(excerptWithheld, text))
+  ): (FlightSqlRouter.NodeError, String) =
+    import FlightSqlRouter.NodeError
+    val plain       = FlightSqlRouter.plainRefusal(raw)
+    val unavailable = FlightSqlRouter.claimsNodeAuthzUnavailable(plain) &&
+      adapter.marksUnavailable(nodeId, principal, plain)
+    val screened      = adapter.marksRefused(nodeId, principal, plain)
+    def withoutMarker =
+      if unavailable || screened then NodeHandles.withoutMarkers(plain) else plain
+    val (error, text) =
+      if unavailable then NodeError.Unavailable -> withoutMarker
+      else if FlightSqlRouter.isNodeRefusal(plain, screened) then NodeError.Refused -> withoutMarker
+      else NodeError.Other                                                          -> raw
+    (error, ai.starlake.quack.edge.policy.StatementExcerpt.shownTo(excerptWithheld, text))
 
   /** The history status of a node's permanent error: `denied` for its refusal, `permanent` else. */
-  private def nodeErrorStatus(message: String, unavailable: Boolean): String =
-    if FlightSqlRouter.isNodeRefusal(message, unavailable) then "denied" else "permanent"
+  private def nodeErrorStatus(error: FlightSqlRouter.NodeError): String =
+    if error == FlightSqlRouter.NodeError.Refused then "denied" else "permanent"
 
   /** Map a permanent DuckDB error to a typed failure: the node's refusal for a decision it could
-    * not get (`unavailable`, [[nodeAuthzUnavailable]]: the replica is down or slow) becomes
+    * not get ([[FlightSqlRouter.NodeError.Unavailable]]: the replica is down or slow) becomes
     * Unavailable, which the client may retry, for a single-statement submission only: in a batch
     * (`multiStatement`) the statements before the refused one may have run, each autocommitting,
     * and a retry would run them twice (Phase C review D-m5), so the batch gets a BadRequest saying
     * so ([[FlightSqlRouter.BatchNotRetried]]); any other refusal of the node's
-    * ([[FlightSqlRouter.isNodeRefusal]]) becomes AccessDenied; missing-object errors become
+    * ([[FlightSqlRouter.NodeError.Refused]]) becomes AccessDenied; missing-object errors become
     * NotFound; the rest BadRequest. The "permanent failure:" prefix is preserved for operators on
-    * the last two. `context` (the retry's "retry failed: ") goes into the reason after the prefix,
-    * never into the node's message the checks read: they match that message's start.
+    * the last two. `context` (the retry's "retry failed: ") goes into the reason after the prefix.
     */
   private def classifyPermanent(
       message: String,
       multiStatement: Boolean,
-      unavailable: Boolean,
+      error: FlightSqlRouter.NodeError,
       context: String = ""
   ): RouterFailure =
+    import FlightSqlRouter.NodeError
     val lower    = message.toLowerCase(Locale.ROOT)
     val notFound = lower.contains("does not exist") || lower.contains("not found") ||
       (lower.contains("catalog error") && lower.contains("does not"))
     val full = s"permanent failure: $context$message"
-    if unavailable then
-      if multiStatement then RouterFailure.BadRequest(s"$full (${FlightSqlRouter.BatchNotRetried})")
-      else RouterFailure.Unavailable(full)
-    else if FlightSqlRouter.isNodeRefusal(message, unavailable) then
-      RouterFailure.AccessDenied(s"access denied: $context$message")
-    else if notFound then RouterFailure.NotFound(full)
-    else RouterFailure.BadRequest(full)
+    error match
+      case NodeError.Unavailable if multiStatement =>
+        RouterFailure.BadRequest(s"$full (${FlightSqlRouter.BatchNotRetried})")
+      case NodeError.Unavailable => RouterFailure.Unavailable(full)
+      case NodeError.Refused     => RouterFailure.AccessDenied(s"access denied: $context$message")
+      case NodeError.Other       =>
+        if notFound then RouterFailure.NotFound(full) else RouterFailure.BadRequest(full)
 
 object FlightSqlRouter:
 
@@ -2988,8 +3096,8 @@ object FlightSqlRouter:
     * it: a statement's (DuckDB's PermissionException) or the parse screen's (quack's authorization
     * callback wrapping it). Never enough alone: a node refusal that echoes a user's text right
     * after `QoD: ` (a file location) starts the same way, so the router also requires the
-    * statement's marker (the router's `nodeAuthzUnavailable`). A user's own text that quotes the
-    * words elsewhere (error('...'), an identifier echoed in a catalog error) does not start so.
+    * statement's marker (the router's `readNodeError`). A user's own text that quotes the words
+    * elsewhere (error('...'), an identifier echoed in a catalog error) does not start so.
     */
   def claimsNodeAuthzUnavailable(message: String): Boolean =
     NodeAuthzUnavailablePrefixes.exists(message.startsWith)
@@ -3027,16 +3135,56 @@ object FlightSqlRouter:
         s"($cause); it may have run, check the data before retrying"
     )
 
-  /** Whether a node's error `message` is its authorization refusal: `QoD: ` right after DuckDB's
-    * Permission Error, in a statement's or the parse screen's shape, unless the router verified it
-    * as [[NodeAuthzUnavailable]] for this statement (`verifiedUnavailable`: its words and the
-    * statement's marker). The node decided the principal may not run the statement, so the router
-    * books it as a denial, like the gateway's own refusals; so is the unavailable form without a
-    * verified marker (a forged one, a replayed one, an older node's). A user's text quoting the
-    * words (error('QoD: ...'), an identifier echoed in a catalog error) stays a permanent failure.
+  /** What a node's permanent error is to the router. */
+  private[edge] enum NodeError:
+    /** It could get no verdict ([[NodeAuthzUnavailable]], verified): retryable. */
+    case Unavailable
+
+    /** It decided the principal may not run the statement ([[isNodeRefusal]]): a denial. */
+    case Refused
+
+    /** Anything else, a user's own text quoting either included. */
+    case Other
+
+  /** Whether a node's error `message` is its authorization refusal, booked as a denial like the
+    * gateway's own: a plan's, `QoD: ` right after DuckDB's Permission Error, or the parse screen's,
+    * which the router verified by its marker (`screened`, [[QuackHttpAdapter.marksRefused]]).
+    *
+    * The two differ in what a user can write. No text of a user's gives an error the type
+    * Permission, so the first shape is proof by itself. quack answers what the screen raises as an
+    * Invalid Input Error that starts "Authorization callback failed: ", which `error('...')` spells
+    * to the letter, in the statement or in a view someone else reads, so that shape alone is a
+    * user's error ([[readsAsRefusal]]). The unavailable words without their own verified marker (a
+    * forged one, a replayed one) are a refusal under the same rule.
     */
-  def isNodeRefusal(message: String, verifiedUnavailable: Boolean): Boolean =
-    !verifiedUnavailable && NodeRefusalPrefixes.exists(message.startsWith)
+  def isNodeRefusal(message: String, screened: Boolean): Boolean =
+    screened || message.startsWith(PlanRefusalPrefix)
+
+  /** Whether `message` is worded as a node's refusal, in either shape: what a user's `error()` can
+    * forge, so never enough to book a denial.
+    */
+  def readsAsRefusal(message: String): Boolean =
+    NodeRefusalPrefixes.exists(message.startsWith)
+
+  /** `message` as the node worded it when it is a refusal DuckDB turned into JSON, else `message`.
+    * Under `errors_as_json`, which any user may set for a session and a tenant admin's initSql for
+    * a node, a refusal arrives as `Permission Error: {"exception_type":"Permission",
+    * "exception_message":"QoD: ..."}`, or with that object after quack's "Authorization callback
+    * failed: ": read as is, it was no refusal, and the denial never reached the audit.
+    */
+  private[quack] def plainRefusal(message: String): String =
+    def unwrapped(before: String): Option[String] =
+      for
+        json <- Option.when(message.startsWith(before + "{"))(message.substring(before.length))
+        obj  <- io.circe.parser.parse(json).toOption
+        kind <- obj.hcursor.get[String]("exception_type").toOption
+        text <- obj.hcursor.get[String]("exception_message").toOption
+        if kind == "Permission" && text.startsWith("QoD: ")
+      yield text
+    unwrapped("Permission Error: ")
+      .map("Permission Error: " + _)
+      .orElse(unwrapped(ScreenWrapping).map(ScreenWrapping + "Permission Error: " + _))
+      .getOrElse(message)
 
   /** The rule a node's refusal text names ([[AccessLog.nodeRule]]). */
   private[quack] def nodeRule(message: String): AccessLog.Rule =
@@ -3046,11 +3194,14 @@ object FlightSqlRouter:
         AccessLog.nodeRule(message.substring(p.length), screened = p == ScreenRefusalPrefix)
       )
 
-  private val ScreenRefusalPrefix =
-    "Invalid Input Error: Authorization callback failed: Permission Error: QoD: "
+  private val PlanRefusalPrefix = "Permission Error: QoD: "
 
-  private val NodeRefusalPrefixes: List[String] =
-    List("Permission Error: QoD: ", ScreenRefusalPrefix)
+  /** What quack puts before the error its authorization callback, the parse screen, raised. */
+  private val ScreenWrapping = "Invalid Input Error: Authorization callback failed: "
+
+  private val ScreenRefusalPrefix = ScreenWrapping + PlanRefusalPrefix
+
+  private val NodeRefusalPrefixes: List[String] = List(PlanRefusalPrefix, ScreenRefusalPrefix)
 
   /** The target of the USE prelude [[wrapWithDefaultSchema]] sends before a pool's statements,
     * `<alias>.<schema>`, or None when it sends none (no catalog alias). Every session handle for
@@ -3132,6 +3283,12 @@ object FlightSqlRouter:
     */
   val PinLostCommitAnswer: String =
     "transaction aborted: the transaction's node left the pool; nothing was committed"
+
+  /** What history records of a distributed run whose final stage failed past the answer's first
+    * byte: never the node's text, which speaks of the run's own SQL.
+    */
+  val FinalStageFailed: String =
+    "the distributed run's final stage failed while its answer was read"
 
   /** Why a statement the manager ran for the client ([[readBack]]) failed when it was killed while
     * the node ran it: the client's statement then stops there.
@@ -3224,6 +3381,7 @@ object FlightSqlRouter:
         case RouterFailure.Internal(_)             => RouterFailure.Internal(reason)
         case RouterFailure.AlreadyExists(_)        => RouterFailure.AlreadyExists(reason)
         case RouterFailure.TimedOut(_)             => RouterFailure.TimedOut(reason)
+        case RouterFailure.Cancelled(_)            => RouterFailure.Cancelled(reason)
 
   /** The access record a refusal carries, for the history row written from it. */
   def accessOf(failure: RouterFailure): Option[String] = failure match

@@ -135,6 +135,12 @@ final class QuackHttpAdapter(
   def marksUnavailable(nodeId: String, principal: NodePrincipal, message: String): Boolean =
     keys.marksUnavailable(nodeId, principal, message)
 
+  /** Whether `message`, node `nodeId`'s error for a statement of `principal`, carries the marker
+    * qod-node ends its parse screen's refusal of that statement with ([[NodeKeys.marksRefused]]).
+    */
+  def marksRefused(nodeId: String, principal: NodePrincipal, message: String): Boolean =
+    keys.marksRefused(nodeId, principal, message)
+
   /** Run any node call with the same load, latency and health bookkeeping as [[send]]. This is what
     * the native Quack relay wraps its per-statement node connection in, so both transports feed the
     * per-node dashboard stats identically. `recordLoad=false` skips every side effect, as for
