@@ -164,6 +164,24 @@ gone, a handler's timeout) is recorded once with status `cancelled`
 picked; a distributed run's tasks and compute time with it), unless a row of its own already gives
 its outcome, and sends its `StatementExecuted` event with `ok = false`; usage counts it as an error,
 as it does `killed` and `timeout`.
+**An error past the first rows** (GHSA-qqfh-fcq4-6fm9). A node runs a request's statements in order,
+answers before it reached the last, and checks each one's grants only when it plans it, so a refusal
+can come after the router wrote the `ok` row and handed the answer out. `Routed.failed`
+(`FlightSqlRouter.failedLate`, wired at the three places an answer is handed out: a first try, a
+retry, a distributed run) takes such an error and writes a second row through `maybeRecord`, so a
+refusal is `denied` with its `sql.denied` event, any other error `permanent` or `transient`, the
+node's own interrupt `cancelled`; the `ok` row stands. It takes the statement's registry entry first,
+so it records once and never beside the row of a kill, a time limit or a client that left. The second
+row's duration runs from the hand-out, and a distributed run's tasks stay on the first row, as usage
+adds rows up; a run's final stage is recorded by a fixed text (`FinalStageFailed`). An Arrow answer
+calls it from `StoppableReader`, which raises `StatementStopped` with the refusal (Flight
+`UNAUTHORIZED`) and any other error as it came; `QuackFrontDoor.answerFailed` calls it for a FETCH the
+node answered with an error, for a failed deferred COMMIT, for a FETCH lost in transport outside a
+client transaction, and for a SEND_DATA only when its error reads as a refusal, as a client can cause
+any other while its statement runs on. Whatever hands an answer out must wire it, and a door that
+relays the node's messages must call it before `close`. The access log therefore lives until the
+answer is closed. Residual: a client that stops reading before the error arrives leaves no row for
+it, and has read nothing of it.
 Each statement has one deadline, from its arrival (`execute`'s `arrivedAt`, stamped by
 `RoutedExecutor` and the data edge before their own bounded waits): it bounds the resume and
 first-check holds (`holdFor`; a hold it ends answers `TimedOut`), every send and the retry, and
@@ -523,7 +541,7 @@ the node raises under any other error type needs that marker too. `FlightSqlRout
 the one place a node's permanent error is read, for both tries and both doors, after
 `FlightSqlRouter.plainRefusal` undid the JSON `errors_as_json` makes of a refusal (any user may set
 it, and a tenant admin's initSql for the whole node). `readsAsRefusal` goes by wording alone and only
-picks a distributed run's reason. qod-node
+picks a distributed run's reason and the SEND_DATA errors the front door has read. qod-node
 resolves a `QOD_INTERNAL_URL` host name once per 30 s per name (single-flight, stale addresses served
 for 1 s after a failed refresh), outside the decide deadline. The policy version is
 `qodstate_tenant.policy_version` (Liquibase `0050`, values from the global

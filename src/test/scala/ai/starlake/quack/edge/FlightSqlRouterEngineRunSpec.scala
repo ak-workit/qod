@@ -512,6 +512,26 @@ class FlightSqlRouterEngineRunSpec extends AnyFlatSpec with Matchers {
       override protected def readSchema(): Schema    = new Schema(java.util.List.of())
     }
 
+  it should "record an error past the final stage's first byte as the run's failure, with none of its text" in {
+    val s = setup(
+      new StubDecisions(Some(Decision)),
+      new StubRunner(_ => IO.never, combines = true),
+      answer = () =>
+        QuackResponse.Ok(failingReader("Invalid Input Error: overflow at stage 2"), 1L, () => ())
+    )
+    val routed = s.router.execute("late-1", "alice", poolKey, Sql).unsafeRunSync().toOption.get
+    intercept[QuackWireError.Permanent](routed.rows.loadNextBatch())
+    routed.close()
+    s.journal.drainNow()
+    val rows = s.store.searchStatements(StatementQuery()).sortBy(_.id).map(_.event)
+    rows.map(e => e.status -> e.error) shouldBe
+      List("ok" -> None, "permanent" -> Some(FlightSqlRouter.FinalStageFailed))
+    // The run's tasks are metered on its first row alone.
+    rows.map(_.runMode).distinct shouldBe List(EngineRun.RunMode)
+    rows.last.tasks shouldBe Nil
+    rows.last.computeMs shouldBe Some(0L)
+  }
+
   it should "withhold DuckDB's excerpt of the final stage from an error past its first byte, whoever the caller" in {
     val message =
       "Invalid Input Error: overflow\nLINE 1: SELECT * FROM qod_combined\n                      ^"
