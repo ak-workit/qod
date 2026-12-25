@@ -241,6 +241,23 @@ The embedded control plane lives at `<user-data-dir>/pg` on a fixed port
 small-team mode: point the manager at your own Postgres (`qod setup`,
 `qod start`) for production, and HA refuses to boot with it.
 
+It runs PostgreSQL 18. A folder made by PostgreSQL 14 (an earlier release) is
+moved at the first `qod serve` on it, with no prompt: the old one stays as
+`pg/pgdata-14`, which holds passwords and keys, so delete it once satisfied.
+
+- **`needs N MB free on its disk`**: the move writes a second copy; free the
+  space and run the same command again.
+- **`could not get the PostgreSQL 14 programs`**: they are downloaded for the
+  move. Without network access, or on a Linux with a glibc older than 2.34,
+  install PostgreSQL 14 and set `QOD_PG14_BIN` to its `bin` folder.
+- **`still uses .../pgdata`**: an earlier run's server is up; `qod stop`.
+- **`could not be moved`**: the folder is as it was, and the previous release
+  still runs on it.
+- **Back to an earlier release**: `qod stop`, rename `pg/pgdata` to another name
+  and `pg/pgdata-14` to `pgdata`, then run the earlier release. Every change made
+  since the move is lost, DuckLake commits included. Without the renames that
+  release fails with `embedded Postgres failed to start`.
+
 Neither `qod serve` nor `qod start` stores the admin password: it is seeded
 once, when the control plane has no admin row, and a later `qod start` against
 the same control plane keeps it (no prompt). A

@@ -181,7 +181,8 @@ object Main extends IOApp with LazyLogging:
   import MetricsConfigCodec.given
 
   /** Runs the subcommand `args` names (`manifest export`, `manifest import`, `admin
-    * reset-password`, `demo`), or boots the manager when they name none.
+    * reset-password`, `embedded-postgres migrate`, `demo`), or boots the manager when they name
+    * none.
     */
   def run(args: List[String]): IO[ExitCode] =
     // Route JUL through slf4j: grpc-netty logs via JUL directly, and without the
@@ -216,6 +217,9 @@ object Main extends IOApp with LazyLogging:
         IO.blocking(
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
+      case "embedded-postgres" :: rest =>
+        IO.blocking(ai.starlake.quack.cli.EmbeddedMigrateCli.run(rest, System.out, System.err))
+          .map(ExitCode(_))
       case "demo" :: rest =>
         onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
       case _ =>

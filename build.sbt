@@ -176,6 +176,14 @@ lazy val root = (project in file("."))
         out
       }
     }.taskValue,
+    // The PostgreSQL the jar bundles, from project/Versions.scala: EmbeddedDataFolder and the qod CLI
+    // (embedded_pg.py) compare a data folder's major version with it.
+    Compile / resourceGenerators += Def.task {
+      val out = (Compile / resourceManaged).value / "postgres" / "VERSION"
+      if (!out.exists || IO.read(out) != Versions.embeddedPostgresBinaries)
+        IO.write(out, Versions.embeddedPostgresBinaries)
+      Seq(out)
+    }.taskValue,
     // The pinned DuckDB release at runtime, from project/Versions.scala: QodNodeBinary checks the
     // node's engine against it, so a pin bump needs no source edit.
     Compile / sourceGenerators += Def.task {

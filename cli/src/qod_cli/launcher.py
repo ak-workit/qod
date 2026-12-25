@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -625,8 +626,8 @@ def _duckdb_dir(kind: str, cache_dir: Path | None) -> Path:
 
 
 def _extract_tar_gz(archive: Path, dest: Path) -> None:
-    """Unpack a DuckDB 2.x release asset (a flat .tar.gz) into `dest`, refusing
-    members that would land outside it."""
+    """Unpack a release asset (a .tar.gz) into `dest`, refusing members, links
+    included, that would land outside it."""
     import tarfile
 
     with tarfile.open(archive, "r:gz") as t:
@@ -636,7 +637,13 @@ def _extract_tar_gz(archive: Path, dest: Path) -> None:
             root = dest.resolve()
             for m in t.getmembers():
                 target = (dest / m.name).resolve()
-                if not (m.isfile() or m.isdir()) or not target.is_relative_to(root):
+                inside = target.is_relative_to(root)
+                if m.issym():
+                    # A shared library's version links (libpq.so.5): inside `dest` too.
+                    inside = inside and (target.parent / m.linkname).resolve().is_relative_to(root)
+                elif not (m.isfile() or m.isdir()):
+                    inside = False
+                if not inside:
                     raise RuntimeError(f"unexpected member {m.name!r} in {archive.name}")
             t.extractall(dest)
 
@@ -934,6 +941,158 @@ def ensure_weed(
         shutil.rmtree(scratch, ignore_errors=True)
         archive.unlink(missing_ok=True)
     return exe
+
+
+# PostgreSQL 14, which `qod serve` runs once to move a data folder that a release bundling it made
+# (embedded_pg.py). Fetched only when such a folder is found, and deleted once it is moved: the jar's
+# own packages hold no pg_dump. Pinned with a checksum per package.
+POSTGRES14_VERSION = "14.25.0"
+_POSTGRES14_BASE_URL = (
+    f"https://github.com/theseus-rs/postgresql-binaries/releases/download/{POSTGRES14_VERSION}"
+)
+# (os, canonical arch) -> (target, sha256, download size in MB).
+_POSTGRES14_ASSETS = {
+    ("darwin", "aarch64"): (
+        "aarch64-apple-darwin",
+        "35e191e6a20a86f9eb2a1b9d091ba0b6b5cad51fcbf5627080055194b1418871",
+        27,
+    ),
+    ("linux", "x86_64"): (
+        "x86_64-unknown-linux-gnu",
+        "1eec1ed02ee719ba18ebcfbcb536eea76fa543c0f21b1e5cc4c9b089bd7e44bb",
+        29,
+    ),
+    ("linux", "aarch64"): (
+        "aarch64-unknown-linux-gnu",
+        "c18314d8ff6f44b7b2f2558bd4faec70026d396e04722e8b97f9178ace0ad45c",
+        29,
+    ),
+    ("win32", "x86_64"): (
+        "x86_64-pc-windows-msvc",
+        "5545e016cc4d88d56595434bd54c1b3492c3cd12231ac0caa50cdf7548481859",
+        97,
+    ),
+    # Windows on ARM runs x64 programs.
+    ("win32", "aarch64"): (
+        "x86_64-pc-windows-msvc",
+        "5545e016cc4d88d56595434bd54c1b3492c3cd12231ac0caa50cdf7548481859",
+        97,
+    ),
+}
+# What the Linux packages are linked against.
+_POSTGRES14_GLIBC = (2, 34)
+_POSTGRES14_PROGRAMS = ("postgres", "pg_ctl", "pg_dump", "pg_dumpall", "psql")
+# Beside a package that was unpacked to its end and answered as PostgreSQL 14.
+_POSTGRES14_WHOLE = "whole"
+
+
+class Postgres14Unavailable(RuntimeError):
+    """The PostgreSQL 14 programs cannot be had for this host."""
+
+
+def _postgres14_problem(bin_dir: Path, os_name: str) -> str | None:
+    """Why the programs of `bin_dir` cannot read a PostgreSQL 14 folder, or None when they can."""
+    suffix = ".exe" if os_name == "win32" else ""
+    missing = [p for p in _POSTGRES14_PROGRAMS if not (bin_dir / f"{p}{suffix}").is_file()]
+    if missing:
+        return f"no {', '.join(missing)} in {bin_dir}"
+    postgres = bin_dir / f"postgres{suffix}"
+    try:
+        # A minute: macOS checks a program it never ran before.
+        proc = subprocess.run(
+            [str(postgres), "--version"], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{postgres} does not run: {e}"
+    said = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+    first = said[0] if said else f"exit code {proc.returncode}"
+    if proc.returncode != 0 or not re.search(r"\(PostgreSQL\) 14\.", first):
+        return f"{postgres} is not a PostgreSQL 14 that runs here: {first}"
+    return None
+
+
+def _postgres14_folder(cache_dir: Path | None) -> Path:
+    return (cache_dir if cache_dir is not None else default_cache_dir()) / "postgres14"
+
+
+def _glibc_version() -> tuple[int, ...] | None:
+    """This host's glibc version, or None on another C library."""
+    import platform
+
+    name, version = platform.libc_ver()
+    if name != "glibc":
+        return None
+    return tuple(int(n) for n in re.findall(r"\d+", version)[:2])
+
+
+def ensure_postgres14(
+    cache_dir: Path | None = None,
+    os_name: str = sys.platform,
+    arch: str | None = None,
+    echo=print,
+) -> Path:
+    """The folder holding PostgreSQL 14's `postgres`, `pg_ctl`, `pg_dump`, `pg_dumpall` and `psql`:
+    `QOD_PG14_BIN` when set (no network, a Linux too old for the packages), else the cached copy,
+    else downloaded and checked against its pinned sha256 before it is unpacked."""
+    import platform
+
+    override = os.environ.get("QOD_PG14_BIN", "").strip()
+    if override:
+        problem = _postgres14_problem(Path(override), os_name)
+        if problem:
+            raise Postgres14Unavailable(f"QOD_PG14_BIN: {problem}")
+        return Path(override).absolute()
+
+    machine = (arch if arch is not None else platform.machine()).lower()
+    asset = _POSTGRES14_ASSETS.get((os_name, _CANONICAL_ARCH.get(machine, machine)))
+    own = (
+        "install PostgreSQL 14 (from your distribution or postgresql.org), then run the same "
+        "command with QOD_PG14_BIN set to its bin folder"
+    )
+    if asset is None:
+        raise Postgres14Unavailable(f"no PostgreSQL 14 package for {os_name}/{machine}: {own}")
+    if os_name == "linux":
+        glibc = _glibc_version()
+        if glibc is None or glibc < _POSTGRES14_GLIBC:
+            has = "another C library" if glibc is None else ".".join(map(str, glibc))
+            need = ".".join(map(str, _POSTGRES14_GLIBC))
+            raise Postgres14Unavailable(
+                f"the PostgreSQL 14 package needs glibc {need} and this host has {has}: {own}"
+            )
+
+    target, sha256, megabytes = asset
+    name = f"postgresql-{POSTGRES14_VERSION}-{target}"
+    base = _postgres14_folder(cache_dir)
+    for whole in base.glob(f"*/{_POSTGRES14_WHOLE}"):
+        bin_dir = whole.parent / name / "bin"
+        if _postgres14_problem(bin_dir, os_name) is None:
+            return bin_dir
+    # Unpacked where it stays, the marker of a whole package written last. Not renamed into place:
+    # Windows refuses to rename a folder while a virus scanner reads a program just unpacked in it.
+    # Nor made by mkdtemp: there only its owner and administrators can read such a folder, and
+    # pg_ctl starts the server without an administrator's rights.
+    folder = base / f"{POSTGRES14_VERSION}-{uuid.uuid4().hex[:8]}"
+    folder.mkdir(parents=True)
+    try:
+        echo(f"qod: downloading PostgreSQL 14.25 to read it ({megabytes} MB)")
+        archive = folder / f"{name}.tar.gz"
+        actual = _download(f"{_POSTGRES14_BASE_URL}/{archive.name}", archive, "PostgreSQL 14.25")
+        if actual != sha256:
+            raise IntegrityError(f"{archive.name}: sha256 {actual} is not the pinned {sha256}")
+        _extract_tar_gz(archive, folder)
+        problem = _postgres14_problem(folder / name / "bin", os_name)
+        if problem:
+            raise Postgres14Unavailable(f"the downloaded package does not work: {problem}")
+        (folder / _POSTGRES14_WHOLE).touch()
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder / name / "bin"
+
+
+def discard_postgres14(cache_dir: Path | None = None) -> None:
+    """Delete the downloaded PostgreSQL 14. Never what QOD_PG14_BIN names: that is the user's."""
+    shutil.rmtree(_postgres14_folder(cache_dir), ignore_errors=True)
 
 
 _WINDOWS_ARCH = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
