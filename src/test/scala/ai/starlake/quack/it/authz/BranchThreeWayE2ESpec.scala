@@ -287,6 +287,163 @@ class BranchThreeWayE2ESpec
     checkCleanMerge(database("enc", "encrypted" -> Json.True), "enc")
   }
 
+  /** Runs `body` on a connection to the Postgres database `td`. */
+  private def onCatalog[A](td: String)(body: java.sql.Connection => A): A =
+    Using.resource(
+      DriverManager.getConnection(TestPostgres.dbUrl(td), TestPostgres.pgUser, TestPostgres.pgPass)
+    )(body)
+
+  /** Every table of the Postgres schema `public`, with its row count and a hash of its rows. */
+  private def publicState(td: String): Map[String, String] = onCatalog(td) { c =>
+    val names = Using.resource(c.createStatement()) { st =>
+      val rs = st.executeQuery("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+      Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toList
+    }
+    names.map { t =>
+      Using.resource(c.createStatement()) { st =>
+        val rs = st.executeQuery(
+          s"""SELECT count(*) || ':' || coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '')
+             |FROM public."$t" t""".stripMargin
+        )
+        rs.next()
+        t -> rs.getString(1)
+      }
+    }.toMap
+  }
+
+  /** A Postgres database for `<tenant>_<name>` holding two catalogs a plain DuckLake client made:
+    * `decoy` in public, and `table` in the schema `lake_metadata`, on the data path [[database]]
+    * then names.
+    */
+  private def twoCatalogs(name: String, table: String): String =
+    val td = s"${Acme}_$name"
+    TestPostgres.psql("postgres", s"""CREATE DATABASE "$td"""")
+    stack.catalogDatabases += td
+    Class.forName("org.duckdb.DuckDBDriver")
+    List(
+      ("", "decoy", s"$name-public"),
+      (", METADATA_SCHEMA 'lake_metadata'", table, s"$name-data")
+    ).foreach { (option, t, folder) =>
+      val data = Files.createDirectories(root.resolve(folder))
+      Using.resource(DriverManager.getConnection("jdbc:duckdb:")) { c =>
+        val st = c.createStatement()
+        List(
+          "INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres;",
+          s"ATTACH 'ducklake:postgres:host=${TestPostgres.pgHost} port=${TestPostgres.pgPort} " +
+            s"dbname=$td user=${TestPostgres.pgUser} password=${TestPostgres.pgPass}' AS lake " +
+            s"(DATA_PATH '$data/'$option)",
+          s"CREATE TABLE lake.main.$t (id BIGINT, note VARCHAR)",
+          s"INSERT INTO lake.main.$t VALUES (1, 'made outside')"
+        ).foreach(st.execute)
+      }
+    }
+    td
+
+  private val InLakeMetadata =
+    "metastore" -> Json.obj("metadataSchema" -> Json.fromString("lake_metadata"))
+
+  it should "stay in the metadata schema the database names, beside a catalog in public" in {
+    ready()
+    val td     = twoCatalogs("twocat", "fact")
+    val before = publicState(td)
+    before.keySet should contain("ducklake_snapshot")
+
+    database("twocat", InLakeMetadata) shouldBe td
+    def rows(branch: Option[String] = None) =
+      sql("twocat", s"SELECT id, note FROM $td.main.fact ORDER BY id", branch)
+    rows() shouldBe List("1,made outside")
+    sql("twocat", s"INSERT INTO $td.main.fact VALUES (2, 'main')")
+
+    // The Catalog tab's own read: the one table, with the row just written.
+    stack
+      .get(s"/api/catalog/tenant/$Acme/database/$td/schemas/main/tables")
+      .asArray
+      .toList
+      .flatten
+      .map(t => t.hcursor.get[String]("name") -> t.hcursor.get[Long]("rowCount")) shouldBe
+      List(Right("fact") -> Right(2L))
+
+    stack.post(
+      "/api/branch/create",
+      obj("tenant" -> s(Acme), "tenantDb" -> s(td), "name" -> s("feature"))
+    )
+    branchServing("twocat", "feature")
+    sql("twocat", s"UPDATE $td.main.fact SET note = 'branch' WHERE id = 1", Some("feature"))
+    sql("twocat", s"INSERT INTO $td.main.fact VALUES (3, 'branch')", Some("feature"))
+    rows() shouldBe List("1,made outside", "2,main")
+    merged(td).hcursor.downField("merge").get[String]("status") shouldBe Right("merged")
+    rows() shouldBe List("1,branch", "2,main", "3,branch")
+
+    publicState(td) shouldBe before
+  }
+
+  it should "open a lake in a database of another name, and leave that database behind" in {
+    ready()
+    val outside = s"warehouse_$run"
+    TestPostgres.psql("postgres", s"""CREATE DATABASE "$outside"""")
+    stack.catalogDatabases += outside
+    val data = Files.createDirectories(root.resolve("outside-data"))
+    Class.forName("org.duckdb.DuckDBDriver")
+    Using.resource(DriverManager.getConnection("jdbc:duckdb:")) { c =>
+      val st = c.createStatement()
+      List(
+        "INSTALL ducklake; LOAD ducklake; INSTALL postgres; LOAD postgres;",
+        s"ATTACH 'ducklake:postgres:host=${TestPostgres.pgHost} port=${TestPostgres.pgPort} " +
+          s"dbname=$outside user=${TestPostgres.pgUser} password=${TestPostgres.pgPass}' AS lake " +
+          s"(DATA_PATH '$data/', METADATA_SCHEMA 'lake_metadata')",
+        "CREATE TABLE lake.main.fact (id BIGINT, note VARCHAR)",
+        "INSERT INTO lake.main.fact VALUES (1, 'made outside')"
+      ).foreach(st.execute)
+    }
+
+    val td = database(
+      "outside",
+      "metastore" -> Json.obj("metadataSchema" -> s("lake_metadata"), "dbName" -> s(outside))
+    )
+    td should not be outside
+    // The catalog is named after its Postgres database.
+    def rows(branch: Option[String] = None) =
+      sql("outside", s"SELECT id, note FROM $outside.main.fact ORDER BY id", branch)
+    rows() shouldBe List("1,made outside")
+    stack.post(
+      "/api/branch/create",
+      obj("tenant" -> s(Acme), "tenantDb" -> s(td), "name" -> s("feature"))
+    )
+    branchServing("outside", "feature")
+    sql("outside", s"INSERT INTO $outside.main.fact VALUES (2, 'branch')", Some("feature"))
+    merged(td).hcursor.downField("merge").get[String]("status") shouldBe Right("merged")
+    rows() shouldBe List("1,made outside", "2,branch")
+
+    stack.post(
+      "/api/pool/delete",
+      obj("tenant" -> s(Acme), "tenantDb" -> s(td), "pool" -> s("outside"), "force" -> Json.True)
+    )
+    opened -= ((td, "outside"))
+    stack.post("/api/database/delete", obj("tenant" -> s(Acme), "name" -> s(td)))
+    onCatalog(outside) { c =>
+      val rs = c.createStatement().executeQuery("SELECT 1 FROM lake_metadata.ducklake_metadata")
+      rs.next()
+    } shouldBe true
+  }
+
+  it should "let a plain user read a dropped table by version in a named metadata schema" in {
+    ready()
+    val td = twoCatalogs("gone", "dropped")
+    database("gone", InLakeMetadata) shouldBe td
+    val version = onCatalog(td) { c =>
+      Using.resource(c.createStatement()) { st =>
+        val rs = st.executeQuery("SELECT max(snapshot_id) FROM lake_metadata.ducklake_snapshot")
+        rs.next()
+        rs.getLong(1)
+      }
+    }
+    grant("bob", td, "dropped", "RO")
+    sql("gone", s"DROP TABLE $td.main.dropped")
+    as("bob", BobPw, "gone", None)(
+      s"SELECT id, note FROM $td.main.dropped AT (VERSION => $version)"
+    ) shouldBe List("1,made outside")
+  }
+
   it should "hold writers when asked, and leave no fence behind" in {
     ready()
     val td    = database("held")

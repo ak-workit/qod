@@ -26,6 +26,7 @@ class NodeMetastoreSpec extends AnyFlatSpec with Matchers with OptionValues:
     "dbName"         -> "acme_lake",
     "catalogAlias"   -> "acme_lake",
     "schemaName"     -> "main",
+    "metadataSchema" -> "lake_metadata",
     "dataPath"       -> "/data/acme_lake",
     "encrypted"      -> "true",
     "createDatabase" -> "true"

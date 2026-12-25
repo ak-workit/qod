@@ -79,6 +79,62 @@ object TenantDb {
     */
   val CatalogAliasKey: String = "catalogAlias"
 
+  /** Optional metastore key of a DuckLake row naming the Postgres schema that holds the catalog's
+    * `ducklake_*` tables (DuckLake's `METADATA_SCHEMA`). Absent, DuckLake uses `public`. Not
+    * `schemaName`, which is a schema inside the lake. A database can hold a catalog per schema, so
+    * only a superuser names one ([[ServerKeys]]), and an update that leaves it out keeps it
+    * ([[withMetadataSchemaKept]]).
+    */
+  val MetadataSchemaKey: String = "metadataSchema"
+
+  def metadataSchema(metastore: Map[String, String]): Option[String] =
+    metastore.get(MetadataSchemaKey).filter(_.nonEmpty)
+
+  /** The Postgres schema a DuckLake row's catalog is in: DuckLake uses `public` when none is named,
+    * whatever the login's `search_path`.
+    */
+  def catalogSchema(metastore: Map[String, String]): String =
+    metadataSchema(metastore).getOrElse("public")
+
+  /** Whether `td` opens a catalog that was there before it, one with a named `metadataSchema`: QoD
+    * creates no Postgres database for it. A branch's copy is the manager's own.
+    */
+  def opensExistingCatalog(td: TenantDb): Boolean =
+    td.kind == TenantDbKind.DuckLake && td.branchOf.isEmpty &&
+      metadataSchema(td.metastore).isDefined
+
+  /** The refusal of a change of a DuckLake row's `metadataSchema`, which says which catalog the row
+    * reads for good once it is made, whoever writes.
+    */
+  def metadataSchemaChangeError(stored: TenantDb, written: TenantDb): Option[String] =
+    val held = metadataSchema(stored.metastore)
+    // Whatever the kinds: another kind holds none, so a change of kind and back is a change too.
+    Option.when(metadataSchema(written.metastore) != held)(
+      s"metadataSchema of database '${stored.name}' cannot be changed: it is set when the " +
+        "database is created. " +
+        held.fold("Leave it out.")(s => s"Leave it out, or send the one it holds, '$s'.")
+    )
+
+  /** `merged`, a write's result, with the stored metadata schema when the write (`sent`) leaves it
+    * out: dropping it would move the row to the catalog in `public`, or create one there. Sent
+    * empty, it is removed. Such a row keeps a `dbName` left out too, as it may name a database
+    * other than the row's own.
+    */
+  def withMetadataSchemaKept(
+      stored: Map[String, String],
+      sent: Map[String, String],
+      merged: Map[String, String]
+  ): Map[String, String] =
+    val withSchema = sent.get(MetadataSchemaKey) match
+      case Some("") => merged - MetadataSchemaKey
+      case Some(_)  => merged
+      case None     =>
+        metadataSchema(stored).fold(merged)(merged.updated(MetadataSchemaKey, _))
+    val dbName = stored
+      .get("dbName")
+      .filter(_ => metadataSchema(stored).isDefined && !sent.contains("dbName"))
+    withSchema ++ dbName.map("dbName" -> _)
+
   /** Metastore key the manager stamps from the row's own `encrypted` flag for the spawn scripts
     * (`PoolSupervisor`'s effective metastore). Never a caller's key: [[KnownMetastoreKeys]] leaves
     * it out.
@@ -112,6 +168,7 @@ object TenantDb {
       "dbName",
       "catalogAlias",
       "schemaName",
+      "metadataSchema",
       "dataPath",
       "encrypted",
       "createDatabase"
@@ -374,8 +431,11 @@ object TenantDb {
     segments.sizeIs > 1 &&
     segments.forall(s => s != "." && s != ".." && !s.exists("*?[]%".contains(_)))
 
-  /** The metastore keys that name a Postgres server, a login on it and a database there. */
-  val ServerKeys: List[String] = List("pgHost", "pgPort", "pgUser", "pgPassword", "dbName")
+  /** The metastore keys that name a Postgres server, a login on it, a database there and the
+    * catalog's schema in that database.
+    */
+  val ServerKeys: List[String] =
+    List("pgHost", "pgPort", "pgUser", "pgPassword", "dbName", MetadataSchemaKey)
 
   /** What a metastore holds of [[ServerKeys]], as [[superuserChoiceError]] compares it. A password
     * is held or not, in any spelling, as the launchers read it, and never compared by value. A
@@ -387,7 +447,9 @@ object TenantDb {
       rowName: Option[String],
       metastore: Map[String, String]
   ): Map[String, String] =
-    val named    = List("pgHost", "pgPort", "pgUser").flatMap(k => metastore.get(k).map(k -> _))
+    val named =
+      List("pgHost", "pgPort", "pgUser", MetadataSchemaKey)
+        .flatMap(k => metastore.get(k).map(k -> _))
     val password =
       Option.when(metastore.keys.exists(_.equalsIgnoreCase("pgPassword")))("pgPassword" -> "")
     val database = Option
@@ -575,6 +637,35 @@ object TenantDb {
         )
       case _ => None
 
+  /** Schemas a catalog may not live in: Postgres's own and the ones QoD makes in a catalog's
+    * database (`DuckLakeInitializer.StampSchema`, `PostgresMergeFence.FenceSchema`), in any
+    * spelling.
+    */
+  private def reservedMetadataSchema(schema: String): Boolean =
+    val s = schema.toLowerCase(java.util.Locale.ROOT)
+    s.startsWith("pg_") || s == "information_schema" || s == "qod_meta" ||
+    s.startsWith("qod_merge_fence")
+
+  /** `metadataSchema` goes into the ATTACH of every node and the manager, and into SQL as a quoted
+    * identifier, so it obeys the same allowlist as `dbName`.
+    */
+  private def metadataSchemaError(td: TenantDb): Option[String] =
+    td.metastore.get(MetadataSchemaKey).flatMap { s =>
+      if td.kind != TenantDbKind.DuckLake then
+        Some(
+          s"$MetadataSchemaKey goes only with kind=ducklake: no other kind has a catalog in Postgres"
+        )
+      else if !Names.isValid(s) then
+        Some(
+          s"invalid $MetadataSchemaKey '$s': must follow Postgres identifier rules " +
+            "(1..63 chars, start with a letter or underscore, only letters, digits, underscore)"
+        )
+      else
+        Option.when(reservedMetadataSchema(s))(
+          s"invalid $MetadataSchemaKey '$s': the schema is Postgres's or QoD's own"
+        )
+    }
+
   /** `dbName` is interpolated into the script both as a double-quoted DuckDB identifier (`ATTACH
     * ... AS "$dbName"`, `USE "$dbName"`) and inside single-quoted connection literals. For DuckLake
     * the supervisor force-sets it to a validated slug, but the DuckDbFile kind (and config-import
@@ -684,6 +775,7 @@ object TenantDb {
   def validateSafety(td: TenantDb): Option[String] =
     encryptionError(td)
       .orElse(schemaNameError(td.metastore))
+      .orElse(metadataSchemaError(td))
       .orElse(dbNameError(td.metastore))
       .orElse(catalogAliasError(td.metastore))
       .orElse(connParamError(td.metastore, "pgHost"))

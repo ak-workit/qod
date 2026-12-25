@@ -2335,10 +2335,9 @@ struct DuckLakeTableVersion {
 };
 
 //! `"__ducklake_metadata_<catalog>"."<its default schema>"`, the fully qualified home of DuckLake's metadata
-//! tables (a DuckDB file's main, a Postgres catalog's public), so no schema of another catalog can shadow it;
-//! empty when that catalog is not attached (the read is then refused: fail closed). DuckLake keeps the
-//! metadata catalog out of the listings, not out of a lookup by name. A METADATA_SCHEMA other than the
-//! default schema is not found, and refused.
+//! tables (a DuckDB file's main, a Postgres catalog's public or the METADATA_SCHEMA it was attached with), so
+//! no schema of another catalog can shadow it; empty when that catalog is not attached (the read is then
+//! refused: fail closed). DuckLake keeps the metadata catalog out of the listings, not out of a lookup by name.
 std::string DuckLakeMetadataPrefix(ClientContext &context, const std::string &catalog) {
 	auto metadata = "__ducklake_metadata_" + catalog;
 	auto entry = Catalog::GetCatalogEntry(context, Identifier(metadata));

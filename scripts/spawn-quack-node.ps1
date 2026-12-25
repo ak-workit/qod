@@ -21,6 +21,8 @@
     schemaName                         (DuckLake schema under the alias; default `main`.
                                         MUST differ from the alias or 2-part identifiers
                                         like "$dbName"."customer" resolve as ambiguous.)
+    metadataSchema                     (optional Postgres schema holding the catalog's ducklake_*
+                                        tables, DuckLake's METADATA_SCHEMA; `public` when unset)
     dataPath                           (DuckLake data files directory)
     encrypted                          (`true` for an encrypted database, stamped by the manager)
 
@@ -178,6 +180,7 @@ $pgPassword = Secret-Or 'pgPassword' ''
 $dbName     = Env-Or 'dbName'     'db1'
 $catalogAlias = Env-Or 'catalogAlias' $dbName
 $schemaName = Env-Or 'schemaName' 'main'
+$metadataSchema = Env-Or 'metadataSchema' ''
 $dataPath   = Env-Or 'dataPath'   ''
 
 $kind = [Environment]::GetEnvironmentVariable('kind')
@@ -849,14 +852,23 @@ switch ($kind) {
     [void]$sb.AppendLine("CREATE OR REPLACE TEMPORARY SECRET qod_catalog_pg (TYPE postgres, PASSWORD '$pgPasswordSql');")
     [void]$sb.AppendLine("ATTACH 'host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS qod_init_pg (TYPE postgres, SECRET qod_catalog_pg);")
     [void]$sb.AppendLine("SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_lock(hashtext(''qod-ducklake-init:$dbName''))');")
+    # A named metadataSchema creates nothing (mirrors spawn-quack-node.sh).
+    [void]$sb.AppendLine("SET VARIABLE qod_create_catalog = (SELECT * FROM postgres_query('qod_init_pg', 'SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relname = ''ducklake_metadata'' AND relkind IN (''r'', ''p''))'));")
     [void]$sb.AppendLine("ATTACH 'ducklake:postgres:host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS ""$catalogAlias""")
+    $metadataSchemaSql = ''
+    $createSql = "CREATE_IF_NOT_EXISTS getvariable('qod_create_catalog')"
+    if (-not [string]::IsNullOrEmpty($metadataSchema)) {
+      $metadataSchemaSql = ", METADATA_SCHEMA '" + $metadataSchema.Replace("'", "''") + "'"
+      $createSql = "CREATE_IF_NOT_EXISTS false"
+    }
     if ($encrypted -ceq 'true') {
-      [void]$sb.AppendLine("  (DATA_PATH '$dataPathSql', ENCRYPTED$dataPathOverride, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});")
+      [void]$sb.AppendLine("  (DATA_PATH '$dataPathSql', ENCRYPTED$dataPathOverride$metadataSchemaSql, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'}, $createSql);")
     } else {
-      [void]$sb.AppendLine("  (DATA_PATH '$dataPathSql'$dataPathOverride, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});")
+      [void]$sb.AppendLine("  (DATA_PATH '$dataPathSql'$dataPathOverride$metadataSchemaSql, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'}, $createSql);")
     }
     [void]$sb.AppendLine("SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_unlock(hashtext(''qod-ducklake-init:$dbName''))');")
     [void]$sb.AppendLine("DETACH qod_init_pg;")
+    [void]$sb.AppendLine("RESET VARIABLE qod_create_catalog;")
     [void]$sb.AppendLine("DROP SECRET IF EXISTS qod_catalog_pg;")
     [void]$sb.AppendLine("USE ""$catalogAlias"";")
     [void]$sb.AppendLine("CREATE SCHEMA IF NOT EXISTS ""$schemaName"";")

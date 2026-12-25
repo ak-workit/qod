@@ -57,7 +57,10 @@ class TenantDbMetastoreKeysSpec extends AnyFlatSpec with Matchers with OptionVal
 
   private val fileMeta = Map("dbName" -> "acme_lake", "schemaName" -> "main")
 
-  /** Every key a metastore may hold, with values its checks accept. */
+  /** Only a DuckLake catalog has a metadata schema. */
+  private val fileKeys = TenantDb.KnownMetastoreKeys - TenantDb.MetadataSchemaKey
+
+  /** Every key the metastore of a `duckdb-file` may hold, with values its checks accept. */
   private val allKnown = Map(
     "pgHost"        -> "h",
     "pgPort"        -> "5432",
@@ -139,7 +142,7 @@ class TenantDbMetastoreKeysSpec extends AnyFlatSpec with Matchers with OptionVal
 
   it should "accept every known key" in:
     val (store, _, h) = fixture()
-    allKnown.keySet shouldBe TenantDb.KnownMetastoreKeys
+    allKnown.keySet shouldBe fileKeys
     // An encryptionKey needs an encrypted database.
     create(h, allKnown, encrypted = true).isRight shouldBe true
     store.snapshot().tenantDbs.map(_.metastore) shouldBe List(allKnown)
@@ -172,7 +175,7 @@ class TenantDbMetastoreKeysSpec extends AnyFlatSpec with Matchers with OptionVal
       "schemaName"   -> "other",
       "dataPath"     -> "/nonexistent/sec1/other.duckdb"
     )
-    edited.keySet shouldBe TenantDb.KnownMetastoreKeys
+    edited.keySet shouldBe fileKeys
     update(h, edited).isRight shouldBe true
     store.snapshot().tenantDbs.head.metastore shouldBe edited
     sup.findTenantDb("acme", "acme_lake").value.metastore shouldBe edited

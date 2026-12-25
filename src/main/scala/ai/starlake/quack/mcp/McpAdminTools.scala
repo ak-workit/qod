@@ -941,7 +941,10 @@ final class McpAdminTools(
       "kind"      -> strProp("ducklake | duckdb-file | memory (default ducklake)."),
       "metastore" -> objProp(
         "Metastore config: schemaName, catalogAlias, and dbName for a duckdb-file. A superuser " +
-          "sets pgHost, pgPort, pgUser, pgPassword and a DuckLake database's dbName."
+          "sets pgHost, pgPort, pgUser, pgPassword and a DuckLake database's dbName and " +
+          "metadataSchema (the Postgres schema of a catalog that is already there; public by " +
+          "default, fixed once the database is created; dbName then names the Postgres database " +
+          "holding that catalog)."
       ),
       "data_path" -> strProp(
         "Leave out of a DuckLake database and QoD places it. A path of your own: a folder of a " +
@@ -1022,7 +1025,7 @@ final class McpAdminTools(
       "metastore" -> objProp(
         "Replacement metastore config (omit = unchanged). A superuser changes pgHost, pgPort, " +
           "pgUser, pgPassword and a DuckLake database's dbName: anyone else sends them back as " +
-          "the row holds them, a password left out being kept."
+          "the row holds them. A password left out is kept. metadataSchema cannot be changed."
       ),
       "object_store" -> objProp(
         "Replacement object-store config (omit = unchanged). Unless you are a superuser: only on a " +

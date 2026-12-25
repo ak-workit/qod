@@ -49,7 +49,9 @@ def create(
         None,
         "--metastore",
         help="KEY=VALUE, repeatable. pgHost, pgPort, pgUser, pgPassword and a DuckLake database's "
-        "dbName are a superuser's to set; another server needs its own pgUser and pgPassword.",
+        "dbName and metadataSchema are a superuser's to set; another server needs its own pgUser and "
+        "pgPassword. metadataSchema names the Postgres schema of a catalog that is already there "
+        "and cannot be changed later; with it, dbName names the Postgres database holding it.",
     ),
     data_path: str = typer.Option(
         "",
@@ -144,7 +146,7 @@ def update(
         "pgPassword and a DuckLake database's dbName are a superuser's to change. On QoD's own server "
         "anyone else leaves pgHost, pgPort and pgUser out and they stay; elsewhere they send them "
         "back as the row holds them (a password left out is kept). A change of pgHost or pgPort "
-        "needs pgPassword again.",
+        "needs pgPassword again. metadataSchema cannot be changed.",
     ),
     object_store: list[str] = typer.Option(
         None,
