@@ -42,6 +42,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 # Cancel any in-flight snapshot for the same ref so a fresh push doesn't
 # leave two parallel publishes racing each other into OSSRH/Docker Hub.
 concurrency:

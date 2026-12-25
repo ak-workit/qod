@@ -53,6 +53,10 @@ on:
         required: true
         type: string
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
