@@ -9,7 +9,7 @@ import org.apache.arrow.flight.*
 import org.apache.arrow.flight.sql.{FlightSqlUtils, NoOpFlightSqlProducer}
 import org.apache.arrow.flight.sql.FlightSqlProducer.Schemas
 import org.apache.arrow.flight.sql.impl.FlightSql
-import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
+import org.apache.arrow.memory.{ArrowBuf, BufferAllocator, RootAllocator}
 import org.apache.arrow.vector.{BigIntVector, VectorLoader, VectorSchemaRoot, VectorUnloader}
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
@@ -104,7 +104,10 @@ final class FlightProducerImpl(
       preferredNode: Option[String],
       prepareDurationMs: Option[Long],
       datasetSchema: Option[Schema],
-      probedUnder: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet]
+      probedUnder: Option[ai.starlake.quack.ondemand.rbac.EffectiveSet],
+      /** How many `?` the statement has, and its text once values were bound to them. */
+      parameters: Int,
+      bound: Option[String] = None
   )
 
   /** Live per-call plan resolved for a prepared handle: the captured statement identity plus the
@@ -128,14 +131,62 @@ final class FlightProducerImpl(
       adminDialect: Boolean
   )
 
-  /** Zero-field schema: the "dispatch through executeUpdate" marker, and the `parameter_schema`
-    * value since Quack has no parameter binding.
+  /** Zero-field schema: the "dispatch through executeUpdate" marker, and the `parameter_schema` of
+    * a statement without `?`.
     */
   private val emptySchema: Schema =
     new Schema(java.util.Collections.emptyList[Field]())
 
   private val emptySchemaBytes: ByteString =
     serializeSchema(emptySchema)
+
+  /** Every parameter is announced as text: DuckDB does not say what type each one takes. */
+  private def parameterSchemaBytes(n: Int): ByteString =
+    if n == 0 then emptySchemaBytes
+    else
+      serializeSchema(
+        new Schema(
+          (1 to n)
+            .map(i => new Field(s"$i", FieldType.nullable(new ArrowType.Utf8), null))
+            .asJava
+        )
+      )
+
+  /** What Prepare answers for a query whose schema is not known yet: one text column. The Arrow
+    * JDBC driver takes an absent schema for an update, and would never run the query. The real
+    * schema comes from the stream.
+    */
+  private val unknownSchemaBytes: ByteString =
+    serializeSchema(
+      new Schema(
+        Collections.singletonList(new Field("result", FieldType.nullable(new ArrowType.Utf8), null))
+      )
+    )
+
+  private def badParameters(why: String): RuntimeException =
+    CallStatus.INVALID_ARGUMENT.withDescription(s"bound parameters: $why").toRuntimeException()
+
+  /** `sql`'s probe when it has `?`: its schema is read with every one NULL, no value being known
+    * yet. Only one SELECT takes values.
+    */
+  private def probeWithNulls(sql: String, parameters: Int): Either[String, String] =
+    BoundStatement
+      .bind(sql, Vector.fill(parameters)(BoundStatement.Value.Null))
+      .flatMap(strategyOf(_) match
+        case PrepareStrategy.ProbeWrap(probe) => Right(probe)
+        case _                                => Left("values can only be bound to one SELECT"))
+
+  /** `sql` with `values` written in, when it is one SELECT. */
+  private def bindSelect(
+      sql: String,
+      values: Vector[BoundStatement.Value]
+  ): Either[String, String] =
+    BoundStatement
+      .bind(sql, values)
+      .filterOrElse(
+        strategyOf(_).isInstanceOf[PrepareStrategy.ProbeWrap],
+        "values can only be bound to one SELECT"
+      )
 
   /** DuckDB streams SOME non-result statements as a single-row `Count BIGINT` -- but not all of
     * them; see [[coerceSuccessToCount]]'s doc for the disproven "every non-result statement"
@@ -671,6 +722,7 @@ final class FlightProducerImpl(
       case Right(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
+        val parameters = BoundStatement.parameterCount(sql)
         // Registers the handle and answers the Prepare with the advertised schema (None: absent).
         // `answered` is what the Prepare result itself says, when it differs from `schema`.
         def prepared(
@@ -691,7 +743,8 @@ final class FlightProducerImpl(
               preferredNode = node,
               prepareDurationMs = durationMs,
               datasetSchema = schema,
-              probedUnder = eff
+              probedUnder = eff,
+              parameters = parameters
             )
           )
           val resp = FlightSql.ActionCreatePreparedStatementResult
@@ -702,7 +755,7 @@ final class FlightProducerImpl(
             )
             // The ODBC driver throws on an ABSENT parameter_schema, so advertise
             // zero parameters explicitly via the empty schema.
-            .setParameterSchema(emptySchemaBytes)
+            .setParameterSchema(parameterSchemaBytes(parameters))
             .build()
           listener.onNext(new Result(ProtoAny.pack(resp).toByteArray))
           listener.onCompleted()
@@ -728,6 +781,12 @@ final class FlightProducerImpl(
                 try FlightProducerImpl.shownSchema(result.rows)
                 finally result.close()
               prepared(Some(schema), Some(result.nodeId), Some(result.durationMs))
+            // A statement can fail with every value NULL and run with real ones: its schema then
+            // comes from the stream. A refusal or an unreachable node stays one.
+            case scala.util.Success(
+                  Left(RouterFailure.BadRequest(_) | RouterFailure.Internal(_))
+                ) if parameters > 0 =>
+              prepared(None, None, None, answered = Some(unknownSchemaBytes))
             case scala.util.Success(Left(f)) =>
               // No Execute follows a refused Prepare: its refusal is recorded here (issue #202).
               router.recordRefusedProbe(user, poolKey, sql, eff, f)
@@ -736,6 +795,16 @@ final class FlightProducerImpl(
               listener.onError(internalError("createPreparedStatement", t))
 
         strategyOf(sql) match
+          case _ if parameters > BoundStatement.MaxParameters =>
+            listener.onError(
+              badParameters(
+                s"a statement takes at most ${BoundStatement.MaxParameters} parameters"
+              )
+            )
+          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.FullExecute if parameters > 0 =>
+            probeWithNulls(sql, parameters) match
+              case Right(probe) => probeThenPrepare(probe)
+              case Left(why)    => listener.onError(badParameters(why))
           case PrepareStrategy.SkipExecute =>
             // No node call; advertise countSchema (see its doc for the ADBC why), except a claimed
             // SQL admin mutation, which always delivers (status, detail) - advertise
@@ -790,6 +859,8 @@ final class FlightProducerImpl(
   ): Either[Throwable, Option[Schema]] =
     resolvePreparedCall(handle, context, use).flatMap { call =>
       val probe = strategyOf(call.sql) match
+        case PrepareStrategy.ProbeWrap(_) if call.exec.parameters > 0 =>
+          probeWithNulls(call.sql, call.exec.parameters).toOption
         case PrepareStrategy.ProbeWrap(probeSql) => Some(probeSql)
         case PrepareStrategy.FullExecute         => Some(call.sql)
         case _                                   => None
@@ -818,6 +889,16 @@ final class FlightProducerImpl(
                 call.exec.copy(datasetSchema = Some(schema), probedUnder = call.effectiveSet)
               )
               Right(Some(schema))
+            // As at Prepare: a statement can fail with every value NULL and run with real ones.
+            case scala.util.Success(
+                  Left(RouterFailure.BadRequest(_) | RouterFailure.Internal(_))
+                ) if call.exec.parameters > 0 =>
+              preparedStatements.replace(
+                handle,
+                call.exec,
+                call.exec.copy(datasetSchema = None, probedUnder = call.effectiveSet)
+              )
+              Right(None)
             case scala.util.Success(Left(f)) =>
               router.recordRefusedProbe(call.user, call.poolKey, call.sql, call.effectiveSet, f)
               Left(toFlightException(f))
@@ -858,7 +939,9 @@ final class FlightProducerImpl(
         // zero-field schema would fail its guard. The Arrow JDBC driver never gets here for one:
         // it reads the absent schema as an update and goes through DoPut, so it sees no rows.
         new FlightInfo(
-          datasetSchema.orNull,
+          // A NULL probe may name another type than the bound value gives: leave it to the stream.
+          if preparedStatements.get(handle).exists(_.parameters > 0) then null
+          else datasetSchema.orNull,
           descriptor,
           Collections.singletonList(endpoint),
           -1L,
@@ -874,23 +957,35 @@ final class FlightProducerImpl(
     // Re-execute on every Execute so the handle stays valid until
     // ClosePreparedStatement; auth invariants live in resolvePreparedCall.
     resolvePreparedCall(handle, context) match
-      case Left(err) => listener.error(err)
-      case Right(p)  =>
+      case Left(err)                                                 => listener.error(err)
+      case Right(p) if p.exec.parameters > 0 && p.exec.bound.isEmpty =>
+        listener.error(
+          badParameters(s"the statement takes ${p.exec.parameters} parameters, none are bound")
+        )
+      case Right(p) =>
+        val sql   = p.exec.bound.getOrElse(p.sql)
+        val bound = p.exec.bound.isDefined
+        // What a failure says can repeat a bound value, so only its class is logged. A stop keeps
+        // its own status, which is not logged.
+        def shown(t: Throwable): Throwable =
+          if bound && StatementStopped.in(t).isEmpty then new RuntimeException(t.getClass.getName)
+          else t
         val run = (
           p.exec.ownerPeer,
           RunningStatements.Statement.Prepared(command.getPreparedStatementHandle)
         )
-        serveWatched(p.sql, later = true, run = Some(run))(
+        serveWatched(sql, later = true, run = Some(run))(
           router.execute(
             p.connId,
             p.user,
             p.poolKey,
-            p.sql,
+            sql,
             p.effectiveSet,
             p.preferredNode,
             prepareDurationMs = p.prepareDurationMs,
             patId = p.patId,
-            adminDispatch = p.adminDialect
+            adminDispatch = p.adminDialect,
+            recordAs = Option.when(bound)(p.sql)
           )
         )(
           stream = { result =>
@@ -901,10 +996,11 @@ final class FlightProducerImpl(
             try streamArrow(result.rows, listener, advertisedWasCount)
             catch
               case t: Throwable =>
-                listener.error(commitConflictOrInternal("streaming Arrow batches", t))
+                listener.error(commitConflictOrInternal("streaming Arrow batches", shown(t)))
           },
           refused = f => listener.error(toFlightException(f)),
-          failed = t => listener.error(internalError("getStreamPreparedStatement re-execute", t)),
+          failed =
+            t => listener.error(internalError("getStreamPreparedStatement re-execute", shown(t))),
           clientLeft = () => listener.isCancelled()
         )
 
@@ -1326,8 +1422,11 @@ final class FlightProducerImpl(
       try
         FlightProducerImpl
           .interruptAfter(putDrainTimeoutMs) {
-            val task = firstMessage
-            drainPutStream(flightStream, 0L).map(_ => task)
+            val task                   = firstMessage
+            val read: ArrowBuf => Unit = task match
+              case put: PutTask => put.read
+              case _            => _ => ()
+            drainPutStream(flightStream, 0L, read).map(_ => task)
           }
           .getOrElse(
             Left(
@@ -1338,12 +1437,16 @@ final class FlightProducerImpl(
           )
       finally putDrainSlots.release()
 
-  /** Drain and discard the DoPut request stream: half-closing without reading the client's
-    * parameter batches breaks its in-flight write ("UNAVAILABLE: io exception"). Each message comes
-    * as its size alone ([[PutMessages]]), so no value is ever loaded.
+  /** Drain the DoPut request stream, showing each message to `read`: half-closing without reading
+    * the client's parameter batches breaks its in-flight write ("UNAVAILABLE: io exception"). What
+    * comes is the message's size and its values as bytes ([[PutMessages]]), never a loaded batch.
     */
   @scala.annotation.tailrec
-  private def drainPutStream(flightStream: FlightStream, seen: Long): Either[Throwable, Unit] =
+  private def drainPutStream(
+      flightStream: FlightStream,
+      seen: Long,
+      read: ArrowBuf => Unit
+  ): Either[Throwable, Unit] =
     if !flightStream.next() then Right(())
     else
       val batch = PutMessages.sizeIn(flightStream.getLatestMetadata)
@@ -1351,14 +1454,101 @@ final class FlightProducerImpl(
       if total > maxPutDrainBytes then
         Left(
           CallStatus.INVALID_ARGUMENT
-            .withDescription("bound parameters are not supported")
+            .withDescription("bound parameters: too much data")
             .toRuntimeException()
         )
-      else drainPutStream(flightStream, total)
+      else
+        read(flightStream.getLatestMetadata)
+        drainPutStream(flightStream, total, read)
+
+  /** A DoPut task that looks at the parameter batches as they are drained, before it runs. */
+  private abstract class PutTask extends Runnable:
+    private val uploaded = new UploadedValues
+
+    def read(message: ArrowBuf): Unit = uploaded.batchIn(message) match
+      case Right(batch) => batch.filter(b => b.columns > 0 && b.rows > 0).foreach(take)
+      case Left(why)    => unreadable(why)
+
+    protected def take(batch: UploadedValues.Batch): Unit
+    protected def unreadable(why: String): Unit
+
+  /** An update, which takes no values: one that brings some is refused. */
+  private abstract class UpdateTask(ackStream: FlightProducer.StreamListener[PutResult])
+      extends PutTask:
+    @volatile private var values                          = false
+    protected def take(batch: UploadedValues.Batch): Unit = values = true
+    protected def unreadable(why: String): Unit           = values = true
+    def update(): Unit
+    def run(): Unit =
+      if values then ackStream.onError(badParameters("values cannot be bound to an update"))
+      else update()
+
+  /** Keeps the values a client bound to its prepared query, as the text its next Execute runs. */
+  private final class BindTask(
+      handle: String,
+      context: FlightProducer.CallContext,
+      ackStream: FlightProducer.StreamListener[PutResult],
+      // The `?` of the handle, None when the caller owns no such handle: nothing is read then.
+      takes: Option[Int]
+  ) extends PutTask:
+    private var rows                                                = 0L
+    private var first: Either[String, Vector[BoundStatement.Value]] = Right(Vector.empty)
+    private var failed                                              = Option.empty[String]
+
+    override def read(message: ArrowBuf): Unit = if takes.isDefined then super.read(message)
+
+    protected def unreadable(why: String): Unit = failed = failed.orElse(Some(why))
+
+    protected def take(batch: UploadedValues.Batch): Unit =
+      if rows == 0 && batch.rows == 1 then
+        takes.foreach { n =>
+          first =
+            if batch.columns != n then
+              Left(s"the statement takes $n parameters, ${batch.columns} were bound")
+            else batch.values()
+        }
+      // A claim, which may be any number.
+      rows = if batch.rows > Long.MaxValue - rows then Long.MaxValue else rows + batch.rows
+
+    def run(): Unit =
+      resolvePreparedCall(handle, context, "bind").flatMap { p =>
+        if p.exec.parameters == 0 && rows == 0 && failed.isEmpty then Right(())
+        else
+          failed
+            .toLeft(())
+            .flatMap(_ =>
+              if rows != 1 then Left(s"one row of values is supported, got $rows")
+              else first.flatMap(bindSelect(p.sql, _))
+            )
+            .filterOrElse(
+              text => preparedStatements.replace(handle, p.exec, p.exec.copy(bound = Some(text))),
+              "the statement changed while its values were bound; bind them again"
+            )
+            .left
+            .map(badParameters)
+            .map(_ => ())
+      } match
+        case Left(err) => ackStream.onError(err)
+        case Right(()) => ackStream.onCompleted()
+
+  override def acceptPutPreparedStatementQuery(
+      command: FlightSql.CommandPreparedStatementQuery,
+      context: FlightProducer.CallContext,
+      flightStream: FlightStream,
+      ackStream: FlightProducer.StreamListener[PutResult]
+  ): Runnable =
+    val handle   = command.getPreparedStatementHandle.toStringUtf8
+    val peer     = Option(context.peerIdentity()).getOrElse("anonymous")
+    val prepared = ownedPrepared(handle, peer, "bind")
+    // A bind that fails must not leave the values of the one before it.
+    prepared
+      .filter(_.bound.isDefined)
+      .foreach(p => preparedStatements.replace(handle, p, p.copy(bound = None)))
+    new BindTask(handle, context, ackStream, prepared.map(_.parameters))
 
   /** Literal executeUpdate entrypoint: run the SQL through the router and ack the affected-row
-    * count as a DoPutUpdateResult. Bound parameters are never read: [[acceptPut]] has already
-    * drained `flightStream`, so this does not touch it.
+    * count as a DoPutUpdateResult. [[acceptPut]] has already drained `flightStream`, so this does
+    * not touch it; values sent with it are refused ([[UpdateTask]]).
     */
   override def acceptPutStatement(
       command: FlightSql.CommandStatementUpdate,
@@ -1368,8 +1558,8 @@ final class FlightProducerImpl(
   ): Runnable =
     val sql  = command.getQuery
     val peer = Option(context.peerIdentity()).getOrElse("anonymous")
-    new Runnable:
-      def run(): Unit =
+    new UpdateTask(ackStream):
+      def update(): Unit =
         liveSession(
           peer,
           noContext(peer, _ => "no pool bound to session; authenticate first")
@@ -1394,8 +1584,7 @@ final class FlightProducerImpl(
 
   /** Prepared-update entrypoint: Arrow JDBC / ADBC / DBeaver prepare every statement, so literal
     * DML lands here rather than [[acceptPutStatement]]. Replays the Prepare-time SQL and acks the
-    * count. Literal updates only: bound parameters are never read, as [[acceptPut]] has already
-    * drained `flightStream`, so this does not touch it.
+    * count. Literal updates only: values sent with one are refused ([[UpdateTask]]).
     */
   override def acceptPutPreparedStatementUpdate(
       command: FlightSql.CommandPreparedStatementUpdate,
@@ -1404,8 +1593,8 @@ final class FlightProducerImpl(
       ackStream: FlightProducer.StreamListener[PutResult]
   ): Runnable =
     val handle = command.getPreparedStatementHandle.toStringUtf8
-    new Runnable:
-      def run(): Unit =
+    new UpdateTask(ackStream):
+      def update(): Unit =
         resolvePreparedCall(handle, context) match
           case Left(err) => ackStream.onError(err)
           case Right(p)  =>

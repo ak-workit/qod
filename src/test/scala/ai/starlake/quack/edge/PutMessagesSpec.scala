@@ -51,6 +51,29 @@ class PutMessagesSpec extends AnyFlatSpec with Matchers:
     sizeOf(got) shouldBe message.length
   }
 
+  it should "keep the values up to a limit when asked, and refuse a size they lie about" in {
+    val header = Array.tabulate[Byte](5)(_.toByte)
+    val body   = Array.tabulate[Byte](9)(i => (i + 50).toByte)
+    val data   = Flight.FlightData
+      .newBuilder()
+      .setFlightDescriptor(command)
+      .setDataHeader(ByteString.copyFrom(header))
+      .setDataBody(ByteString.copyFrom(body))
+    def metadata(message: Array[Byte]) = Flight.FlightData
+      .parseFrom(PutMessages.commandOnly(new ByteArrayInputStream(message), keepValues = true))
+      .getAppMetadata
+      .toByteArray
+    val got = metadata(data.build().toByteArray)
+    got.slice(8, 24) shouldBe Array[Byte](5, 0, 0, 0, 0, 0, 0, 0) ++ header ++ new Array[Byte](3)
+    got.drop(24) shouldBe body
+    val over = data.setDataBody(ByteString.copyFrom(new Array[Byte](PutMessages.MaxValueBytes)))
+    metadata(over.build().toByteArray).length should be < 16
+    for tag <- List(Seq(0x12), Seq(0xc2, 0x3e)); length <- List(0x07, 0x0f) do
+      val lie = (tag ++ Seq(0xff, 0xff, 0xff, 0xff, length)).map(_.toByte).toArray
+      intercept[StatusRuntimeException](metadata(lie)).getStatus.getCode shouldBe
+        Status.Code.INVALID_ARGUMENT
+  }
+
   it should "count a message with no command, an empty one included" in {
     val values =
       Flight.FlightData.newBuilder().setDataBody(ByteString.copyFrom(new Array[Byte](300))).build()

@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Flight SQL clients can bind values to a `?` in a query.** One `SELECT`, one row of values: text,
+  numbers, booleans, dates, times, timestamps, UUIDs and NULL, and a list for `IN ?` or `IN (?)`.
+  The manager writes the values into the statement as literals before any check, so grants, row
+  policies, column policies and the metadata filter judge the query that runs. JDBC can bind text
+  only. History and audit show the `?`, mark that values were bound and keep only the kind of an
+  error, or the whole text of a refusal that names a table or a function. A `?` cannot be an
+  argument of a table function that reads something, so a value never chooses what a statement
+  reads. A bind takes at most 1000 parameters, 10000 list values and 1 MiB of text, and the finished
+  statement at most 4 MiB.
 - **Admins can list and revoke a user's personal access tokens.** A tenant admin does so for their
   own tenant's users, a superuser for anyone, on `POST /api/user/pat/list` and `revoke`, with
   `qod user pat list` and `revoke`, or from the Users table of the console. A revoke also ends the
@@ -129,6 +138,8 @@
   for a cancelled stream, a closed or reset connection and the new cancel action, never for a write
   or a request of several statements, which may have committed. The stored history and the usage
   counts keep the `ok` row alone, as they do for a kill part way.
+- **Values sent with a Flight SQL update are refused.** They were dropped without a word and the
+  statement ran without them.
 - **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
   rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
   locked, demoted or deleted, or whose password had been reset, could go on administering, create
