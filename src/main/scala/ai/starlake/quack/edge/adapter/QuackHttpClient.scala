@@ -546,7 +546,7 @@ object QuackHttpClient:
     val Prefix: String = "the node refused the statement's session handle: "
 
     private def shown(nodeError: String): String =
-      NodeHandles.withoutUnavailableMarkers(NodeHandles.refusalText(nodeError))
+      NodeHandles.withoutMarkers(NodeHandles.refusalText(nodeError))
 
     /** The node's answer when `err` is a refused session handle, which [[QuackHttpClient.query]]
       * fails as Transient (another node may take the statement): the health probe tells it apart

@@ -490,7 +490,7 @@ together; a table read twice has its columns joined. Whatever cuts a text or an 
 `truncated`. A new refusal in `AuthzDecider` or the
 router names its `AccessLog.Rule`, else it reads as `node`. A refusal the node makes alone gets its
 rule from its exact text (`AccessLog.nodeRule`), so a changed text in qod-node changes there too. A
-policy rule is never read from the parse screen's form, which a user's `error()` can copy. The record
+policy rule is never read from the parse screen's form, as the screen knows no policy. The record
 travels on `RouterFailure.AccessDenied.access`, so a refused Prepare probe can write it: log
 `reason`, never the failure as a whole.
 
@@ -511,7 +511,19 @@ the same text; a multi-statement submission so refused is answered `INVALID_ARGU
 as a whole: the statements before the refused one may have run" (`FlightSqlRouter.BatchNotRetried`).
 Every other node refusal reads `QoD: <reason>`, is permanent and is booked as a denial
 (`FlightSqlRouter.isNodeRefusal`: Flight `UNAUTHORIZED`, `access denied: Permission Error: QoD:
-...`, history status `denied`, a `data-denial` audit event). qod-node
+...`, history status `denied`, a `data-denial` audit event). What proves one is never its wording
+(GHSA-5hr3-8x93-gfhp). A plan's refusal is DuckDB's Permission Error, a type no user's text gives an
+error. The parse screen's reaches the manager as quack's Invalid Input Error, `Authorization callback
+failed: Permission Error: QoD: ...`, which `error('...')` spells to the letter, in a view someone else
+reads too, so qod-node ends each with ` (qod-refused <nonce>.<mac>)` (`RefusedMarker`, added in
+`ScreenFunction`, the one place a content refusal leaves the screen, after a `qod-retry` marker if
+any) and the router books it only with the marker of that very statement on that node
+(`NodeKeys.marksRefused`), stripping it; without one it is the user's error, `permanent`. A refusal
+the node raises under any other error type needs that marker too. `FlightSqlRouter.readNodeError` is
+the one place a node's permanent error is read, for both tries and both doors, after
+`FlightSqlRouter.plainRefusal` undid the JSON `errors_as_json` makes of a refusal (any user may set
+it, and a tenant admin's initSql for the whole node). `readsAsRefusal` goes by wording alone and only
+picks a distributed run's reason. qod-node
 resolves a `QOD_INTERNAL_URL` host name once per 30 s per name (single-flight, stale addresses served
 for 1 s after a failed refresh), outside the decide deadline. The policy version is
 `qodstate_tenant.policy_version` (Liquibase `0050`, values from the global

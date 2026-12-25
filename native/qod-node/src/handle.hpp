@@ -209,7 +209,8 @@ struct Handle {
 //! so such a node never serves. Version 14 is protocol 16's: the spawn script that starts the node attaches a
 //! catalog kept in its own Postgres schema (the metastore's metadataSchema) there and nowhere else, and a
 //! protocol 15 node's script ignores that key and attaches the database's public schema, where DuckLake then
-//! creates an empty catalog holding the real lake's data path, so such a node never serves.
+//! creates an empty catalog holding the real lake's data path, so such a node never serves. It also ends no
+//! refusal of its parse screen with a marker (RefusedMarker), without which the manager books none as a denial.
 constexpr int64_t kHandleVersion = 14;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the

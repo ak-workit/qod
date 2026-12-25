@@ -90,8 +90,9 @@ object EngineReasons:
     * credential that expired, all after `QoD: exchange_send_failed: <node>: `), a column the
     * exchange cannot carry, a node without the exchange. Each is read on its prefix, right after
     * DuckDB's `<type> Error: `: plan 4's texts are plain, never DuckDB's JSON. Then a refusal of
-    * the caller's statement (`task_refused`, never a denial), anything else `task_failed`. An
-    * interrupt is no reason ([[interrupted]]). The text is read here only, never shown or logged.
+    * the caller's statement (`task_refused`, never a denial, so its wording is enough), anything
+    * else `task_failed`. An interrupt is no reason ([[interrupted]]). The text is read here only,
+    * never shown or logged.
     */
   def ofTask(message: String): String =
     val m    = Option(message).getOrElse("")
@@ -101,7 +102,7 @@ object EngineReasons:
     else if text.startsWith("QoD: qod_exchange_send cannot carry a column of type ") then
       ExchangeType
     else if text.startsWith("QoD: no_exchange") then NoExchange
-    else if FlightSqlRouter.isNodeRefusal(m, verifiedUnavailable = false) then TaskRefused
+    else if FlightSqlRouter.readsAsRefusal(m) then TaskRefused
     else TaskFailed
 
   /** `m` past DuckDB's `<type> Error: ` (a type holds no colon), or `m` itself without one. */

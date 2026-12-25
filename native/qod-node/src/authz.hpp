@@ -41,6 +41,18 @@ constexpr const char *kUnavailableMarkerLabel = "qod-authz-unavailable/v1|";
 //! file location a user typed included, is a denial.
 std::string UnavailableMarker(const std::string &key, const std::string &nonce);
 
+//! What the MAC of a screen refusal's marker covers before the handle's nonce; the manager computes the
+//! same (NodeHandles.RefusedMarkerLabel). A label of its own, so neither marker passes for the other.
+constexpr const char *kRefusedMarkerLabel = "qod-authz-refused/v1|";
+
+//! The marker that ends every refusal of the parse screen: ` (qod-refused <nonce>.<mac>)`, made as
+//! UnavailableMarker is. quack answers what its authorization callback raises as an Invalid Input Error
+//! that starts "Authorization callback failed: ", which a user's error() can spell, so the manager books
+//! that shape as a denial only with the marker of a handle minted for the statement
+//! (NodeKeys.marksRefused). A plan's refusal needs none: it reaches the manager as DuckDB's Permission
+//! Error, a type no user's text can take.
+std::string RefusedMarker(const std::string &key, const std::string &nonce);
+
 //! Milliseconds since the epoch.
 using Clock = std::function<int64_t()>;
 int64_t SystemNowMs();

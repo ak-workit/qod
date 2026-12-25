@@ -246,6 +246,17 @@
   public addresses or are listed in `QOD_OPA_PRIVATE_HOSTS` (empty by default). Otherwise the
   tenant's users are refused as when OPA is unreachable, and the manager's log names the host and
   the setting. `QOD_OPA_URL` is not affected.
+- **A user can no longer write a false denial into the history and the audit, or keep a real one
+  out** (GHSA-5hr3-8x93-gfhp). Nothing was readable that should not have been: only the records
+  were wrong.
+  - `error('...')` with the words of a node's refusal was recorded as a denial (history status
+    `denied`, audit event `sql.denied`) with text the user chose, also under the name of anyone who
+    read a view that calls it. The node now signs the refusals it makes before a statement is
+    planned, and the manager records those only with that signature. Such an `error()` is recorded
+    as the failed statement it is (`permanent`), and the client gets it as an error, not as a
+    denied access.
+  - After `SET errors_as_json = true`, which any user can send, a real denial was recorded as
+    `permanent` and wrote no audit event. It is now a denial, with its plain text.
 
 ## 0.19.0
 

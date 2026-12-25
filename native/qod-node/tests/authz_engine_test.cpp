@@ -92,16 +92,29 @@ void TagAsQuackSession(duckdb::Connection &con) {
 
 int64_t now_ms = 1761200000000;
 
-//! Records a failure unless `error` ends with the "authorization unavailable" marker of `handle`'s nonce
-//! under the tests' node key (qod::UnavailableMarker): the manager honors the refusal only with it.
-void ExpectMarkedFor(const std::string &error, const std::string &handle, const std::string &what) {
-	auto nonce = qod::VerifyHandle(handle, kKey, kNode, now_ms).nonce;
-	auto marker = qod::UnavailableMarker(kKey, nonce);
+//! Records a failure unless `error` ends with `marker`.
+void ExpectEndsWith(const std::string &error, const std::string &marker, const std::string &what) {
 	if (error.size() < marker.size() || error.compare(error.size() - marker.size(), marker.size(), marker) != 0) {
 		std::cerr << "FAIL: " << what << ": \"" << error << "\" does not end with the marker of its handle"
 		          << std::endl;
 		failures++;
 	}
+}
+
+std::string NonceOf(const std::string &handle) {
+	return qod::VerifyHandle(handle, kKey, kNode, now_ms).nonce;
+}
+
+//! Records a failure unless `error`, a plan's refusal, ends with the "authorization unavailable" marker of
+//! `handle`'s nonce under the tests' node key (qod::UnavailableMarker): the manager honors it only with it.
+void ExpectMarkedFor(const std::string &error, const std::string &handle, const std::string &what) {
+	ExpectEndsWith(error, qod::UnavailableMarker(kKey, NonceOf(handle)), what);
+}
+
+//! Records a failure unless `error`, the parse screen's refusal, ends with the refusal marker of `handle`'s
+//! nonce (qod::RefusedMarker): the manager books quack's wrapping of it as a denial only with it.
+void ExpectScreenMarkedFor(const std::string &error, const std::string &handle, const std::string &what) {
+	ExpectEndsWith(error, qod::RefusedMarker(kKey, NonceOf(handle)), what);
 }
 
 //! What the stand-in decision endpoint was asked: (principal id, policy version, description), oldest
@@ -397,6 +410,8 @@ int main() {
 	            "the same location again");
 	Check("", replica.Requests() != asked + 1, "", "is asked again: screen verdicts are never cached");
 	refuse_locations = true;
+	ExpectScreenMarkedFor(ErrorOf(internal, ScreenCall("c-judy", "SELECT * FROM read_csv('s3://other/x.csv')")),
+	                      judy_handle, "the replica's refusal is marked");
 	ExpectQuery(internal, ScreenCall("c-judy", "SELECT * FROM read_csv('s3://other/x.csv')"),
 	            "QoD: s3://other/x.csv is outside the tenant's authorized locations", "a location the replica refuses");
 	refuse_locations = false;
@@ -404,6 +419,14 @@ int main() {
 	ExpectQuery(internal, ScreenCall("c-judy", "SELECT * FROM read_csv('x.csv')"), "QoD: x.csv ",
 	            "a relative path is refused on the node");
 	ExpectQuery(internal, ScreenCall("c-judy", "DESCRIBE t"), "reserved to superusers", "a content rule");
+	// Every refusal of the screen ends with the marker of the handle the statement runs under: a content
+	// rule's, a location's and, above, the replica's.
+	ExpectScreenMarkedFor(ErrorOf(internal, ScreenCall("c-judy", "DESCRIBE t")), judy_handle,
+	                      "a content rule's refusal is marked");
+	ExpectScreenMarkedFor(ErrorOf(internal, ScreenCall("c-judy", "SELECT * FROM read_csv('x.csv')")), judy_handle,
+	                      "a location's refusal is marked");
+	Check("", ErrorOf(internal, ScreenCall("c-none", "SELECT 1")).find("qod-refused") != std::string::npos, "",
+	      "a connection with no principal has no handle to mark for");
 	// Decision 23: a user's secret, in any storage, and the settings an S3 request is signed with.
 	ExpectQuery(internal, ScreenCall("c-judy", "CREATE OR REPLACE SECRET qod_uc_0123abcd IN connection (TYPE s3)"),
 	            "QoD: secrets are reserved to superusers", "a user's connection secret");
@@ -472,7 +495,9 @@ int main() {
 	auto kim_error = ErrorOf(internal, ScreenCall("c-kim", "SELECT * FROM read_csv('s3://acme-etl/in/x.csv')"));
 	Check(kim_error, !kim_error.empty(), "QoD: authorization unavailable, retry",
 	      "no verdict, no statement, and the client may retry");
-	ExpectMarkedFor(kim_error, kim_handle, "the screen's unavailable refusal carries kim's handle's marker");
+	ExpectEndsWith(kim_error,
+	               qod::UnavailableMarker(kKey, NonceOf(kim_handle)) + qod::RefusedMarker(kKey, NonceOf(kim_handle)),
+	               "the screen's unavailable refusal carries both of kim's handle's markers");
 	{
 		// A replica that answers 503: retryable too, with what it said.
 		qod_test::TestHttpServer busy([](const qod_test::HttpRequest &) {
@@ -490,11 +515,17 @@ int main() {
 		Check(lou_error, !lou_error.empty(),
 		      "QoD: authorization unavailable, retry: authorization context expired; retry (qod-retry ",
 		      "a 503 is retryable, with what the replica said before the marker");
-		ExpectMarkedFor(lou_error, lou_handle, "and the marker is lou's handle's");
+		ExpectEndsWith(lou_error,
+		               qod::UnavailableMarker(kKey, NonceOf(lou_handle)) +
+		                   qod::RefusedMarker(kKey, NonceOf(lou_handle)),
+		               "and the markers are lou's handle's");
 	}
 	MintSpec root_screen = superuser;
 	root_screen.replica = replica.Url();
-	ExpectQuery(internal, ScreenCall("c-root", Prelude(MintWith(root_screen))), "", "a superuser's prelude");
+	auto root_handle = MintWith(root_screen);
+	ExpectQuery(internal, ScreenCall("c-root", Prelude(root_handle)), "", "a superuser's prelude");
+	ExpectScreenMarkedFor(ErrorOf(internal, ScreenCall("c-root", "SELECT * FROM __qod_x.main.t")), root_handle,
+	                      "a superuser's refusal of a reserved catalog is marked too");
 	asked = replica.Requests();
 	ExpectQuery(internal, ScreenCall("c-root", "SELECT * FROM read_csv('x.csv')"), "",
 	            "a superuser's statement skips the content rules");
@@ -579,7 +610,10 @@ int main() {
 	ExpectMarkedFor(frank_error, frank_handle, "the plan's unavailable refusal carries frank's handle's marker");
 	auto forbidden_error = ErrorOf(frank, "SELECT * FROM forbidden");
 	Check(forbidden_error, !forbidden_error.empty(), "QoD: denied by test", "a refused verdict");
-	Check("", forbidden_error.find("qod-retry") != std::string::npos, "", "carries no marker");
+	Check("",
+	      forbidden_error.find("qod-retry") != std::string::npos ||
+	          forbidden_error.find("qod-refused") != std::string::npos,
+	      "", "a plan's refusal carries no marker: DuckDB's own Permission Error tells it");
 	ExpectQuery(internal, "SELECT count(*) FROM unavailable", "does not exist", "and nothing ran");
 	// Transaction control is decided like any statement, and runs under its allow.
 	ExpectQuery(frank, "BEGIN", "", "frank opens a transaction");

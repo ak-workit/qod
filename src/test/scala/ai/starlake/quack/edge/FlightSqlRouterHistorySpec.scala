@@ -446,10 +446,22 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def refusedBy(message: String) = {
+  /** The record of a statement whose node answers `message`; `screened`: with the marker qod-node
+    * ends its parse screen's refusals with.
+    */
+  private def refusedBy(message: String, screened: Boolean = false) = {
+    import ai.starlake.quack.edge.authz.{HandleInspector, NodeHandles}
+    val (_, keys)                = rulesKeys()
+    val marker                   = new java.util.concurrent.atomic.AtomicReference("")
     val (router, journal, store) = setupWithJournal(
-      stub = () => QuackResponse.Failed(QuackError.Permanent(message), 1L),
-      recordAccess = true
+      stub = () => QuackResponse.Failed(QuackError.Permanent(message + marker.get), 1L),
+      recordAccess = true,
+      keys = keys,
+      node = Option.when(screened) { prelude =>
+        val handle               = HandleInspector.payload(prelude).hcursor
+        def field(names: String) = handle.get[String](names).fold(e => throw e, identity)
+        marker.set(NodeHandles.refusedMarker(keys.key(field("node")), field("nonce")))
+      }
     )
     router
       .execute("ref-6", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
@@ -475,12 +487,18 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       "function my_fn is not classified"                                  -> "unclassified",
       "s3://other/x.parquet is outside the tenant's authorized locations" -> "fileLocation"
     )
-    // A user's error() can copy the screen's form, so no policy rule is read from it.
+    // The screen knows no policy, so no policy rule is read from its form.
     val expected = policies.map((text, name) => (Plain + text, name)) ++
       policies.map((text, _) => (Screen + text, "node")) ++
       List(Plain, Screen).flatMap(prefix => others.map((text, name) => (prefix + text, name)))
     expected.foreach { (text, name) =>
-      withClue(text)(refusedBy(text) shouldBe List("denied" -> rule(name)))
+      withClue(text) {
+        refusedBy(text, screened = text.startsWith(Screen)) shouldBe List("denied" -> rule(name))
+      }
+    }
+    // A user's error() can copy the screen's form, but not its marker: no refusal, so no rule.
+    others.foreach { (text, _) =>
+      withClue(text)(refusedBy(Screen + text) shouldBe List("permanent" -> None))
     }
     // A text that only quotes one, or says more than it, names no rule.
     List(
