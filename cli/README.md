@@ -54,6 +54,24 @@ pins a different release; extra arguments are passed through to the jar's
 demo subcommand. To serve your own data instead (persistent, secure defaults,
 no external Postgres), use `qod serve <target>`.
 
+## Serve your own data
+
+`qod serve <target>` takes a `.duckdb` file, a parquet or csv file, a directory
+of them, a quoted glob or a remote prefix. In a directory, each file and each
+subdirectory becomes a view. A subdirectory's view reads its parquet or its csv
+files at any depth. One holding both is served as parquet, with a warning that
+names a csv file left out.
+
+Without `--name`, a glob is named after its pattern: `'lake/sales_*.parquet'` is
+`sales`, `'lake/*.parquet'` is `lake`. A path that exists is always taken as a
+path, even with `[` or `*` in its name.
+
+A pool serves one database, and the default pool is `bi`: give a second target
+its own, `qod serve ./other.duckdb --pool other`.
+
+If a manager already runs on the port, `qod serve` adds your data to it. If
+another program answers there, it stops with an error.
+
 ## Run a manager
 
 `qod start` boots a real manager against your own Postgres (pointed at by
@@ -145,6 +163,14 @@ named `default`.
 `QOD_DATA_DIR` moves the durable state (embedded Postgres, DuckLake data,
 certificates) away from the platform user data dir; with `QOD_CONFIG_FILE` it
 gives a fully separate install.
+
+The embedded Postgres of `qod serve` is PostgreSQL 18. A data folder that an
+earlier release made with PostgreSQL 14 is moved at its first start, once, and
+the old one is kept beside it as `pgdata-14`: delete it once you are satisfied,
+as it holds passwords and keys. The move needs free disk for a second copy plus
+512 MB, and downloads the PostgreSQL 14 programs (27 to 97 MB), deleted
+afterwards. Without network access, or on a Linux with a glibc older than 2.34,
+set `QOD_PG14_BIN` to the `bin` folder of a PostgreSQL 14 you installed.
 
 | Setting | Env var | Default | Notes |
 |---|---|---|---|

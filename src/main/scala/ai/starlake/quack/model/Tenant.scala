@@ -47,7 +47,12 @@ final case class Tenant(
       * authorizations and every grant's token. Written only by
       * `ControlPlaneStore.updateTenantMcpOAuthDisabled` and `OAuthGrantStore.setTenantOptOut`.
       */
-    mcpOAuthDisabled: Boolean = false
+    mcpOAuthDisabled: Boolean = false,
+    /** Whether statement history records why this tenant's statements were allowed or refused
+      * (Liquibase 0072); None: as `telemetry.accessDecisions` says. Written only by
+      * `ControlPlaneStore.updateTenantAccessDecisions`.
+      */
+    accessDecisions: Option[Boolean] = None
 ):
 
   /** Redact `authClientSecret` so no `s"$tenant"` log line (or exception message built from one)
@@ -59,8 +64,15 @@ final case class Tenant(
     s"Tenant(id=$id,displayName=$displayName,disabled=$disabled,authProvider=$authProvider," +
       s"authConfig=$authConfig,acl=$acl,authClientSecret=${authClientSecret
           .map(_ => FederatedSecret.RedactedMarker)},patMaxTtlSec=$patMaxTtlSec," +
-      s"mcpOAuthDisabled=$mcpOAuthDisabled)"
+      s"mcpOAuthDisabled=$mcpOAuthDisabled,accessDecisions=$accessDecisions)"
 
 object Tenant:
+  /** The wire modes of [[Tenant.accessDecisions]]. */
+  val AccessDecisionModes: Map[String, Option[Boolean]] =
+    Map("on" -> Some(true), "off" -> Some(false), "default" -> None)
+
+  def accessDecisionMode(stored: Option[Boolean]): String =
+    stored.fold("default")(on => if on then "on" else "off")
+
   val ValidAuthProviders: Set[String] =
     Set("db", "keycloak", "google", "azure", "aws")

@@ -13,7 +13,8 @@
 # CLI, libduckdb in DUCKDB_CACHE_DIR, and the extensions a node cannot install itself, autoinstall
 # being off on nodes), this commit's qod-node in the {bin,lib} layout a manager installs (built by
 # qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
-# Iceberg REST fixture, the duckdb-quack submodule, opa and uv (PowerShell is on the runner).
+# Iceberg REST fixture, the duckdb-quack submodule, opa, uv and the PostgreSQL 14 programs that move
+# a `qod serve` data folder (PowerShell is on the runner).
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
 # OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
@@ -90,7 +91,7 @@ jobs:
           submodules: recursive
 
       - name: Set up Temurin 25
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
@@ -102,7 +103,7 @@ jobs:
       # The ADBC client specs (FlightMetadataSchemaSpec, SchemaProbeAdbcSpec, ...) run Python
       # clients through uv. setup-uv publishes no floating major tag, hence the full version.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Read the DuckDB pin
         run: |
@@ -175,6 +176,16 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/opa"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/opa" version
+
+      # The package and sha256 `qod serve` itself uses, through its own code. EmbeddedMigrationSpec
+      # makes its PostgreSQL 14 folders with it.
+      - name: Install the PostgreSQL 14 programs
+        run: |
+          set -euo pipefail
+          cd cli
+          bin="$(uv run python -c 'import pathlib, sys; from qod_cli import launcher; print(launcher.ensure_postgres14(pathlib.Path(sys.argv[1]), echo=lambda line: None))' "$RUNNER_TEMP")"
+          "$bin/postgres" --version
+          echo "QOD_PG14_BIN=$bin" >> "$GITHUB_ENV"
 
       - name: Start the Iceberg REST fixture
         run: docker compose -f scripts/fixtures/iceberg-fixture.yml up -d --wait
@@ -289,6 +300,58 @@ jobs:
       - name: Tear the fixture down
         if: always()
         run: docker compose -f scripts/fixtures/iceberg-fixture.yml down -v
+
+  # The move of a `qod serve` data folder on Windows, where an open file cannot be renamed, or
+  # appended to by another program.
+  embedded-postgres-windows:
+    name: embedded PostgreSQL move (Windows)
+    if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      SBT_OPTS: "-Xss8M -Xmx4G"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Temurin 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: sbt
+
+      - name: Setup sbt launcher
+        uses: sbt/setup-sbt@v1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The packages and checksums the CLI itself uses, through its own code.
+      - name: Install the PostgreSQL 14 programs and the DuckDB CLI
+        run: |
+          set -euo pipefail
+          pip install -e ./cli
+          python - "$RUNNER_TEMP" <<'EOF'
+          import os
+          import pathlib
+          import sys
+
+          from qod_cli import launcher
+
+          cache = pathlib.Path(sys.argv[1])
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"QOD_PG14_BIN={launcher.ensure_postgres14(cache)}\n")
+          with open(os.environ["GITHUB_PATH"], "a") as path:
+              path.write(f"{launcher.ensure_duckdb_cli(cache)}\n")
+          EOF
+
+      - name: Move a PostgreSQL 14 folder
+        run: sbt -no-colors "testOnly *EmbeddedMigrationSpec *EmbeddedDataFolderSpec"
 
   ui:
     name: ui (vitest)

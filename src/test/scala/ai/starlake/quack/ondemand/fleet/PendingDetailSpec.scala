@@ -15,7 +15,9 @@ class PendingDetailSpec extends AnyFlatSpec with Matchers:
       assigned: Option[String] = None,
       silent: Long = 0,
       mem: Option[Long] = Some(4L << 30),
-      labels: Map[String, String] = Map.empty
+      labels: Map[String, String] = Map.empty,
+      qod: Option[String] = None,
+      protocol: Option[Int] = None
   ) = FleetServerRow(
     name = name,
     advertiseHost = "10.0.0.1",
@@ -29,7 +31,7 @@ class PendingDetailSpec extends AnyFlatSpec with Matchers:
     lastHeartbeatAt = Instant.EPOCH,
     silentSeconds = silent,
     claimAgeSeconds = None,
-    qodVersion = None,
+    qodVersion = qod,
     os = None,
     duckdbVersion = None,
     cpus = None,
@@ -43,7 +45,8 @@ class PendingDetailSpec extends AnyFlatSpec with Matchers:
     approvedBy = None,
     sourceAddr = None,
     approvedSource = None,
-    labels = labels
+    labels = labels,
+    nodeProtocol = protocol
   )
 
   private val live: FleetServerRow => ServerLiveness =
@@ -129,9 +132,32 @@ class PendingDetailSpec extends AnyFlatSpec with Matchers:
       "memory or lower the pool's memory request"
   }
 
-  "precedence" should "rank none_match, then none_fits, then none_free, then anything else" in {
-    List("none_match", "none_fits", "none_free", "other").map(PendingDetail.precedence) shouldBe
-      List(0, 1, 2, 3)
-    List("none_free", "other", "none_match", "none_fits").sortBy(PendingDetail.precedence) shouldBe
-      List("none_match", "none_fits", "none_free", "other")
+  "describe (none_upgraded)" should "name the free servers of another release" in {
+    val wanted = ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol
+    val rows   = List(
+      row("old", qod = Some("0.19.0")),
+      row("older", qod = Some("0.18.0"), protocol = Some(wanted - 1)),
+      row("current", protocol = Some(wanted)),
+      row("away", silent = 10000, qod = Some("0.19.0"))
+    )
+    PendingDetail.describe("none_upgraded", rows, live, None) shouldBe
+      s"no free server runs this release's qod fleet join (node protocol $wanted): " +
+      s"old (qod 0.19.0, node protocol not reported), older (qod 0.18.0, node protocol " +
+      s"${wanted - 1}): upgrade qod on a server and restart its qod fleet join, or join a server " +
+      "that runs this release"
+  }
+
+  it should "say so without a list when no free server is left to name" in {
+    PendingDetail.describe("none_upgraded", Nil, live, None) shouldBe
+      "no free server runs this release's qod fleet join (node protocol " +
+      s"${ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol}): upgrade qod " +
+      "on a server and restart its qod fleet join, or join a server that runs this release"
+  }
+
+  "precedence" should "rank none_upgraded, none_match, none_fits, none_free, then anything else" in {
+    List("none_upgraded", "none_match", "none_fits", "none_free", "other")
+      .map(PendingDetail.precedence) shouldBe List(0, 1, 2, 3, 4)
+    List("none_free", "other", "none_match", "none_upgraded", "none_fits")
+      .sortBy(PendingDetail.precedence) shouldBe
+      List("none_upgraded", "none_match", "none_fits", "none_free", "other")
   }

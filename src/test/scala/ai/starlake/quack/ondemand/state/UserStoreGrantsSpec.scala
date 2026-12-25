@@ -71,6 +71,17 @@ class UserStoreGrantsSpec extends AnyFlatSpec, Matchers, BeforeAndAfterAll:
     val gs =
       store.grantsForIdentity(LoginRealm.System, identity = s"$u-not-real", email = Some(email))
     gs.map(_.tenant) should contain(Some("t-grants-test"))
+    // The rows are the email's, which is what a session opened with them is checked under.
+    gs.flatMap(_.matchedEmail).distinct shouldBe List(email)
+  }
+
+  it should "name no matched email when the user name has rows" in {
+    requirePg()
+    val email = s"$u-m@example.com"
+    store.upsertUser(tenant = Some("t-realm-a"), username = email, plaintext = "x", kind = "admin")
+    val realm = LoginRealm.Tenant("t-realm-a")
+    store.grantsForIdentity(realm, email, None).map(_.matchedEmail) shouldBe List(None)
+    store.grantsForIdentity(realm, email, Some(email)).map(_.matchedEmail) shouldBe List(None)
   }
 
   // A password/role rotation through upsertUser must not silently flip a
@@ -131,7 +142,7 @@ class UserStoreGrantsSpec extends AnyFlatSpec, Matchers, BeforeAndAfterAll:
     // The realm's own email-keyed row is bound through the fallback.
     store.upsertUser(tenant = Some("t-realm-a"), username = email, plaintext = "x", kind = "admin")
     store.grantsForIdentity(LoginRealm.Tenant("t-realm-a"), name, Some(email)) shouldBe
-      List(UserGrant(Some("t-realm-a"), "admin"))
+      List(UserGrant(Some("t-realm-a"), "admin", matchedEmail = Some(email)))
   }
 
   it should "deny a tenant realm whose row is disabled, with no email fallback and no other realm's row" in {

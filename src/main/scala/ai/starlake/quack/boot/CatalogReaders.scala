@@ -1,5 +1,6 @@
 package ai.starlake.quack.boot
 
+import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.PgTls
 import ai.starlake.quack.ondemand.catalog.{DuckLakeCatalogReader, ReaderCacheSweeper}
 import ai.starlake.quack.split.SplitCatalog
@@ -100,6 +101,9 @@ object CatalogReaders:
       val reader = DuckLakeCatalogReader(meta, tls)
       Held(reader, new SplitCatalog(reader.dataSource, catalogKey(meta)))
 
-  /** The catalog database a SplitCatalog's caches are keyed by: its server and its name. */
+  /** The catalog a SplitCatalog's caches are keyed by: its server, its database and its metadata
+    * schema when the row names one.
+    */
   def catalogKey(meta: Map[String, String]): String =
-    s"${meta.getOrElse("pgHost", "")}:${meta.getOrElse("pgPort", "")}/${meta.getOrElse("dbName", "")}"
+    s"${meta.getOrElse("pgHost", "")}:${meta.getOrElse("pgPort", "")}/${meta.getOrElse("dbName", "")}" +
+      TenantDb.metadataSchema(meta).fold("")(s => s"/$s")

@@ -155,3 +155,15 @@ class EmbeddedControlPlaneSpec extends AnyFlatSpec with Matchers:
       ex.getMessage should include("already owns")
       ex.getMessage should include(dir.resolve("pgdata").toString)
     finally first.stop()
+
+  it should "refuse a folder of another major, or a backup alone, and start nothing on it" in:
+    List("pgdata" -> "run qod serve once on it", "pgdata-14" -> "is missing").foreach {
+      (name, said) =>
+        val dir = Files.createTempDirectory("qod-embedded-old")
+        Files.writeString(Files.createDirectories(dir.resolve(name)).resolve("PG_VERSION"), "14\n")
+        val ex = the[RuntimeException] thrownBy EmbeddedControlPlane.start(
+          EmbeddedPostgresConfig(enabled = true, port = freePort(), dataDir = dir.toString)
+        )
+        ex.getMessage should include(said)
+        dir.toFile.list().toList shouldBe List(name)
+    }

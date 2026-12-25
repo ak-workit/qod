@@ -50,10 +50,10 @@ object ModuleSystemSql:
     executor(caller, pool, sql).attempt.flatMap { outcome =>
       IO.blocking {
         val (status, answer): (String, Either[String, Unit]) = outcome match
-          case Left(t)                                    => ("error", Left(messageOf(t)))
-          case Right(Left(RouterFailure.AccessDenied(r))) => ("denied", Left(r))
-          case Right(Left(failure))                       => ("error", Left(failure.reason))
-          case Right(Right(result))                       =>
+          case Left(t)                                       => ("error", Left(messageOf(t)))
+          case Right(Left(RouterFailure.AccessDenied(r, _))) => ("denied", Left(r))
+          case Right(Left(failure))                          => ("error", Left(failure.reason))
+          case Right(Right(result))                          =>
             // Read to the end, so an error the node reports mid-result is the answer too.
             try
               while result.rows.loadNextBatch() do ()

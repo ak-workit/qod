@@ -107,6 +107,7 @@ object TelemetryEndpoints:
         Option[Int],
         Option[String],
         Option[String],
+        Option[Boolean],
         Option[String]
     ),
     (sttp.model.StatusCode, ErrorResponse),
@@ -125,6 +126,7 @@ object TelemetryEndpoints:
       .in(query[Option[Int]]("limit"))
       .in(query[Option[String]]("before"))
       .in(query[Option[String]]("after"))
+      .in(query[Option[Boolean]]("includeAccessDecision"))
       .in(authToken)
       .out(jsonBody[StatementSearchResponse])
 

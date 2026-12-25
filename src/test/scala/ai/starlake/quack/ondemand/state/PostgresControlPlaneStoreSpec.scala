@@ -488,6 +488,26 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.findUser(None, "root") should not be empty
   }
 
+  it should "read an account's row by its tenant and name" in withStore { store =>
+    store.upsertTenant(tenant)
+    val alice = store.upsertUserWithHash(Some("tenant-1"), "alice", "h1", "user")
+    val root  = store.upsertUserWithHash(None, "alice", "h2", "admin")
+
+    store.accountRow(Some("tenant-1"), "alice") shouldBe
+      Some(AccountRow(alice, "user", enabled = true, passwordHash = "h1"))
+    store.accountRow(None, "alice") shouldBe
+      Some(AccountRow(root, "admin", enabled = true, passwordHash = "h2"))
+    store.accountRow(Some("tenant-1"), "ALICE") shouldBe None
+    store.accountRow(Some("tenant-2"), "alice") shouldBe None
+    // It reaches logs through a Session or an exception, never with the hash.
+    store.accountRow(None, "alice").get.toString should not include "h2"
+
+    store.upsertUserWithHash(Some("tenant-1"), "alice", "h1", "user", enabled = false)
+    store.accountRow(Some("tenant-1"), "alice").map(_.enabled) shouldBe Some(false)
+    store.deleteUser(alice)
+    store.accountRow(Some("tenant-1"), "alice") shouldBe None
+  }
+
   it should "keep a tenant's users when its delete is refused" in withStore { store =>
     store.upsertTenant(tenant)
     store.upsertTenantDb(tenantDb)
@@ -973,3 +993,21 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
     store.replaceColumnPolicy(respelled) shouldBe true
     store.listColumnPolicies("r-1") shouldBe List(respelled)
   }
+
+  "a tenant's access decision setting" should
+    "round-trip, survive a tenant upsert and move no policy version" in withStore { store =>
+      store.upsertTenant(tenant)
+      def stored   = store.listTenants().find(_.id == tenant.id).flatMap(_.accessDecisions)
+      val versions = store.policyVersions()
+      stored shouldBe None
+      List(Some(true), Some(false)).foreach { on =>
+        store.updateTenantAccessDecisions(tenant.id, on)
+        stored shouldBe on
+        store.upsertTenant(tenant.copy(displayName = "renamed"))
+        stored shouldBe on
+      }
+      store.updateTenantAccessDecisions(tenant.id, None)
+      stored shouldBe None
+      store.updateTenantAccessDecisions("nope", Some(true))
+      store.policyVersions() shouldBe versions
+    }

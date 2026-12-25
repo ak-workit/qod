@@ -1,9 +1,10 @@
 import type { TenantDbKind } from './types';
 
-/** What only a superuser sets on a database: the keys that name its Postgres server. On a
-  * `duckdb-file` database `dbName` names a catalog in the file, no server, and stays the writer's. */
+/** What only a superuser sets on a database: the keys that name its Postgres server and the catalog
+  * there. On a `duckdb-file` database `dbName` names a catalog in the file, no server, and stays the
+  * writer's. */
 export function superuserKeys(kind: TenantDbKind): Set<string> {
-  const keys = new Set(['pgHost', 'pgPort', 'pgUser', 'pgPassword']);
+  const keys = new Set(['pgHost', 'pgPort', 'pgUser', 'pgPassword', 'metadataSchema']);
   if (kind !== 'duckdb-file') keys.add('dbName');
   return keys;
 }

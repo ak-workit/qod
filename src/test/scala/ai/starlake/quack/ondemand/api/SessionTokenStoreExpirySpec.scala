@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.ondemand.auth.SessionScope
 import org.scalatest.flatspec.AnyFlatSpec
@@ -48,7 +49,7 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   "get" should "return None for a token past its absolute exp" in {
     val (s, now) = fixture(maxLifetime = 10.minutes)
-    val token    = s.mintWithScope(baseProfile, baseScope)
+    val token    = s.mintFor(baseProfile, baseScope)
 
     s.get(token) shouldBe defined
     now.set(now.get().plusSeconds(11 * 60)) // 11 minutes
@@ -57,7 +58,7 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   it should "still admit a token mid-lifetime even after several reads" in {
     val (s, now) = fixture(maxLifetime = 10.minutes)
-    val token    = s.mintWithScope(baseProfile, baseScope)
+    val token    = s.mintFor(baseProfile, baseScope)
 
     // Multiple reads under the deadline - all admit. There's no sliding-
     // window any more, but the JWT keeps verifying until exp.
@@ -77,7 +78,7 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   "isAdmin / isSuperuser / canManage / scopeOf" should "all return falsy past exp" in {
     val (s, now) = fixture(maxLifetime = 5.minutes)
-    val token    = s.mintWithScope(
+    val token    = s.mintFor(
       baseProfile,
       SessionScope(superuser = true, manageableTenants = Set("t-a"))
     )
@@ -99,7 +100,7 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   "revoke" should "make a still-valid token unrecognised by every reader" in {
     val (s, _) = fixture()
-    val token  = s.mintWithScope(baseProfile, baseScope)
+    val token  = s.mintFor(baseProfile, baseScope)
     s.isAdmin(token) shouldBe true
 
     s.revoke(token)
@@ -111,14 +112,14 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   it should "sweep its own denylist entries past their exp" in {
     val (s, now) = fixture(maxLifetime = 5.minutes)
-    val token    = s.mintWithScope(baseProfile, baseScope)
+    val token    = s.mintFor(baseProfile, baseScope)
     s.revoke(token)
     s.revokedJtiCount shouldBe 1
 
     // Advance past the JWT's exp and revoke a second token -- the sweep
     // inside revoke() should drop the first entry.
     now.set(now.get().plusSeconds(10 * 60))
-    val later = s.mintWithScope(baseProfile, baseScope)
+    val later = s.mintFor(baseProfile, baseScope)
     s.revoke(later)
     s.revokedJtiCount shouldBe 1
   }
@@ -127,7 +128,7 @@ class SessionTokenStoreExpirySpec extends AnyFlatSpec, Matchers:
 
   "get" should "reject a JWT signed with a different secret" in {
     val (mintStore, _) = fixture()
-    val token          = mintStore.mintWithScope(baseProfile, baseScope)
+    val token          = mintStore.mintFor(baseProfile, baseScope)
 
     // Same lifetime, same clock, DIFFERENT secret.
     val readStore = new SessionTokenStore(

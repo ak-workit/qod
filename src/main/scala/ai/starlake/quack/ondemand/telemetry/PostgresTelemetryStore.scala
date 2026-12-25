@@ -71,6 +71,11 @@ final class PostgresTelemetryStore(
 
   private def orderOf(afterId: Option[Long]): String = if afterId.isDefined then "ASC" else "DESC"
 
+  /** `s` with each NUL, which Postgres refuses in any text, as U+FFFD. What a client sent lands in
+    * these rows, a refused statement's text included.
+    */
+  private def sanitize(s: String): String = s.replace('\u0000', '\uFFFD')
+
   override def appendAudit(events: List[AuditEvent]): Unit =
     if events.nonEmpty then
       serializedAppend(PostgresTelemetryStore.AuditAppendLock) { c =>
@@ -83,14 +88,14 @@ final class PostgresTelemetryStore(
           events.foreach { e =>
             ps.setTimestamp(1, Timestamp.from(e.ts))
             ps.setString(2, e.family)
-            ps.setString(3, e.actor)
+            ps.setString(3, sanitize(e.actor))
             ps.setString(4, e.actorRealm)
-            ps.setString(5, e.tenant.orNull)
+            ps.setString(5, e.tenant.map(sanitize).orNull)
             ps.setString(6, e.action)
-            ps.setString(7, e.target.orNull)
+            ps.setString(7, e.target.map(sanitize).orNull)
             ps.setString(8, e.outcome)
             ps.setString(9, e.origin)
-            ps.setString(10, e.detail.asJson.noSpaces)
+            ps.setString(10, e.detail.map((k, v) => sanitize(k) -> sanitize(v)).asJson.noSpaces)
             ps.setString(11, e.patId.orNull)
             ps.addBatch()
           }
@@ -232,18 +237,18 @@ final class PostgresTelemetryStore(
           "INSERT INTO qodstate_stmt_history" +
             " (ts, username, tenant, pool, node_id, sql, status, duration_ms, prepare_ms, error, pat_id," +
             " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker, tasks, compute_ms," +
-            " run_profile)" +
+            " run_profile, access_decision)" +
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?," +
-            " CAST(? AS jsonb))"
+            " CAST(? AS jsonb), CAST(? AS jsonb))"
         )
         try
           events.foreach { e =>
             ps.setTimestamp(1, Timestamp.from(e.ts))
-            ps.setString(2, e.username)
-            ps.setString(3, e.tenant)
-            ps.setString(4, e.pool)
+            ps.setString(2, sanitize(e.username))
+            ps.setString(3, sanitize(e.tenant))
+            ps.setString(4, sanitize(e.pool))
             ps.setString(5, e.nodeId)
-            ps.setString(6, e.sql)
+            ps.setString(6, sanitize(e.sql))
             ps.setString(7, e.status)
             ps.setLong(8, e.durationMs)
             ps.setObject(
@@ -251,9 +256,9 @@ final class PostgresTelemetryStore(
               e.prepareMs.map(java.lang.Long.valueOf).orNull,
               java.sql.Types.BIGINT
             )
-            ps.setString(10, e.error.orNull)
+            ps.setString(10, e.error.map(sanitize).orNull)
             ps.setString(11, e.patId.orNull)
-            ps.setString(12, e.tenantDb.orNull)
+            ps.setString(12, e.tenantDb.map(sanitize).orNull)
             ps.setString(13, e.shape.orNull)
             ps.setString(14, e.runMode)
             ps.setObject(
@@ -266,7 +271,7 @@ final class PostgresTelemetryStore(
               e.bytesRead.map(java.lang.Long.valueOf).orNull,
               java.sql.Types.BIGINT
             )
-            ps.setString(17, e.splitReason.orNull)
+            ps.setString(17, e.splitReason.map(sanitize).orNull)
             ps.setBoolean(18, e.pipelineBreaker)
             ps.setString(19, StatementTask.toJson(e.tasks).orNull)
             ps.setObject(
@@ -275,6 +280,7 @@ final class PostgresTelemetryStore(
               java.sql.Types.BIGINT
             )
             ps.setString(21, e.runProfile.orNull)
+            ps.setString(22, e.accessDecision.orNull)
             ps.addBatch()
           }
           ps.executeBatch()
@@ -336,15 +342,20 @@ final class PostgresTelemetryStore(
         if builtParts.isEmpty then ""
         else builtParts.map(_._1).mkString(" WHERE ", " AND ", "")
       val limitVal = math.max(1, math.min(q.limit, 500))
-      val sql      =
-        s"SELECT $StatementColumns" +
+      val access   =
+        if q.withAccessDecision then ", access_decision::text AS access_decision" else ""
+      val sql =
+        s"SELECT $StatementColumns$access" +
           s" FROM qodstate_stmt_history$whereSql ORDER BY id ${orderOf(q.afterId)} LIMIT $limitVal"
       val ps = c.prepareStatement(sql)
       try
         builtParts.foldLeft(1) { case (idx, (_, setter)) => setter(ps, idx) }
         val rs  = ps.executeQuery()
         val out = ListBuffer.empty[StatementRow]
-        while rs.next() do out += statementRowOf(rs, runProfile = None)
+        while rs.next() do
+          val decision =
+            if q.withAccessDecision then Option(rs.getString("access_decision")) else None
+          out += statementRowOf(rs, runProfile = None, accessDecision = decision)
         out.toList
       finally ps.close()
     }
@@ -358,13 +369,15 @@ final class PostgresTelemetryStore(
       try
         ps.setLong(1, id)
         val rs = ps.executeQuery()
-        if rs.next() then Some(statementRowOf(rs, runProfile = Option(rs.getString("run_profile"))))
+        if rs.next() then
+          val profile = Option(rs.getString("run_profile"))
+          Some(statementRowOf(rs, runProfile = profile, accessDecision = None))
         else None
       finally ps.close()
     }
 
-  /** The columns a statement row is read from (never `run_profile`, which only [[statementById]]
-    * reads).
+  /** The columns every statement row is read from. `run_profile`, which only [[statementById]]
+    * reads, and `access_decision`, which a search reads when asked, are not among them.
     */
   private val StatementColumns: String =
     "id, ts, username, tenant, pool, node_id, sql," +
@@ -372,7 +385,11 @@ final class PostgresTelemetryStore(
       " tenant_db, shape, run_mode, fragments, bytes_read, split_reason, pipeline_breaker," +
       " tasks::text AS tasks, compute_ms"
 
-  private def statementRowOf(rs: java.sql.ResultSet, runProfile: Option[String]): StatementRow =
+  private def statementRowOf(
+      rs: java.sql.ResultSet,
+      runProfile: Option[String],
+      accessDecision: Option[String]
+  ): StatementRow =
     def long(column: String): Option[Long] =
       val v = rs.getLong(column)
       if rs.wasNull() then None else Some(v)
@@ -403,7 +420,8 @@ final class PostgresTelemetryStore(
         pipelineBreaker = rs.getBoolean("pipeline_breaker"),
         tasks = StatementTask.fromJson(Option(rs.getString("tasks"))),
         computeMs = long("compute_ms"),
-        runProfile = runProfile
+        runProfile = runProfile,
+        accessDecision = accessDecision
       )
     )
 

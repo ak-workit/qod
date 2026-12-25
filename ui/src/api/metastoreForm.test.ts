@@ -6,11 +6,11 @@ const stored = { pgHost: 'pg.other', pgPort: '6000', pgUser: 'me', dbName: 'acme
 
 describe('superuserKeys', () => {
   it('holds every key that names a Postgres server', () => {
-    expect([...superuserKeys('ducklake')].sort()).toEqual(['dbName', 'pgHost', 'pgPassword', 'pgPort', 'pgUser']);
+    expect([...superuserKeys('ducklake')].sort()).toEqual(['dbName', 'metadataSchema', 'pgHost', 'pgPassword', 'pgPort', 'pgUser']);
     expect(superuserKeys('memory').has('dbName')).toBe(true);
   });
   it('leaves dbName to the writer of a duckdb-file, whose catalog it names', () => {
-    expect([...superuserKeys('duckdb-file')].sort()).toEqual(['pgHost', 'pgPassword', 'pgPort', 'pgUser']);
+    expect([...superuserKeys('duckdb-file')].sort()).toEqual(['metadataSchema', 'pgHost', 'pgPassword', 'pgPort', 'pgUser']);
   });
 });
 
@@ -42,6 +42,11 @@ describe('metastoreToSend', () => {
       false,
     );
     expect(sent).toEqual(stored);
+  });
+  it('carries the metadata schema back, whatever is typed for it', () => {
+    const lake = { dbName: 'acme_lake', schemaName: 'main', metadataSchema: 'lake_metadata' };
+    expect(editableMetastore(lake, 'ducklake', false)).toEqual({ schemaName: 'main' });
+    expect(metastoreToSend(lake, { schemaName: 'main', metadataSchema: 'x' }, 'ducklake', false)).toEqual(lake);
   });
   it('keeps a duckdb-file dbName as typed', () => {
     expect(metastoreToSend({ dbName: 'cat', schemaName: 'main' }, { dbName: 'cat2', schemaName: 'main' }, 'duckdb-file', false))

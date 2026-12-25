@@ -36,7 +36,9 @@ final class TenantHandlers(
     audit: AuditRecorder = AuditRecorder.noop,
     opa: Option[OpaAuthorizer] = None,
     opaCfg: OpaConfig = OpaConfig.default,
-    nodeRun: Option[OpaDryRun.NodeRun] = None
+    nodeRun: Option[OpaDryRun.NodeRun] = None,
+    /** Whether statement history has a store, which access decisions are kept in. */
+    historyStored: Boolean = true
 ):
 
   type Out[A] = IO[Either[(StatusCode, ErrorResponse), A]]
@@ -65,7 +67,8 @@ final class TenantHandlers(
       policyVersion = policyVersions.getOrElse(t.id, 0L),
       deleteEnabled = tenantDeleteEnabled,
       patMaxTtlSec = t.patMaxTtlSec,
-      mcpOAuth = !t.mcpOAuthDisabled
+      mcpOAuth = !t.mcpOAuthDisabled,
+      accessDecisions = Tenant.accessDecisionMode(t.accessDecisions)
     )
 
   /** Tenant creation is an inherently cross-tenant action (it mints a brand-new isolation scope),
@@ -469,6 +472,66 @@ final class TenantHandlers(
                     }
                 }
 
+  /** Set whether statement history records why the tenant's statements were allowed or refused. */
+  def setAccessDecisions(req: SetAccessDecisionsRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[TenantResponse] =
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) =>
+        audit.rest(
+          apiKey,
+          "control-plane",
+          AuditActions.TenantAccessDecisionsSet,
+          "denied",
+          tenant = Some(req.tenant)
+        )
+        IO.pure(Left(err))
+      case None =>
+        (Tenant.AccessDecisionModes.get(req.mode), sup.getTenant(req.tenant)) match
+          case (None, _) =>
+            IO.pure(
+              Left(
+                (
+                  StatusCode.BadRequest,
+                  ErrorResponse("invalid_mode", "mode must be one of on, off, default")
+                )
+              )
+            )
+          case (_, None) =>
+            IO.pure(
+              Left(
+                (
+                  StatusCode.NotFound,
+                  ErrorResponse("not_found", s"tenant not found: ${req.tenant}")
+                )
+              )
+            )
+          case (Some(on), Some(t)) =>
+            sup.setTenantAccessDecisions(t.id, on).map {
+              case Right(updated) =>
+                audit.rest(
+                  apiKey,
+                  "control-plane",
+                  AuditActions.TenantAccessDecisionsSet,
+                  "ok",
+                  tenant = Some(updated.id),
+                  target = Some(updated.id),
+                  detail = Map(
+                    "old" -> Tenant.accessDecisionMode(t.accessDecisions),
+                    "new" -> req.mode
+                  )
+                )
+                Right(
+                  toResponse(updated).copy(accessDecisionsWarning =
+                    Option.when(on.contains(true) && !historyStored)(TenantHandlers.NoHistoryStore)
+                  )
+                )
+              case Left(err: SupervisorError.NotFound) =>
+                Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+              case Left(err) =>
+                Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+            }
+
   /** OPA dry run (see [[OpaDryRun]]): returns the exact input and the tenant OPA's answer. */
   def opaTest(req: OpaTestRequest, apiKey: Option[String])(
       scopeOf: SessionScope.Resolver
@@ -513,3 +576,6 @@ object TenantHandlers:
   val DeleteDisabledMessage =
     "tenant deletion is turned off on this manager (QOD_TENANT_DELETE_ENABLED=false); " +
       "disable the tenant instead"
+
+  val NoHistoryStore: String =
+    "saved, but telemetry has no Postgres store (QOD_TELEMETRY_STORE), so nothing is recorded"

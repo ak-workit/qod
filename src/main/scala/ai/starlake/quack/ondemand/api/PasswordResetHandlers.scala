@@ -37,6 +37,11 @@ final class PasswordResetHandlers(
     mail: MailSender,
     resolveTenant: String => Option[String],
     publicBaseUrl: String,
+    /** Run once a password is reset: drops what this replica remembers of the account's standing,
+      * so its open sessions end now (`AccountStanding.invalidateAll`). No default, so no wiring can
+      * forget it.
+      */
+    onPasswordReset: () => Unit,
     limiter: AuditRateLimiter = new AuditRateLimiter()
 ) extends LazyLogging:
 
@@ -121,6 +126,7 @@ final class PasswordResetHandlers(
         yield userId
       redeemed match
         case Right(_) =>
+          onPasswordReset()
           Right(())
         case Left(_) =>
           Left(

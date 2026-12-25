@@ -50,6 +50,7 @@ object AuditActions:
   val TenantOpaTest               = "tenant.opa.test"
   val TenantPatMaxTtlSet          = "tenant.pat-max-ttl.set"
   val TenantMcpOAuthSet           = "tenant.mcp-oauth.set"
+  val TenantAccessDecisionsSet    = "tenant.access-decisions.set"
   val TenantLocationAdd           = "tenant.location.add"
   val TenantLocationRemove        = "tenant.location.remove"
   val TenantWorkloadIssuerCreate  = "tenant.workload.issuer.create"
@@ -195,6 +196,7 @@ object AuditActions:
     TenantOpaTest,
     TenantPatMaxTtlSet,
     TenantMcpOAuthSet,
+    TenantAccessDecisionsSet,
     TenantLocationAdd,
     TenantLocationRemove,
     TenantWorkloadIssuerCreate,

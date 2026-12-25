@@ -4750,6 +4750,73 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     val eff = sup.effectiveSetForUser(user.id)
     eff.map(_.columnPolicies.map(_.columnName)) shouldBe Some(List("c_email"))
 
+  it should "keep which group carries each role, which a later delete leaves in the record" in:
+    val store = new InMemoryControlPlaneStore()
+    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val t     = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
+    val role  = sup.createRole(t.id, "analyst").unsafeRunSync().toOption.get
+    val group = sup.createGroup(t.id, "finance").unsafeRunSync().toOption.get
+    val user  = RbacUser(id = "u-prov", tenant = Some(t.id), username = "dana", kind = "user")
+    store.upsertUserIdentity(user)
+    sup.addGroupRole(group.id, role.id).unsafeRunSync()
+    sup.addUserGroup(user.id, group.id).unsafeRunSync()
+    val eff = sup.effectiveSetForUser(user.id).get
+    eff.groupRoles shouldBe Map(group.id -> Set(role.id))
+    val log = new ai.starlake.quack.edge.authz.AccessLog(superuser = false)
+    log.byGrants(
+      eff,
+      List(
+        ai.starlake.quack.edge.authz
+          .DescribedObject("table", "read", "c", "ducklake", "main", "orders", Nil, None) ->
+          List(ai.starlake.quack.ondemand.state.RolePermission("p", role.id, "*", "*", "*", "RO"))
+      )
+    )
+    val before = log.record().get
+    before should (include("analyst") and include("finance"))
+    sup.deleteRole(role.id).unsafeRunSync()
+    sup.effectiveSetForUser(user.id).get.roles shouldBe empty
+    log.record() shouldBe Some(before)
+
+  it should "mark a group only a sign-in token's claims named" in:
+    val store = new InMemoryControlPlaneStore()
+    val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)
+    val t     = sup.createTenant(Tenant("acme")).unsafeRunSync().toOption.get
+    val role  = sup.createRole(t.id, "analyst").unsafeRunSync().toOption.get
+    val kept  = sup.createGroup(t.id, "finance").unsafeRunSync().toOption.get
+    val told  = sup.createGroup(t.id, "audit").unsafeRunSync().toOption.get
+    val user  = RbacUser(id = "u-claim", tenant = Some(t.id), username = "eve", kind = "user")
+    store.upsertUserIdentity(user)
+    List(kept, told).foreach(g => sup.addGroupRole(g.id, role.id).unsafeRunSync())
+    sup.addUserGroup(user.id, kept.id).unsafeRunSync()
+    val eff = sup.effectiveSetForUser(user.id, jwtGroups = Set("finance", "audit")).get
+    eff.claimGroups shouldBe Set(told.id)
+    val log = new ai.starlake.quack.edge.authz.AccessLog(superuser = false)
+    log.byGrants(
+      eff,
+      List(
+        ai.starlake.quack.edge.authz
+          .DescribedObject("table", "read", "c", "ducklake", "main", "orders", Nil, None) ->
+          List(ai.starlake.quack.ondemand.state.RolePermission("p", role.id, "*", "*", "*", "RO"))
+      )
+    )
+    val groups = io.circe.parser
+      .parse(log.record().get)
+      .toOption
+      .get
+      .hcursor
+      .downField("tables")
+      .downArray
+      .downField("roles")
+      .downArray
+      .downField("groups")
+      .values
+      .get
+      .toList
+      .map(g =>
+        g.hcursor.get[String]("name").toOption.get -> g.hcursor.downField("tokenClaim").succeeded
+      )
+    groups.toMap shouldBe Map("audit" -> true, "finance" -> false)
+
   it should "key the cache on the JWT claim sets, not their hash codes" in:
     val store = new InMemoryControlPlaneStore()
     val sup   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, store)

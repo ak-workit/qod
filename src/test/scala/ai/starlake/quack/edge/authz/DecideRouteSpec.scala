@@ -160,7 +160,7 @@ class DecideRouteSpec extends AnyFlatSpec with Matchers:
       ),
       opaCfg = OpaConfig.default,
       functionClass = (_, _, name, _) => Option.when(name == "read_parquet")(FunctionClass.File),
-      settingClass = _ => None
+      settingClass = name => Option.when(name == "schema")(SettingClass.Session)
     )
     val route = new DecideRoute(
       keys,
@@ -452,6 +452,18 @@ class DecideRouteSpec extends AnyFlatSpec with Matchers:
     v.get[Boolean]("retryable") shouldBe Right(true)
   }
 
+  it should "not ask OPA about a statement that did not bind" in {
+    val f       = new Fixture(opaTenant = true)
+    val text    = f.handle(AliceDry)
+    val unbound = new String(plan(List(read("orders"))), UTF_8)
+      .replaceFirst("\"statement\":\"[^\"]*\"", "\"statement\":\"UNBOUND\"")
+    val v = verdict(f.call(request(text, "plan", unbound.getBytes(UTF_8)))._2)
+    v.get[String]("reason") shouldBe Right(AuthzDecider.DryRunReason)
+    v.get[Boolean]("retryable") shouldBe Right(true)
+    f.opaPosts.get() shouldBe 0
+    f.dryRuns.take(f.nonceOf(text)) shouldBe None
+  }
+
   it should "record what an OPA tenant's policy was asked and answered, past the decision cache" in {
     val f = new Fixture(
       opaTenant = true,
@@ -665,3 +677,56 @@ class DecideRouteSpec extends AnyFlatSpec with Matchers:
       withClue("a secret value reached the log")(text.contains(sv) shouldBe false)
     )
   }
+
+  "a recorded statement" should "get a ctx no other statement shares, and its decision kept" in {
+    val f           = new Fixture()
+    def statement() =
+      NodePrincipal.of(Some(Alice), Pool, DecidePurpose.Live, recordAccess = true)
+    def ctxOf(p: NodePrincipal) =
+      NodeHandles.verify(f.handle(p), Key, Node.nodeId, f.clock.get()).toOption.get.ctx
+    val first = statement()
+    ctxOf(first) shouldBe ctxOf(first)
+    ctxOf(statement()) should not be ctxOf(first)
+    ctxOf(first) should not be ctxOf(AliceP)
+    ctxOf(AliceP) shouldBe NodeHandles.contextDigest(AliceP.context)
+
+    val (status, body, _) = f.call(request(f.handle(first), "plan", plan(List(read("orders")))))
+    status shouldBe Status.Ok
+    verdict(body).get[String]("ctx") shouldBe Right(ctxOf(first))
+    first.context.flatMap(_.access).flatMap(_.record()).get should
+      include(""""table":"orders"""")
+  }
+
+  it should "keep why the route refused it, a description it cannot read included" in {
+    def statement() =
+      NodePrincipal.of(Some(Alice), Pool, DecidePurpose.Live, recordAccess = true)
+    def recordOf(who: NodePrincipal) =
+      who.context.flatMap(_.access).map(_.refusedRecord(AccessLog.Rule.Node)).get
+    val f      = new Fixture()
+    val denied = statement()
+    verdict(f.call(request(f.handle(denied), "plan", plan(List(read("customers")))))._2)
+      .get[String]("decision") shouldBe Right("refuse")
+    recordOf(denied) should include(""""rule":"missingGrant"""")
+    recordOf(denied) should include(""""name":"customers"""")
+    val broken = statement()
+    verdict(f.call(request(f.handle(broken), "plan", "{}".getBytes("UTF-8")))._2)
+      .get[String]("decision") shouldBe Right("refuse")
+    recordOf(broken) shouldBe """{"refusal":{"rule":"invalidPlan"}}"""
+  }
+
+  it should "keep nothing for the router's USE prelude, under grants or OPA" in
+    List(false, true).foreach { opa =>
+      val f = new Fixture(opaTenant = opa, opaReply = Right((200, """{"result":{"allow":true}}""")))
+      val who =
+        NodePrincipal.of(Some(Alice), Pool, DecidePurpose.Live, recordAccess = true)
+      def kept = who.context.flatMap(_.access).flatMap(_.record())
+      val h    = f.handle(who)
+      verdict(f.call(request(h, "plan", use(UsePath)))._2).get[String]("decision") shouldBe
+        Right("allow")
+      withClue(s"opa=$opa")(kept shouldBe None)
+      // The client's statement is recorded as usual.
+      f.call(request(h, "plan", plan(List(read("orders")))))
+      withClue(s"opa=$opa")(
+        kept.get should include(if opa then "\"decidedBy\":\"opa\"" else "\"table\":\"orders\"")
+      )
+    }

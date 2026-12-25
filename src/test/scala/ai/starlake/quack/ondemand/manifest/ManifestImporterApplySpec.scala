@@ -28,6 +28,73 @@ class ManifestImporterApplySpec extends AnyFlatSpec with Matchers:
     s.upsertUserWithHash(tenant = None, username = "admin", passwordHash = pre, kind = "admin")
     s
 
+  "A manifest import" should "keep a stored metadataSchema, and change or remove none" in {
+    val s                                    = new InMemoryControlPlaneStore()
+    def load(metastore: Map[String, String]) =
+      ManifestImporter.apply(
+        base.copy(tenants =
+          List(
+            ManifestTenant(
+              name = "acme",
+              tenantDbs = List(
+                ManifestTenantDb(
+                  name = "acme_lake",
+                  kind = "ducklake",
+                  metastore = metastore,
+                  dataPath = "/data/x"
+                )
+              )
+            )
+          )
+        ),
+        s,
+        requireEncryption = false
+      )
+    def stored = s.snapshot().tenantDbs.head.metastore.get("metadataSchema")
+    load(Map("metadataSchema" -> "lake_metadata", "dbName" -> "warehouse")) shouldBe Right(())
+    val exported = ManifestExporter.build(s, Instant.EPOCH, "0.2.0", "test").toOption.get
+    exported.tenants.head.tenantDbs.head.metastore.get("metadataSchema") shouldBe
+      Some("lake_metadata")
+    load(Map.empty) shouldBe Right(())
+    stored shouldBe Some("lake_metadata")
+    s.snapshot().tenantDbs.head.metastore.get("dbName") shouldBe Some("warehouse")
+    List("", "other").foreach { v =>
+      withClue(s"'$v'") {
+        load(Map("metadataSchema" -> v)).isLeft shouldBe true
+        stored shouldBe Some("lake_metadata")
+      }
+    }
+    load(Map("metadataSchema" -> "x'y")).isLeft shouldBe true
+  }
+
+  it should "not get round a fixed metadataSchema by changing the kind" in {
+    val s                                                  = new InMemoryControlPlaneStore()
+    def load(kind: String, metastore: Map[String, String]) =
+      ManifestImporter.apply(
+        base.copy(tenants =
+          List(
+            ManifestTenant(
+              name = "acme",
+              tenantDbs = List(
+                ManifestTenantDb(
+                  name = "acme_lake",
+                  kind = kind,
+                  metastore = metastore,
+                  dataPath = "/data/x.duckdb"
+                )
+              )
+            )
+          )
+        ),
+        s,
+        requireEncryption = false
+      )
+    val file = Map("dbName" -> "x", "schemaName" -> "main")
+    load("ducklake", Map("metadataSchema" -> "lake_metadata")) shouldBe Right(())
+    load("duckdb-file", file).isLeft shouldBe true
+    s.snapshot().tenantDbs.head.kind.wireValue shouldBe "ducklake"
+  }
+
   "ManifestImporter.apply" should "import a name a new create would refuse, with one ERROR for it" in {
     val s                              = new InMemoryControlPlaneStore()
     def pool(name: String, db: String) =

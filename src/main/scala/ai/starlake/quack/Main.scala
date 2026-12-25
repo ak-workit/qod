@@ -181,7 +181,8 @@ object Main extends IOApp with LazyLogging:
   import MetricsConfigCodec.given
 
   /** Runs the subcommand `args` names (`manifest export`, `manifest import`, `admin
-    * reset-password`, `demo`), or boots the manager when they name none.
+    * reset-password`, `embedded-postgres migrate`, `demo`), or boots the manager when they name
+    * none.
     */
   def run(args: List[String]): IO[ExitCode] =
     // Route JUL through slf4j: grpc-netty logs via JUL directly, and without the
@@ -216,6 +217,9 @@ object Main extends IOApp with LazyLogging:
         IO.blocking(
           ai.starlake.quack.cli.AdminResetCli.run(rest, System.in, System.out, System.err)
         ).map(ExitCode(_))
+      case "embedded-postgres" :: rest =>
+        IO.blocking(ai.starlake.quack.cli.EmbeddedMigrateCli.run(rest, System.out, System.err))
+          .map(ExitCode(_))
       case "demo" :: rest =>
         onSupportedHost()(exitOnRefusal(ai.starlake.quack.ondemand.demo.DemoRunner.runDemo(rest)))
       case _ =>
@@ -417,6 +421,8 @@ object Main extends IOApp with LazyLogging:
     // Then an empty FlightSQL auth chain: the edge and the Quack front door would refuse every
     // client.
     BootPreflight.checkEdgeAuthAvailable(authCfg).left.foreach(msg => sys.error(msg))
+    // Then an identity provider whose tokens could not be told from another application's.
+    BootPreflight.checkBearerClientIds(authCfg).left.foreach(sys.error)
     // A bearer that may sign in as a superuser, or an external JWT provider checking no issuer or
     // audience (GHSA-6jgf-mwgm-8wxv): said on stderr, which the default ERROR level cannot swallow.
     BootPreflight.checkJwtMaxLifetime(authCfg.jwt.maxLifetimeSec).left.foreach(sys.error)
@@ -862,6 +868,9 @@ object Main extends IOApp with LazyLogging:
     if telemetryStore.enabled then
       logger.info(s"telemetry: postgres (qodstate_audit), auditSink=${mgrCfg.telemetry.auditSink}")
     else logger.info("telemetry: none (audit log disabled; nothing is recorded)")
+    BootPreflight
+      .accessDecisionsWarning(mgrCfg.telemetry.accessDecisions, telemetryStore.enabled)
+      .foreach(System.err.println)
     val haOn = mgrCfg.ha.enabled
     // The bounds of the HA lock sessions (the coordinator's and the pool locks'), all multiples of
     // the HA tick: built only under HA, where HaPreconditions checked the tick.
@@ -1094,7 +1103,10 @@ object Main extends IOApp with LazyLogging:
     // quack-flightsql.auth.<provider> block.
     val tenantOidcRegistry = new ai.starlake.quack.edge.auth.TenantOidcRegistry(
       loadTenant = id => sup.getTenantById(id),
-      roleClaim = authCfg.roleClaim
+      roleClaim = authCfg.roleClaim,
+      tenantKeys = ai.starlake.quack.edge.auth.OidcBearerAuthenticator.tenantJwksRetriever(
+        new ai.starlake.quack.edge.auth.TenantIssuerGuard(authCfg.privateIssuerHosts)
+      )
     )
     val authService = new AuthenticationService(
       authCfg,
@@ -1132,13 +1144,20 @@ object Main extends IOApp with LazyLogging:
             )
     )
 
+    // Whether a session's account rows are still what they were at its login: one instance for the
+    // sign-in handlers, which bind a session to them, and for every check of a session.
+    val accountStanding = new ai.starlake.quack.ondemand.auth.AccountStanding(
+      store.accountRow,
+      () => sup.policyVersions.generation
+    )
     // The one credential resolver (session JWT, then PAT; in MCP's view only, then an OAuth access
-    // token of MCP, issue #496) behind every scope and session lookup below: it also ends a staff
-    // session whose row stopped qualifying (issue #274).
+    // token of MCP, issue #496) behind every scope and session lookup below: it also ends a session
+    // whose account was locked, deleted, or changed kind or password.
     val credentialScopes = new ai.starlake.quack.ondemand.auth.CredentialScopes(
       sessionTokens,
       Some(patAuthenticator),
       sup.staffPrincipal,
+      accountStanding,
       oauthSessionOf = t => mcpOAuthAuth.flatMap(_.sessionOf(t))
     )
     // A session JWT only, checked live like every other lookup: for the seams documented to
@@ -1150,7 +1169,7 @@ object Main extends IOApp with LazyLogging:
     // A PAT bearer must attribute to its real owner, not fall through to the
     // anonymous actor: session lookup first, PAT second, then an OAuth access token of MCP (issue
     // #496), as its grant's owner and id. Attribution only, so it reads the credential as
-    // presented, without the staff row check.
+    // presented, without the check of its account.
     // patIdOf feeds pat_id on every audit.rest(apiKey, ...) call site (dozens,
     // across the REST handlers the MCP admin tools curry the raw PAT bearer
     // into) with zero call-site changes.
@@ -1394,7 +1413,8 @@ object Main extends IOApp with LazyLogging:
       ssoTickets = ssoTicketStore,
       starlakeNotifier = starlakeNotifier,
       patSessionOf = patAuthenticator.sessionOf,
-      enrichSession = credentialScopes.enrich,
+      liveSession = credentialScopes.live,
+      standing = accountStanding,
       patMaximumFor = (tenant, username) =>
         userStore.userIdOf(tenant, username).flatMap(patStore.ownerMaximum),
       // The owner's row as pat/list resolves it (PatHandlers' userOf): a disabled account's
@@ -1430,7 +1450,8 @@ object Main extends IOApp with LazyLogging:
       mail = mailSender,
       // Same tenant resolution as login.
       resolveTenant = ai.starlake.quack.ondemand.api.HandlerResolvers.resolveTenantId(sup, _),
-      publicBaseUrl = mgrCfg.publicBaseUrl.trim
+      publicBaseUrl = mgrCfg.publicBaseUrl.trim,
+      onPasswordReset = () => accountStanding.invalidateAll()
     )
     // Ends a token's statements on the other replicas, over qod_pat_kill, after this replica's own
     // kill: a revoked PAT's, and a revoked OAuth grant's of MCP (a grant id stands where a token id
@@ -1448,7 +1469,7 @@ object Main extends IOApp with LazyLogging:
     // keys (and FKs) on.
     val patHandlers = new ai.starlake.quack.ondemand.api.PatHandlers(
       pats = patStore,
-      sessions = sessionTokens,
+      sessionOf = jwtSessionOf,
       // The whole row, not just its id: a disabled owner must be refused at MINT
       // time too, not only when the resulting token is used.
       userOf = (tenant, username) => store.findUser(tenant, username),
@@ -1676,12 +1697,8 @@ object Main extends IOApp with LazyLogging:
       // The leader duties, once per leadership term (see haRuntime below), and their gauges:
       // qod_ha_reconcile_waiting and qod_ha_leader_term, this replica's own.
       haWiring.bindMetrics(metricsReg.composite)
-      val opaAuthorizer = new ai.starlake.quack.edge.opa.OpaAuthorizer(
+      val opaAuthorizer = ai.starlake.quack.edge.opa.OpaAuthorizer.live(
         opaCfg,
-        new ai.starlake.quack.edge.opa.OpaClient(
-          opaCfg.timeoutMs,
-          ai.starlake.quack.edge.opa.OpaClient.jdkPost(opaCfg.timeoutMs)
-        ),
         opaDecisions,
         new ai.starlake.quack.observability.metrics.OpaInstruments(metricsReg.composite)
       )
@@ -2052,7 +2069,10 @@ object Main extends IOApp with LazyLogging:
         adminExecutor = adminExecutor,
         splitDecisions = splitDecider,
         splitRunner = splitRunner,
-        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec)
+        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec),
+        recordAccess = tenant =>
+          telemetryStore.enabled &&
+            sup.recordsAccessDecisions(tenant, mgrCfg.telemetry.accessDecisions)
       )
       // The OPA dry run reaches a node through the router (decision 25), so its handler is built
       // after it, sharing the one authorizer and the decision endpoint's dry-run results.
@@ -2064,7 +2084,8 @@ object Main extends IOApp with LazyLogging:
         audit = auditRecorder,
         opa = Some(opaAuthorizer),
         opaCfg = opaCfg,
-        nodeRun = Some(OpaDryRun.nodeRun(fsRouter, dryRunResults))
+        nodeRun = Some(OpaDryRun.nodeRun(fsRouter, dryRunResults)),
+        historyStored = telemetryStore.enabled
       )
 
       // The try/catch downgrades JVM Errors (e.g. Arrow/Netty LinkageError) into a
@@ -2131,7 +2152,7 @@ object Main extends IOApp with LazyLogging:
             authorizeForEdge,
             // The supervisor's policy versions: a session's grants follow them (SessionGrants).
             sup.policyVersions,
-            sessionTokens.lookupResult,
+            credentialScopes.lookupResult,
             // Refused handshakes, as auth.login.failure (issue #202).
             handshakeAudit,
             // A token session reads its token again before a statement, at most every 10 s.
@@ -2158,7 +2179,7 @@ object Main extends IOApp with LazyLogging:
             resolveTenantForEdge,
             authorizeForEdge,
             sup.policyVersions,
-            sessionTokens.lookupResult,
+            credentialScopes.lookupResult,
             handshakeAudit,
             edge = "quack"
           )
@@ -2463,7 +2484,8 @@ object Main extends IOApp with LazyLogging:
                 None,
                 failure,
                 source = caller.source,
-                patId = caller.patId
+                patId = caller.patId,
+                door = Some(ai.starlake.quack.edge.authz.AccessLog.Rule.PoolAccess)
               ),
             pageBudget = pageBudget
           )
@@ -2904,7 +2926,8 @@ object Main extends IOApp with LazyLogging:
         s3Credentials = Some(s3CredentialHandlers),
         oauthGrants = Some(oauthGrantHandlers),
         mcpOAuthIssuer = mcpOAuth.map(_.issuer),
-        staffPrincipal = sup.staffPrincipal
+        staffPrincipal = sup.staffPrincipal,
+        accountStanding = accountStanding
       )
       // Nodes' verdict and credential calls: a listener of their own, bound with REST.
       val nodeInternal = new ai.starlake.quack.edge.authz.NodeInternalServer(

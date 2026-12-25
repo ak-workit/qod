@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.manifest
 
-import ai.starlake.quack.model.{FederatedSecret, TenantDb}
+import ai.starlake.quack.model.{FederatedSecret, Tenant, TenantDb}
 import ai.starlake.quack.ondemand.state.{
   BuiltinRbac,
   ControlPlaneSnapshot,
@@ -395,7 +395,8 @@ object ManifestExporter extends LazyLogging:
             }
           },
           patMaxTtlSec = Some(t.patMaxTtlSec.getOrElse(0L)),
-          mcpOAuth = Some(!t.mcpOAuthDisabled)
+          mcpOAuth = Some(!t.mcpOAuthDisabled),
+          accessDecisions = Some(Tenant.accessDecisionMode(t.accessDecisions))
         ),
         manifestRoles,
         manifestGroups,

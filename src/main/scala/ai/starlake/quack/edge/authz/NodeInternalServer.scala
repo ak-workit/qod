@@ -59,7 +59,7 @@ final class NodeInternalServer(
       )
       .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
       .withMaxHeaderSize(NodeInternalServer.MaxHeaderBytes)
-      .withErrorHandler(BoundedBody.headerLimitHandler(BoundedBody.headersTooLarge))
+      .withMaxHeaderSizeErrorHandler(_ => IO.pure(BoundedBody.headersTooLarge))
       .withIdleTimeout(10.seconds)
       .withHttpApp(routes.foldLeft(HttpRoutes.empty[IO])(_ <+> _).orNotFound)
       .withShutdownTimeout(1.second)

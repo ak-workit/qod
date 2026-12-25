@@ -229,8 +229,8 @@ final class UserHandlers(
 
   /** Refuses removing the caller's own account, or the last enabled superuser, from the management
     * plane. Self first (the clearer message when both would apply); the floor is
-    * identity-independent, so a removed admin's still-live session is covered. Both answers are
-    * 400.
+    * identity-independent, so it also holds for a caller whose session names another user than
+    * their row (an SSO sign-in matched by email). Both answers are 400.
     *
     * NOTE (HA): the floor's count-then-write is not atomic across replicas; two concurrent admin
     * requests can each observe two enabled superusers and both pass, reaching zero. Narrow,
@@ -273,8 +273,7 @@ final class UserHandlers(
       case None =>
         // Lock guardrails: both fire only on an explicit lock request. Order:
         // self first (the clearer message when both would apply), then the
-        // last-enabled-superuser floor, which is identity-independent so a
-        // locked superuser's still-live session is covered.
+        // last-enabled-superuser floor, which does not depend on who asks.
         //
         // A demotion (kind other than admin) takes a superuser off the management plane as surely
         // as a lock does, so the same two guards apply to it.

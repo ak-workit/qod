@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.auth.{
   AuthFailure,
   AuthScope,
@@ -411,7 +412,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
   // The session's account kind must not read as a role the token claims.
 
   private def sessionOf(user: String, kind: String) =
-    new ai.starlake.quack.ondemand.api.SessionTokenStore(secret = JwtSecret).mintWithScope(
+    new ai.starlake.quack.ondemand.api.SessionTokenStore(secret = JwtSecret).mintFor(
       DatabaseAuthenticator.profileFor(user, kind, Some(SecurityFixtures.TenantId)),
       ai.starlake.quack.ondemand.auth.SessionScope(superuser = false, Set.empty)
     )
@@ -537,7 +538,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
     new ai.starlake.quack.ondemand.api.SessionTokenStore(secret = JwtSecret)
 
   private def sessionToken(tenant: Option[String], superuser: Boolean, manages: Set[String]) =
-    sessionStore.mintWithScope(
+    sessionStore.mintFor(
       DatabaseAuthenticator.profileFor("admin", "user", tenant),
       ai.starlake.quack.ondemand.auth.SessionScope(superuser, manages)
     )
@@ -545,7 +546,9 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
   private final class SessionDoor(
       svc: AuthenticationService = bearerService,
       audit: ai.starlake.quack.ondemand.telemetry.HandshakeAudit =
-        ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
+        ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop,
+      lookup: String => ai.starlake.quack.ondemand.api.SessionTokenStore.LookupResult =
+        sessionStore.lookupResult
   ):
     var seen: List[AzRequest] = Nil
     val door                  = new EdgeHandshake(
@@ -557,7 +560,7 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
         Right(AuthorizedHandshake(PoolKey("acme", "acme_db", "bi"), "t-1", "p-1", eff.user, eff))
       ,
       versions = ai.starlake.quack.edge.authz.PolicyClock.zero,
-      sessionLookup = sessionStore.lookupResult,
+      sessionLookup = lookup,
       audit = audit
     )
     def connect(token: String, tenant: String = "acme", asSuperuser: Boolean = false) =
@@ -603,6 +606,49 @@ class EdgeHandshakeSpec extends AnyFlatSpec with Matchers:
       case Left(HandshakeFailure.Unauthenticated(_)) => succeed
       case other                                     => fail(s"expected refused, got $other")
     d.seen shouldBe Nil
+
+  // GHSA-4wr4-7rgg-v3fj: a session lives as long as its account's rows are unchanged, here too.
+
+  /** The credential resolver of a manager whose account rows are `row` for every name. */
+  private def resolverOver(
+      row: () => Option[ai.starlake.quack.ondemand.state.AccountRow]
+  ): ai.starlake.quack.ondemand.auth.CredentialScopes =
+    new ai.starlake.quack.ondemand.auth.CredentialScopes(
+      sessionStore,
+      None,
+      _ => None,
+      new ai.starlake.quack.ondemand.auth.AccountStanding((_, _) => row(), () => 0L)
+    )
+
+  it should "stop working once its account changed, although its signature is good" in:
+    // The same secret signs external tokens here: read as one, the session would sign in.
+    for on <- List(false, true) do
+      val d =
+        new SessionDoor(
+          bearerServiceWithSuperuser(on),
+          lookup = resolverOver(() => None).lookupResult
+        )
+      d.connect(sessionToken(None, true, Set.empty), asSuperuser = true) match
+        case Left(HandshakeFailure.Unauthenticated(_)) => succeed
+        case other                                     => fail(s"expected refused, got $other")
+      d.connect(sessionToken(Some("acme"), false, Set.empty)) match
+        case Left(HandshakeFailure.Unauthenticated(_)) => succeed
+        case other                                     => fail(s"expected refused, got $other")
+      d.seen shouldBe Nil
+
+  it should "be told to retry when its account cannot be read" in:
+    val down =
+      resolverOver(() => throw new java.sql.SQLException("jdbc:postgresql://secret-host down"))
+    val d = new SessionDoor(lookup = down.lookupResult)
+    d.connect(sessionToken(Some("acme"), false, Set.empty)) match
+      case Left(HandshakeFailure.Unavailable(msg)) =>
+        msg shouldBe ai.starlake.quack.ondemand.auth.AccountStanding.Unreadable
+      case other => fail(s"expected unavailable, got $other")
+    d.seen shouldBe Nil
+
+  it should "leave an external JWT alone, whose name may be an account's" in:
+    val d = new SessionDoor(lookup = resolverOver(() => None).lookupResult)
+    d.connect(bearerFor("alice", None, Nil)).isRight shouldBe true
 
   // GHSA-6jgf-mwgm-8wxv: whoever holds an external provider's signing key (or runs the identity
   // provider) names any user, so its token reaches a superuser row only when the operator says so.

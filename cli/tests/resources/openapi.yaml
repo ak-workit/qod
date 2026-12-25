@@ -2853,6 +2853,11 @@ paths:
         required: false
         schema:
           type: string
+      - name: includeAccessDecision
+        in: query
+        required: false
+        schema:
+          type: boolean
       - name: X-API-Key
         in: header
         required: false
@@ -2877,7 +2882,8 @@ paths:
             Invalid value for: query parameter status, Invalid value for: query parameter
             q, Invalid value for: query parameter limit, Invalid value for: query
             parameter before, Invalid value for: query parameter after, Invalid value
-            for: header X-API-Key, Invalid value for: cookie qod_session'
+            for: query parameter includeAccessDecision, Invalid value for: header
+            X-API-Key, Invalid value for: cookie qod_session'
           content:
             text/plain:
               schema:
@@ -5703,11 +5709,15 @@ paths:
         not its root, with explicit keys of their own in objectStore, complete for
         its scheme, and no metastore.dataPath: anything else is 403 superuser_required,
         nothing written; a folder at, under or above one another database holds is
-        409 data_path_taken. An objectStore goes only with such a path: 403 superuser_required
-        otherwise. So is any of pgHost, pgPort, pgUser, pgPassword or dbName (dbName
-        stays free on kind=duckdb-file): a superuser names a Postgres server. A database''s
-        Postgres server is trusted as far as its nodes are: whoever controls it reaches
-        what those nodes reach. A superuser who names one accepts that. With QOD_NODE_ALLOW_LOCAL_FILES=false
+        409 data_path_taken, for a superuser too. An objectStore goes only with such
+        a path: 403 superuser_required otherwise. So is any of pgHost, pgPort, pgUser,
+        pgPassword, metadataSchema or dbName (dbName stays free on kind=duckdb-file):
+        a superuser names a Postgres server. metadataSchema names the Postgres schema
+        of a DuckLake catalog that is already there: none is created under it, and
+        it cannot be changed later. With it, dbName names the Postgres database that
+        holds the catalog, which QoD neither creates nor drops. A database''s Postgres
+        server is trusted as far as its nodes are: whoever controls it reaches what
+        those nodes reach. A superuser who names one accepts that. With QOD_NODE_ALLOW_LOCAL_FILES=false
         a superuser naming a local data path, and anyone on the one QoD would place,
         is 400 local_files_off, nothing written.'
       operationId: postApiDatabaseCreate
@@ -5794,10 +5804,12 @@ paths:
         row, and adds, changes or removes none of pgHost, pgPort, pgUser, pgPassword
         or dbName (dbName stays free on kind=duckdb-file): 403 superuser_required
         otherwise, nothing written. They stay as stored when sent back as the row
-        holds them, with a password left out. An update that changes the metastore,
-        objectStore or initSql restarts the database''s nodes. With QOD_NODE_ALLOW_LOCAL_FILES=false
-        an update moving a database onto a local data path is 400 local_files_off,
-        nothing written.'
+        holds them, with a password left out. metadataSchema cannot be changed or
+        removed by anyone, superuser included (400); left out, it is kept. A metastore.dataPath
+        moved at, under or above another database''s folder is 409 data_path_taken.
+        An update that changes the metastore, objectStore or initSql restarts the
+        database''s nodes. With QOD_NODE_ALLOW_LOCAL_FILES=false an update moving
+        a database onto a local data path is 400 local_files_off, nothing written.'
       operationId: postApiDatabaseUpdate
       parameters:
       - name: X-API-Key
@@ -8225,6 +8237,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/setAccessDecisions:
+    post:
+      operationId: postApiTenantSetaccessdecisions
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAccessDecisionsRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/tenant/setAcl:
     post:
       operationId: postApiTenantSetacl
@@ -10558,6 +10610,9 @@ components:
           $ref: '#/components/schemas/FleetNodeReportDto'
         labels:
           $ref: '#/components/schemas/Map_String'
+        nodeProtocol:
+          type: integer
+          format: int32
     FleetHeartbeatResponse:
       title: FleetHeartbeatResponse
       type: object
@@ -12666,6 +12721,17 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SchemaDiffNullability'
+    SetAccessDecisionsRequest:
+      title: SetAccessDecisionsRequest
+      type: object
+      required:
+      - tenant
+      - mode
+      properties:
+        tenant:
+          type: string
+        mode:
+          type: string
     SetMaxConcurrentRequest:
       title: SetMaxConcurrentRequest
       type: object
@@ -13033,6 +13099,7 @@ components:
           format: int64
         client:
           type: string
+        accessDecision: {}
     StatementRunResponse:
       title: StatementRunResponse
       type: object
@@ -13400,6 +13467,7 @@ components:
       - policyVersion
       - deleteEnabled
       - mcpOAuth
+      - accessDecisions
       properties:
         name:
           type: string
@@ -13439,6 +13507,10 @@ components:
           format: int64
         mcpOAuth:
           type: boolean
+        accessDecisions:
+          type: string
+        accessDecisionsWarning:
+          type: string
     TrendBucketEntry:
       title: TrendBucketEntry
       type: object

@@ -427,6 +427,9 @@ object ManifestImporter extends LazyLogging:
     def ttlError(v: Long): Option[String] = PatLifetime.valueError(v, 0L).map(_._2)
     m.tenants.foreach { t =>
       t.patMaxTtlSec.flatMap(ttlError).foreach(msg => errs += s"tenant '${t.name}': $msg")
+      t.accessDecisions.filterNot(Tenant.AccessDecisionModes.contains).foreach { _ =>
+        errs += s"tenant '${t.name}': accessDecisions must be one of on, off, default"
+      }
     }
     m.users.foreach { u =>
       u.patMaxTtlSec.foreach { v =>
@@ -1095,6 +1098,10 @@ object ManifestImporter extends LazyLogging:
         mt.mcpOAuth.foreach(on =>
           revokedGrants ++= store.updateTenantMcpOAuthDisabled(tenantId, !on)
         )
+        // validate() refused any other mode.
+        mt.accessDecisions
+          .flatMap(Tenant.AccessDecisionModes.get)
+          .foreach(on => store.updateTenantAccessDecisions(tenantId, on))
 
         mt.locations.foreach(ls =>
           applyLocations(store, mt.name, tenantId, ls, tenantFilesRoot, errs)
@@ -1201,7 +1208,14 @@ object ManifestImporter extends LazyLogging:
                   tenantId = tenantId,
                   name = mtd.name,
                   kind = dbKind,
-                  metastore = metastoreWithKey,
+                  // As an update: left out, the stored metadata schema stays.
+                  metastore = TenantDb.withMetadataSchemaKept(
+                    existing
+                      .filter(_ => dbKind == TenantDbKind.DuckLake)
+                      .fold(Map.empty[String, String])(_.metastore),
+                    mtd.metastore,
+                    metastoreWithKey
+                  ),
                   dataPath = mtd.dataPath,
                   objectStore = mtd.objectStore,
                   // Dropped when it names another catalog than the database's own: a create
@@ -1231,7 +1245,9 @@ object ManifestImporter extends LazyLogging:
                 // must not enforce required-key presence here. We still reject any interpolation-
                 // breaking metacharacter in the values that ARE supplied, including a semicolon in an
                 // objectStore value (validateSafety covers both).
-                TenantDb.validateSafety(upserted) match
+                TenantDb
+                  .validateSafety(upserted)
+                  .orElse(existing.flatMap(TenantDb.metadataSchemaChangeError(_, upserted))) match
                   case Some(err) =>
                     errs += s"tenant '${mt.name}' tenant-db '${mtd.name}': $err"
                   case None =>

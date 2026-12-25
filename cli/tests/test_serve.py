@@ -18,6 +18,11 @@ _REAL_ENSURE_CLI, _REAL_ENSURE_LIB = launcher.ensure_duckdb_cli, launcher.ensure
 BASE = "http://localhost:20900"
 
 
+def _ready() -> httpx.Response:
+    """What a manager answers on GET /ready."""
+    return httpx.Response(200, json={"status": "ok", "poolsCount": 0, "nodesCount": 0})
+
+
 @pytest.fixture
 def wired(monkeypatch, tmp_path):
     """Stub provisioning and capture the exec, so no JVM or Postgres is launched."""
@@ -345,13 +350,14 @@ def test_serve_passes_the_resolved_target_to_provisioning(runner, wired, tmp_pat
 
 
 def test_serve_honors_the_port_and_data_dir_flags(runner, wired, tmp_path, monkeypatch):
-    # /custom/pg holds no pgdata, so this is a first boot there.
+    # The folder holds no pgdata, so this is a first boot there.
     monkeypatch.setenv("QOD_ADMIN_PASSWORD", "pw")
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
-    _invoke(runner, wired, str(f), "--pg-port", "26000", "--pg-data-dir", "/custom/pg")
+    pg_dir = str(tmp_path / "custom-pg")
+    _invoke(runner, wired, str(f), "--pg-port", "26000", "--pg-data-dir", pg_dir)
     assert wired["env"]["QOD_PG_EMBEDDED_PORT"] == "26000"
-    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == "/custom/pg"
+    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == pg_dir
 
 
 def test_serve_honors_pg_port_env_var_over_default(runner, wired, tmp_path, monkeypatch):
@@ -640,7 +646,7 @@ def test_provisioning_logs_in_and_ensures_everything(respx_mock, tmp_path):
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.post(f"{BASE}/api/auth/login").mock(
         return_value=httpx.Response(200, json={"token": "jwt-1", "username": "admin"})
     )
@@ -713,7 +719,7 @@ def test_provisioning_with_a_token_skips_login_and_keeps_the_profile_token(
     f.write_bytes(b"")
     target = resolve(str(f), data_root=tmp_path)
     login = respx_mock.post(f"{BASE}/api/auth/login")
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     tenants = respx_mock.get(f"{BASE}/api/tenant/list").mock(
         return_value=httpx.Response(200, json={"tenants": [{"id": "default"}]})
     )
@@ -750,7 +756,7 @@ def test_provisioning_reports_and_keeps_the_manager_on_failure(respx_mock, tmp_p
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.post(f"{BASE}/api/auth/login").mock(
         return_value=httpx.Response(200, json={"token": "jwt-1"})
     )
@@ -843,7 +849,7 @@ def test_provisioning_never_raises_on_a_tokenless_login(respx_mock, tmp_path):
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.post(f"{BASE}/api/auth/login").mock(return_value=httpx.Response(200, json={}))
 
     f = tmp_path / "sales.duckdb"
@@ -884,7 +890,7 @@ def test_boot_provisioning_waits_for_the_outcome_then_logs_in_and_prints_the_ban
     from qod_cli.serve_provision import outcome_path
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     login = respx_mock.post(f"{BASE}/api/auth/login").mock(
         return_value=httpx.Response(200, json={"token": "jwt-1", "username": "admin"})
     )
@@ -938,7 +944,7 @@ def test_boot_provisioning_on_a_later_boot_holds_no_credential(respx_mock, tmp_p
     from qod_cli.serve_target import resolve
 
     save_profile("default", {"token": "old-jwt"})
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     login = respx_mock.post(f"{BASE}/api/auth/login")
     pools = respx_mock.get(f"{BASE}/api/pool/list")
     respx_mock.get(f"{BASE}/api/config/client").mock(
@@ -968,7 +974,7 @@ def _later_boot(respx_mock, tmp_path, token, lines):
     from qod_cli.commands.serve import _provision_at_boot
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.get(f"{BASE}/api/config/client").mock(
         return_value=httpx.Response(200, json={"flightSqlPort": 31338})
     )
@@ -1030,7 +1036,7 @@ def test_boot_provisioning_reports_the_refused_step_and_its_hand_run_command(
     from qod_cli.commands.serve import _provision_at_boot
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     login = respx_mock.post(f"{BASE}/api/auth/login")
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
@@ -1063,7 +1069,7 @@ def test_boot_provisioning_prints_a_collision_as_is_without_a_create_command(
     from qod_cli.commands.serve import _provision_at_boot
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
     reason = (
@@ -1089,7 +1095,7 @@ def test_boot_provisioning_names_a_spec_file_the_manager_could_not_read(respx_mo
     from qod_cli.commands.serve import _provision_at_boot
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
     spec = _boot_spec(
@@ -1117,7 +1123,7 @@ def test_boot_provisioning_names_a_manager_that_does_not_provision_at_boot(respx
     from qod_cli.commands.serve import _provision_at_boot
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
     spec = _boot_spec(tmp_path, None)
@@ -1211,7 +1217,7 @@ def test_serve_attaches_to_a_running_manager(runner, wired, respx_mock, tmp_path
     # JVM - it attaches and provisions inline instead, as the caller.
     from qod_cli.commands import serve as serve_cmd
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     monkeypatch.setenv("QOD_TOKEN", "qod_pat_attach")
     captured = {}
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
@@ -1235,7 +1241,7 @@ def test_serve_attach_uses_the_settings_token_else_refuses(
 ):
     from qod_cli.commands import serve as serve_cmd
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     captured = {}
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
     f = tmp_path / "sales.duckdb"
@@ -1262,7 +1268,7 @@ def test_serve_attach_uses_a_live_profile_session(
     from qod_cli.commands import serve as serve_cmd
     from qod_cli.config import save_profile
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     captured = {}
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
     live = _jwt(exp=time.time() + 3600)
@@ -1291,7 +1297,7 @@ def test_serve_attach_treats_an_expired_token_as_absent_and_prompts(
     from qod_cli.commands import serve as serve_cmd
     from qod_cli.main import app
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     captured = {}
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
     monkeypatch.setenv("QOD_TOKEN", _jwt(exp=time.time() - 60))
@@ -1313,7 +1319,7 @@ def test_serve_attach_expired_token_without_a_terminal_refuses(
 ):
     from qod_cli.commands import serve as serve_cmd
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     captured = {}
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
     monkeypatch.setenv("QOD_TOKEN", _jwt(exp=time.time() - 60))
@@ -1330,7 +1336,7 @@ def test_attach_collision_prints_its_way_out_as_advice_not_a_command(respx_mock,
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.get(f"{BASE}/api/tenant/list").mock(
         return_value=httpx.Response(200, json={"tenants": [{"id": "default"}]})
     )
@@ -1358,7 +1364,7 @@ def test_attach_provision_failure_tail_points_at_the_credentials(respx_mock, tmp
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.post(f"{BASE}/api/auth/login").mock(return_value=httpx.Response(200, json={}))
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
@@ -1406,7 +1412,7 @@ def test_serve_refuses_to_attach_to_a_non_loopback_manager(
 
     remote = "http://example.com:20900"
     monkeypatch.setenv("QOD_MANAGER_URL", remote)
-    respx_mock.get(f"{remote}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{remote}/ready").mock(return_value=_ready())
     monkeypatch.setenv("QOD_TOKEN", "qod_pat_k")
     called = []
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: called.append(kw) or True)
@@ -1426,7 +1432,7 @@ def test_serve_demo_refuses_when_a_manager_is_already_running(
 ):
     from qod_cli.commands import serve as serve_cmd
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     called = []
     monkeypatch.setattr(
         serve_cmd, "run_demo", lambda *a, **kw: called.append(1), raising=False
@@ -1435,6 +1441,71 @@ def test_serve_demo_refuses_when_a_manager_is_already_running(
     assert result.exit_code == 1
     assert "qod stop" in result.output
     assert called == []
+
+
+_NOT_A_MANAGER = [
+    httpx.Response(200, json={}),
+    httpx.Response(200, json={"status": "ok"}),
+    httpx.Response(200, json=["status", "poolsCount", "nodesCount"]),
+    httpx.Response(200, text="<html>hello</html>"),
+    httpx.Response(302, headers={"location": "/login"}),
+    httpx.Response(404, text="Not Found"),
+]
+
+
+@pytest.mark.parametrize("answer", _NOT_A_MANAGER)
+@pytest.mark.parametrize("demo", [False, True])
+def test_serve_fails_at_once_when_the_port_answers_but_is_not_a_manager(
+    runner, wired, respx_mock, tmp_path, monkeypatch, answer, demo
+):
+    from qod_cli.commands import serve as serve_cmd
+
+    respx_mock.get(f"{BASE}/ready").mock(return_value=answer)
+    monkeypatch.setenv("QOD_TOKEN", "qod_pat_k")
+    called = []
+    monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: called.append(kw) or True)
+    monkeypatch.setattr(serve_cmd, "run_demo", lambda *a, **kw: called.append(1), raising=False)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, "--demo" if demo else str(f))
+    assert result.exit_code == 1
+    assert f"{BASE} is not a qod manager" in result.output
+    assert "already running" not in result.output
+    assert called == []
+    assert "cmd" not in wired
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_serve_attaches_to_a_manager_that_is_not_ready_yet(
+    runner, wired, respx_mock, tmp_path, monkeypatch, status
+):
+    # /ready is a 503 with no body until the manager's Postgres answers.
+    from qod_cli.commands import serve as serve_cmd
+
+    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(status))
+    monkeypatch.setenv("QOD_TOKEN", "qod_pat_k")
+    captured = {}
+    monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: captured.update(kw) or True)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 0, result.output
+    assert captured["attached"] is True
+
+
+def test_serve_warns_of_the_csv_it_leaves_out_and_still_serves(
+    runner, wired, respx_mock, tmp_path
+):
+    respx_mock.get(f"{BASE}/ready").mock(side_effect=httpx.ConnectError("refused"))
+    orders = tmp_path / "lake" / "orders"
+    orders.mkdir(parents=True)
+    (orders / "a.parquet").write_bytes(b"")
+    (orders / "README.csv").write_bytes(b"")
+    result = _invoke(runner, wired, str(tmp_path / "lake"))
+    assert result.exit_code == 0, result.output
+    assert "warning: " in result.output
+    assert "'README.csv'" in result.output
+    assert "cmd" in wired
 
 
 def test_serve_boots_normally_when_the_ready_probe_errors(runner, wired, respx_mock, tmp_path):
@@ -1460,7 +1531,7 @@ def test_manager_running_probe_uses_a_per_phase_bounded_timeout(monkeypatch):
     def fake_get(url, timeout=None):
         captured["url"] = url
         captured["timeout"] = timeout
-        return httpx.Response(200, json={})
+        return _ready()
 
     monkeypatch.setattr(serve_cmd.httpx, "get", fake_get)
     assert serve_cmd._manager_running(BASE) is True
@@ -1759,7 +1830,7 @@ def test_provisioning_substitutes_a_null_flight_sql_host(respx_mock, tmp_path):
     from qod_cli.commands.serve import _provision
     from qod_cli.serve_target import resolve
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     respx_mock.post(f"{BASE}/api/auth/login").mock(
         return_value=httpx.Response(200, json={"token": "jwt-1"})
     )
@@ -1862,7 +1933,7 @@ def test_serve_attach_mode_warns_on_a_static_api_key_and_provisions(
 ):
     from qod_cli.commands import serve as serve_cmd
 
-    respx_mock.get(f"{BASE}/ready").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.get(f"{BASE}/ready").mock(return_value=_ready())
     called = []
     monkeypatch.setattr(serve_cmd, "_provision", lambda **kw: called.append(1) or True)
     monkeypatch.setenv("QOD_TOKEN", "qod_pat_k")
@@ -1958,3 +2029,49 @@ def test_serve_with_a_target_keeps_its_store_flags(runner, wired):
         "--access-key-id", "K", "--secret-access-key", "S",
     )
     assert result.exit_code == 0, result.output
+
+
+# --- the embedded Postgres' data folder (embedded_pg.py) ----------------------
+
+
+def test_serve_stops_when_the_data_folder_cannot_be_used(runner, wired, tmp_path, monkeypatch):
+    from qod_cli import embedded_pg
+
+    def refuse(*args, **kwargs):
+        raise embedded_pg.EmbeddedPgError("no room")
+
+    monkeypatch.setattr(embedded_pg, "prepare", refuse)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 1
+    assert "error: no room" in result.output
+    assert "cmd" not in wired
+
+
+def test_a_move_finished_at_start_is_no_first_boot(runner, wired, tmp_path, monkeypatch):
+    # The last rename was interrupted: pgdata appears only once the jar has done it.
+    from qod_cli import embedded_pg
+
+    _first_boot(wired)
+
+    def finish(root, *args, **kwargs):
+        assert root == tmp_path / "state" / "pg"
+        (root / "pgdata").mkdir()
+
+    monkeypatch.setattr(embedded_pg, "prepare", finish)
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 0, result.output  # a first boot would refuse without a password
+    assert "cmd" in wired
+
+
+def test_a_relative_data_folder_is_the_one_the_manager_opens(runner, wired, tmp_path, monkeypatch):
+    # The manager runs in the state folder, so a relative one is read against that.
+    monkeypatch.setenv("QOD_PG_EMBEDDED_DATA_DIR", "pg")
+    f = tmp_path / "sales.duckdb"
+    f.write_bytes(b"")
+    result = _invoke(runner, wired, str(f))
+    assert result.exit_code == 0, result.output
+    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == str(tmp_path / "state" / "pg")

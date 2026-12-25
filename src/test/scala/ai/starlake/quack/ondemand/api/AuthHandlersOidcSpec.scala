@@ -1,5 +1,7 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.ManagementOidcConfig
 import ai.starlake.quack.edge.auth.{
   AuthFailure,
@@ -99,7 +101,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       case _ => None
     },
     secrets = secrets,
-    discovery = discovery
+    discovery = discovery,
+    tenantDiscovery = discovery
   )
 
   private val mgmt = ManagementOidcConfig(
@@ -150,6 +153,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right("""{"id_token":"x"}"""),
+      tenantHttpExchange = (_, _) => Right("""{"id_token":"x"}"""),
       buildValidator = stubValidator(nonce, identity),
       nowMillis = () => System.currentTimeMillis()
     )
@@ -256,7 +260,9 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       audit: AuditRecorder = AuditRecorder.noop,
       starlakeNotifier: StarlakeNotifier = NoopStarlakeNotifier,
       authService: AuthenticationService = dummyAuthService,
-      mcpSignIn: Option[McpOAuthSignIn] = None
+      mcpSignIn: Option[McpOAuthSignIn] = None,
+      // The kind of every account's row.
+      kind: String = "admin"
   ): AuthHandlers =
     new AuthHandlers(
       authService = authService,
@@ -270,7 +276,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       events = events,
       starlakeNotifier = starlakeNotifier,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s),
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone(kind),
       mcpSignIn = mcpSignIn
     )
 
@@ -323,12 +330,13 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       seed: String,
       directory: GrantsLookup,
       events: ManagerEventSink = ManagerEventSink.noop,
-      identity: StubIdentity = StubIdentity()
+      identity: StubIdentity = StubIdentity(),
+      kind: String = "admin"
   ): (StatusCode, String, String, SessionTokenStore) =
-    val svc                               = buildSvc(seed, identity)
-    val started                           = svc.startAuth(scope, returnTo, seed).toOption.get
-    val tokens                            = new SessionTokenStore
-    val handlers                          = makeHandlersWith(directory, Some(svc), tokens, events)
+    val svc      = buildSvc(seed, identity)
+    val started  = svc.startAuth(scope, returnTo, seed).toOption.get
+    val tokens   = new SessionTokenStore
+    val handlers = makeHandlersWith(directory, Some(svc), tokens, events, kind = kind)
     val (status, location, session, _, _) =
       handlers
         .oidcCallback(
@@ -426,7 +434,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
         new ManagementAuthModeResolver(Map(acmeOidc.id -> acmeOidc).get, ManagementAuthMode.Db),
       oidc = Some(buildSvc("s4b")),
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
     handlers.authMode(None).unsafeRunSync().map(_.mode) shouldBe Right("db")
     handlers.authMode(Some("acme")).unsafeRunSync().map(_.mode) shouldBe Right("oidc")
@@ -581,7 +590,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
   it should "mint a staff session on the system scope for a tenant-less staff row" in {
     val directory                         = new RecordingDirectory(List(UserGrant(None, "staff")))
     val (status, location, token, tokens) =
-      callbackWith(OidcScope.System, "/ui/", "s6-staff", directory.lookup)
+      callbackWith(OidcScope.System, "/ui/", "s6-staff", directory.lookup, kind = "staff")
     status shouldBe StatusCode.Found
     location shouldBe "/ui/"
     val s = tokens.get(token).get
@@ -714,8 +723,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       claims = Map("email" -> "alice@acme.io"),
       authMethod = "oidc"
     )
-    val token  = tokens.mintWithScope(profile, SessionScope(superuser = true, Set.empty))
-    val before = tokens.revokedJtiCount
+    val token               = tokens.mintFor(profile, SessionScope(superuser = true, Set.empty))
+    val before              = tokens.revokedJtiCount
     val (status, _, cookie) =
       handlers.oidcLogout(Some(token), None).unsafeRunSync()
     status shouldBe StatusCode.Found
@@ -755,7 +764,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     )
 
     def session(user: String = "alice"): String =
-      tokens.mintWithScope(
+      tokens.mintFor(
         AuthenticatedProfile(user, "admin", Set("admin"), Map.empty, "oidc"),
         SessionScope(superuser = true, Set.empty)
       )
@@ -775,7 +784,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
     val expired = rig.session()
     rig.now = rig.now.plusSeconds(2 * 3600)
     val forged = new SessionTokenStore(secret = "another-secret-of-more-than-32-bytes!!")
-      .mintWithScope(
+      .mintFor(
         AuthenticatedProfile("mallory", "admin", Set.empty, Map.empty, "oidc"),
         SessionScope(superuser = true, Set.empty)
       )
@@ -1138,7 +1147,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       authModeResolver = new ManagementAuthModeResolver(_ => None, ManagementAuthMode.Db),
       sqlToken = svc,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
 
   private val sqlTokenDiscovery = new OidcDiscovery(httpGet =
@@ -1218,7 +1228,8 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       oidc = oidcSvc,
       sqlToken = sqlSvc,
       patSessionOf = _ => None,
-      enrichSession = s => Some(s)
+      liveSession = s => Some(s),
+      standing = TestAccounts.everyone()
     )
 
   /** An SSO service whose stub IdP echoes `nonce`, and answers `idToken` at the token endpoint. */
@@ -1230,6 +1241,7 @@ class AuthHandlersOidcSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right(s"""{"id_token":"$idToken"}"""),
+      tenantHttpExchange = (_, _) => Right(s"""{"id_token":"$idToken"}"""),
       buildValidator = stubValidator(nonce, StubIdentity())
     )
 

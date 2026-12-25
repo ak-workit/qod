@@ -237,6 +237,27 @@ def set_mcp_oauth(
         typer.echo(f"{tenant}: chat clients can no longer sign in with OAuth; {grants} revoked.")
 
 
+@app.command("set-access-decisions")
+@covers("POST", "/api/tenant/setAccessDecisions", {"tenant": "TENANT", "mode": "--mode"})
+def set_access_decisions(
+    ctx: typer.Context,
+    tenant: str = typer.Argument(..., metavar="TENANT"),
+    mode: str = typer.Option(
+        ..., "--mode", help="on, off, or default (the manager's QOD_STMT_HISTORY_ACCESS_DECISIONS)."
+    ),
+):
+    """Record in statement history why the tenant's statements were allowed or refused.
+
+    When on, the manager decides every statement of the tenant and no node reuses a cached verdict.
+    Read the record with qod history statements --include-access-decision.
+    """
+    data = call(
+        ctx, "POST", "/api/tenant/setAccessDecisions", body={"tenant": tenant, "mode": mode}
+    )
+    if isinstance(data, dict) and data.get("accessDecisionsWarning"):
+        typer.echo(f"warning: {data['accessDecisionsWarning']}", err=True)
+
+
 @app.command("opa-test")
 @covers(
     "POST",

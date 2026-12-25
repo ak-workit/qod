@@ -17,6 +17,10 @@ on:
   push:
     branches: [main]
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 jobs:
   guard:
     name: release-grade DuckDB pins

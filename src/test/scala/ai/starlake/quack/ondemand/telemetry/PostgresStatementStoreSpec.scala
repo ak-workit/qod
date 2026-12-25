@@ -1,6 +1,10 @@
 package ai.starlake.quack.ondemand.telemetry
 
+import ai.starlake.quack.edge.authz.AccessLog
+import ai.starlake.quack.edge.opa.OpaLocation
 import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.ondemand.rbac.EffectiveSet
+import ai.starlake.quack.ondemand.state.RbacUser
 import ai.starlake.quack.ondemand.state.LiquibaseRunner
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres.*
@@ -64,6 +68,28 @@ class PostgresStatementStoreSpec extends AnyFlatSpec with Matchers:
     r2.event.status shouldBe "error"
     val r3 = rows.find(_.event.sql == "SELECT 3").get
     r3.event.prepareMs shouldBe Some(0L)
+  }
+
+  it should "read the access record only when asked, with either cursor" in withStore { s =>
+    val record = """{"decidedBy":"superuser"}"""
+    s.appendStatements(List(ev("SELECT 1"), ev("SELECT 2").copy(accessDecision = Some(record))))
+    def read(q: StatementQuery) =
+      s.searchStatements(q)
+        .map(_.event.accessDecision.flatMap(io.circe.parser.parse(_).toOption))
+    val parsed = io.circe.parser.parse(record).toOption
+    read(StatementQuery()) shouldBe List(None, None)
+    read(StatementQuery(withAccessDecision = true)) shouldBe List(parsed, None)
+    read(StatementQuery(withAccessDecision = true, afterId = Some(0L))) shouldBe List(None, parsed)
+  }
+
+  it should "store an access record without the NUL characters in its names" in withStore { s =>
+    val log  = new AccessLog(superuser = false)
+    val user = RbacUser("u-1", Some("acme"), "alice", "user")
+    val file = OpaLocation("read", "s3://acme-etl/a\u0000.csv", "s3://acme-etl/", "read_csv")
+    log.byGrants(EffectiveSet(user, Nil, Nil, Nil, Nil), Nil, List(file))
+    s.appendStatements(List(ev("SELECT 1").copy(accessDecision = log.record())))
+    val rows = s.searchStatements(StatementQuery(withAccessDecision = true))
+    rows.head.event.accessDecision.get should include("s3://acme-etl/a.csv")
   }
 
   it should "filter by tenant set" in withStore { s =>

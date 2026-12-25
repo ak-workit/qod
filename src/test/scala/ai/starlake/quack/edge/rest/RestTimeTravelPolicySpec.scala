@@ -61,7 +61,7 @@ class RestTimeTravelPolicySpec extends AnyFlatSpec with Matchers:
       guarded = true
     )
     unstable.run(s"SELECT * FROM $Ref $At", effWith(columnPolicies = List(mask))) match
-      case Left(RouterFailure.AccessDenied(reason)) =>
+      case Left(RouterFailure.AccessDenied(reason, _)) =>
         reason should include("cannot be read with time travel")
       case other => fail(s"expected a refusal, got $other")
   }

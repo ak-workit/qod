@@ -353,8 +353,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
     do
       withClue(sql) {
         guardWithCls().check(sql, StatementKind.Select, e, ctx) match
-          case Deny(reason) => reason should include("ducklake_table_")
-          case Allow        => fail(s"allowed: $sql")
+          case Deny(reason, _) => reason should include("ducklake_table_")
+          case Allow           => fail(s"allowed: $sql")
       }
     // Judged by the node alone otherwise.
     guardWithCls().check(feeds.head, StatementKind.Select, eff(tenantUser), ctx) shouldBe Allow
@@ -448,8 +448,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
           eff(tenantUser, rows = List(rowPolicy)),
           ctx
         ) match
-          case Deny(reason) => reason should include("own statement")
-          case other        => fail(s"expected Deny, got $other")
+          case Deny(reason, _) => reason should include("own statement")
+          case other           => fail(s"expected Deny, got $other")
       }
     }
 
@@ -460,8 +460,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, rows = List(rowPolicy)),
       ctx
     ) match
-      case Deny(reason) => reason should not include "own statement"
-      case Allow        => succeed
+      case Deny(reason, _) => reason should not include "own statement"
+      case Allow           => succeed
     guardWithCls().check(
       "SET search_path = 'acme_tpch.other'; SELECT * FROM customer",
       StatementKind.Other,
@@ -483,8 +483,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
           eff(tenantUser, cols = List(maskEmail)),
           ctx
         ) match
-          case Deny(reason) => reason should include("runs SQL")
-          case other        => fail(s"expected Deny, got $other")
+          case Deny(reason, _) => reason should include("runs SQL")
+          case other           => fail(s"expected Deny, got $other")
       }
     }
 
@@ -495,8 +495,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, cols = List(maskEmail)),
       ctx
     ) match
-      case Deny(reason) => reason should not include "runs SQL"
-      case Allow        => succeed
+      case Deny(reason, _) => reason should not include "runs SQL"
+      case Allow           => succeed
   }
 
   // What a DuckDB 2.0 quack client sends when it uses an attached catalog.
@@ -669,8 +669,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
     // The rewriters keep only the first statement, so the second read would reach the node raw.
     maskAndRow.foreach { e =>
       classified("SELECT 1; SELECT c_email FROM tpch1.customer", e) match
-        case Deny(reason) => reason should include("multi-statement batch")
-        case other        => fail(s"expected Deny, got $other")
+        case Deny(reason, _) => reason should include("multi-statement batch")
+        case other           => fail(s"expected Deny, got $other")
     }
 
   it should "be denied when its first statement reads a protected table (audit F33)" in
@@ -787,6 +787,15 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
       attachedCtx
     )
 
+  "a refusal" should "name an ambiguous name's own rule" in {
+    withAttached(
+      "CREATE TABLE tpch1.mine AS SELECT c_email FROM acme_tpch.customer",
+      maskAndRow.head
+    ) match
+      case Deny(_, rule) => rule shouldBe ai.starlake.quack.edge.authz.AccessLog.Rule.AmbiguousName
+      case other         => fail(s"admitted: $other")
+  }
+
   "a two-part name headed by an attached catalog" should "be denied in a write" in
     List(
       "CREATE TABLE tpch1.mine AS SELECT c_email FROM acme_tpch.customer",
@@ -799,8 +808,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
       maskAndRow.foreach { e =>
         withClue(s"$sql ${e.columnPolicies.size}/${e.rowPolicies.size}") {
           withAttached(sql, e) match
-            case Deny(reason) => reason should include("ambiguous two-part name")
-            case other        => fail(s"expected Deny, got $other")
+            case Deny(reason, _) => reason should include("ambiguous two-part name")
+            case other           => fail(s"expected Deny, got $other")
         }
       }
     }
@@ -819,8 +828,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
           if e.columnPolicies.isEmpty then withAttached(sql, e) shouldBe Allow
           else
             withAttached(sql, e) match
-              case Deny(reason) => reason should include("ambiguous two-part name")
-              case other        => fail(s"expected Deny, got $other")
+              case Deny(reason, _) => reason should include("ambiguous two-part name")
+              case other           => fail(s"expected Deny, got $other")
         }
       }
     }
@@ -932,8 +941,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
         eff(tenantUser, rows = List(rowPolicy)),
         ctx
       ) match
-        case Deny(reason) => reason should include("cannot be read with time travel")
-        case Allow        => fail(s"expected a denial: $sql")
+        case Deny(reason, _) => reason should include("cannot be read with time travel")
+        case Allow           => fail(s"expected a denial: $sql")
     }
     // The same masked table, its own name stable no more (a column renamed), is denied too.
     guardWithHistory(Set.empty).check(
@@ -951,8 +960,8 @@ class ProtectedWriteGuardSpec extends AnyFlatSpec with Matchers:
       eff(tenantUser, cols = List(maskEmail)),
       ctx
     ) match
-      case Deny(reason) => reason should include("could not be tied to its table")
-      case Allow        => fail("expected a denial")
+      case Deny(reason, _) => reason should include("could not be tied to its table")
+      case Allow           => fail("expected a denial")
   }
 
   it should "not concern a principal with no policy, nor a superuser" in {

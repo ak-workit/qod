@@ -3,6 +3,7 @@ import { ApiError, api } from '../api/client';
 import type { ClientConfigResponse, ConsoleLinkView, PatNoticeEntry, WhoamiResponse } from '../api/types';
 import { parseScope } from '../nav/scope';
 import { ACTIVITY_EVENTS, onReportedActivity, startIdleSession } from './idleSession';
+import { probeSession } from './probeSession';
 import { ssoStartUrl } from './ssoStart';
 import { readTokenNoticeDismissed, writeTokenNoticeDismissed } from './patLifetime';
 
@@ -30,8 +31,8 @@ interface AuthState {
   consoleLinks: ConsoleLinkView[];
   // The client config loaded at startup (FlightSQL endpoint etc.); null until loaded.
   clientConfig: ClientConfigResponse | null;
-  // True once the session ended for inactivity (the idle timeout), until the next sign-in: the
-  // login form says why it is back.
+  // True once the server ended the session (the idle timeout, or its account changed), until the
+  // next sign-in: the login form says why it is back.
   sessionEnded: boolean;
   // The caller's tokens worth a warning (whoami); empty while signed out.
   expiringTokens: PatNoticeEntry[];
@@ -209,7 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // HttpOnly. Always ask whoami -- the browser auto-attaches the cookie if
       // there is one. 401 = no live session, fall through to the login screen.
       try {
-        const w = await api.whoami();
+        const w = await probeSession(() => api.whoami());
         setUsername(w.username);
         setRole(w.role);
         setTenant(w.tenant ?? null);

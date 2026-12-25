@@ -133,6 +133,9 @@ final class ManagerServer(
     // PoolSupervisor.staffPrincipal). The default answers nothing, so every staff session
     // resolves to no session at all: closed.
     staffPrincipal: String => Option[ai.starlake.quack.ondemand.rbac.StaffPrincipal] = _ => None,
+    // Whether a session's account rows are unchanged (GHSA-4wr4-7rgg-v3fj), the manager's one
+    // instance. Required: a wiring that leaves it out must break the build.
+    accountStanding: ai.starlake.quack.ondemand.auth.AccountStanding,
     // Path prefixes modules declare for staff callers (issue #274): a staff session or PAT reaches
     // a module route only under one of these, matched on whole segments. Empty keeps every module
     // route closed to staff.
@@ -159,10 +162,15 @@ final class ManagerServer(
   // SessionScope.resolver). The guard itself does not use it; it resolves once through
   // `sessionOfToken`.
   //
-  // Both come from the one resolver, CredentialScopes, which also checks a staff session against
-  // its live row (issue #274).
+  // Both come from the one resolver, CredentialScopes, which also checks a session against its
+  // account's rows.
   private val credentials =
-    new ai.starlake.quack.ondemand.auth.CredentialScopes(sessions, patAuth, staffPrincipal)
+    new ai.starlake.quack.ondemand.auth.CredentialScopes(
+      sessions,
+      patAuth,
+      staffPrincipal,
+      accountStanding
+    )
   private val scopeOfToken: ai.starlake.quack.ondemand.auth.SessionScope.Resolver =
     credentials.scopeOf
   private val sessionOfToken: String => Option[SessionTokenStore.Session] = credentials.sessionOf
@@ -403,9 +411,8 @@ final class ManagerServer(
     * neither. The read gets [[refusalDrainDeadline]]: past it, or on a read failure, the answer
     * says `Connection: close` too.
     *
-    * Only one `Content-Length` http4s can read counts as announced, as Ember frames a body by the
-    * last such header and by `toLong`: `Content-Length: 1` then a huge one would be drained past
-    * the limit, and `+100` would read as no body.
+    * Only a single `Content-Length` counts as announced. Ember itself refuses two that differ and
+    * one that is not digits; one repeated is left unread here.
     */
   private def refuse(req: Request[IO], resp: Response[IO]): OptionT[IO, Response[IO]] =
     val chunked = BoundedBody.asksChunked(req)
@@ -422,9 +429,9 @@ final class ManagerServer(
       else IO.pure(closing)
     )
 
-  /** The session behind `token`. A session JWT needs only an HMAC, so it stays on the compute
-    * thread; a PAT costs database lookups, so it does not, nor does a staff session's check of its
-    * live row (cached, but a miss reads the control plane).
+  /** The session behind `token`. A PAT costs database lookups and a session JWT the check of its
+    * account's rows (cached, but a miss reads the control plane), so both leave the compute
+    * threads. A value that is neither costs an HMAC and stays on one.
     */
   private def resolveCredential(
       token: Option[String]
@@ -432,11 +439,9 @@ final class ManagerServer(
     token match
       case Some(t) if t.startsWith(PatStore.TokenPrefix) => IO.blocking(sessionOfToken(t))
       case Some(t)                                       =>
-        // The HMAC check runs here; only a staff JWT goes through sessionOfToken again, off the
-        // compute thread. Either way the answer is sessionOfToken's.
         IO(sessions.get(t)).flatMap {
-          case Some(s) if credentials.readsRow(s) => IO.blocking(sessionOfToken(t))
-          case other                              => IO.pure(other)
+          case Some(_) => IO.blocking(sessionOfToken(t))
+          case None    => IO.pure(None)
         }
       case None => IO.pure(None)
 
@@ -484,8 +489,10 @@ final class ManagerServer(
     * for such a path.
     *
     * What blocks on the database leaves the compute threads: a PAT is resolved on `IO.blocking`
-    * ([[resolveCredential]]), and so are the two denial audit rows the guard writes. A session JWT
-    * needs only an HMAC and stays where it is.
+    * ([[resolveCredential]]), as is a session, which is checked against its account's rows on every
+    * request, and so are the two denial audit rows the guard writes. A credential that cannot be
+    * checked, as the control plane does not answer, gets `503 auth_unavailable`, never the 401 that
+    * would send every console to its sign-in form.
     */
   private def apiKeyGuard(routes: HttpRoutes[IO]): HttpRoutes[IO] =
     Kleisli { req =>
@@ -544,7 +551,7 @@ final class ManagerServer(
         // lookups race a session expiring between them: admitted as admin by the first,
         // then an absent scope skipped the tenant check. A PAT's synthetic session carries
         // role "admin" exactly when PatAuthenticator.isAdmin holds.
-        OptionT.liftF(resolveCredential(provided)).flatMap { resolved =>
+        def admit(resolved: Option[SessionTokenStore.Session]): OptionT[IO, Response[IO]] =
           withTokenHeaders(resolved) {
             val sessionAdmin = resolved.exists(_.profile.role.equalsIgnoreCase("admin"))
             // A staff session or PAT (issue #274): its own allowlist, never the tenant user's.
@@ -734,6 +741,26 @@ final class ManagerServer(
                     }
                     withBoundedBody(req, limits.maxBodyBytes)(shownToTenant)
           }
+
+        // Signing out asks only that the token be one of this manager's sessions. One whose account
+        // changed, or cannot be checked, is signed out all the same: left alone, it would be good
+        // again once the account is unlocked.
+        val signingOut =
+          if isExactly(logoutSegments, path, segments) then provided.flatMap(sessions.get) else None
+        val credential =
+          if signingOut.isDefined then IO.pure(signingOut) else resolveCredential(provided)
+        OptionT.liftF(credential.attempt).flatMap {
+          case Right(resolved) => admit(resolved)
+          case Left(e)         =>
+            logger.error(s"a credential could not be checked: ${e.getMessage}", e)
+            refuse(
+              req,
+              Response[IO](Status.ServiceUnavailable)
+                .withEntity(ManagerServer.AuthUnavailableBody)
+                .withContentType(
+                  org.http4s.headers.`Content-Type`(org.http4s.MediaType.application.json)
+                )
+            )
         }
     }
 
@@ -1049,10 +1076,21 @@ final class ManagerServer(
       TelemetryEndpoints.auditActions.serverLogic(auditHandlers.actions),
       TelemetryEndpoints.historyTrends.scoped(history.trends(_, _, _, _, _, _)),
       TelemetryEndpoints.historyStatements.serverLogic {
-        case (from, to, tenant, pool, user, status, q, limit, before, after, token) =>
-          history.statements(from, to, tenant, pool, user, status, q, limit, before, token, after)(
-            scopeOfToken
-          )
+        case (from, to, tenant, pool, user, status, q, limit, before, after, access, token) =>
+          history.statements(
+            from,
+            to,
+            tenant,
+            pool,
+            user,
+            status,
+            q,
+            limit,
+            before,
+            token,
+            after,
+            access
+          )(scopeOfToken)
       },
       TelemetryEndpoints.historyStatementRun.serverLogic { case (id, token) =>
         history.statementRun(id, token)(scopeOfToken)
@@ -1216,6 +1254,7 @@ final class ManagerServer(
       TenantEndpoints.setTenantAuth.scoped(tenants.setTenantAuth(_, _)),
       TenantEndpoints.setTenantAcl.scoped(tenants.setTenantAcl(_, _)),
       TenantEndpoints.setPatMaxTtl.scoped(tenants.setPatMaxTtl(_, _)),
+      TenantEndpoints.setAccessDecisions.scoped(tenants.setAccessDecisions(_, _)),
       TenantEndpoints.opaTest.scoped(tenants.opaTest(_, _)),
       TenantEndpoints.createTenantDb.scoped(tenantDbs.createTenantDb(_, _)),
       TenantEndpoints.listTenantDbs.scoped(tenantDbs.listTenantDbs(_, _)),
@@ -1414,8 +1453,8 @@ final class ManagerServer(
       )
       .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
       .withMaxHeaderSize(limits.maxHeaderBytes)
-      .withErrorHandler(
-        BoundedBody.headerLimitHandler(
+      .withMaxHeaderSizeErrorHandler(_ =>
+        IO.pure(
           bodyRefusal(
             Status.RequestHeaderFieldsTooLarge,
             "headers_too_large",
@@ -1432,6 +1471,10 @@ final class ManagerServer(
       .build
 
 object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
+
+  /** The guard's 503 when a credential could not be checked. */
+  private val AuthUnavailableBody: String =
+    s"""{"error":"auth_unavailable","message":"${ai.starlake.quack.ondemand.auth.AccountStanding.Unreadable}"}"""
 
   /** The SCIM prefix `/api/scim/`, on whole segments: the guard takes `Authorization: Bearer` as a
     * credential only for a request with at least one segment past it.

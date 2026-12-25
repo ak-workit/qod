@@ -413,6 +413,9 @@ export interface TenantResponse {
   patMaxTtlSec?: number | null;
   /** False when the tenant turned OAuth sign-in for chat clients off; absent from an older manager. */
   mcpOAuth?: boolean;
+  /** Whether statement history records why statements were allowed or refused; `default` follows
+   *  the manager. Absent from an older manager. */
+  accessDecisions?: 'on' | 'off' | 'default';
 }
 
 export interface SetTenantDisabledRequest {

@@ -94,12 +94,17 @@ final class NodeKeys(
       principal: NodePrincipal,
       task: NodeTask = NodeTask.Statement
   ): MintedHandle =
-    val ctx = principal.context.fold(NodeHandles.contextDigest(None))(c =>
+    val shared = principal.context.fold(NodeHandles.contextDigest(None))(c =>
       contextDigests.get(c, _ => NodeHandles.contextDigest(Some(c)))
     )
+    val log = principal.context.flatMap(_.access)
+    // A recorded statement shares no cached verdict ([[AccessLog]]). Its policy snapshot is still
+    // shared, keyed by the context alone.
+    val ctx      = log.fold(shared)(l => NodeHandles.statementDigest(shared, l.statement))
     val version  = versions.current(node.poolKey.tenant)
     val snapshot =
-      policySnapshots.of(principal, ctx, version, rowPoliciesEnabled, columnPoliciesEnabled)
+      policySnapshots.of(principal, shared, version, rowPoliciesEnabled, columnPoliciesEnabled)
+    log.foreach(_.applies(snapshot))
     val bundle = policyBundles.put(snapshot)
     val m      = NodeHandles.mint(
       secret,

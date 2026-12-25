@@ -159,7 +159,7 @@ jobs:
       # a later failure or timeout would throw away a cold build and every run would be cold again.
       - name: Restore Arrow with Flight
         id: arrow
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.ARROW_HOME }}
           key: arrow-flight-${{ matrix.platform }}-${{ matrix.manylinux_image || matrix.runner }}-${{ hashFiles('native/qod-node/cmake/build-arrow-flight.sh', 'native/cmake/macos-deployment-target.cmake') }}
@@ -180,7 +180,7 @@ jobs:
 
       - name: Save Arrow with Flight
         if: steps.arrow.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.ARROW_HOME }}
           key: ${{ steps.arrow.outputs.cache-primary-key }}
@@ -289,7 +289,7 @@ jobs:
 
       - name: Set up Java for the manager/node security integration
         if: matrix.platform == 'linux-x86_64'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'

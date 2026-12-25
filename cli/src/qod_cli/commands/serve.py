@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 import httpx
 import typer
 
-from .. import admin_password, launcher, starflow
+from .. import admin_password, embedded_pg, launcher, starflow
 from ..config import Settings, load_settings, load_start_env, save_profile
 from ..rest import ApiError, RestClient
 from ..serve_provision import (
@@ -67,21 +67,44 @@ _ADMIN_USER = "admin"
 
 
 def _manager_running(manager_url: str) -> bool:
-    """True when something already answers GET /ready at MANAGER_URL - attach
+    """True when a manager already answers GET /ready at MANAGER_URL - attach
     to it instead of booting a second JVM. Mirrors status.py's `_get_json`
     posture: any exception (connection refused, timeout, DNS) means nothing is
-    there yet, not a reason to abort serve. The response's status code does not
-    matter here (a 503 mid-boot still means "something is listening").
+    there yet, not a reason to abort serve. A 5xx counts as a manager: it answers
+    503, with no body, until its Postgres does. Any other answer without the
+    manager's own body is another program on the port, and exits here: waiting for
+    it to get ready, or booting beside it, can only fail later.
 
     `httpx.Timeout(2.0, connect=1.0)` bounds every phase (connect/read/write/
     pool) individually rather than the call overall - a bare `timeout=2.0`
     does the same thing, but spelling it out makes the per-phase nature
     explicit rather than implying a 2s wall-clock cap."""
     try:
-        httpx.get(f"{manager_url}/ready", timeout=httpx.Timeout(2.0, connect=1.0))
-        return True
+        response = httpx.get(f"{manager_url}/ready", timeout=httpx.Timeout(2.0, connect=1.0))
     except Exception:
         return False
+    if response.status_code >= 500 or _is_ready_body(response):
+        return True
+    typer.echo(
+        f"error: what answers at {manager_url} is not a qod manager (GET /ready: HTTP "
+        f"{response.status_code}, not a manager's answer); stop it, or move qod to another "
+        "port with QOD_ON_DEMAND_PORT and QOD_MANAGER_URL",
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
+def _is_ready_body(response: httpx.Response) -> bool:
+    """Whether this is the HealthResponse a ready manager answers."""
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return (
+        response.status_code == 200
+        and isinstance(body, dict)
+        and {"status", "poolsCount", "nodesCount"} <= body.keys()
+    )
 
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -676,8 +699,8 @@ def serve(
 
     Provisions tenant/database/pool around TARGET on an embedded Postgres, so
     nothing external is required. Re-running is safe: every step creates only what
-    is missing, so `qod serve ./other.duckdb` adds a second database beside the
-    first. Ctrl-C tears the manager and its nodes down gracefully. With --demo,
+    is missing, so `qod serve ./other.duckdb --pool other` adds a second database
+    beside the first. Ctrl-C tears the manager and its nodes down gracefully. With --demo,
     runs the self-contained throwaway demo (sample data, insecure by design)
     instead. --s3 or --s3-path keeps the demo's data on S3 instead of a temp folder.
     If a manager is already running at the configured URL (loopback
@@ -779,6 +802,9 @@ def serve(
     except TargetError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1)
+
+    for warning in resolved.warnings:
+        typer.echo(f"warning: {warning}", err=True)
 
     tail_note = _credential_tail_note(target, list(table))
     if tail_note:
@@ -914,6 +940,22 @@ def serve(
         if pg_data_dir is not None
         else (base_env.get("QOD_PG_EMBEDDED_DATA_DIR") or str(state_dir / "pg"))
     )
+    # The manager runs in state_dir (the chdir below), so that is what a relative folder is read
+    # against; made absolute here, the checks below look at the folder the manager opens.
+    effective_pg_dir = str((state_dir / effective_pg_dir).absolute())
+    # Before `first_boot`: a folder made by an earlier PostgreSQL is moved, or its move finished, now.
+    try:
+        embedded_pg.prepare(
+            Path(effective_pg_dir),
+            jar_path,
+            java,
+            base_env,
+            app_home,
+            echo=lambda line: typer.echo(line, err=True),
+        )
+    except embedded_pg.EmbeddedPgError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1)
     # First boot = the embedded control plane has no data dir yet: the manager
     # will seed the admin row from this password, once. It is never stored.
     first_boot = not (Path(effective_pg_dir) / "pgdata").is_dir()

@@ -276,7 +276,7 @@ class StatementIdentitySpec
     }
 
   "a REST preview sent with the session of a user disabled after login" should
-    "be refused at the handshake gate, before the router" in withWorld { (fix, h, routed) =>
+    "be refused as signed out, before the router" in withWorld { (fix, h, routed) =>
       val session = h.mintToken(
         SecurityFixtures.AliceUsername,
         SecurityFixtures.AlicePassword,
@@ -285,11 +285,7 @@ class StatementIdentitySpec
       disableInControlPlane(fix, Some(SecurityFixtures.TenantId), SecurityFixtures.AliceUsername)
       val resp = get(h.httpClient, previewUrl(h), Some(session))
       withClue(s"preview body: ${resp.body()}") {
-        resp.statusCode() shouldBe 403
-        errorCode(resp.body()) shouldBe Some("acl_denied")
-        messageOf(resp.body()) shouldBe Some(
-          s"user '${SecurityFixtures.AliceUsername}' is disabled"
-        )
+        resp.statusCode() shouldBe 401
       }
       routed() shouldBe empty
     }
@@ -298,11 +294,8 @@ class StatementIdentitySpec
     "be refused at the handshake gate, before the router" in withWorld { (_, h, routed) =>
       // What a system-scope OIDC login whose IdP identity has no row of its own (its grant came
       // from an email-keyed row) holds: a superuser scope, but no user to run a statement as.
-      val session = h.tokens.mintWithScope(
-        AuthenticatedProfile("oidc-only-admin", "admin", Set.empty, Map.empty, "oidc"),
-        SessionScope.Superuser
-      )
-      val resp = get(h.httpClient, previewUrl(h), Some(session))
+      val session = h.ssoSuperuserSession("oidc-only-admin", SecurityFixtures.RootUsername)
+      val resp    = get(h.httpClient, previewUrl(h), Some(session))
       withClue(s"preview body: ${resp.body()}") {
         resp.statusCode() shouldBe 403
         errorCode(resp.body()) shouldBe Some("acl_denied")

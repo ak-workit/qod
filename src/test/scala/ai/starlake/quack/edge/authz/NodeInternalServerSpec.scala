@@ -371,11 +371,9 @@ class NodeInternalServerSpec extends AnyFlatSpec with Matchers:
       )
       .unsafeRunSync()
 
-  it should "answer an error its header-limit handler does not match as Ember does, a bare 500" in:
-    // The request fails to parse with an error that is not the limit's: the client hangs up in
-    // the middle of its headers, or sends a Content-Length that is no number. Ember applies a
-    // partial error handler to it with no guard: one that matched only the limit would drop the
-    // connection with no answer, where Ember with no handler answers 500.
+  it should "answer a request it cannot parse, then close" in:
+    // Ember's own answers: 500 to a client that hangs up in the middle of its headers, 400 to a
+    // Content-Length that is no number.
     new NodeInternalServer("127.0.0.1", 0, 256, List(routes)).resource
       .use(server =>
         IO.blocking {
@@ -392,7 +390,7 @@ class NodeInternalServerSpec extends AnyFlatSpec with Matchers:
             port,
             "POST /api/internal/authz/decide HTTP/1.1\r\nHost: l\r\nContent-Length: abc\r\n\r\n"
           )
-          unreadable.text should startWith("HTTP/1.1 500")
+          unreadable.text should startWith("HTTP/1.1 400")
           unreadable.closed shouldBe true
         }
       )

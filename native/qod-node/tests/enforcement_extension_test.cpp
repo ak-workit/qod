@@ -179,6 +179,30 @@ int main() {
 		Fail("tina's change feed was not decided as a read of lake.main.t");
 	}
 
+	// ---- a statement that does not bind is decided on the tables it names: a change feed's too. A time travel
+	// read's table may not be today's table of that name, so its binder error is not shown at all.
+	{
+		before = decided.size();
+		auto missing = as_tina("SELECT nope FROM ducklake_table_changes('lake', 'main', 't', 2, " + head + ")");
+		if (decided.size() != before + 2 || decided.back().find("\"name\":\"t\"") == std::string::npos ||
+		    decided.back().find("\"statement\":\"UNBOUND\"") == std::string::npos) {
+			Fail("a change feed's missing column was not decided on lake.main.t: " + missing);
+		}
+		auto travelled = as_tina("SELECT nope FROM t AT (VERSION => 1)");
+		if (travelled.find("could not be checked against your grants") == std::string::npos ||
+		    travelled.find("\"v\"") != std::string::npos) {
+			Fail("a time travel read's missing column: " + travelled);
+		}
+		// A snapshot that does not exist: DuckLake's own error, which names no table or column.
+		for (auto sql : {"SELECT * FROM t AT (VERSION => 99999)", "SELECT * FROM t AT (TIMESTAMP => '2001-01-01')",
+		                 "SELECT * FROM ducklake_table_changes('lake', 'main', 't', 2, 99999)"}) {
+			auto none = as_tina(sql);
+			if (none.find("No snapshot found at ") == std::string::npos) {
+				Fail(std::string(sql) + ": " + none);
+			}
+		}
+	}
+
 	// ---- where the data files are: never shown to a tenant user, whatever the decision endpoint says.
 	// DuckLake's `filename` virtual column is refused by the node itself, wherever the statement references
 	// it (a correlated subquery here, which the walk reaches after the scan); DuckLake's own UPDATE, DELETE

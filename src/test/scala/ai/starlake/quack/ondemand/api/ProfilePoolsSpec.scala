@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ondemand.auth.TestAccounts.*
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.{
@@ -117,7 +118,7 @@ class ProfilePoolsSpec extends AnyFlatSpec with Matchers:
 
     def session(user: String, tenant: Option[String], superuser: Boolean = false): Option[String] =
       Some(
-        tokens.mintWithScope(
+        tokens.mintFor(
           AuthenticatedProfile(
             username = user,
             role = if superuser then "admin" else "user",

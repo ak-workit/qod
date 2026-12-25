@@ -2,6 +2,7 @@ package ai.starlake.quack.ondemand.runtime
 
 import ai.starlake.quack.edge.adapter.*
 import ai.starlake.quack.edge.authz.{
+  AccessLog,
   AuthzDecider,
   DecidePurpose,
   DecideRoute,
@@ -187,6 +188,7 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
            |CREATE TABLE lake.main.filed AS SELECT * FROM memory.main.docs;
            |CALL ducklake_flush_inlined_data('lake', table_name => 'filed');
            |CREATE TABLE memory.main.t AS SELECT 1 AS v;
+           |CREATE TABLE memory.main.loaded(v INTEGER);
            |ATTACH '$file' AS $Alias;
            |CREATE TABLE $Alias.main.t AS SELECT 2 AS v;
            |""".stripMargin,
@@ -327,6 +329,183 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       .value() shouldBe 0.0
   }
 
+  "a recorded statement" should "be decided, and its record kept, each time it repeats" in {
+    def run() =
+      val principal =
+        NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live, recordAccess = true)
+      val onPool = node.node.copy(poolKey = MemoryPool)
+      LiveQodNode.lines(
+        client
+          .query(
+            node.endpoint,
+            node.token,
+            routed(MemoryPool, "SELECT v FROM t"),
+            None,
+            () => keys.prelude(onPool, principal)
+          )
+          .unsafeRunSync()
+      ) shouldBe Right(List("1"))
+      principal.context.flatMap(_.access).flatMap(_.record())
+    List(run(), run()).foreach(r => r.get should include(""""table":"t""""))
+  }
+
+  "a recorded statement the real node refuses" should "keep the grant that was missing" in {
+    val principal = NodePrincipal.of(
+      Some(AllTables.copy(permissions = Nil)),
+      MemoryPool,
+      DecidePurpose.Live,
+      recordAccess = true
+    )
+    val answer = LiveQodNode.lines(
+      client
+        .query(
+          node.endpoint,
+          node.token,
+          routed(MemoryPool, "SELECT v FROM t"),
+          None,
+          () => keys.prelude(node.node.copy(poolKey = MemoryPool), principal)
+        )
+        .unsafeRunSync()
+    )
+    answer.isLeft shouldBe true
+    val record = principal.context.flatMap(_.access).map(_.refusedRecord(AccessLog.Rule.Node)).get
+    record should include(""""rule":"missingGrant"""")
+    record should include(""""name":"t"""")
+  }
+
+  it should "name the column policy the node refused a read by" in {
+    val denied = AllTables.copy(columnPolicies =
+      List(RoleColumnPolicy("cp-deny", "r-all", "*", "main", "docs", "owner", "deny", None))
+    )
+    val principal =
+      NodePrincipal.of(Some(denied), MemoryPool, DecidePurpose.Live, recordAccess = true)
+    val refusal = LiveQodNode
+      .lines(
+        client
+          .query(
+            node.endpoint,
+            node.token,
+            routed(MemoryPool, "SELECT owner FROM docs"),
+            None,
+            () => keys.prelude(node.node.copy(poolKey = MemoryPool), principal)
+          )
+          .unsafeRunSync()
+      )
+      .left
+      .toOption
+      .get
+    val rule = ai.starlake.quack.edge.FlightSqlRouter.nodeRule(refusal)
+    withClue(refusal)(rule shouldBe AccessLog.Rule.ColumnPolicy)
+    val record = principal.context.flatMap(_.access).map(_.refusedRecord(rule)).get
+    record should startWith(
+      """{"refusal":{"rule":"columnPolicy","policies":[{"id":"cp-deny",""" +
+        """"catalog":"*","schema":"main","table":"docs","column":"owner"}]}"""
+    )
+  }
+
+  /** Runs `sql` recorded as `who`: the node's answer, and the statement's log. */
+  private def recorded(
+      who: EffectiveSet,
+      sql: String
+  ): (Either[String, List[String]], AccessLog) =
+    val principal =
+      NodePrincipal.of(Some(who), MemoryPool, DecidePurpose.Live, recordAccess = true)
+    val answer = LiveQodNode.lines(
+      client
+        .query(
+          node.endpoint,
+          node.token,
+          routed(MemoryPool, sql),
+          None,
+          () => keys.prelude(node.node.copy(poolKey = MemoryPool), principal)
+        )
+        .unsafeRunSync()
+    )
+    (answer, principal.context.flatMap(_.access).get)
+
+  private def refusedRecord(answer: Either[String, List[String]], log: AccessLog): io.circe.Json =
+    val text = answer.left.toOption.get
+    io.circe.parser.parse(log.refusedRecord(FlightSqlRouter.nodeRule(text))).toOption.get
+
+  private def tables(record: io.circe.Json): List[(String, String)] =
+    record.hcursor
+      .downField("tables")
+      .values
+      .toList
+      .flatten
+      .map(t =>
+        t.hcursor.get[String]("table").toOption.get -> t.hcursor.get[String]("access").toOption.get
+      )
+
+  it should "keep what an earlier statement of the batch was allowed" in {
+    val loader = user("u-lea", "loader", RolePermission("p-l", "r-l", "*", "main", "loaded", "ALL"))
+    val (answer, log) = recorded(loader, "INSERT INTO loaded VALUES (99); SELECT v FROM t")
+    val record        = refusedRecord(answer, log)
+    record.hcursor.downField("refusal").get[String]("rule") shouldBe Right("missingGrant")
+    tables(record) shouldBe List("loaded" -> "insert")
+    recorded(loader, "SELECT v FROM loaded")._1 shouldBe Right(List("99"))
+  }
+
+  it should "keep the table an error text shaped like a refusal was read from" in {
+    val (answer, log) = recorded(
+      AllTables,
+      "SELECT error('Authorization callback failed: Permission Error: QoD: catalog ' || " +
+        "string_agg(id || '=' || owner, ',') || ' is read-only') FROM docs"
+    )
+    answer.left.toOption.get should include("1=alice")
+    tables(refusedRecord(answer, log)) shouldBe List("docs" -> "read")
+  }
+
+  "a recorded statement under policies" should "list the column policies the node applied" in {
+    def policy(id: String, table: String, column: String, mask: Option[String]) =
+      RoleColumnPolicy(
+        id,
+        "r-all",
+        "*",
+        "main",
+        table,
+        column,
+        mask.fold("deny")(_ => "mask"),
+        mask
+      )
+    def listed(
+        sql: String,
+        policies: List[RoleColumnPolicy],
+        rows: List[RoleRowPolicy] = Nil
+    ): (List[String], List[String]) =
+      val who           = AllTables.copy(columnPolicies = policies, rowPolicies = rows)
+      val (answer, log) = recorded(who, sql)
+      val record        = io.circe.parser.parse(log.record().get).toOption.get
+      val ids           = record.hcursor
+        .downField("tables")
+        .downArray
+        .downField("columnPolicies")
+        .values
+        .get
+        .toList
+        .flatMap(_.hcursor.get[String]("id").toOption)
+      (withClue(answer)(answer.toOption.get), ids)
+    val named    = policy("cp-named", "docs", "owner", Some("'named'"))
+    val wildcard = policy("cp-wild", "*", "owner", Some("'wild'"))
+    val denied   = policy("cp-deny", "docs", "owner", None)
+    val one      = " WHERE id = 1"
+    listed(s"SELECT id FROM docs$one", List(denied)) shouldBe (List("1"), Nil)
+    listed(s"SELECT id FROM docs$one", List(named)) shouldBe (List("1"), Nil)
+    listed(s"SELECT owner FROM docs$one", List(named, wildcard)) shouldBe
+      (List("named"), List("cp-named"))
+    listed(
+      s"SELECT a.id || b.owner FROM (SELECT id FROM docs$one) a, (SELECT owner FROM docs$one) b",
+      List(named)
+    ) shouldBe (List("1named"), List("cp-named"))
+    // The node describes the plan with its row policies in it: a column only a predicate reads
+    // counts as read.
+    listed(
+      "SELECT id FROM docs",
+      List(named),
+      List(RoleRowPolicy("rp-1", "r-all", "*", "main", "docs", "owner = 'alice'"))
+    ) shouldBe (List("1"), List("cp-named"))
+  }
+
   "native row policies through the real manager" should "filter a signed snapshot and leave no-policy reads unfiltered" in {
     val rows = AllTables.copy(rowPolicies =
       List(RoleRowPolicy("rp-docs", "r-all", "*", "main", "docs", "owner = 'alice'"))
@@ -389,29 +568,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   }
 
   "a data file's location" should "be refused to a tenant user and read by a superuser" in {
-    val mia      = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
-    val refusals = List(
-      // DuckLake's filename virtual column: each row's data file, a full URL.
-      "SELECT filename FROM lake.main.filed"                                -> "filename column",
-      "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'" -> "filename column",
-      // A reference the describer meets after the scan: correlated, LATERAL, unnest.
-      "SELECT (SELECT f.filename) FROM lake.main.filed f"                   -> "filename column",
-      "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s" -> "filename column",
-      "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"       -> "filename column",
-      // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
-      "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
-        "DuckLake catalog metadata",
-      "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
-      "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
-      "SELECT current_setting('s3_endpoint')"                             -> "superuser"
-    )
-    for (sql, why) <- refusals do
-      withClue(sql) {
-        val out = raw(mia, sql)
-        out.isLeft shouldBe true
-        out.left.toOption.get should include(why)
-      }
-    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
+    val mia = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
+    // `*.*.*` covers no attached catalog: mia holds no grant on the lake, this user reads it.
     val reader = NodePrincipal.of(
       Some(
         user("u-lia", "lake_reader", RolePermission("p-lake", "r-lake", "lake", "*", "*", "RO"))
@@ -419,6 +577,35 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       MemoryPool,
       DecidePurpose.Live
     )
+    def refused(principal: NodePrincipal, sql: String, why: String): Unit =
+      withClue(sql) {
+        val out = raw(principal, sql)
+        out.isLeft shouldBe true
+        out.left.toOption.get should include(why)
+      }
+    // DuckLake's filename virtual column: each row's data file, a full URL.
+    for sql <- List(
+        "SELECT filename FROM lake.main.filed",
+        "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'",
+        // A reference the describer meets after the scan: correlated, LATERAL, unnest.
+        "SELECT (SELECT f.filename) FROM lake.main.filed f",
+        "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s",
+        "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"
+      )
+    do
+      refused(reader, sql, "filename column")
+      // Without a grant on the table, the grants answer first.
+      refused(mia, sql, "lacks grants on lake.main.filed:read")
+    // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
+    for (sql, why) <- List(
+        "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
+          "DuckLake catalog metadata",
+        "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
+        "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
+        "SELECT current_setting('s3_endpoint')"                             -> "superuser"
+      )
+    do refused(mia, sql, why)
+    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
     raw(reader, "SELECT count(*) FROM lake.main.filed") shouldBe Right(List("2"))
     val analyzed = raw(reader, "EXPLAIN ANALYZE SELECT id FROM lake.main.filed")
     withClue(analyzed) {

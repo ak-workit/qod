@@ -626,7 +626,7 @@ final class CatalogUndropHandlers(
                               s"undrop timed out after ${cfg.undropTimeoutSec}s"
                             case other => s"undrop failed: ${other.getMessage}"
                           settled(reason, lost = true, retryable = false)
-                        case Right(Left(RouterFailure.AccessDenied(reason))) =>
+                        case Right(Left(RouterFailure.AccessDenied(reason, _))) =>
                           err(StatusCode.Forbidden, "acl_denied", reason)
                         case Right(Left(failure)) =>
                           // The router's own "outcome is unknown" included: its words say so.

@@ -5,7 +5,7 @@ import ai.starlake.acl.parser.{TableAccess, Verb}
 import ai.starlake.quack.edge.BoundedHttp
 import ai.starlake.quack.edge.auth.{AtOnce, EchoingServer}
 import ai.starlake.quack.edge.config.OpaConfig
-import ai.starlake.quack.model.{PoolKey, Tenant, TenantAcl}
+import ai.starlake.quack.model.{OpaUrl, PoolKey, Tenant, TenantAcl}
 import ai.starlake.quack.observability.metrics.OpaInstruments
 import ai.starlake.quack.ondemand.rbac.{EffectiveSet, HandshakeDenial}
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
@@ -26,9 +26,14 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   override def afterAll(): Unit  = wm.stop()
 
   private def base = s"http://localhost:${wm.port()}"
-  private val acc  = Set(TableAccess(TableRef("tpch", "main", "orders"), Verb.Read))
-  private val tgt  = OpaTarget("acme", "tpch", "bi", Nil)
-  private val usr  = OpaUser("alice", List("analyst"), Nil, Map.empty)
+
+  /** The servers of this spec are on loopback, so the operator lists it. */
+  private val listed           = "localhost,127.0.0.1"
+  private def tenants          = new TenantOpaGuard(listed)
+  private def own(url: String) = OpaUrl(url, byTenant = true)
+  private val acc              = Set(TableAccess(TableRef("tpch", "main", "orders"), Verb.Read))
+  private val tgt              = OpaTarget("acme", "tpch", "bi", Nil)
+  private val usr              = OpaUser("alice", List("analyst"), Nil, Map.empty)
 
   private def tenant(
       token: Option[String] = None,
@@ -38,10 +43,8 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     Tenant("acme", acl = TenantAcl(Some("opa"), Some(base), policyPath, token, text))
 
   private def authorizer(ttl: Int = 0, timeoutMs: Int = 500) =
-    val cfg = OpaConfig("qod", "", timeoutMs, ttl)
-    new OpaAuthorizer(
-      cfg,
-      new OpaClient(timeoutMs, OpaClient.jdkPost(timeoutMs)),
+    OpaAuthorizer.live(
+      OpaConfig("qod", "", timeoutMs, ttl, listed),
       new OpaDecisionCache(ttl),
       OpaInstruments.noop
     )
@@ -318,7 +321,8 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
 
   "OpaClient.jdkPost" should "never carry the bearer token in a transport error" in:
     val token  = "s3cr3t-opa-token\ninjected"
-    val result = OpaClient.jdkPost(500)(s"$base/v1/data/qod/authz/connect", "{}", Some(token))
+    val result =
+      OpaClient.jdkPost(500, tenants)(own(s"$base/v1/data/qod/authz/connect"), "{}", Some(token))
     result.isLeft shouldBe true
     val leaked = result.left.toOption.exists(_.contains("s3cr3t-opa-token"))
     leaked shouldBe false
@@ -327,7 +331,8 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   // the token must be masked before the cut, or the cut leaves the beginning of it.
   it should "never carry any part of a long bearer token in a transport error" in:
     val token  = ("Zq9" * 200) + "\ninjected"
-    val result = OpaClient.jdkPost(500)(s"$base/v1/data/qod/authz/connect", "{}", Some(token))
+    val result =
+      OpaClient.jdkPost(500, tenants)(own(s"$base/v1/data/qod/authz/connect"), "{}", Some(token))
     result.isLeft shouldBe true
     result.left.toOption.exists(_.contains("Zq9Zq9")) shouldBe false
 
@@ -338,7 +343,11 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val server = new EchoingServer(EchoingServer.Shape.AuthorizationHeader)
     try
       val result =
-        OpaClient.jdkPost(2000)(s"${server.base}/v1/data/qod/authz/connect", "{}", Some(token))
+        OpaClient.jdkPost(2000, tenants)(
+          own(s"${server.base}/v1/data/qod/authz/connect"),
+          "{}",
+          Some(token)
+        )
       // It reached the server, and the JDK quoted the line it got back.
       server.requests shouldBe 1
       result.left.toOption.exists(_.contains("Invalid status line")) shouldBe true
@@ -352,8 +361,8 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     wm.resetAll()
     // AtOnce: a call that waited for a permit would park here for good, with nobody to give one.
     AtOnce(
-      OpaClient.jdkPost(500, new BoundedHttp.Exchanges(0))(
-        s"$base/v1/data/qod/authz/connect",
+      OpaClient.jdkPost(500, tenants, new BoundedHttp.Exchanges(0))(
+        own(s"$base/v1/data/qod/authz/connect"),
         "{}",
         None
       )
@@ -375,7 +384,7 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       // A bound wide enough for a decision made on a loaded machine: it is only here so that a
       // call that waited for a permit fails the case instead of parking the suite.
       AtOnce.within(15000L)(
-        OpaClient.jdkPost(500)(s"$base/v1/data/qod/authz/connect", "{}", None)
+        OpaClient.jdkPost(500, tenants)(own(s"$base/v1/data/qod/authz/connect"), "{}", None)
       ) match
         case Right((200, _)) => succeed
         case other           =>
@@ -419,7 +428,7 @@ class OpaAuthorizerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       new OpaClient(
         500,
         (u, body, _) => {
-          url = u
+          url = u.text
           posted = body
           Right((200, """{"result":{"allow":false,"reason":"no"}}"""))
         }

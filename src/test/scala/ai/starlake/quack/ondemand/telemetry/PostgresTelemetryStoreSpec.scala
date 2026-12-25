@@ -78,7 +78,49 @@ class PostgresTelemetryStoreSpec extends AnyFlatSpec with Matchers:
     (page1 ++ page2).map(_.event.action) shouldBe List("a.5", "a.4", "a.3", "a.2")
   }
 
-  it should "match q as a substring of action or target" in withStore { s =>
+  it should "keep a batch whose texts hold a NUL" in withStore { s =>
+    s.appendAudit(
+      List(
+        ev("sql.write", actor = "alice"),
+        ev("sql.denied", actor = "mal\u0000lory", detail = Map("sql" -> "SELECT 'x\u0000'"))
+      )
+    )
+    s.listAudit(AuditQuery()).map(r => r.event.actor -> r.event.detail) shouldBe List(
+      "mal\uFFFDlory" -> Map("sql" -> "SELECT 'x\uFFFD'"),
+      "alice"         -> Map("name" -> "x")
+    )
+  }
+
+  "a journal over Postgres" should
+    "keep everyone's rows when one statement holds a NUL" in
+    withStore { s =>
+      def stmt(user: String, sql: String) = StatementEvent(
+        ts = Instant.parse("2026-07-06T10:00:00Z"),
+        username = user,
+        tenant = "acme",
+        pool = "bi",
+        nodeId = "n1",
+        sql = sql,
+        durationMs = 1L,
+        prepareMs = None,
+        status = "ok",
+        error = Some(s"near $sql")
+      )
+      var lost    = 0
+      val journal = new EventJournal(s, onStatementDrop = lost += _)
+      journal.offerStatement(stmt("alice", "SELECT 1"))
+      journal.offerStatement(stmt("mallory", "SELECT 'x\u0000'"))
+      journal.offerStatement(stmt("erin", "SELECT '\uD83D'")) // half an emoji, as a cut leaves
+      journal.offerStatement(stmt("alice", "SELECT 3"))
+      journal.drainNow()
+      val kept = s.searchStatements(StatementQuery()).map(_.event).reverse
+      kept.map(_.username) shouldBe List("alice", "mallory", "erin", "alice")
+      kept(1).sql shouldBe "SELECT 'x\uFFFD'"
+      kept(1).error shouldBe Some("near SELECT 'x\uFFFD'")
+      lost shouldBe 0
+    }
+
+  "listAudit" should "match q as a substring of action or target" in withStore { s =>
     s.appendAudit(List(ev("role.permission.grant"), ev("pool.scale")))
     s.listAudit(AuditQuery(q = Some("permission"))).size shouldBe 1
     s.listAudit(AuditQuery(q = Some("tgt-"))).size shouldBe 2

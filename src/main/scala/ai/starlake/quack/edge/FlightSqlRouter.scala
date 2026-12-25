@@ -2,7 +2,7 @@ package ai.starlake.quack.edge
 
 import java.util.Locale
 import ai.starlake.quack.edge.adapter._
-import ai.starlake.quack.edge.authz.{DecidePurpose, NodeHandles, NodePrincipal}
+import ai.starlake.quack.edge.authz.{AccessLog, DecidePurpose, NodeHandles, NodePrincipal}
 import ai.starlake.quack.edge.sql.{ComputedLocations, RefusedForms}
 import ai.starlake.quack.model.{PoolKey, RunningNode, SqlLiterals, StatementKind, TenantDb}
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
@@ -41,13 +41,14 @@ import scala.concurrent.duration.*
 
 /** Streaming result; the caller MUST invoke `close()` once all batches are consumed. `nodeId` lets
   * the Flight producer soft-pin a prepared Execute to the Prepare node; `durationMs` is the
-  * node-call latency (becomes prepareDurationMs on the Execute record).
+  * node-call latency (becomes prepareDurationMs on the Execute record). `left`: see [[Routed]].
   */
 final case class QueryResult(
     rows: org.apache.arrow.vector.ipc.ArrowReader,
     close: () => Unit,
     nodeId: String,
-    durationMs: Long
+    durationMs: Long,
+    left: () => Unit = () => ()
 )
 
 object QueryResults:
@@ -75,14 +76,17 @@ object QueryResults:
   */
 /** A routed statement's answer. `close` releases it and ends its registration; `retire` ends only
   * the registration (its kill handle and deadline), for an answer its front door has served in full
-  * but keeps open a while (the native front door's drain grace).
+  * but keeps open a while (the native front door's drain grace). `left` ends the registration for a
+  * client that went away before the answer's end and records it `cancelled`; nothing when a kill or
+  * the deadline ended it first, which has its own row.
   */
 final case class Routed[A](
     value: A,
     close: () => Unit,
     nodeId: String,
     durationMs: Long,
-    retire: () => Unit = () => ()
+    retire: () => Unit = () => (),
+    left: () => Unit = () => ()
 )
 
 /** Routing core extracted from the Arrow Flight surface so it can be unit-tested. The Flight
@@ -133,6 +137,11 @@ final class FlightSqlRouter(
       * positionally.
       */
     val protectedWriteGuard: ai.starlake.quack.edge.policy.ProtectedWriteGuard,
+    /** Whether a tenant's statements keep their access record
+      * ([[ai.starlake.quack.edge.authz.AccessLog]]) on their history row: the tenant's own setting,
+      * else `telemetry.accessDecisions`.
+      */
+    val recordAccess: String => Boolean = _ => false,
     /** SQL admin dialect dispatch: when set, a claimed statement (GRANT/REVOKE/CREATE ROLE/etc, see
       * [[ai.starlake.quack.edge.admin.AdminSqlParser.claims]]) is answered by the manager - or
       * rejected - and is NEVER forwarded to a node. None (the default) leaves every construction
@@ -186,6 +195,27 @@ final class FlightSqlRouter(
   private def stopFailure(id: String, limit: Option[FiniteDuration]): RouterFailure =
     if registry.timedOut(id) then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
     else RouterFailure.AccessDenied(FlightSqlRouter.KilledReason)
+
+  /** [[Routed.left]] of the statement registered as `id`. Its `ok` row stands, as for a kill of an
+    * answer being read: this adds one, with the time from its start.
+    */
+  private def clientLeft(id: String): () => Unit = () =>
+    registry.leave(id).filter(_.listed).foreach { s =>
+      val now = java.time.Instant.now()
+      history.record(
+        StatementRecord(
+          ts = now,
+          user = s.user,
+          tenant = s.tenant,
+          pool = s.pool,
+          nodeId = s.nodeId,
+          sql = s.sql,
+          durationMs = math.max(0L, java.time.Duration.between(s.startedAt, now).toMillis),
+          status = FlightSqlRouter.CancelledStatus,
+          error = None
+        )
+      )
+    }
 
   /** The registry cancel of `answer`, the node's answer to the statement registered as `id`, once
     * it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped in
@@ -304,7 +334,9 @@ final class FlightSqlRouter(
         */
       knownShape: Option[Option[String]] = None,
       /** The distributed run the statement went through, if any (plan E). */
-      ran: Option[FlightSqlRouter.SplitRan] = None
+      ran: Option[FlightSqlRouter.SplitRan] = None,
+      /** Why it was allowed or refused ([[ai.starlake.quack.edge.authz.AccessLog]]). */
+      accessDecision: Option[String] = None
   ): Unit =
     // A claim-shaped statement is redacted before it reaches ANY sink below, whether it was
     // ultimately admitted, denied, or (with the dialect off or adminDispatch=false) simply
@@ -377,7 +409,8 @@ final class FlightSqlRouter(
         runProfile = ran
           .filter(_.shapeShown)
           .flatMap(_.record.profile)
-          .map(ai.starlake.quack.split.engine.RunProfile.json(_))
+          .map(ai.starlake.quack.split.engine.RunProfile.json(_)),
+        accessDecision = accessDecision
       )
     )
     if status == "denied" then
@@ -434,7 +467,9 @@ final class FlightSqlRouter(
       /** The door, as `execute`'s `source` (the REST data edge records its probes as `rest-data`).
         */
       source: String = "flightsql",
-      patId: Option[String] = None
+      patId: Option[String] = None,
+      // The rule to record when `failure` comes without a record: its door refused it.
+      door: Option[AccessLog.Rule] = None
   ): Unit =
     if FlightSqlRouter.failureStatus(failure) == "denied" then
       record(
@@ -450,7 +485,14 @@ final class FlightSqlRouter(
         shapeShown = EngineRun.shapeShown(effectiveSet),
         realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant",
         patId = patId,
-        source = source
+        source = source,
+        accessDecision = FlightSqlRouter
+          .accessOf(failure)
+          .orElse(
+            door
+              .filter(_ => recordAccess(poolKey.tenant) && !FlightSqlRouter.stoppedFailure(failure))
+              .map(rule => AccessLog.refusedRecord(AccessLog.Refusal(rule)))
+          )
       )
 
   /** Statement-history parity for the admin dialect: a claimed statement answered by
@@ -608,6 +650,8 @@ final class FlightSqlRouter(
       arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, QueryResult]] =
     adminExecutor match
+      // Before anything reads it: see FlightSqlRouter.Unsendable.
+      case _ if !QuackProtocol.sendable(sql) => IO.pure(Left(FlightSqlRouter.Unsendable))
       case Some(exec) if adminDispatch && ai.starlake.quack.edge.admin.AdminSqlParser.claims(sql) =>
         // Claimed admin statements are answered by the manager (or rejected) and are
         // never forwarded to a node - the fail-closed contract of the admin dialect.
@@ -660,7 +704,7 @@ final class FlightSqlRouter(
               commitMessage = commitMessage,
               timeout = timeout,
               arrivedAt = arrivedAt
-            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs)))
+            ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs, r.left)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
             // closed it. No transaction outlives a request here.
@@ -925,7 +969,8 @@ final class FlightSqlRouter(
       /** [[execute]]'s `arrivedAt`: when the statement's time limit starts. None is now. */
       arrivedAt: Option[java.time.Instant] = None
   ): IO[Either[RouterFailure, Routed[A]]] =
-    if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
+    if !QuackProtocol.sendable(sql) then IO.pure(Left(FlightSqlRouter.Unsendable))
+    else if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
       IO.pure(Left(FlightSqlRouter.dryRunRefused))
     else
       executeFor(
@@ -989,6 +1034,8 @@ final class FlightSqlRouter(
       timeout: Option[FiniteDuration],
       arrivedAt: java.time.Instant
   ): IO[Either[RouterFailure, Routed[A]]] =
+    // What the statements run for this one (readBack) were allowed, for its record.
+    val readFirst = Option.when(recordAccess(poolKey.tenant))(new AccessLog(superuser = false))
     def run(
         statement: String,
         pin: Option[String],
@@ -1011,6 +1058,7 @@ final class FlightSqlRouter(
         clientDataScans,
         softPinOverCapacity,
         purpose,
+        readFirst = readFirst,
         detail = detail,
         pinLost = failInTransaction,
         commitMessage = commitMessage,
@@ -1034,7 +1082,9 @@ final class FlightSqlRouter(
             shapeShown = EngineRun.shapeShown(effectiveSet),
             realm = "tenant",
             patId = patId,
-            source = source
+            source = source,
+            accessDecision =
+              FlightSqlRouter.accessOf(failure).orElse(readFirst.flatMap(_.record(ok = false)))
           )
         Left(failure)
       }
@@ -1076,7 +1126,8 @@ final class FlightSqlRouter(
               purpose,
               failInTransaction,
               timeout,
-              arrivedAt
+              arrivedAt,
+              readFirst
             )
               .flatMap {
                 case Right(values) =>
@@ -1124,7 +1175,8 @@ final class FlightSqlRouter(
               purpose,
               failInTransaction,
               timeout,
-              arrivedAt
+              arrivedAt,
+              readFirst
             )
               .flatMap {
                 case Left(failure)         => refused(failure)
@@ -1151,7 +1203,8 @@ final class FlightSqlRouter(
       purpose: DecidePurpose,
       pinLost: Option[FlightSqlRouter.TransactionFence],
       timeout: Option[FiniteDuration],
-      arrivedAt: java.time.Instant
+      arrivedAt: java.time.Instant,
+      readFirst: Option[AccessLog]
   ): IO[Either[FlightSqlRouter.LocationFailure, List[String]]] =
     val none: Either[FlightSqlRouter.LocationFailure, List[String]] = Right(Nil)
     locations.foldLeft(IO.pure(none)) { (done, location) =>
@@ -1171,7 +1224,8 @@ final class FlightSqlRouter(
             purpose,
             pinLost,
             timeout,
-            arrivedAt
+            arrivedAt,
+            readFirst
           ).map {
             case Right((rows, _)) =>
               ComputedLocations
@@ -1203,7 +1257,8 @@ final class FlightSqlRouter(
       purpose: DecidePurpose,
       pinLost: Option[FlightSqlRouter.TransactionFence],
       timeout: Option[FiniteDuration],
-      arrivedAt: java.time.Instant
+      arrivedAt: java.time.Instant,
+      readFirst: Option[AccessLog]
   ): IO[Either[RouterFailure, (NodeRows, String)]] =
     executeGuarded[NodeRows](
       connectionId,
@@ -1223,6 +1278,7 @@ final class FlightSqlRouter(
       softPinOverCapacity = false,
       purpose = purpose,
       internal = true,
+      readFirst = readFirst,
       pinLost = pinLost,
       // An internal read-back is never stamped.
       commitMessage = None,
@@ -1251,6 +1307,8 @@ final class FlightSqlRouter(
       softPinOverCapacity: Boolean,
       purpose: DecidePurpose,
       internal: Boolean = false,
+      // What a statement's read-backs were allowed: they fill it, the statement takes it over.
+      readFirst: Option[AccessLog] = None,
       detail: Map[String, String] = Map.empty,
       pinLost: Option[FlightSqlRouter.TransactionFence],
       commitMessage: Option[String],
@@ -1281,6 +1339,7 @@ final class FlightSqlRouter(
         softPinOverCapacity,
         purpose,
         internal,
+        readFirst,
         detail,
         pinLost,
         commitMessage,
@@ -1321,6 +1380,9 @@ final class FlightSqlRouter(
       patId: Option[String],
       source: String
   ): IO[Either[RouterFailure, Routed[A]]] =
+    val access = Option.when(recordAccess(poolKey.tenant) && effectiveSet.exists(!_.system))(
+      AccessLog.refusedRecord(AccessLog.Refusal(AccessLog.Rule.TooDeep))
+    )
     if recordExecution then
       record(
         user,
@@ -1335,9 +1397,10 @@ final class FlightSqlRouter(
         shapeShown = EngineRun.shapeShown(effectiveSet),
         realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant",
         patId = patId,
-        source = source
+        source = source,
+        accessDecision = access
       )
-    IO.pure(Left(RouterFailure.AccessDenied(s"access denied: ${TooDeep.Reason}")))
+    IO.pure(Left(RouterFailure.AccessDenied(s"access denied: ${TooDeep.Reason}", access)))
 
   /** `sql` is the statement that runs, `clientSql` the one the client sent (they differ when a
     * refused form was rewritten): history, audit and the kill registry show the client's.
@@ -1364,6 +1427,7 @@ final class FlightSqlRouter(
       softPinOverCapacity: Boolean,
       purpose: DecidePurpose,
       internal: Boolean,
+      readFirst: Option[AccessLog],
       detail: Map[String, String],
       pinLost: Option[FlightSqlRouter.TransactionFence],
       commitMessage: Option[String],
@@ -1375,7 +1439,15 @@ final class FlightSqlRouter(
     val kind = classifier.classify(sql)
     // With the session's authorization context: the handle digests it and the decision endpoint
     // judges the statement's plan with it (MintedHandles).
-    val principal = NodePrincipal.of(effectiveSet, poolKey, purpose)
+    val principal = NodePrincipal.of(
+      effectiveSet,
+      poolKey,
+      purpose,
+      // A probe's too: when it is refused, its refusal is the statement's (`recordRefusedProbe`).
+      recordAccess = recordAccess(poolKey.tenant)
+    )
+    val accessLog = principal.context.flatMap(_.access)
+    for log <- accessLog; read <- readFirst do log.absorb(read)
     // How long the statement may take (GHSA-5px6-7m8w-p99q), from its arrival: one deadline for
     // all of it (a pool's wake hold, its sends, a retry). Its registry entry holds it, which the
     // sweep enforces whatever phase the statement is in, and nothing is sent once it passed.
@@ -1415,7 +1487,9 @@ final class FlightSqlRouter(
     // The node the statement was sent to, with the instant of its pick: where that row places it,
     // and since when it counts its time.
     val picked = new java.util.concurrent.atomic.AtomicReference[Option[(String, Long)]](None)
-    // No-op for probes.
+    // The access record of the statement's refusal, which its failure carries (`answered` below).
+    val refusedFor = new java.util.concurrent.atomic.AtomicReference[Option[String]](None)
+    // No-op for probes, but for `refusedFor`.
     def maybeRecord(
         nodeId: String,
         durationMs: Long,
@@ -1427,8 +1501,16 @@ final class FlightSqlRouter(
         // The split decision taken for the statement, recorded and taught with its outcome.
         split: Option[SplitDecision] = None,
         // The distributed run the statement went through, if any (plan E).
-        ran: Option[FlightSqlRouter.SplitRan] = None
+        ran: Option[FlightSqlRouter.SplitRan] = None,
+        // The gateway rule that refused it; a refusal without one is the node's.
+        rule: AccessLog.Rule = AccessLog.Rule.Node
     ): Unit =
+      val log = accessLog
+      // A node's refusal names its rule in its text.
+      val ruled =
+        if rule != AccessLog.Rule.Node then rule
+        else error.fold(rule)(FlightSqlRouter.nodeRule)
+      if status == "denied" then refusedFor.set(log.map(_.refusedRecord(ruled)))
       if recordExecution then
         booked.set(true)
         val realm = if effectiveSet.exists(_.user.tenant.isEmpty) then "system" else "tenant"
@@ -1450,7 +1532,9 @@ final class FlightSqlRouter(
           detail = detail ++ outcomeDetail,
           split = split,
           knownShape = Some(stmtShape),
-          ran = ran
+          ran = ran,
+          accessDecision =
+            if status == "denied" then refusedFor.get else log.flatMap(_.record(status == "ok"))
         )
         // A completed run teaches through the runner's feedback, timed to the run's end (plan E);
         // a rerun and a run that never launched ran on one node, and teach as plan C does.
@@ -1509,7 +1593,13 @@ final class FlightSqlRouter(
       FlightSqlRouter.clientDataScanRefusal(sql, clientDataScans) match
         case None         => Right(())
         case Some(reason) =>
-          maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(reason))
+          maybeRecord(
+            nodeId = "-",
+            durationMs = 0,
+            status = "denied",
+            error = Some(reason),
+            rule = AccessLog.Rule.ClientDataScan
+          )
           Left(RouterFailure.AccessDenied(s"access denied: $reason"))
 
     // Session coordinates for metadata filtering and policy guards.
@@ -1690,7 +1780,8 @@ final class FlightSqlRouter(
                     closeAndDeregister,
                     coordinator.nodeId,
                     ms,
-                    () => registry.deregister(stmtId)
+                    () => registry.deregister(stmtId),
+                    clientLeft(stmtId)
                   )
                 )
               )
@@ -1774,9 +1865,15 @@ final class FlightSqlRouter(
           case ai.starlake.quack.edge.policy.GuardOutcome.Allow =>
             stmtInstruments.recordProtectedWrite(poolKey.tenant, poolKey.pool, "allow")
             Right(())
-          case ai.starlake.quack.edge.policy.GuardOutcome.Deny(reason) =>
+          case ai.starlake.quack.edge.policy.GuardOutcome.Deny(reason, rule) =>
             stmtInstruments.recordProtectedWrite(poolKey.tenant, poolKey.pool, "deny")
-            maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(reason))
+            maybeRecord(
+              nodeId = "-",
+              durationMs = 0,
+              status = "denied",
+              error = Some(reason),
+              rule = rule
+            )
             Left(RouterFailure.AccessDenied(reason))
     def metadataFiltered(rewrittenSql: String): Either[RouterFailure, String] =
       effectiveSet match
@@ -1792,7 +1889,13 @@ final class FlightSqlRouter(
           ) match
             case Some(reason) =>
               stmtInstruments.recordMetadataFilter(poolKey.tenant, poolKey.pool, "denied")
-              maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(reason))
+              maybeRecord(
+                nodeId = "-",
+                durationMs = 0,
+                status = "denied",
+                error = Some(reason),
+                rule = AccessLog.Rule.MetadataFilter
+              )
               Left(RouterFailure.AccessDenied(s"access denied: $reason"))
             case None => metadataFilteredStatement(rewrittenSql, eff)
 
@@ -1814,7 +1917,13 @@ final class FlightSqlRouter(
         case ai.starlake.quack.edge.meta.MetadataFilterOutcome.Denied(reason) =>
           stmtInstruments.recordMetadataFilter(poolKey.tenant, poolKey.pool, "denied")
           val f = RouterFailure.AccessDenied(s"access denied: $reason")
-          maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(reason))
+          maybeRecord(
+            nodeId = "-",
+            durationMs = 0,
+            status = "denied",
+            error = Some(reason),
+            rule = AccessLog.Rule.MetadataFilter
+          )
           Left(f)
 
     // Metadata filtering still prints new SQL. It must not introduce source reads or file
@@ -1849,7 +1958,13 @@ final class FlightSqlRouter(
                 ai.starlake.quack.edge.policy.RewriteScope.withoutDetail(reason)
               else reason
             val denial = s"policy rewrite: $shown"
-            maybeRecord(nodeId = "-", durationMs = 0, status = "denied", error = Some(denial))
+            maybeRecord(
+              nodeId = "-",
+              durationMs = 0,
+              status = "denied",
+              error = Some(denial),
+              rule = AccessLog.Rule.PolicyRewrite
+            )
             Left(RouterFailure.AccessDenied(s"access denied: $denial"))
 
     // Tx pin wins; then the soft preferredNode while it is still in the snapshot, routable,
@@ -2223,7 +2338,8 @@ final class FlightSqlRouter(
                                               closeAndDeregister,
                                               nodeId,
                                               latency,
-                                              () => registry.deregister(stmtId)
+                                              () => registry.deregister(stmtId),
+                                              clientLeft(stmtId)
                                             )
                                           )
                                         )
@@ -2364,7 +2480,13 @@ final class FlightSqlRouter(
             ok = ok
           )
         )
-    val answered = resultIO.flatTap(r => IO(emitEnded(r.isRight)))
+    val answered = resultIO
+      .map {
+        case Left(RouterFailure.AccessDenied(why, None)) =>
+          Left(RouterFailure.AccessDenied(why, refusedFor.get))
+        case other => other
+      }
+      .flatTap(r => IO(emitEnded(r.isRight)))
     // A cancel before the statement's end (its client went away, a handler's timeout) records it
     // `cancelled`, unless a row of its own already gives its outcome, with the time from its pick
     // (from its arrival when no node was picked: its pool's wake, say), and sends its event.
@@ -2376,10 +2498,16 @@ final class FlightSqlRouter(
       emitEnded(ok = false)
     // An answer a cancel dropped on its way out is closed (`handedOut`). Past this frame the answer
     // is the caller's: every step to it is a plain continuation.
-    answered.onCancel(IO {
-      handedOut.getAndSet(None).foreach(close => close())
-      recordCancelled()
-    })
+    answered
+      .onCancel(IO {
+        handedOut.getAndSet(None).foreach(close => close())
+        recordCancelled()
+      })
+      // Every row of the statement is written by now, a retry's and a cancel's included.
+      .guarantee(IO {
+        if internal then for log <- accessLog; read <- readFirst do read.absorb(log)
+        accessLog.foreach(_.release())
+      })
 
   /** Prepend `USE <dbName>.<schema>;` so unqualified and 2-part names resolve in the remote
     * session, where `schema` is the tenant-db's `defaultSchema` when set and its metastore
@@ -2698,7 +2826,8 @@ final class FlightSqlRouter(
                             closeAndDeregister,
                             nodeId,
                             latency,
-                            () => registry.deregister(stmtId)
+                            () => registry.deregister(stmtId),
+                            clientLeft(stmtId)
                           )
                         )
                     case Right(NodeOutcome.Transient(m, latency, notSent)) =>
@@ -2862,6 +2991,14 @@ object FlightSqlRouter:
       "ROLLBACK) as one request, or use the native Quack front door (ATTACH 'quack:<host>:9494') " +
       "for an interactive transaction"
 
+  /** The answer to a statement no node takes ([[QuackProtocol.sendable]]): a NUL, or half a
+    * surrogate pair, which JSON on REST and MCP can spell. [[FlightSqlRouter.execute]] and
+    * [[FlightSqlRouter.executeWith]] refuse it where it enters, before the admin dialect, the
+    * transaction check or any rewrite reads it, and send and record nothing, as for the transaction
+    * check's refusals. Its text is DuckDB's, which the send already answered.
+    */
+  val Unsendable: RouterFailure = RouterFailure.BadRequest(QuackProtocol.InvalidUnicode)
+
   val UndropInTransaction: RouterFailure = RouterFailure.BadRequest(
     "UNDROP TABLE cannot run inside a transaction: its recovery commits on its own; COMMIT or " +
       "ROLLBACK first"
@@ -2929,10 +3066,19 @@ object FlightSqlRouter:
   def isNodeRefusal(message: String, verifiedUnavailable: Boolean): Boolean =
     !verifiedUnavailable && NodeRefusalPrefixes.exists(message.startsWith)
 
-  private val NodeRefusalPrefixes: List[String] = List(
-    "Permission Error: QoD: ",
+  /** The rule a node's refusal text names ([[AccessLog.nodeRule]]). */
+  private[quack] def nodeRule(message: String): AccessLog.Rule =
+    NodeRefusalPrefixes
+      .find(message.startsWith)
+      .fold(AccessLog.Rule.Node)(p =>
+        AccessLog.nodeRule(message.substring(p.length), screened = p == ScreenRefusalPrefix)
+      )
+
+  private val ScreenRefusalPrefix =
     "Invalid Input Error: Authorization callback failed: Permission Error: QoD: "
-  )
+
+  private val NodeRefusalPrefixes: List[String] =
+    List("Permission Error: QoD: ", ScreenRefusalPrefix)
 
   /** The target of the USE prelude [[wrapWithDefaultSchema]] sends before a pool's statements,
     * `<alias>.<schema>`, or None when it sends none (no catalog alias). Every session handle for
@@ -3099,19 +3245,25 @@ object FlightSqlRouter:
     if reason == failure.reason then failure
     else
       failure match
-        case RouterFailure.AccessDenied(_)  => RouterFailure.AccessDenied(reason)
-        case RouterFailure.NotFound(_)      => RouterFailure.NotFound(reason)
-        case RouterFailure.BadRequest(_)    => RouterFailure.BadRequest(reason)
-        case RouterFailure.Unavailable(_)   => RouterFailure.Unavailable(reason)
-        case RouterFailure.Internal(_)      => RouterFailure.Internal(reason)
-        case RouterFailure.AlreadyExists(_) => RouterFailure.AlreadyExists(reason)
-        case RouterFailure.TimedOut(_)      => RouterFailure.TimedOut(reason)
+        case RouterFailure.AccessDenied(_, access) => RouterFailure.AccessDenied(reason, access)
+        case RouterFailure.NotFound(_)             => RouterFailure.NotFound(reason)
+        case RouterFailure.BadRequest(_)           => RouterFailure.BadRequest(reason)
+        case RouterFailure.Unavailable(_)          => RouterFailure.Unavailable(reason)
+        case RouterFailure.Internal(_)             => RouterFailure.Internal(reason)
+        case RouterFailure.AlreadyExists(_)        => RouterFailure.AlreadyExists(reason)
+        case RouterFailure.TimedOut(_)             => RouterFailure.TimedOut(reason)
+        case RouterFailure.Cancelled(_)            => RouterFailure.Cancelled(reason)
+
+  /** The access record a refusal carries, for the history row written from it. */
+  def accessOf(failure: RouterFailure): Option[String] = failure match
+    case RouterFailure.AccessDenied(_, access) => access
+    case _                                     => None
 
   /** The history status of a failure answered before any node ran the statement. */
   def failureStatus(failure: RouterFailure): String = failure match
-    case RouterFailure.AccessDenied(_) => "denied"
-    case RouterFailure.Unavailable(_)  => "transient"
-    case _                             => "permanent"
+    case RouterFailure.AccessDenied(_, _) => "denied"
+    case RouterFailure.Unavailable(_)     => "transient"
+    case _                                => "permanent"
 
   /** How long a statement may run on a node (GHSA-5px6-7m8w-p99q): the least of its pool's limit
     * and its caller's. The pool's is `Pool.statementTimeoutSec` (absent takes `global`,
@@ -3147,9 +3299,9 @@ object FlightSqlRouter:
     * more runs for it.
     */
   def stoppedFailure(failure: RouterFailure): Boolean = failure match
-    case RouterFailure.TimedOut(_)       => true
-    case RouterFailure.AccessDenied(why) => why == KilledReason
-    case _                               => false
+    case RouterFailure.TimedOut(_)          => true
+    case RouterFailure.AccessDenied(why, _) => why == KilledReason
+    case _                                  => false
 
   /** SUMMARIZE's columns from the rows of its DESCRIBE rewrite (`column_name`, `column_type`
     * first), or None when a row is not two VARCHARs or there is none.
