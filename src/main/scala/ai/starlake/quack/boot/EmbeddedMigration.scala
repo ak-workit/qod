@@ -10,7 +10,7 @@ import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
 import java.sql.{Connection, DriverManager}
 import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{ThreadLocalRandom, TimeUnit}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
@@ -123,12 +123,20 @@ object EmbeddedMigration:
   /** What the new folder needs beyond the size of the old one: its own system tables and log. */
   private[boot] val SpareBytes: Long = 512L * 1000 * 1000
 
-  private def freePort(): Int =
-    val s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
-    try s.getLocalPort
-    finally s.close()
+  /** A free loopback port, below those a system gives to outgoing connections (from 32768 on Linux,
+    * 49152 elsewhere): one of them could take the port before the server does.
+    */
+  private[boot] def freePort(): Int =
+    val loopback = InetAddress.getByName("127.0.0.1")
+    Iterator
+      .continually(ThreadLocalRandom.current().nextInt(10000, 20000))
+      .take(1000)
+      .find(port => Try(new ServerSocket(port, 1, loopback).close()).isSuccess)
+      .getOrElse(throw new MigrationFailure("no free port between 10000 and 20000"))
 
-  /** The settings initdb writes itself, with the values of the four a user may have raised. */
+  /** The settings initdb writes itself, with the value of each that a user may have changed. It
+    * writes `log_file_mode` on Windows only.
+    */
   private val InitdbSettings = Map(
     "datestyle"                  -> None,
     "default_text_search_config" -> None,
@@ -139,6 +147,7 @@ object EmbeddedMigration:
     "lc_time"                    -> None,
     "log_timezone"               -> None,
     "timezone"                   -> None,
+    "log_file_mode"              -> Some("0640"),
     "max_connections"            -> Some("100"),
     "max_wal_size"               -> Some("1GB"),
     "min_wal_size"               -> Some("80MB"),

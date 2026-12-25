@@ -38,10 +38,7 @@ class EmbeddedMigrationSpec extends AnyFlatSpec with Matchers with Eventually:
       .map(Path.of(_))
       .getOrElse(cancel("QOD_PG14_BIN names no PostgreSQL 14"))
 
-  private def freePort(): Int =
-    val s = new java.net.ServerSocket(0)
-    try s.getLocalPort
-    finally s.close()
+  private def freePort(): Int = EmbeddedMigration.freePort()
 
   private def shell(root: Path, program: String, args: String*): Unit =
     shellIn(programs, root, program, args*)
