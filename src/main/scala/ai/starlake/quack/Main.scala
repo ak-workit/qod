@@ -1132,7 +1132,10 @@ object Main extends IOApp with LazyLogging:
         // revoke(); the local in-process denylist stays authoritative.
         try
           store.insertRevokedJti(jti, exp)
-          store.notifyListeners("qod_revocation", s"$jti|${exp.getEpochSecond}")
+          store.notifyListeners(
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.Channel,
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.encode(jti, exp)
+          )
         catch
           case t: Throwable =>
             logger.warn(
@@ -1327,14 +1330,10 @@ object Main extends IOApp with LazyLogging:
           meta("pgPassword"),
           haLockSession,
           handlers = Map(
-            "qod_topology"   -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
-            "qod_rbac"       -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
-            "qod_revocation" -> HaCoordinator.Handler.Every { payload =>
-              payload.split('|') match
-                case Array(jti, epoch) =>
-                  sessionTokens.addRevoked(jti, java.time.Instant.ofEpochSecond(epoch.toLong))
-                case _ => refreshFromStore()
-            },
+            "qod_topology" -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            "qod_rbac"     -> HaCoordinator.Handler.Latest(_ => refreshFromStore()),
+            ai.starlake.quack.ondemand.api.RevocationBroadcast.Channel -> HaCoordinator.Handler
+              .Every(sessionTokens.onRevocationBroadcast(_, () => refreshFromStore())),
             ai.starlake.quack.ondemand.api.KillBroadcast.Channel -> HaCoordinator.Handler.Every(
               activeStmtHandlers.onKillBroadcast
             ),
