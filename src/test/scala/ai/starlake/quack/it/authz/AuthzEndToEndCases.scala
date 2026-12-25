@@ -2250,6 +2250,41 @@ abstract class AuthzEndToEndCases(
     deniedInHistory("jsonrefused", _.size >= doors.size).size should be >= doors.size
   }
 
+  "a batch's later statement, refused while the first one's rows are read" should "be a denial" in {
+    ready()
+    // The node answers the first statement's rows before it reaches the second, whose grants it
+    // checks only then: enough rows that no answer waits for the end (GHSA-qqfh-fcq4-6fm9).
+    val lacks = s"lacks grants on $lake.main.secret:read"
+    val sql   =
+      s"SELECT * FROM range(3000000) AS laterefusal(i); SELECT x FROM $lake.main.secret"
+    stack.flightCall(sql, "alice", AlicePw, Acme, "lake") match
+      case Left(e) =>
+        e.status().code() shouldBe org.apache.arrow.flight.FlightStatusCode.UNAUTHORIZED
+        e.getMessage should include("access denied: Permission Error: QoD: ")
+        e.getMessage should include(lacks)
+      case Right(r) => fail(s"expected a refusal, got ${r.size} rows")
+    if AuthzStack.cliPresent then
+      stack.door(sql, "alice", AlicePw, Acme, "lake") match
+        case Left(err) =>
+          err should include("access denied: Permission Error: QoD: ")
+          err should include(lacks)
+        case Right(r) => fail(s"expected a refusal, got ${r.size} rows")
+    // The rows the first statement answered are recorded too: the refusal came past them.
+    val expected = doors.size
+    inHistory("ok", "laterefusal", _.size >= expected).size should be >= expected
+    val booked = deniedInHistory("laterefusal", _.size >= expected)
+    booked.size should be >= expected
+    booked.foreach(_.hcursor.get[String]("username") shouldBe Right("alice"))
+    val audited = stack
+      .get(s"/api/audit/list?tenant=$Acme&action=sql.denied&limit=500")
+      .hcursor
+      .downField("events")
+      .as[List[Json]]
+      .getOrElse(Nil)
+      .count(_.noSpaces.contains("laterefusal"))
+    audited should be >= expected
+  }
+
   "a refusal of the parse screen" should "show nobody the node's marker" in {
     ready()
     val sql = "SELECT count(*) AS markedrefusal FROM duckdb_secrets()"

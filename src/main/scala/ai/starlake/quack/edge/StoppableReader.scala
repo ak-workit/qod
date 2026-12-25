@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge
 
-import ai.starlake.quack.edge.adapter.{CommitOnClose, InterruptsNode}
+import ai.starlake.quack.edge.adapter.{CommitOnClose, InterruptsNode, QuackError}
 import cats.effect.IO
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
 import org.apache.arrow.vector.VectorSchemaRoot
@@ -10,13 +10,15 @@ import org.apache.arrow.vector.ipc.ArrowReader
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
-/** What reading the answer of a statement a kill or its time limit stopped raises
-  * ([[StoppableReader]]): `failure` is what the statement answers, [[RouterFailure.TimedOut]] past
-  * its limit, else killed. Its message is that failure's fixed text, never a node's.
+/** What reading a statement's answer raises when the statement ended with a failure of the router's
+  * before its answer did ([[StoppableReader]]): `failure`, what the statement answers. A kill's or
+  * its time limit's ([[RouterFailure.TimedOut]]), or the node's refusal of a later statement of the
+  * request (GHSA-qqfh-fcq4-6fm9), `nodeError` then being what the node answered.
   */
-final class StatementStopped(val failure: RouterFailure)
-    extends RuntimeException(failure.reason, null, false, false)
+final class StatementStopped(val failure: RouterFailure, nodeError: Throwable = null)
+    extends RuntimeException(failure.reason, nodeError, false, false)
 
 object StatementStopped:
 
@@ -59,6 +61,9 @@ final class StoppableReader(underlying: ArrowReader)
 
   /** The node's answer broke on its own: no stop came first. */
   @volatile private var broke = false
+
+  /** What an answer that breaks on its own is told to ([[onFailure]]). */
+  @volatile private var failed: QuackError => Option[RouterFailure] = _ => None
 
   /** Makes a stop's disarm and mark one step for the end of a read. Never held over a read or a
     * COMMIT, so a stop does not wait for either.
@@ -115,6 +120,16 @@ final class StoppableReader(underlying: ArrowReader)
 
   private def stopped(): Option[StatementStopped] = stoppedWith.map(StatementStopped(_))
 
+  /** Has `told` hear of an error the node's answer ends with, unless the answer was stopped first,
+    * before the reading thread gets it. The failure it returns is raised in that error's place.
+    */
+  def onFailure(told: QuackError => Option[RouterFailure]): Unit = failed = told
+
+  private def brokenBy(t: Throwable): Throwable = t match
+    case NonFatal(e) =>
+      failed(QuackError.of(e, notSent = false)).fold(t)(f => StatementStopped(f, e))
+    case _ => t
+
   override def loadNextBatch(): Boolean =
     reading.lock()
     try
@@ -126,7 +141,7 @@ final class StoppableReader(underlying: ArrowReader)
             // The node's answer to the interrupt, or a read the stop cut short: the stop's.
             val stop = stopped()
             broke = stop.isEmpty
-            throw stop.getOrElse(t)
+            throw stop.getOrElse(brokenBy(t))
       if more then stopped().fold(true)(s => throw s)
       else
         ending.synchronized {

@@ -263,6 +263,19 @@
     denied access.
   - After `SET errors_as_json = true`, which any user can send, a real denial was recorded as
     `permanent` and wrote no audit event. It is now a denial, with its plain text.
+- **A refusal that comes after the first rows is now recorded and audited** (GHSA-qqfh-fcq4-6fm9). A
+  node runs the statements of one request in order and checks the grants of each when it reaches it.
+  In `SELECT * FROM range(3000000); SELECT x FROM secret`, the rows of the first statement were
+  already on their way when the second was refused. Nothing of `secret` was readable, but history
+  showed the request as `ok` only, the audit had no `sql.denied` event, and a Flight SQL client read
+  `internal error`.
+  - History now has a second row for such a request, `denied` with the node's reason, the audit has
+    its event, and a client reads a denied access on both SQL doors. The `ok` row stays: the first
+    statements did run.
+  - Any other error that ends an answer after its first rows (an overflow, a lost node connection, a
+    commit the catalog refused) also gets a second row, with its own status and reason. Before, it
+    was recorded nowhere. Usage counts it as an error, and its time is what passed since the first
+    row was written.
 
 ## 0.19.0
 

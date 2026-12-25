@@ -437,8 +437,9 @@ final class FlightProducerImpl(
   private[edge] def commitConflictOrInternal(context: String, t: Throwable): Throwable =
     val msg = Option(t.getMessage).getOrElse("")
     // A kill or a time limit stopped the statement while its answer was read
-    // (GHSA-5px6-7m8w-p99q): its own status (TIMED_OUT, or UNAUTHORIZED for a kill), never a
-    // stream that ends as complete or an update count acknowledged.
+    // (GHSA-5px6-7m8w-p99q), or the node refused a later statement of the request
+    // (GHSA-qqfh-fcq4-6fm9): its own status (TIMED_OUT, or UNAUTHORIZED for a kill or a refusal),
+    // never a stream that ends as complete or an update count acknowledged.
     StatementStopped.in(t) match
       case Some(stop) => toFlightException(stop.failure)
       case None       => conflictOrInternal(context, t, msg)

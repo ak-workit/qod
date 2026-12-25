@@ -673,7 +673,8 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
         an[Exception] should be thrownBy { while stream.next() do () }
         stream.close()
       }
-      rowsOf(edge, broken, 21).map(_.status).distinct shouldBe List("ok")
+      // Each read's own end: the node's failure, never the client's leaving after it.
+      rowsOf(edge, broken, 40).map(_.status) shouldBe List.fill(20)(List("ok", "permanent")).flatten
     finally edge.close()
 
   it should "say cancelled after ok for a prepared read whose client left while reading" in:
