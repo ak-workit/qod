@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -981,6 +982,8 @@ _POSTGRES14_ASSETS = {
 # What the Linux packages are linked against.
 _POSTGRES14_GLIBC = (2, 34)
 _POSTGRES14_PROGRAMS = ("postgres", "pg_ctl", "pg_dump", "pg_dumpall", "psql")
+# Beside a package that was unpacked to its end and answered as PostgreSQL 14.
+_POSTGRES14_WHOLE = "whole"
 
 
 class Postgres14Unavailable(RuntimeError):
@@ -1058,29 +1061,33 @@ def ensure_postgres14(
             )
 
     target, sha256, megabytes = asset
-    base = _postgres14_folder(cache_dir)
-    folder = base / POSTGRES14_VERSION
-    if folder.is_dir() and _postgres14_problem(folder / "bin", os_name) is None:
-        return folder / "bin"
-    shutil.rmtree(folder, ignore_errors=True)
-    base.mkdir(parents=True, exist_ok=True)
     name = f"postgresql-{POSTGRES14_VERSION}-{target}"
-    # Unpacked beside its final place and renamed, so that place only ever holds a whole package.
-    scratch = Path(tempfile.mkdtemp(dir=base, prefix=".partial-"))
+    base = _postgres14_folder(cache_dir)
+    for whole in base.glob(f"*/{_POSTGRES14_WHOLE}"):
+        bin_dir = whole.parent / name / "bin"
+        if _postgres14_problem(bin_dir, os_name) is None:
+            return bin_dir
+    # Unpacked where it stays, the marker of a whole package written last. Not renamed into place:
+    # Windows refuses to rename a folder while a virus scanner reads a program just unpacked in it.
+    # Nor made by mkdtemp: there only its owner and administrators can read such a folder, and
+    # pg_ctl starts the server without an administrator's rights.
+    folder = base / f"{POSTGRES14_VERSION}-{uuid.uuid4().hex[:8]}"
+    folder.mkdir(parents=True)
     try:
         echo(f"qod: downloading PostgreSQL 14.25 to read it ({megabytes} MB)")
-        archive = scratch / f"{name}.tar.gz"
+        archive = folder / f"{name}.tar.gz"
         actual = _download(f"{_POSTGRES14_BASE_URL}/{archive.name}", archive, "PostgreSQL 14.25")
         if actual != sha256:
             raise IntegrityError(f"{archive.name}: sha256 {actual} is not the pinned {sha256}")
-        _extract_tar_gz(archive, scratch)
-        problem = _postgres14_problem(scratch / name / "bin", os_name)
+        _extract_tar_gz(archive, folder)
+        problem = _postgres14_problem(folder / name / "bin", os_name)
         if problem:
             raise Postgres14Unavailable(f"the downloaded package does not work: {problem}")
-        os.replace(scratch / name, folder)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    return folder / "bin"
+        (folder / _POSTGRES14_WHOLE).touch()
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder / name / "bin"
 
 
 def discard_postgres14(cache_dir: Path | None = None) -> None:

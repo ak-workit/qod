@@ -84,12 +84,48 @@ def test_the_package_is_downloaded_checked_and_cached(tmp_path, linux):
         route = respx.get(linux.url).mock(return_value=httpx.Response(200, content=linux.body))
         first = launcher.ensure_postgres14(tmp_path, "linux", "x86_64", echo=lines.append)
         again = launcher.ensure_postgres14(tmp_path, "linux", "x86_64", echo=lines.append)
-    assert first == again == tmp_path / "postgres14" / "14.25.0" / "bin"
+    assert first == again and first.is_relative_to(tmp_path / "postgres14")
+    assert (first / "postgres").is_file()
     assert route.call_count == 1
     assert lines == ["qod: downloading PostgreSQL 14.25 to read it (29 MB)"]
     assert (first.parent / "lib" / "libpq.so.5").read_bytes() == b"x"
     launcher.discard_postgres14(tmp_path)
     assert not (tmp_path / "postgres14").exists()
+
+
+def test_the_package_is_never_renamed(tmp_path, linux, monkeypatch):
+    # Windows refuses to rename a folder while a virus scanner reads a program just unpacked in it.
+    def refused(*args, **kw):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(launcher.os, "replace", refused)
+    monkeypatch.setattr(launcher.os, "rename", refused)
+    # mkdtemp's folder is its owner's alone on Windows, and pg_ctl drops an administrator's rights.
+    monkeypatch.setattr(launcher.tempfile, "mkdtemp", refused)
+    with respx.mock:
+        respx.get(linux.url).mock(return_value=httpx.Response(200, content=linux.body))
+        got = launcher.ensure_postgres14(tmp_path, "linux", "x86_64", echo=lambda line: None)
+    assert (got / "psql").is_file()
+
+
+def test_a_package_unpacked_in_part_is_not_used(tmp_path, linux, monkeypatch):
+    # The process was killed while it unpacked: every program is there, a library is not.
+    monkeypatch.setattr(launcher.shutil, "rmtree", lambda *a, **kw: None)
+    real = launcher._extract_tar_gz
+
+    def killed(archive, dest):
+        real(archive, dest)
+        next(dest.rglob("libpq.so.5.14")).unlink()
+        raise KeyboardInterrupt
+
+    with respx.mock:
+        respx.get(linux.url).mock(return_value=httpx.Response(200, content=linux.body))
+        monkeypatch.setattr(launcher, "_extract_tar_gz", killed)
+        with pytest.raises(KeyboardInterrupt):
+            launcher.ensure_postgres14(tmp_path, "linux", "x86_64", echo=lambda line: None)
+        monkeypatch.setattr(launcher, "_extract_tar_gz", real)
+        got = launcher.ensure_postgres14(tmp_path, "linux", "x86_64", echo=lambda line: None)
+    assert (got.parent / "lib" / "libpq.so.5.14").is_file()
 
 
 def test_a_changed_package_is_refused_and_not_kept(tmp_path, linux):
