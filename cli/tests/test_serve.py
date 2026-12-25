@@ -350,13 +350,14 @@ def test_serve_passes_the_resolved_target_to_provisioning(runner, wired, tmp_pat
 
 
 def test_serve_honors_the_port_and_data_dir_flags(runner, wired, tmp_path, monkeypatch):
-    # /custom/pg holds no pgdata, so this is a first boot there.
+    # The folder holds no pgdata, so this is a first boot there.
     monkeypatch.setenv("QOD_ADMIN_PASSWORD", "pw")
     f = tmp_path / "sales.duckdb"
     f.write_bytes(b"")
-    _invoke(runner, wired, str(f), "--pg-port", "26000", "--pg-data-dir", "/custom/pg")
+    pg_dir = str(tmp_path / "custom-pg")
+    _invoke(runner, wired, str(f), "--pg-port", "26000", "--pg-data-dir", pg_dir)
     assert wired["env"]["QOD_PG_EMBEDDED_PORT"] == "26000"
-    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == "/custom/pg"
+    assert wired["env"]["QOD_PG_EMBEDDED_DATA_DIR"] == pg_dir
 
 
 def test_serve_honors_pg_port_env_var_over_default(runner, wired, tmp_path, monkeypatch):
