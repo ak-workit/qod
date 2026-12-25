@@ -131,7 +131,8 @@ def test_ensure_jar_cache_hit_no_network(tmp_path):
 
 
 @respx.mock
-def test_ensure_jar_downloads_and_verifies(tmp_path):
+def test_ensure_jar_downloads_and_verifies(tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher, "jar_platform", lambda: None)  # the full jar
     payload = b"jarbytes"
     sha = hashlib.sha256(payload).hexdigest()
     respx.get(URL_037).mock(return_value=httpx.Response(200, content=payload))
@@ -144,7 +145,8 @@ def test_ensure_jar_downloads_and_verifies(tmp_path):
 
 
 @respx.mock
-def test_ensure_jar_sha_mismatch_refuses_and_deletes(tmp_path):
+def test_ensure_jar_sha_mismatch_refuses_and_deletes(tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher, "jar_platform", lambda: None)  # the full jar
     respx.get(URL_037).mock(return_value=httpx.Response(200, content=b"tampered"))
     respx.get(URL_037 + ".sha256").mock(
         return_value=httpx.Response(200, text="0" * 64 + f"  {JAR_037}\n")

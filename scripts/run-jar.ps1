@@ -7,7 +7,8 @@
   One knob, $env:QOD_VERSION, picks where the jar comes from:
     unset / latest    - resolve the latest GitHub release
                         (github.com/starlake-ai/quack-on-demand/releases),
-                        cache it under $JAR_CACHE_DIR (sha256-checked), run
+                        cache its Windows jar (its full jar when it has none)
+                        under $JAR_CACHE_DIR (sha256-checked), run
                         `java -jar`. Falls back to a local distrib\ jar /
                         `sbt assembly` when the artifact isn't published yet.
     <version>         - download that exact release (e.g. QOD_VERSION=0.3.2).
@@ -301,6 +302,32 @@ function Test-AssetCurrent([string]$Jar, [string]$Sha256Url) {
   return ($local -eq $remote)
 }
 
+# The release's jar in the cache, downloaded unless the cached one is current: the Windows jar, else
+# the full one, which is all a release made before platform jars has. Only a 404 says so; after any
+# other failure the full jar, about twice the size, would not come down either. $null when neither came.
+function Get-ReleaseJar([string]$BaseUrl, [string]$Label) {
+  $names = @("$Assembly-$Label-windows.jar", "$Assembly-$Label.jar")
+  foreach ($name in $names) {
+    $path = Join-Path $JarCacheDir $name
+    if (Test-AssetCurrent $path "$BaseUrl/$name.sha256") {
+      Write-Host "$Label cached (sha256 matches GitHub); skipping download."
+      return $path
+    }
+  }
+  foreach ($name in $names) {
+    $path = Join-Path $JarCacheDir $name
+    Write-Host "downloading $name from GitHub releases..."
+    try {
+      Invoke-WebRequest -Uri "$BaseUrl/$name" -OutFile $path -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
+      return $path
+    } catch {
+      $resp = $_.Exception.Response
+      if (-not $resp -or [int]$resp.StatusCode -ne 404) { return $null }
+    }
+  }
+  return $null
+}
+
 $Jar = $null
 # The release whose qod-node.exe goes with the jar (Install-QodNode): the jar's own release, else the
 # rolling snapshot.
@@ -335,27 +362,18 @@ if ($QodVersion -ceq 'BUILD') {
   if ([string]::IsNullOrEmpty($version)) {
     $Jar = Use-LocalJarOrBuild
   } elseif ($version -ceq 'snapshot') {
-    $baseUrl = "https://github.com/$GhRepo/releases/download/snapshot"
-    $Jar     = Join-Path $JarCacheDir "$Assembly-snapshot.jar"
-    $jarUrl  = "$baseUrl/$Assembly-snapshot.jar"
-    if (Test-AssetCurrent $Jar "$jarUrl.sha256") {
-      Write-Host "snapshot cached (sha256 matches GitHub); skipping download."
-    } else {
-      Write-Host "downloading latest snapshot from GitHub releases..."
-      try { Invoke-WebRequest -Uri $jarUrl -OutFile $Jar -TimeoutSec 600 -ErrorAction Stop }
-      catch { Write-Warning "snapshot download failed (has snapshot.yml published the rolling pre-release yet?); falling back to local jar / build."; $Jar = Use-LocalJarOrBuild }
+    $Jar = Get-ReleaseJar "https://github.com/$GhRepo/releases/download/snapshot" 'snapshot'
+    if (-not $Jar) {
+      Write-Warning "snapshot download failed (has snapshot.yml published the rolling pre-release yet?); falling back to local jar / build."
+      $Jar = Use-LocalJarOrBuild
     }
   } else {
-    $baseUrl = "https://github.com/$GhRepo/releases/download/v$version"
-    $Jar     = Join-Path $JarCacheDir "$Assembly-$version.jar"
-    $jarUrl  = "$baseUrl/$Assembly-$version.jar"
+    $Jar = Get-ReleaseJar "https://github.com/$GhRepo/releases/download/v$version" $version
     $NodeRelease = "v$version"
-    if (Test-AssetCurrent $Jar "$jarUrl.sha256") {
-      Write-Host "release $version cached (sha256 matches GitHub); skipping download."
-    } else {
-      Write-Host "downloading $version from GitHub releases..."
-      try { Invoke-WebRequest -Uri $jarUrl -OutFile $Jar -TimeoutSec 600 -ErrorAction Stop }
-      catch { Write-Warning "release download failed; falling back to local jar / build."; $Jar = Use-LocalJarOrBuild; $NodeRelease = 'snapshot' }
+    if (-not $Jar) {
+      Write-Warning "release download failed; falling back to local jar / build."
+      $Jar = Use-LocalJarOrBuild
+      $NodeRelease = 'snapshot'
     }
   }
 }

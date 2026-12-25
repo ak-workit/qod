@@ -80,12 +80,30 @@ def unsupported_host(
     return ROSETTA_PYTHON if on_arm else INTEL_MAC_UNSUPPORTED
 
 
-def jar_name(version: str) -> str:
-    return f"quack-on-demand-assembly-{version}.jar"
+# The platforms a release publishes a jar of their own for, beside the full jar that holds every
+# platform's native files (PLATFORMS in scripts/release/platform_jars.py, which cuts them).
+JAR_PLATFORMS = ("linux-x86_64", "linux-aarch64", "osx-aarch64", "windows")
 
 
-def jar_url(version: str) -> str:
-    return f"https://github.com/{GITHUB_REPO}/releases/download/v{version}/{jar_name(version)}"
+def jar_platform(os_name: str = sys.platform, machine: str | None = None) -> str | None:
+    """Which of JAR_PLATFORMS this host runs, or None for one no jar is cut for. Windows has one jar
+    for both architectures."""
+    import platform
+
+    if os_name == "win32":
+        return "windows"
+    os_part = {"linux": "linux", "darwin": "osx"}.get(os_name)
+    name = f"{os_part}-{_CANONICAL_ARCH.get((machine or platform.machine()).lower())}"
+    return name if name in JAR_PLATFORMS else None
+
+
+def jar_name(version: str, platform: str | None = None) -> str:
+    """The jar's file name: `platform`'s own jar, or the full one."""
+    return f"quack-on-demand-assembly-{version}{f'-{platform}' if platform else ''}.jar"
+
+
+def jar_url(version: str, platform: str | None = None) -> str:
+    return f"https://github.com/{GITHUB_REPO}/releases/download/v{version}/{jar_name(version, platform)}"
 
 
 # Releases before this one predate the jar's demo subcommand: they silently
@@ -104,7 +122,10 @@ def version_lt(a: str, b: str) -> bool:
 
 # Matches only a fully-downloaded, version-addressed jar: `.jar.partial` files
 # (an interrupted download) must never be offered as a runnable fallback.
-_CACHED_JAR_RE = re.compile(r"^quack-on-demand-assembly-(\d+(?:\.\d+)*)\.jar$")
+# A release's jar: the version, then the platform of a platform's own jar.
+_CACHED_JAR_RE = re.compile(
+    rf"^quack-on-demand-assembly-(\d+(?:\.\d+)*)(?:-({'|'.join(JAR_PLATFORMS)}))?\.jar$"
+)
 
 
 def jar_cache_dir(cache_dir: Path | None = None) -> Path:
@@ -117,11 +138,17 @@ def jar_cache_dir(cache_dir: Path | None = None) -> Path:
 
 
 def cached_jar_versions(cache_dir: Path | None = None) -> list[str]:
-    """Manager versions already in the jar cache, oldest first."""
+    """Manager versions already in the jar cache that this host can run (as its own platform's jar
+    or as the full one), oldest first."""
     d = jar_cache_dir(cache_dir)
     if not d.is_dir():
         return []
-    found = [m.group(1) for p in d.iterdir() if (m := _CACHED_JAR_RE.match(p.name))]
+    runnable = (None, jar_platform())
+    found = {
+        m.group(1)
+        for p in d.iterdir()
+        if (m := _CACHED_JAR_RE.match(p.name)) and m.group(2) in runnable
+    }
     return sorted(found, key=_version_key)
 
 
@@ -395,20 +422,27 @@ def _download(url: str, dest: Path, label: str) -> str:
 def ensure_jar(version: str, cache_dir: Path | None = None) -> Path:
     """The manager jar for `version`, downloading and sha256-verifying it into
     the version-addressed cache on first use. `JAR_CACHE_DIR` (a run-jar.sh
-    convention) overrides the cache location."""
+    convention) overrides the cache location. The host's own platform's jar is
+    preferred; the full jar is taken when it is already cached, or when the
+    release has no platform jar (a 404: a release made before there were any)."""
     cache_dir = jar_cache_dir(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    jar = cache_dir / jar_name(version)
-    if jar.is_file():
-        return jar
+    platform = jar_platform()
+    for cached in (cache_dir / jar_name(version, platform), cache_dir / jar_name(version)):
+        if cached.is_file():
+            return cached
 
-    sha_resp = httpx.get(jar_url(version) + ".sha256", follow_redirects=True, timeout=30)
+    sha_resp = httpx.get(jar_url(version, platform) + ".sha256", follow_redirects=True, timeout=30)
+    if platform is not None and sha_resp.status_code == 404:
+        platform = None
+        sha_resp = httpx.get(jar_url(version) + ".sha256", follow_redirects=True, timeout=30)
     sha_resp.raise_for_status()
     expected = parse_sha256(sha_resp.text)
 
+    jar = cache_dir / jar_name(version, platform)
     partial = jar.with_suffix(".jar.partial")
     try:
-        actual = _download(jar_url(version), partial, jar.name)
+        actual = _download(jar_url(version, platform), partial, jar.name)
         if actual != expected:
             raise IntegrityError(
                 f"sha256 mismatch for {jar.name}: expected {expected}, got {actual}"

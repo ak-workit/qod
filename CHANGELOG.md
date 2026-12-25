@@ -76,6 +76,12 @@
     database itself, are not copied. The command names those it finds.
   - To go back to an earlier release, run `qod stop`, rename `pgdata` to another name and `pgdata-14`
     to `pgdata`. Every change made since the upgrade is lost, commits to DuckLake tables included.
+- **`qod start`, `qod serve` and `run-jar` download a smaller jar.** Each release now also publishes
+  one jar per platform (Linux x86_64, Linux ARM64, macOS ARM64, Windows), which holds only the native
+  files of its own platform and is half to two thirds of the full size. The CLI and `run-jar` download
+  the one of the host. A release from before this one still gives its full jar, and a full jar already
+  in the cache is used as it is. The full jar, `quack-on-demand-assembly-<version>.jar`, is still published and
+  runs on every platform: use it when you copy one jar to machines of several platforms.
 - **`qod serve` names an unnamed glob after its pattern.** It used the first file that matched, so
   the name changed when the files did. `lake/sales_*.parquet` is now `sales`, and `lake/*.parquet`
   is `lake`, after its folder. A database served from a glob without `--name` under the old name is

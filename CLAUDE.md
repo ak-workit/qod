@@ -1033,6 +1033,13 @@ builds Arrow and OpenSSL for it, and qod-node.yml's Arrow cache key hashes the f
 checks a macOS binary against it on any host (`qod_node_macos_floor_check`, which reads the load
 commands itself), and `scripts/release/macos-floor.sh` holds libquackwire to it in its refresh script,
 the macOS CI legs and the release gate (skipped off macOS).
+**One jar per platform.** `scripts/release/platform_jars.py` cuts the full assembly into
+`quack-on-demand-assembly-<version>-<platform>.jar` (`linux-x86_64`, `linux-aarch64`, `osx-aarch64`,
+`windows`), each without the other platforms' native files, and release.yml and snapshot.yml publish them
+beside the full jar. `launcher.ensure_jar`, `run-jar.sh` and `run-jar.ps1` download the host's, and the
+full one only when the release has none (a 404). Keep the full jar published: a qod CLI up to 0.19.0 asks
+the latest release for it. A native file added to the jar goes in `PLATFORMS`, and in `_NATIVE` when it
+lies outside the folders that pattern covers, else every platform's jar carries it.
 Windows' static `qod-node.exe` is too large to bundle: release.yml publishes
 `qod-node-windows-<arch>.exe` with each release (snapshot.yml's `qod-node-windows-assets` job refreshes the
 snapshot's), and
