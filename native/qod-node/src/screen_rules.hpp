@@ -3,6 +3,7 @@
 #include "locations.hpp"
 
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 
 #include <cstdint>
 #include <map>
@@ -83,6 +84,9 @@ struct ReachedName {
 	bool versioned = false;
 	//! A write target's verbs, as a plan's description would name them.
 	std::vector<std::string> accesses;
+	//! A relation the statement's own tree names, so not one of a query() or query_table() literal: valid while
+	//! the statement is.
+	duckdb::optional_ptr<duckdb::BaseTableRef> table;
 };
 
 //! Every name the screen's walk reaches in `statement` and the query() literals it holds, for the

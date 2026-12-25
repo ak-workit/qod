@@ -96,6 +96,12 @@
   struct fields, argument type errors, joins, writes, `EXPLAIN` and `PREPARE`. You still get
   DuckDB's own error on tables you may use, except for a mistyped column in a time travel read, which
   gets a general refusal. The fix needs the new node, with either manager version.
+- **Creating a view now needs the grants its query needs** (GHSA-64hv-xq5p-893m). A user with a
+  schema of their own could create a view over a table they had no grant on. Reading it was refused,
+  but listing its columns showed the table's column names and types. Creating it now answers "lacks
+  grants". A view also keeps the exact tables it was made on: `select * from t` is stored as
+  `select * from main.t`. Superusers' views are stored as written, and existing views are not
+  changed. The fix needs the new node, with either manager version.
 - **A personal access token pasted in place of its id is no longer stored in the audit log.** When
   `POST /api/auth/pat/revoke` or `delete` (`qod auth pat revoke`, `delete`) refused what it was sent,
   the audit row kept it as its target, a whole token included. Rows already written are not changed:

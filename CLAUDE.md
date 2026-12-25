@@ -556,6 +556,19 @@ verdict on is not asked about again. A dry run keeps DuckDB's error: the replica
 about an `UNBOUND` description. Not covered: DuckDB's "Did you mean" for a table that does not exist
 can name any table.
 
+**Creating a view.** DuckDB lists a DuckLake view's columns by binding its query again, with no
+grant check, and the plan of a `CREATE VIEW` holds nothing of that query. So for a non-superuser
+`Walker::ViewQuery` binds the query itself and describes what it reads (tables with their columns,
+functions, files): creating a view, a temporary one included, needs what running its query needs.
+It binds whatever DuckDB did, as DuckDB skips it for `WITH (DEFER_BINDING)` and for `IF NOT EXISTS`
+over an existing view; a query that does not bind is refused. Before that `QualifyViewTables`
+writes each table's schema into the stored query (its catalog too when it is not the view's own),
+as DuckDB resolves a bare name again at each bind and would move to another table once this one is
+dropped. A bare name in a `query()` / `query_table()` literal or under an `AT` clause is refused
+(`QoD: a view names the schema of each table it reads: write <schema>.<table>`). A superuser's view
+is stored as written, and views made before 0.19.1 are left as they are (owner ruling 2026-12-25).
+A plain view still runs with its reader's rights.
+
 **One session path.** A pool's unqualified table names resolve in one place,
 `FlightSqlRouter.sessionPath`: `<catalog alias>.<schema>`, the alias being `TenantDb.catalogAlias` of
 the resolved metastore (`catalogAlias`, else `dbName`, which `effectiveMetastoreFor` fills with the
@@ -941,11 +954,7 @@ through a raw passthrough (`postgres_execute`, `postgres_query`, `mysql_*`, whos
 node does not read), a maintenance function taking a catalog name, an ATTACH of the same source under
 another alias, or CHECKPOINT / VACUUM; each is superuser-only, so no other principal reaches them. A
 superuser's `SET GLOBAL` of a parser setting can make the gateway's policy screens read a policy
-holder's statement differently from the node. A principal holding create on a schema may create a
-plain view over a DuckLake metadata catalog (`__ducklake_metadata_*`): nothing is read at creation,
-and every non-superuser read through it is refused ("... is DuckLake catalog metadata, which only
-superusers reach"), because a plain view runs with its reader's rights (spec decision 4; owner
-ruling C16). In an OPA dry run the plan never executes, but what happens while binding still does
+holder's statement differently from the node. In an OPA dry run the plan never executes, but what happens while binding still does
 (the parse screen's checks, a user's S3 credential fetch). A restore that cannot take every permit
 of the versions lock within 5 s (`PoolSupervisor.RestoreLockWaitMs`) is skipped with a WARN and owed
 to a later local mutation's end (see "HA mode"), NOTIFY or snapshot refresh, and each such wait
