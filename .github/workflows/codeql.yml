@@ -1,5 +1,6 @@
-# CodeQL on the UI and the CLI. It has no Scala support, so the manager is not covered here:
-# trivy.yml covers the libraries it ships, nothing reads its source.
+# CodeQL on the UI, the CLI, the native code and these workflows. It has no Scala support, so the
+# manager is not covered here: trivy.yml covers the libraries it ships, nothing reads its source.
+# The C++ is read without a build and without DuckDB's headers, so its analysis is partial.
 #
 # Findings go to the Security tab, and on a pull request only the new ones are shown. Not a required
 # check. Weekly as well, as the queries change when the code does not.
@@ -8,10 +9,10 @@ name: codeql
 on:
   push:
     branches: [main]
-    paths: ["**.ts", "**.tsx", "**.js", "**.py", ".github/workflows/codeql.yml"]
+    paths: ["**.ts", "**.tsx", "**.js", "**.py", "**.cpp", "**.hpp", "**.inc", ".github/workflows/**"]
   pull_request:
     branches: [main]
-    paths: ["**.ts", "**.tsx", "**.js", "**.py", ".github/workflows/codeql.yml"]
+    paths: ["**.ts", "**.tsx", "**.js", "**.py", "**.cpp", "**.hpp", "**.inc", ".github/workflows/**"]
   schedule:
     - cron: "23 4 * * 1" # Mondays 04:23 UTC
   workflow_dispatch:
@@ -37,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, python]
+        language: [javascript-typescript, python, c-cpp, actions]
     steps:
       - uses: actions/checkout@v7
       - uses: github/codeql-action/init@v4

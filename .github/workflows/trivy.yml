@@ -1,10 +1,12 @@
-# Known vulnerabilities (HIGH and CRITICAL) in the image and the jars, once a week:
+# Known vulnerabilities (HIGH and CRITICAL) in the images and the jars, once a week:
 #   image  the published latest-snapshot: the OS packages, the Python packages, the Go binaries
+#   node   the Kubernetes node image's latest-snapshot: the OS packages. Only what has a fix, as
+#          Debian leaves many findings without one
 #   jars   the manager's runtime libraries. The image scan cannot see them: the assembly drops
 #          META-INF from its jar, and with it what names each library, so they are scanned as sbt
 #          resolves them.
-# Not covered: DuckDB and the native code, which Trivy cannot identify, and the UI's npm libraries,
-# which are Dependabot's (dependabot.yml).
+# Not covered: DuckDB, the native code and the PostgreSQL that `qod serve` and the demo unpack, which
+# Trivy cannot identify, and the UI's npm libraries, which are Dependabot's (dependabot.yml).
 #
 # Reports only: findings go to the Security tab and fail nothing. They are not printed, as this
 # repository's logs are public. A job of its own with no publish secret, so the scanner never runs
@@ -44,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [image, jars]
+        target: [image, node, jars]
     steps:
       - uses: actions/checkout@v7
 
@@ -78,6 +80,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/scan"
           case "${{ matrix.target }}" in
             image) target=(image --image-src remote starlakeai/quack-on-demand:latest-snapshot) ;;
+            node)  target=(image --image-src remote --ignore-unfixed starlakeai/quack-on-demand-node:latest-snapshot) ;;
             jars)  target=(rootfs /scan/jars) ;;
           esac
           docker run --rm -v "$RUNNER_TEMP/scan:/scan" "$TRIVY_IMAGE" "${target[@]}" \

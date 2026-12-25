@@ -21,8 +21,7 @@ name: license-ack
 #     This works whatever the maintainer's org-membership visibility;
 #   - or the repository OWNER, an org MEMBER or a COLLABORATOR according to
 #     GitHub. A private org membership is reported as CONTRIBUTOR, which is
-#     why the variable exists;
-#   - or Dependabot, which cannot tick a box.
+#     why the variable exists.
 # Both the author login and its association come from GitHub in the event
 # payload, and a PR cannot change repository variables, so neither can be
 # claimed by the PR itself.
@@ -49,10 +48,6 @@ jobs:
         run: |
           if printf '%s' "$EXEMPT" | tr ',' '\n' | tr -d ' ' | grep -qixF -- "$AUTHOR_LOGIN"; then
             echo "Maintainer PR ($AUTHOR_LOGIN is in LICENSE_ACK_EXEMPT): licensing acknowledgement not required."
-            exit 0
-          fi
-          if [ "$AUTHOR_LOGIN" = "dependabot[bot]" ]; then
-            echo "Dependabot PR: licensing acknowledgement not required."
             exit 0
           fi
           case "$AUTHOR_ASSOCIATION" in

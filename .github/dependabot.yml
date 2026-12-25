@@ -12,6 +12,11 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # Version 4 installs cosign 3. A cosign 2 client finds no signature on what it signs, so
+      # deploy/host's install.sh and switch.sh would refuse our images there. Move to it on purpose.
+      - dependency-name: "sigstore/cosign-installer"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: /ui
