@@ -301,6 +301,58 @@ jobs:
         if: always()
         run: docker compose -f scripts/fixtures/iceberg-fixture.yml down -v
 
+  # The move of a `qod serve` data folder on Windows, where an open file cannot be renamed, or
+  # appended to by another program.
+  embedded-postgres-windows:
+    name: embedded PostgreSQL move (Windows)
+    if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      SBT_OPTS: "-Xss8M -Xmx4G"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Temurin 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: sbt
+
+      - name: Setup sbt launcher
+        uses: sbt/setup-sbt@v1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The packages and checksums the CLI itself uses, through its own code.
+      - name: Install the PostgreSQL 14 programs and the DuckDB CLI
+        run: |
+          set -euo pipefail
+          pip install -e ./cli
+          python - "$RUNNER_TEMP" <<'EOF'
+          import os
+          import pathlib
+          import sys
+
+          from qod_cli import launcher
+
+          cache = pathlib.Path(sys.argv[1])
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"QOD_PG14_BIN={launcher.ensure_postgres14(cache)}\n")
+          with open(os.environ["GITHUB_PATH"], "a") as path:
+              path.write(f"{launcher.ensure_duckdb_cli(cache)}\n")
+          EOF
+
+      - name: Move a PostgreSQL 14 folder
+        run: sbt -no-colors "testOnly *EmbeddedMigrationSpec *EmbeddedDataFolderSpec"
+
   ui:
     name: ui (vitest)
     if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
