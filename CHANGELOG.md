@@ -53,6 +53,10 @@
   front door, a request that carries both `Content-Length` and `Transfer-Encoding`, two different
   lengths, or one that cannot be read is now answered `400` and its connection closed. HTTP clients
   and proxies normally never send one: check only those that write their headers themselves.
+- **A long statement spends less time in the manager.** It compared every character of a statement
+  with a list of Unicode spaces, each time it read the text, and it reads the text many times. ASCII
+  characters now skip that list. On one machine a 120,000-character query went from about 1190 ms to
+  430 ms, and a 4,000-character one from 48 ms to 27 ms.
 
 ### Fixed
 
