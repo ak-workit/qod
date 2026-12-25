@@ -241,7 +241,7 @@ private final class EmbeddedMigration(
           )
     // Refused once the JVM is going down, when the hook is already running.
     Try(Runtime.getRuntime.removeShutdownHook(hook))
-    Try(Files.deleteIfExists(log))
+    Postgres14.logs(log).foreach(file => Try(Files.deleteIfExists(file)))
     outcome
 
   /** Never throws: it runs on the way out of a failure and in the shutdown hook, one at a time, so

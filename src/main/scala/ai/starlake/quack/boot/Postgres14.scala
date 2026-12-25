@@ -107,14 +107,16 @@ private[boot] final class Postgres14(bin: Path):
 
   private def program(name: String): String = bin.resolve(exe(name)).toString
 
-  /** `pg_ctl`'s own output goes to `log`, never a pipe: on Windows the server inherits a pipe,
-    * which then never ends. As zonky does for its own server, a manager running as root goes
-    * through `unshare`, since PostgreSQL refuses to run as root.
+  /** `pg_ctl`'s own output goes to a file, never a pipe: on Windows the server inherits a pipe,
+    * which then never ends. The file is not `log`: there the server's `>> log` is opened by `cmd`,
+    * which fails while anything else has the file open for writing. As zonky does for its own
+    * server, a manager running as root goes through `unshare`, since PostgreSQL refuses to run as
+    * root.
     */
   private def pgCtl(log: Path, args: String*): Int =
     val prefix = if LinuxUtils.isUnshareAvailable then List("unshare", "-U") else Nil
     val pb     = builder(prefix ++ (program("pg_ctl") :: args.toList))
-    pb.redirectErrorStream(true).redirectOutput(Redirect.appendTo(log.toFile))
+    pb.redirectErrorStream(true).redirectOutput(Redirect.appendTo(controlLog(log).toFile))
     val process = pb.start()
     process.getOutputStream.close()
     process.waitFor()
@@ -174,11 +176,18 @@ private[boot] object Postgres14:
 
   private def firstLines(s: String): String = s.linesIterator.take(5).mkString(" | ")
 
+  private def controlLog(log: Path): Path = log.resolveSibling(s"${log.getFileName}.ctl")
+
+  /** The files a server started with `log` leaves: what `pg_ctl` said, then what the server said.
+    */
+  def logs(log: Path): List[Path] = List(controlLog(log), log)
+
   private def lastLines(log: Path): String =
-    Try(new String(Files.readAllBytes(log), StandardCharsets.UTF_8)).toOption
-      .map(_.linesIterator.filter(_.trim.nonEmpty).toList.takeRight(5).mkString(" | "))
-      .filter(_.nonEmpty)
-      .getOrElse("no reason given")
+    val said = logs(log).flatMap(file =>
+      Try(new String(Files.readAllBytes(file), StandardCharsets.UTF_8)).toOption.toList
+        .flatMap(_.linesIterator.filter(_.trim.nonEmpty))
+    )
+    if said.isEmpty then "no reason given" else said.takeRight(5).mkString(" | ")
 
 /** A copy that could not be done; the message is for the user. */
 private[boot] final class MigrationFailure(message: String) extends RuntimeException(message)

@@ -44,7 +44,10 @@ class EmbeddedMigrationSpec extends AnyFlatSpec with Matchers with Eventually:
     finally s.close()
 
   private def shell(root: Path, program: String, args: String*): Unit =
-    val exe = programs.resolve(if Windows then s"$program.exe" else program).toString
+    shellIn(programs, root, program, args*)
+
+  private def shellIn(bin: Path, root: Path, program: String, args: String*): Unit =
+    val exe = bin.resolve(if Windows then s"$program.exe" else program).toString
     val pb  = new ProcessBuilder((exe +: args).asJava)
     pb.redirectErrorStream(true).redirectOutput(root.resolve("spec.log").toFile)
     withClue(s"$program ${args.mkString(" ")}: ")(pb.start().waitFor() shouldBe 0)
@@ -315,15 +318,33 @@ class EmbeddedMigrationSpec extends AnyFlatSpec with Matchers with Eventually:
     untouched(folder)
 
   "leftovers" should "be cleared, a server still running on them stopped first" in:
-    val folder = made14()(execute(_, "postgres", "CREATE DATABASE qod"))
-    EmbeddedPostgres
+    val folder  = made14()(execute(_, "postgres", "CREATE DATABASE qod"))
+    def running =
+      EmbeddedControlPlane.livePostmaster(folder.partial).flatMap(p => ProcessHandle.of(p).toScala)
+    val made = EmbeddedPostgres
       .builder()
       .setOverrideWorkingDirectory(folder.root.toFile)
       .setDataDirectory(folder.partial.toFile)
       .setCleanDataDirectory(false)
       .start()
-    val left =
-      EmbeddedControlPlane.livePostmaster(folder.partial).flatMap(p => ProcessHandle.of(p).toScala)
+    val bin = running.flatMap(_.info().command().toScala).map(Path.of(_).getParent)
+    made.close()
+    // Started again without zonky, which keeps a lock file open in this JVM: the manager that left
+    // a server behind is gone.
+    shellIn(
+      bin.getOrElse(fail("the server's program is not known")),
+      folder.root,
+      "pg_ctl",
+      "-D",
+      folder.partial.toString,
+      "-l",
+      folder.root.resolve("left.log").toString,
+      "-o",
+      s"-p ${freePort()} -c listen_addresses=127.0.0.1 -c unix_socket_directories=",
+      "-w",
+      "start"
+    )
+    val left = running
     left.map(_.isAlive) shouldBe Some(true)
     Files.createDirectories(folder.ready)
     migrate(folder)._1 shouldBe Outcome.Ready
