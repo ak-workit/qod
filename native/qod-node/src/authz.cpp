@@ -17,6 +17,11 @@ bool IsHandleCharacter(char c) {
 
 const std::string kRefused = kHandleRefused;
 
+//! ` (<word> <nonce>.<mac>)`, `mac` the lowercase hex HMAC-SHA256 under `key` of `label` and `nonce`.
+std::string Marker(const char *word, const char *label, const std::string &key, const std::string &nonce) {
+	return " (" + std::string(word) + " " + nonce + "." + Hex(HmacSha256(key, std::string(label) + nonce)) + ")";
+}
+
 } // namespace
 
 int64_t SystemNowMs() {
@@ -25,7 +30,11 @@ int64_t SystemNowMs() {
 }
 
 std::string UnavailableMarker(const std::string &key, const std::string &nonce) {
-	return " (qod-retry " + nonce + "." + Hex(HmacSha256(key, std::string(kUnavailableMarkerLabel) + nonce)) + ")";
+	return Marker("qod-retry", kUnavailableMarkerLabel, key, nonce);
+}
+
+std::string RefusedMarker(const std::string &key, const std::string &nonce) {
+	return Marker("qod-refused", kRefusedMarkerLabel, key, nonce);
 }
 
 std::string PreludeHandle(const std::string &sql) {

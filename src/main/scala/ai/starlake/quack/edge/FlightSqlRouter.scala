@@ -2416,14 +2416,14 @@ final class FlightSqlRouter(
 
                                     case Right(NodeOutcome.Permanent(raw, latency)) =>
                                       registry.deregister(stmtId)
-                                      val (unavailable, m) =
+                                      val (error, m) =
                                         readNodeError(nodeId, principal, raw, excerptWithheld)
                                       // The node's own refusal is a denial, journaled like the
                                       // gateway's.
                                       maybeRecord(
                                         nodeId,
                                         latency,
-                                        nodeErrorStatus(m, unavailable),
+                                        nodeErrorStatus(error),
                                         Some(m),
                                         split = split,
                                         ran = ran
@@ -2433,7 +2433,7 @@ final class FlightSqlRouter(
                                           classifyPermanent(
                                             m,
                                             FlightSqlRouter.isMultiStatement(finalSql),
-                                            unavailable
+                                            error
                                           )
                                         )
                                       )
@@ -2840,15 +2840,15 @@ final class FlightSqlRouter(
                       else Left(FlightSqlRouter.outcomeUnknown(s"retry failed (transient): $m"))
                     case Right(NodeOutcome.Permanent(raw, latency)) =>
                       registry.deregister(stmtId)
-                      val (unavailable, m) = readNodeError(nodeId, principal, raw, excerptWithheld)
+                      val (error, m) = readNodeError(nodeId, principal, raw, excerptWithheld)
                       // Booked against the node that answered, as on the first try: a refusal on
                       // the retry node is a denial too.
-                      recordOutcome(nodeId, latency, nodeErrorStatus(m, unavailable), Some(m))
+                      recordOutcome(nodeId, latency, nodeErrorStatus(error), Some(m))
                       Left(
                         classifyPermanent(
                           m,
                           FlightSqlRouter.isMultiStatement(sql),
-                          unavailable,
+                          error,
                           context = "retry failed: "
                         )
                       )
@@ -2862,70 +2862,74 @@ final class FlightSqlRouter(
   private def noFallback(cause: String): String =
     s"no fallback node available after a transient failure: $cause"
 
-  /** Whether `message`, node `nodeId`'s error for a statement of `principal`, is its refusal for a
-    * decision it could not get: [[FlightSqlRouter.NodeAuthzUnavailable]] in a shape the node raises
-    * it ([[FlightSqlRouter.claimsNodeAuthzUnavailable]]) AND the marker qod-node computed for this
-    * statement's handle under this node's key ([[QuackHttpAdapter.marksUnavailable]]). The words
-    * alone are not enough: a refusal that echoes a user's text (a file location) can spell them,
-    * and would keep a denial out of the audit.
-    */
-  private def nodeAuthzUnavailable(
-      nodeId: String,
-      principal: NodePrincipal,
-      message: String
-  ): Boolean =
-    FlightSqlRouter.claimsNodeAuthzUnavailable(message) &&
-      adapter.marksUnavailable(nodeId, principal, message)
-
   /** Node `nodeId`'s permanent error `raw` for a statement of `principal`, read once for both the
-    * first try and the retry: whether it is a verified "authorization unavailable"
-    * ([[nodeAuthzUnavailable]]), and the text the history records and the client reads: without its
-    * markers when it is, and without DuckDB's excerpt of the statement when `excerptWithheld` (a
-    * principal with column or row policies, whose statement the gateway rewrote:
-    * [[ai.starlake.quack.edge.policy.StatementExcerpt]]).
+    * first try and the retry: what it is ([[FlightSqlRouter.NodeError]]), and the text the history
+    * records and the client reads.
+    *
+    * What a text says is not enough, since a user can spell most of it: "authorization unavailable"
+    * counts only in a shape the node raises it ([[FlightSqlRouter.claimsNodeAuthzUnavailable]]) and
+    * with the marker qod-node computed for this statement's handle under this node's key
+    * ([[QuackHttpAdapter.marksUnavailable]]), as a refusal that echoes a file location could spell
+    * the words and stay out of the audit; a parse screen's refusal counts only with that screen's
+    * marker ([[FlightSqlRouter.isNodeRefusal]]), as a user's `error()` could spell it and put a
+    * denial in the audit that never was. Both are read from the text as the node worded it,
+    * whatever `errors_as_json` made of it ([[FlightSqlRouter.plainRefusal]]).
+    *
+    * A refusal loses its verified markers and that JSON; any other error stays as the node sent it.
+    * Both lose DuckDB's excerpt of the statement when `excerptWithheld` (a principal with column or
+    * row policies: [[ai.starlake.quack.edge.policy.StatementExcerpt]]).
     */
   private def readNodeError(
       nodeId: String,
       principal: NodePrincipal,
       raw: String,
       excerptWithheld: Boolean
-  ): (Boolean, String) =
-    val unavailable = nodeAuthzUnavailable(nodeId, principal, raw)
-    val text        = if unavailable then NodeHandles.withoutUnavailableMarkers(raw) else raw
-    (unavailable, ai.starlake.quack.edge.policy.StatementExcerpt.shownTo(excerptWithheld, text))
+  ): (FlightSqlRouter.NodeError, String) =
+    import FlightSqlRouter.NodeError
+    val plain       = FlightSqlRouter.plainRefusal(raw)
+    val unavailable = FlightSqlRouter.claimsNodeAuthzUnavailable(plain) &&
+      adapter.marksUnavailable(nodeId, principal, plain)
+    val screened      = adapter.marksRefused(nodeId, principal, plain)
+    def withoutMarker =
+      if unavailable || screened then NodeHandles.withoutMarkers(plain) else plain
+    val (error, text) =
+      if unavailable then NodeError.Unavailable -> withoutMarker
+      else if FlightSqlRouter.isNodeRefusal(plain, screened) then NodeError.Refused -> withoutMarker
+      else NodeError.Other                                                          -> raw
+    (error, ai.starlake.quack.edge.policy.StatementExcerpt.shownTo(excerptWithheld, text))
 
   /** The history status of a node's permanent error: `denied` for its refusal, `permanent` else. */
-  private def nodeErrorStatus(message: String, unavailable: Boolean): String =
-    if FlightSqlRouter.isNodeRefusal(message, unavailable) then "denied" else "permanent"
+  private def nodeErrorStatus(error: FlightSqlRouter.NodeError): String =
+    if error == FlightSqlRouter.NodeError.Refused then "denied" else "permanent"
 
   /** Map a permanent DuckDB error to a typed failure: the node's refusal for a decision it could
-    * not get (`unavailable`, [[nodeAuthzUnavailable]]: the replica is down or slow) becomes
+    * not get ([[FlightSqlRouter.NodeError.Unavailable]]: the replica is down or slow) becomes
     * Unavailable, which the client may retry, for a single-statement submission only: in a batch
     * (`multiStatement`) the statements before the refused one may have run, each autocommitting,
     * and a retry would run them twice (Phase C review D-m5), so the batch gets a BadRequest saying
     * so ([[FlightSqlRouter.BatchNotRetried]]); any other refusal of the node's
-    * ([[FlightSqlRouter.isNodeRefusal]]) becomes AccessDenied; missing-object errors become
+    * ([[FlightSqlRouter.NodeError.Refused]]) becomes AccessDenied; missing-object errors become
     * NotFound; the rest BadRequest. The "permanent failure:" prefix is preserved for operators on
-    * the last two. `context` (the retry's "retry failed: ") goes into the reason after the prefix,
-    * never into the node's message the checks read: they match that message's start.
+    * the last two. `context` (the retry's "retry failed: ") goes into the reason after the prefix.
     */
   private def classifyPermanent(
       message: String,
       multiStatement: Boolean,
-      unavailable: Boolean,
+      error: FlightSqlRouter.NodeError,
       context: String = ""
   ): RouterFailure =
+    import FlightSqlRouter.NodeError
     val lower    = message.toLowerCase(Locale.ROOT)
     val notFound = lower.contains("does not exist") || lower.contains("not found") ||
       (lower.contains("catalog error") && lower.contains("does not"))
     val full = s"permanent failure: $context$message"
-    if unavailable then
-      if multiStatement then RouterFailure.BadRequest(s"$full (${FlightSqlRouter.BatchNotRetried})")
-      else RouterFailure.Unavailable(full)
-    else if FlightSqlRouter.isNodeRefusal(message, unavailable) then
-      RouterFailure.AccessDenied(s"access denied: $context$message")
-    else if notFound then RouterFailure.NotFound(full)
-    else RouterFailure.BadRequest(full)
+    error match
+      case NodeError.Unavailable if multiStatement =>
+        RouterFailure.BadRequest(s"$full (${FlightSqlRouter.BatchNotRetried})")
+      case NodeError.Unavailable => RouterFailure.Unavailable(full)
+      case NodeError.Refused     => RouterFailure.AccessDenied(s"access denied: $context$message")
+      case NodeError.Other       =>
+        if notFound then RouterFailure.NotFound(full) else RouterFailure.BadRequest(full)
 
 object FlightSqlRouter:
 
@@ -3016,8 +3020,8 @@ object FlightSqlRouter:
     * it: a statement's (DuckDB's PermissionException) or the parse screen's (quack's authorization
     * callback wrapping it). Never enough alone: a node refusal that echoes a user's text right
     * after `QoD: ` (a file location) starts the same way, so the router also requires the
-    * statement's marker (the router's `nodeAuthzUnavailable`). A user's own text that quotes the
-    * words elsewhere (error('...'), an identifier echoed in a catalog error) does not start so.
+    * statement's marker (the router's `readNodeError`). A user's own text that quotes the words
+    * elsewhere (error('...'), an identifier echoed in a catalog error) does not start so.
     */
   def claimsNodeAuthzUnavailable(message: String): Boolean =
     NodeAuthzUnavailablePrefixes.exists(message.startsWith)
@@ -3055,16 +3059,56 @@ object FlightSqlRouter:
         s"($cause); it may have run, check the data before retrying"
     )
 
-  /** Whether a node's error `message` is its authorization refusal: `QoD: ` right after DuckDB's
-    * Permission Error, in a statement's or the parse screen's shape, unless the router verified it
-    * as [[NodeAuthzUnavailable]] for this statement (`verifiedUnavailable`: its words and the
-    * statement's marker). The node decided the principal may not run the statement, so the router
-    * books it as a denial, like the gateway's own refusals; so is the unavailable form without a
-    * verified marker (a forged one, a replayed one, an older node's). A user's text quoting the
-    * words (error('QoD: ...'), an identifier echoed in a catalog error) stays a permanent failure.
+  /** What a node's permanent error is to the router. */
+  private[edge] enum NodeError:
+    /** It could get no verdict ([[NodeAuthzUnavailable]], verified): retryable. */
+    case Unavailable
+
+    /** It decided the principal may not run the statement ([[isNodeRefusal]]): a denial. */
+    case Refused
+
+    /** Anything else, a user's own text quoting either included. */
+    case Other
+
+  /** Whether a node's error `message` is its authorization refusal, booked as a denial like the
+    * gateway's own: a plan's, `QoD: ` right after DuckDB's Permission Error, or the parse screen's,
+    * which the router verified by its marker (`screened`, [[QuackHttpAdapter.marksRefused]]).
+    *
+    * The two differ in what a user can write. No text of a user's gives an error the type
+    * Permission, so the first shape is proof by itself. quack answers what the screen raises as an
+    * Invalid Input Error that starts "Authorization callback failed: ", which `error('...')` spells
+    * to the letter, in the statement or in a view someone else reads, so that shape alone is a
+    * user's error ([[readsAsRefusal]]). The unavailable words without their own verified marker (a
+    * forged one, a replayed one) are a refusal under the same rule.
     */
-  def isNodeRefusal(message: String, verifiedUnavailable: Boolean): Boolean =
-    !verifiedUnavailable && NodeRefusalPrefixes.exists(message.startsWith)
+  def isNodeRefusal(message: String, screened: Boolean): Boolean =
+    screened || message.startsWith(PlanRefusalPrefix)
+
+  /** Whether `message` is worded as a node's refusal, in either shape: what a user's `error()` can
+    * forge, so never enough to book a denial.
+    */
+  def readsAsRefusal(message: String): Boolean =
+    NodeRefusalPrefixes.exists(message.startsWith)
+
+  /** `message` as the node worded it when it is a refusal DuckDB turned into JSON, else `message`.
+    * Under `errors_as_json`, which any user may set for a session and a tenant admin's initSql for
+    * a node, a refusal arrives as `Permission Error: {"exception_type":"Permission",
+    * "exception_message":"QoD: ..."}`, or with that object after quack's "Authorization callback
+    * failed: ": read as is, it was no refusal, and the denial never reached the audit.
+    */
+  private[quack] def plainRefusal(message: String): String =
+    def unwrapped(before: String): Option[String] =
+      for
+        json <- Option.when(message.startsWith(before + "{"))(message.substring(before.length))
+        obj  <- io.circe.parser.parse(json).toOption
+        kind <- obj.hcursor.get[String]("exception_type").toOption
+        text <- obj.hcursor.get[String]("exception_message").toOption
+        if kind == "Permission" && text.startsWith("QoD: ")
+      yield text
+    unwrapped("Permission Error: ")
+      .map("Permission Error: " + _)
+      .orElse(unwrapped(ScreenWrapping).map(ScreenWrapping + "Permission Error: " + _))
+      .getOrElse(message)
 
   /** The rule a node's refusal text names ([[AccessLog.nodeRule]]). */
   private[quack] def nodeRule(message: String): AccessLog.Rule =
@@ -3074,11 +3118,14 @@ object FlightSqlRouter:
         AccessLog.nodeRule(message.substring(p.length), screened = p == ScreenRefusalPrefix)
       )
 
-  private val ScreenRefusalPrefix =
-    "Invalid Input Error: Authorization callback failed: Permission Error: QoD: "
+  private val PlanRefusalPrefix = "Permission Error: QoD: "
 
-  private val NodeRefusalPrefixes: List[String] =
-    List("Permission Error: QoD: ", ScreenRefusalPrefix)
+  /** What quack puts before the error its authorization callback, the parse screen, raised. */
+  private val ScreenWrapping = "Invalid Input Error: Authorization callback failed: "
+
+  private val ScreenRefusalPrefix = ScreenWrapping + PlanRefusalPrefix
+
+  private val NodeRefusalPrefixes: List[String] = List(PlanRefusalPrefix, ScreenRefusalPrefix)
 
   /** The target of the USE prelude [[wrapWithDefaultSchema]] sends before a pool's statements,
     * `<alias>.<schema>`, or None when it sends none (no catalog alias). Every session handle for

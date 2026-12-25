@@ -837,6 +837,10 @@ void ScreenFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto refusal = authz.Screen(connection_id.GetValue<string>(), text, &recorded);
 		if (refusal.empty() && !recorded.handle.empty()) {
 			refusal = ScreenContent(state.GetContext(), authz, recorded, text);
+			if (!refusal.empty()) {
+				// The one place a content refusal leaves the screen, so every one is marked.
+				refusal += RefusedMarker(authz.NodeKey(), recorded.nonce);
+			}
 		}
 		if (!refusal.empty()) {
 			throw PermissionException(refusal);

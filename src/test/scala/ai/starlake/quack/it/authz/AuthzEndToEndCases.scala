@@ -2197,6 +2197,77 @@ abstract class AuthzEndToEndCases(
         case Right(r) => fail(s"expected a refusal, got $r")
   }
 
+  "a user's error() worded as a refusal" should "be that error, never a denial of whoever runs it" in {
+    ready()
+    // The parse screen's refusal reaches the manager as an Invalid Input Error, which error() raises
+    // too: without the marker qod-node ends the screen's own with, this is a user's error, in the
+    // statement and in a view someone else reads (GHSA-5hr3-8x93-gfhp).
+    def forged(tag: String) =
+      s"error('Authorization callback failed: Permission Error: QoD: function $tag is not classified')"
+    val view = s"$lake.main.forgedview"
+    admin("lake", s"CREATE VIEW $view AS SELECT ${forged("forgedtwo")} AS v")
+    try
+      List(
+        ("alice", s"SELECT ${forged("forgedone")}", "forgedone"),
+        ("bob", s"SELECT * FROM $view", "forgedtwo")
+      ).foreach { (user, sql, tag) =>
+        doors.foreach { d =>
+          withClue(s"[$d] $user: $sql -> ") {
+            as(d, user, "lake", sql) match
+              case Left(err) =>
+                err should include(s"QoD: function $tag is not classified")
+                err should not include "access denied"
+              case Right(r) => fail(s"expected the error, got $r")
+          }
+        }
+        val fragment             = if user == "alice" then tag else "forgedview"
+        def of(rows: List[Json]) =
+          rows.filter(_.hcursor.get[String]("username") == Right(user))
+        withClue(s"$user's rows: ") {
+          of(
+            inHistory("permanent", fragment, of(_).size >= doors.size)
+          ).size should be >= doors.size
+          of(deniedInHistory(fragment, _ => true)) shouldBe empty
+        }
+      }
+    finally admin("lake", s"DROP VIEW $view")
+  }
+
+  "a refusal under errors_as_json" should "be a denial, worded as without it" in {
+    ready()
+    val lacks = s"lacks grants on $lake.main.secret:read"
+    val sql   = s"SET errors_as_json = true; SELECT x AS jsonrefused FROM $lake.main.secret"
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        as(d, "alice", "lake", sql) match
+          case Left(err) =>
+            err should include("access denied: Permission Error: QoD: ")
+            err should include(lacks)
+            err should not include "exception_message"
+          case Right(r) => fail(s"expected a refusal, got $r")
+      }
+    }
+    deniedInHistory("jsonrefused", _.size >= doors.size).size should be >= doors.size
+  }
+
+  "a refusal of the parse screen" should "show nobody the node's marker" in {
+    ready()
+    val sql = "SELECT count(*) AS markedrefusal FROM duckdb_secrets()"
+    doors.foreach { d =>
+      withClue(s"[$d] ") {
+        as(d, "alice", "lake", sql) match
+          case Left(err) =>
+            err should include("access denied")
+            err should include("QoD: ")
+            err should not include "(qod-refused"
+          case Right(r) => fail(s"expected a refusal, got $r")
+      }
+    }
+    val booked = deniedInHistory("markedrefusal", _.size >= doors.size)
+    booked.size should be >= doors.size
+    booked.map(_.noSpaces).foreach(_ should not include "qod-refused")
+  }
+
   "a statement too large for the verdict listener" should "be a denial, not a retryable outage" in {
     ready()
     // The description's size is the statement's to choose: one location long enough that the decide

@@ -1,7 +1,7 @@
 // Unit tests for authz: the prelude's exact form, the refresh rules, the parse screen's
-// per-connection book and the "authorization unavailable" marker (against the golden marker
-// UnavailableMarkerSpec (Scala) pins too, tests/golden/unavailable-marker-v1.txt, the one argument),
-// without DuckDB. Built with -DQOD_NODE_TESTS=ON and run by CTest.
+// per-connection book and the two markers, "authorization unavailable" and the screen's refusal (against
+// the golden markers UnavailableMarkerSpec and RefusedMarkerSpec (Scala) pin too, the two arguments:
+// tests/golden/unavailable-marker-v1.txt and refused-marker-v1.txt), without DuckDB. Built with -DQOD_NODE_TESTS=ON and run by CTest.
 
 #include "authz.hpp"
 #include "crypto.hpp"
@@ -37,8 +37,10 @@ void ExpectMentions(const std::string &text, const std::string &needle, const st
 
 int64_t now_ms = 1761200000000;
 
-//! The golden marker: both sides compute it from the same key and nonce, byte for byte.
-void VerifyGoldenMarker(const std::string &path) {
+using MarkerFunction = std::string (*)(const std::string &key, const std::string &nonce);
+
+//! A golden marker: both sides compute it from the same key and nonce, byte for byte.
+void VerifyGoldenMarker(const std::string &path, MarkerFunction marker_of) {
 	std::ifstream in(path);
 	if (!in) {
 		std::cerr << "FAIL: cannot read " << path << std::endl;
@@ -57,26 +59,34 @@ void VerifyGoldenMarker(const std::string &path) {
 	}
 	Expect(!key_hex.empty() && nonce.size() == 32 && !marker.empty(), "the golden file holds a key, a nonce, a marker");
 	auto key = qod::FromHex(key_hex);
-	Expect(qod::UnavailableMarker(key, nonce) == marker, "the golden marker");
-	Expect(qod::UnavailableMarker(std::string(32, '\x42'), nonce) != marker, "another key, another marker");
-	Expect(qod::UnavailableMarker(key, std::string(32, '0')) != marker, "another nonce, another marker");
+	Expect(marker_of(key, nonce) == marker, "the golden marker");
+	Expect(marker_of(std::string(32, '\x42'), nonce) != marker, "another key, another marker");
+	Expect(marker_of(key, std::string(32, '0')) != marker, "another nonce, another marker");
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
 	// Run without the golden file, the cross-language check would be skipped and the run still pass.
-	if (argc < 2) {
-		std::cerr << "FAIL: no golden file: run authz_test with the path of tests/golden/unavailable-marker-v1.txt"
+	if (argc < 3) {
+		std::cerr << "FAIL: no golden files: run authz_test with the paths of tests/golden/unavailable-marker-v1.txt"
+		             " and tests/golden/refused-marker-v1.txt"
 		          << std::endl;
 		return 1;
 	}
-	VerifyGoldenMarker(argv[1]);
+	VerifyGoldenMarker(argv[1], qod::UnavailableMarker);
+	VerifyGoldenMarker(argv[2], qod::RefusedMarker);
 	// ---- the marker's shape: one space, (qod-retry <nonce>.<64 hex>)
 	auto shaped = qod::UnavailableMarker(kKey, "0123456789abcdef0123456789abcdef");
 	Expect(shaped.rfind(" (qod-retry 0123456789abcdef0123456789abcdef.", 0) == 0 &&
 	           shaped.size() == 1 + 11 + 32 + 1 + 64 + 1 && shaped.back() == ')',
 	       "the marker's shape");
+	// One marker never passes for the other: another word, and a MAC under another label.
+	auto refused = qod::RefusedMarker(kKey, "0123456789abcdef0123456789abcdef");
+	Expect(refused.rfind(" (qod-refused 0123456789abcdef0123456789abcdef.", 0) == 0 &&
+	           refused.size() == 1 + 13 + 32 + 1 + 64 + 1 && refused.back() == ')',
+	       "the refusal marker's shape");
+	Expect(refused.substr(refused.size() - 65) != shaped.substr(shaped.size() - 65), "each marker has its own MAC");
 	Expect(qod::NodeAuthz(kNode, kKey).NodeKey() == kKey, "the node key the markers are MACed with");
 
 	// ---- the prelude: exactly the manager's spelling

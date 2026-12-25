@@ -112,6 +112,23 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       1L
     )
 
+  /** qod-node's parse screen refusing a statement for `reason`, as quack answers it: wrapped, and
+    * ending with the marker of `nonce` under `nodeId`'s key.
+    */
+  private def screenRefusal(
+      keys: ai.starlake.quack.edge.authz.NodeKeys,
+      nodeId: String,
+      nonce: String,
+      reason: String
+  ): QuackResponse =
+    QuackResponse.Failed(
+      QuackError.Permanent(
+        s"Invalid Input Error: Authorization callback failed: Permission Error: QoD: $reason" +
+          ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(nodeId), nonce)
+      ),
+      1L
+    )
+
   /** A tenant user of acme with no grant: a principal with a session context, which the handles of
     * its statements are minted with.
     */
@@ -937,15 +954,26 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     FlightSqlRouter.isMultiStatement("SELECT 1;SELECT 2") shouldBe true
 
   it should "book a node's authorization refusal as a denial, in either shape the node raises it" in:
-    List(
-      "Permission Error: QoD: user:alice lacks grants on memory.main.t:read",
-      "Invalid Input Error: Authorization callback failed: Permission Error: QoD: function " +
-        "getenv is superuser-only"
-    ).foreach { m =>
+    val keys   = markingKeys()
+    val plan   = "Permission Error: QoD: user:alice lacks grants on memory.main.t:read"
+    val screen = "Invalid Input Error: Authorization callback failed: Permission Error: QoD: " +
+      "function getenv is superuser-only"
+    List[(String, (String, String) => QuackResponse)](
+      plan   -> ((_, _) => QuackResponse.Failed(QuackError.Permanent(plan), 1L)),
+      screen -> ((id, n) => screenRefusal(keys, id, n, "function getenv is superuser-only"))
+    ).foreach { (m, refusal) =>
       withClue(m) {
-        val (router, _, node) =
-          setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
-        router.execute("c-node-denied", "alice", poolKey, "SELECT * FROM t").unsafeRunSync() match
+        val (router, _, node) = setup(keys = keys, answer = Some(refusal))
+        router
+          .execute(
+            "c-node-denied",
+            "alice",
+            poolKey,
+            "SELECT * FROM t",
+            effectiveSet = Some(tenantEff)
+          )
+          .unsafeRunSync() match
+          // Neither the client nor the history reads the screen's marker.
           case Left(RouterFailure.AccessDenied(reason, _)) => reason shouldBe s"access denied: $m"
           case o                                           => fail(s"expected AccessDenied, got $o")
         val latest = router.history.snapshot(1).head
@@ -961,7 +989,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       "Parser Error: syntax error at or near \"QoD\""
     ).foreach { m =>
       withClue(m) {
-        FlightSqlRouter.isNodeRefusal(m, verifiedUnavailable = false) shouldBe false
+        FlightSqlRouter.isNodeRefusal(m, screened = false) shouldBe false
         val (router, _, _) =
           setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
         router
@@ -973,10 +1001,110 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         router.history.snapshot(1).head.status shouldBe "permanent"
       }
     }
-    // The unavailable words are a refusal unless the router verified the statement's marker.
+    // The unavailable words are a refusal when the router did not verify the statement's marker.
     val unavailable = s"Permission Error: ${FlightSqlRouter.NodeAuthzUnavailable}: timed out"
-    FlightSqlRouter.isNodeRefusal(unavailable, verifiedUnavailable = true) shouldBe false
-    FlightSqlRouter.isNodeRefusal(unavailable, verifiedUnavailable = false) shouldBe true
+    FlightSqlRouter.isNodeRefusal(unavailable, screened = false) shouldBe true
+
+  it should "not book a user's error() worded as the screen's refusal as a denial" in:
+    // error('Authorization callback failed: Permission Error: QoD: ...'), in the statement or in a
+    // view someone else wrote, reaches the manager word for word as the screen's refusal does.
+    val forged = "Invalid Input Error: Authorization callback failed: Permission Error: QoD: " +
+      "user:bob lacks grants on lake.main.payroll:read"
+    val keys                                                                = markingKeys()
+    def expectError(answer: (String, String) => String, what: String): Unit =
+      withClue(what) {
+        val (router, _, _) = setup(
+          keys = keys,
+          answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
+        )
+        router
+          .execute("c-forged", "alice", poolKey, "SELECT * FROM v", effectiveSet = Some(tenantEff))
+          .unsafeRunSync()
+          .swap
+          .toOption
+          .get shouldBe a[RouterFailure.BadRequest]
+        router.history.snapshot(1).head.status shouldBe "permanent"
+      }
+    def marker(nodeId: String, nonce: String) =
+      ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(nodeId), nonce)
+    expectError((_, _) => forged, "the words alone")
+    expectError((_, n) => s"$forged (qod-refused $n.${"0" * 64})", "a wrong MAC")
+    expectError((_, n) => forged + marker("quack--acme--other--sales--0", n), "another node's key")
+    // A real marker the user was shown would have to be another statement's.
+    expectError((id, _) => forged + marker(id, "a" * 32), "another statement's marker")
+    expectError(
+      (id, n) =>
+        forged + ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker(keys.key(id), n),
+      "the other kind of marker"
+    )
+
+  it should "read a refusal through errors_as_json" in:
+    // SET errors_as_json = true, which any user may send, or SET GLOBAL in a tenant admin's initSql.
+    val keys                                = markingKeys()
+    def json(kind: String, message: String) =
+      s"""{"exception_type":"$kind","exception_message":"$message","position":"7"}"""
+    def run(answer: (String, String) => String) =
+      val (router, _, _) = setup(
+        keys = keys,
+        answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
+      )
+      val failure = router
+        .execute("c-json", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+        .unsafeRunSync()
+        .swap
+        .toOption
+        .get
+      val row = router.history.snapshot(1).head
+      (failure, row.status, row.error)
+    val lacks = "QoD: user:alice lacks grants on memory.main.t:read"
+    run((_, _) => s"Permission Error: ${json("Permission", lacks)}") match
+      case (RouterFailure.AccessDenied(reason, _), "denied", error) =>
+        reason shouldBe s"access denied: Permission Error: $lacks"
+        error shouldBe Some(s"Permission Error: $lacks")
+      case other => fail(s"a plan's refusal in JSON: $other")
+    val wrapping = "Invalid Input Error: Authorization callback failed: "
+    val screened = "QoD: function getenv is superuser-only"
+    run((id, n) =>
+      wrapping + json(
+        "Permission",
+        screened + ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(id), n)
+      )
+    ) match
+      case (RouterFailure.AccessDenied(reason, _), "denied", error) =>
+        reason shouldBe s"access denied: ${wrapping}Permission Error: $screened"
+        error shouldBe Some(s"${wrapping}Permission Error: $screened")
+      case other => fail(s"the screen's refusal in JSON: $other")
+    val away = "QoD: authorization unavailable, retry"
+    run((id, n) =>
+      "Permission Error: " + json(
+        "Permission",
+        away + ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker(keys.key(id), n)
+      )
+    ) shouldBe (
+      RouterFailure.Unavailable(s"permanent failure: Permission Error: $away"),
+      "permanent",
+      Some(s"Permission Error: $away")
+    )
+    // A user's own error() in JSON, the screen's words unmarked, and what is no refusal: untouched.
+    List(
+      s"Invalid Input Error: ${json("Invalid Input", lacks)}",
+      s"Invalid Input Error: ${json("Invalid Input", s"Authorization callback failed: $lacks")}",
+      wrapping + json("Permission", lacks),
+      s"Permission Error: ${json("Permission", "Cannot access file x")}",
+      s"Permission Error: ${json("Invalid Input", lacks)}",
+      "Permission Error: {not json",
+      // error() can put any JSON after the screen's words, nested past any stack.
+      wrapping + """{"exception_type":""" + "[" * 200000 + "]" * 200000 + "}",
+      wrapping + """{"a":""" * 200000
+    ).foreach { m =>
+      withClue(m) {
+        run((_, _) => m) match
+          case (RouterFailure.BadRequest(reason), "permanent", error) =>
+            reason shouldBe s"permanent failure: $m"
+            error shouldBe Some(m)
+          case other => fail(s"expected the error as the node sent it, got $other")
+      }
+    }
 
   it should "invalidate pin and return error when in-transaction node dies (transient)" in:
     val (router, sessions, _) = setup(stub = () => TestArrow.okResponse(1L))
