@@ -105,14 +105,15 @@ trait SplitCatalogAccess extends SplitCatalogReads:
   * new ids for different files; a catalog database recreated under the same name, which the same
   * tenant-db row keeps (QoD's init or the spawn script's `createDatabase` stamp recreating a
   * dropped one), starts its ids over; one restored from an older dump allocates again the ids given
-  * since. So a key carries `catalogKey`, which the caller builds from the catalog's server and
-  * database name, and the file's id and its path's hash ([[DataFileInfo.pathHash]]): DuckLake names
-  * each data file it writes with a fresh UUID, so two such files sharing an id under one key, from
-  * a branch or from a recreated or restored catalog, differ in their paths. A file added with
-  * `ducklake_add_data_files` keeps its own path, so a catalog recreated under the same key that
-  * re-adds the same external path at the same file id within the cache's expiry, after the file was
-  * rewritten in place, can read the old entry; the cost is sizing and cut bounds only, never which
-  * rows are read. The entries of a catalog no longer read leave by expiry or by the bound.
+  * since. So a key carries `catalogKey`, which the caller builds from the catalog's server,
+  * database name and metadata schema, and the file's id and its path's hash
+  * ([[DataFileInfo.pathHash]]): DuckLake names each data file it writes with a fresh UUID, so two
+  * such files sharing an id under one key, from a branch or from a recreated or restored catalog,
+  * differ in their paths. A file added with `ducklake_add_data_files` keeps its own path, so a
+  * catalog recreated under the same key that re-adds the same external path at the same file id
+  * within the cache's expiry, after the file was rewritten in place, can read the old entry; the
+  * cost is sizing and cut bounds only, never which rows are read. The entries of a catalog no
+  * longer read leave by expiry or by the bound.
   *
   * An instance holds nothing but `ds` and `catalogKey`: drop it with the reader whose data source
   * it reads through. `CatalogReaders` closes a reader's Hikari pool on idle eviction and on a

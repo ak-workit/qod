@@ -112,6 +112,11 @@ final class ActiveStatementRegistry(sqlPreviewChars: Int = 500):
   /** True while `id` is registered: neither killed nor deregistered. */
   def isRegistered(id: String): Boolean = entries.contains(id)
 
+  /** Removes `id` for a client that left before its answer's end, and returns it to be recorded.
+    * None when a kill, its deadline or its own end removed it first.
+    */
+  def leave(id: String): Option[ActiveStatement] = entries.remove(id).map(_.info)
+
   def list(): List[ActiveStatement] =
     entries.values.map(_.info).filter(_.listed).toList.sortBy(_.startedAt).reverse
 

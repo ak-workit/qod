@@ -89,11 +89,15 @@ object NodeHandles:
     * `show_tables_expanded` are refused to every principal but a superuser and the system one, and
     * a bare word is never a table function's string argument, and a protocol 14 node admits both
     * (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare
-    * word>)`), so such a node never serves. This keeps an older node unhealthy and never routed to
-    * on every backend (Kubernetes pods and fleet servers are not checked by
+    * word>)`), so such a node never serves. Version 14 is node protocol 16's: the spawn script that
+    * starts the node attaches a catalog kept in its own Postgres schema (`metadataSchema`) there
+    * and nowhere else, and a protocol 15 node's script ignores the key and attaches the database's
+    * `public` schema, where DuckLake then creates an empty catalog holding the real lake's data
+    * path, so such a node never serves. This keeps an older node unhealthy and never routed to on
+    * every backend (Kubernetes pods and fleet servers are not checked by
     * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 13
+  val Version: Int = 14
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024
@@ -114,6 +118,11 @@ object NodeHandles:
     * it by more than the node's slack).
     */
   val ClockRefusals: List[String] = List("handle expired", "valid too long")
+
+  /** Part of qod-node's refusal of a handle of another [[Version]] (handle.cpp): the node runs a
+    * release of another node protocol, an older one after an upgrade.
+    */
+  val VersionRefusal: String = "unsupported handle version"
 
   /** qod-node's refusal of a session handle's prelude when it cannot fetch the principal's policy
     * snapshot from the replica that minted the handle (`SessionBind` in node_hooks.cpp: the

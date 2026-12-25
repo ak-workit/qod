@@ -1208,7 +1208,14 @@ object ManifestImporter extends LazyLogging:
                   tenantId = tenantId,
                   name = mtd.name,
                   kind = dbKind,
-                  metastore = metastoreWithKey,
+                  // As an update: left out, the stored metadata schema stays.
+                  metastore = TenantDb.withMetadataSchemaKept(
+                    existing
+                      .filter(_ => dbKind == TenantDbKind.DuckLake)
+                      .fold(Map.empty[String, String])(_.metastore),
+                    mtd.metastore,
+                    metastoreWithKey
+                  ),
                   dataPath = mtd.dataPath,
                   objectStore = mtd.objectStore,
                   // Dropped when it names another catalog than the database's own: a create
@@ -1238,7 +1245,9 @@ object ManifestImporter extends LazyLogging:
                 // must not enforce required-key presence here. We still reject any interpolation-
                 // breaking metacharacter in the values that ARE supplied, including a semicolon in an
                 // objectStore value (validateSafety covers both).
-                TenantDb.validateSafety(upserted) match
+                TenantDb
+                  .validateSafety(upserted)
+                  .orElse(existing.flatMap(TenantDb.metadataSchemaChangeError(_, upserted))) match
                   case Some(err) =>
                     errs += s"tenant '${mt.name}' tenant-db '${mtd.name}': $err"
                   case None =>

@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 import httpx
 import typer
 
-from .. import admin_password, launcher, starflow
+from .. import admin_password, embedded_pg, launcher, starflow
 from ..config import Settings, load_settings, load_start_env, save_profile
 from ..rest import ApiError, RestClient
 from ..serve_provision import (
@@ -940,6 +940,22 @@ def serve(
         if pg_data_dir is not None
         else (base_env.get("QOD_PG_EMBEDDED_DATA_DIR") or str(state_dir / "pg"))
     )
+    # The manager runs in state_dir (the chdir below), so that is what a relative folder is read
+    # against; made absolute here, the checks below look at the folder the manager opens.
+    effective_pg_dir = str((state_dir / effective_pg_dir).absolute())
+    # Before `first_boot`: a folder made by an earlier PostgreSQL is moved, or its move finished, now.
+    try:
+        embedded_pg.prepare(
+            Path(effective_pg_dir),
+            jar_path,
+            java,
+            base_env,
+            app_home,
+            echo=lambda line: typer.echo(line, err=True),
+        )
+    except embedded_pg.EmbeddedPgError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1)
     # First boot = the embedded control plane has no data dir yet: the manager
     # will seed the admin row from this password, once. It is never stored.
     first_boot = not (Path(effective_pg_dir) / "pgdata").is_dir()

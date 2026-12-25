@@ -64,7 +64,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       Some("1.5.5"),
       Some(8),
       Some(64L << 30),
-      FleetNodeReportDto(0, None, "none", None, None, None)
+      FleetNodeReportDto(0, None, "none", None, None, None),
+      nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
     )
 
   "heartbeat" should "400 invalid labels and write nothing" in {
@@ -150,6 +151,26 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
     // The node's key is derived from the assignment's node id on every heartbeat, never stored
     // (the check does not echo it).
     r.assignment.map(_.authzKey == keys.keyHex("n1")) shouldBe Some(true)
+  }
+
+  it should "hand no assignment to a join process of another node protocol, or of none" in {
+    val (store, h) = fixture()
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+    store.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("srv-1")
+    val current = FleetServerStore.RequiredNodeProtocol
+    for reported <- List(Some(current - 1), None) do
+      // An older release, or a server replaced under its name after its claim: the claim stays,
+      // and the reply carries none of it (the node token, the node key, pgPassword).
+      val r = h
+        .heartbeat(req().copy(nodeProtocol = reported), Some("secret"), loopback, None)
+        .unsafeRunSync()
+      r.map(_.assignment) shouldBe Right(None)
+      store.get("srv-1").flatMap(_.assignedNodeId) shouldBe Some("n1")
+      store.get("srv-1").flatMap(_.nodeProtocol) shouldBe reported
+    // Upgraded, it gets its assignment back.
+    h.heartbeat(req(), Some("secret"), loopback, None)
+      .unsafeRunSync()
+      .map(_.assignment.map(_.nodeId)) shouldBe Right(Some("n1"))
   }
 
   it should "carry the manager's extension policy in the assignment, off by default" in {
@@ -684,7 +705,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         // This helper builds an already-approved row for admin-surface tests unrelated to
         // approval binding; the source must be known for an auto-approval to be constructible.
         sourceAddr = Some(host),
-        autoApprove = true
+        autoApprove = true,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
   private def assignment(nodeId: String) =
@@ -813,7 +835,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         None,
         NodeReport(0, None, "none", None, None, None),
         sourceAddr = Some("10.0.0.1"),
-        autoApprove = false
+        autoApprove = false,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
     store.get("p").get.unschedulable shouldBe false
@@ -850,7 +873,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         None,
         NodeReport(0, None, "none", None, None, None),
         sourceAddr = Some("10.0.0.1"),
-        autoApprove = false
+        autoApprove = false,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
     h.approve(FleetServerOpRequest("p"), Some("k"))(tenantAdmin)
@@ -884,7 +908,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         None,
         NodeReport(0, None, "none", None, None, None),
         sourceAddr = None,
-        autoApprove = false
+        autoApprove = false,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
     val e =
@@ -915,7 +940,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         None,
         NodeReport(0, None, "none", None, None, None),
         sourceAddr = Some("192.168.1.5"),
-        autoApprove = false
+        autoApprove = false,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     )
     beat(store, "a", "10.0.0.2")

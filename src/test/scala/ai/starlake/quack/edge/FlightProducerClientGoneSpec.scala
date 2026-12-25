@@ -33,14 +33,21 @@ import scala.collection.concurrent.TrieMap
   * with the edge's executor setup, the real producer and router, and a node client that blocks like
   * a node computing inside PREPARE, or like one that answers and then produces no first batch. A
   * read's node call is interrupted within a second, its node slot is released and its entry leaves
-  * the active statements; a write's node call is not interrupted.
+  * the active statements; a write's node call is not interrupted. The cancel action stops a read
+  * the same way, for the session that runs it only.
   */
 class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
 
   private val poolKey = PoolKey("acme", "acme_default", "sales")
   private val Unset   = -1L
 
-  private final class Edge(threads: Int = 16):
+  /** The header that names the session a test client calls as; none is the edge's own `peer`. */
+  private val PeerHeader = "x-test-peer"
+
+  private final class Edge(
+      threads: Int = 16,
+      cancelWait: scala.concurrent.duration.FiniteDuration = FlightProducerImpl.DefaultCancelWait
+  ):
     val allocator     = new RootAllocator()
     val interruptedAt = new AtomicLong(Unset)
     val entered       = new CountDownLatch(1)
@@ -51,6 +58,11 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     val stallWake     = new java.util.concurrent.atomic.AtomicBoolean(false)
     val wakeGate      = new CountDownLatch(1)
     val stallProbe    = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val deafGate      = new CountDownLatch(1)
+    val endlessRows   = new AtomicLong(0)
+    val endlessClosed = new CountDownLatch(1)
+    val historyFails  = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val historyFailed = new CountDownLatch(1)
 
     private val backend = new QuackBackend:
       def allowsLocalFiles = true
@@ -131,6 +143,45 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
         TestArrow.oneRowReader().getVectorSchemaRoot.getSchema
 
+    /** A node's answer that never ends: one row per batch until the node is asked to interrupt the
+      * statement.
+      */
+    private final class EndlessAnswer
+        extends org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator)
+        with CommitOnClose
+        with InterruptsNode:
+      private val root = TestArrow.oneRowReader()
+      root.loadNextBatch()
+      @volatile private var interrupted    = false
+      def disarm(): Unit                   = ()
+      override def committedAtEnd: Boolean = false
+      def interruptNode(): Unit = { interruptedAt.set(System.nanoTime()); interrupted = true }
+      override def getVectorSchemaRoot      = root.getVectorSchemaRoot
+      override def loadNextBatch(): Boolean =
+        if interrupted then throw new RuntimeException("INTERRUPT Error: Interrupted!")
+        entered.countDown()
+        endlessRows.incrementAndGet()
+        true
+      override def bytesRead(): Long                                                 = 0L
+      override protected def closeReadSource(): Unit                                 = root.close()
+      override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+        root.getVectorSchemaRoot.getSchema
+
+    /** A node's answer that fails by itself after its first row. */
+    private final class BrokenAnswer
+        extends org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator):
+      private val root                      = TestArrow.oneRowReader()
+      private var answered                  = false
+      override def getVectorSchemaRoot      = root.getVectorSchemaRoot
+      override def loadNextBatch(): Boolean =
+        if answered then throw new RuntimeException("Out of Memory Error")
+        answered = true
+        root.loadNextBatch()
+      override def bytesRead(): Long                                                 = 0L
+      override protected def closeReadSource(): Unit                                 = root.close()
+      override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+        root.getVectorSchemaRoot.getSchema
+
     /** `blockedInPrepare`: the node call itself never answers, as a statement computing inside
       * PREPARE; it ends only when its fiber is cancelled, which is what interrupts the statement on
       * a real node.
@@ -156,6 +207,13 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
               IO(interruptedAt.set(System.nanoTime()))
             )
         else if sql.contains("_qod_probe") then IO.pure(TestArrow.okResponse())
+        else if sql.contains("deaf_node") then
+          IO(entered.countDown()) *> IO.uncancelable(_ => IO.blocking(deafGate.await())) *>
+            IO.pure(TestArrow.okResponse())
+        else if sql.contains("endless_answer") then
+          IO.pure(QuackResponse.Ok(new EndlessAnswer, 1L, () => endlessClosed.countDown()))
+        else if sql.contains("broken_answer") then
+          IO.pure(QuackResponse.Ok(new BrokenAnswer, 1L, () => ()))
         else if sql.contains("blocked_answer") then
           IO.pure(QuackResponse.Ok(new BlockedAnswer, 1L, () => ()))
         else
@@ -177,19 +235,29 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled,
       // A woken pool's nodes answer their readiness check, which the node client above would hold.
-      nodeAnswers = Some(_ => IO.pure(true))
+      nodeAnswers = Some(_ => IO.pure(true)),
+      history = new StatementHistoryStore(serverOf = _ =>
+        if historyFails.get then
+          historyFailed.countDown()
+          throw new IllegalStateException("no server lookup")
+        None)
     )
-    private val producer = new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
-    private val peer     = s"peer-${java.util.UUID.randomUUID()}"
-    ConnectionContext.bind(
-      peer,
-      poolKey,
-      connId,
-      "alice",
-      grants = None,
-      pat = None,
-      workloadMappingId = None
-    )
+    val producer =
+      new FlightProducerImpl(router, preparedIdleTtlSec = 3600L, cancelWait = cancelWait)
+    private val peer = s"peer-${java.util.UUID.randomUUID()}"
+    val otherPeer    = s"peer-${java.util.UUID.randomUUID()}"
+    private def bind(session: String, connection: String): Unit =
+      ConnectionContext.bind(
+        session,
+        poolKey,
+        connection,
+        "alice",
+        grants = None,
+        pat = None,
+        workloadMappingId = None
+      )
+    bind(peer, connId)
+    bind(otherPeer, s"$connId-other")
 
     // The edge's executors (FlightEdgeServer.edgeExecutors): each call's work on `pool`, gRPC's own
     // tasks, the close of a call whose client left among them, on `grpc`.
@@ -200,7 +268,7 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     private val authenticator = new CallHeaderAuthenticator:
       override def authenticate(headers: CallHeaders): CallHeaderAuthenticator.AuthResult =
         new CallHeaderAuthenticator.AuthResult:
-          override def getPeerIdentity(): String                            = peer
+          override def getPeerIdentity(): String = Option(headers.get(PeerHeader)).getOrElse(peer)
           override def appendToOutgoingHeaders(outgoing: CallHeaders): Unit = ()
     private val server = FlightServer
       .builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0), producer)
@@ -233,6 +301,29 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       writer.completed()
       root.close()
 
+    /** The FlightInfo of a statement whose ticket is `ticket`, as the edge gives it. */
+    def infoOf(ticket: Ticket*): FlightInfo =
+      val endpoints = ticket.map(new FlightEndpoint(_))
+      new FlightInfo(
+        new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of()),
+        FlightDescriptor.command(Array.emptyByteArray),
+        java.util.List.of(endpoints*),
+        -1L,
+        -1L
+      )
+
+    /** Sends the cancel action for `ticket`, as the session `as` when given. */
+    def cancel(ticket: Ticket, as: Option[String] = None): CancelStatus =
+      val headers = new FlightCallHeaders()
+      as.foreach(headers.insert(PeerHeader, _))
+      client
+        .cancelFlightInfo(
+          new CancelFlightInfoRequest(infoOf(ticket)),
+          new HeaderCallOption(headers),
+          CallOptions.timeout(20, TimeUnit.SECONDS)
+        )
+        .getStatus
+
     def preparedTicket(sql: String): Ticket =
       val prepared = new FlightSqlClient(client).prepare(sql)
       prepared.execute().getEndpoints.get(0).getTicket
@@ -240,6 +331,7 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     def close(): Unit =
       wakeGate.countDown()
       flipGate.countDown()
+      deafGate.countDown()
       try relay.drop(reset = false)
       catch case _: Throwable => ()
       try client.close()
@@ -464,4 +556,414 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       edge.relay.drop(reset = false)
       interruptedWithin(edge, abortAt) should be < 3000L
       releasedWithin(edge, 3000L)
+    finally edge.close()
+
+  private val Endless = "SELECT * FROM endless_answer"
+  private val Deaf    = "SELECT * FROM deaf_node"
+
+  /** Reads `ticket`'s stream to its end on a thread of its own: how it ended, None when it ended as
+    * complete.
+    */
+  private def ending(
+      edge: Edge,
+      ticket: Ticket
+  ): scala.concurrent.Future[Option[FlightStatusCode]] =
+    val end    = scala.concurrent.Promise[Option[FlightStatusCode]]()
+    val reader = new Thread(
+      new Runnable:
+        def run(): Unit =
+          try
+            val stream = edge.client.getStream(ticket)
+            try
+              while stream.next() do ()
+              end.success(None)
+            finally stream.close()
+          catch
+            case e: FlightRuntimeException => end.trySuccess(Some(e.status().code()))
+            case t: Throwable              => end.tryFailure(t)
+    )
+    reader.setDaemon(true)
+    reader.start()
+    end.future
+
+  private def ended(end: scala.concurrent.Future[Option[FlightStatusCode]]) =
+    scala.concurrent.Await.result(end, scala.concurrent.duration.Duration(5, "s"))
+
+  private def notFound(cancel: => Any): String =
+    val e = intercept[FlightRuntimeException](cancel)
+    e.status().code() shouldBe FlightStatusCode.NOT_FOUND
+    e.getMessage
+
+  private def noneRunning(edge: Edge): Unit =
+    val deadline = System.nanoTime() + 3000000000L
+    while edge.producer.runningCount != 0 && System.nanoTime() < deadline do Thread.sleep(20)
+    edge.producer.runningCount shouldBe 0
+
+  /** Starts `ticket`, sends its cancel action once the node runs it, and checks that it stopped. */
+  private def stoppedByAction(edge: Edge, ticket: Ticket)(cancel: => Any): Unit =
+    val end = ending(edge, ticket)
+    edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+    val abortAt = System.nanoTime()
+    cancel
+    interruptedWithin(edge, abortAt) should be < 3000L
+    ended(end) shouldBe Some(FlightStatusCode.CANCELLED)
+    releasedWithin(edge, 3000L)
+    noneRunning(edge)
+
+  /** The history rows of `sql`, oldest first, once there are `count` or 3 s passed. */
+  private def rowsOf(edge: Edge, sql: String, count: Int): List[StatementRecord] =
+    val deadline = System.nanoTime() + 3000000000L
+    def rows     = edge.router.history.snapshot(100).filter(_.sql == sql).reverse
+    while rows.size < count && System.nanoTime() < deadline do Thread.sleep(20)
+    // A row too many would come right after.
+    Thread.sleep(200)
+    rows
+
+  "statement history" should "say cancelled after ok for a read whose client left while reading" in:
+    val leaves = List[(String, (Edge, FlightStream) => Unit)](
+      "cancel"            -> ((_, stream) => stream.cancel("enough", null)),
+      "closed connection" -> ((edge, _) => edge.relay.drop(reset = false)),
+      "reset connection"  -> ((edge, _) => edge.relay.drop(reset = true))
+    )
+    // Several times each: either the watch or the thread sending the rows sees it first.
+    for (how, leave) <- leaves; _ <- 1 to 5 do
+      withClue(how) {
+        val edge = new Edge
+        try
+          val stream = edge.client.getStream(edge.statementTicket(Endless))
+          stream.next() shouldBe true
+          leave(edge, stream)
+          stream.close()
+          val rows = rowsOf(edge, Endless, 2)
+          rows.map(_.status) shouldBe List("ok", "cancelled")
+          rows.map(_.user).distinct shouldBe List("alice")
+          rows.map(_.nodeId).distinct should have size 1
+          rows.last.durationMs should be >= rows.head.durationMs
+          releasedWithin(edge, 3000L)
+        finally edge.close()
+      }
+
+  it should "say cancelled after ok for a read the cancel action stopped" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Endless)
+      val stream = edge.client.getStream(ticket)
+      stream.next() shouldBe true
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
+      stream.close()
+      rowsOf(edge, Endless, 2).map(_.status) shouldBe List("ok", "cancelled")
+    finally edge.close()
+
+  it should "say only ok for a read its client took to the end" in:
+    val edge = new Edge
+    try
+      (1 to 20).foreach(_ => answered(edge, Answered) shouldBe true)
+      val stream = edge.client.getStream(edge.statementTicket(Answered))
+      while stream.next() do ()
+      stream.close()
+      rowsOf(edge, Answered, 21).map(_.status).distinct shouldBe List("ok")
+    finally edge.close()
+
+  it should "not say cancelled for a read whose node failed part way" in:
+    val edge = new Edge
+    try
+      val broken = "SELECT * FROM broken_answer"
+      (1 to 20).foreach { _ =>
+        val stream = edge.client.getStream(edge.statementTicket(broken))
+        an[Exception] should be thrownBy { while stream.next() do () }
+        stream.close()
+      }
+      rowsOf(edge, broken, 21).map(_.status).distinct shouldBe List("ok")
+    finally edge.close()
+
+  it should "say cancelled after ok for a prepared read whose client left while reading" in:
+    val edge = new Edge
+    try
+      val stream = edge.client.getStream(edge.preparedTicket(Endless))
+      stream.next() shouldBe true
+      stream.cancel("enough", null)
+      stream.close()
+      // The probe of its Prepare is not recorded.
+      rowsOf(edge, Endless, 2).map(_.status) shouldBe List("ok", "cancelled")
+    finally edge.close()
+
+  it should "say only ok for a batch whose client left while reading, as it may have committed" in:
+    val edge = new Edge
+    try
+      val batch  = s"SELECT 2; $Endless"
+      val stream = edge.client.getStream(edge.statementTicket(batch))
+      stream.next() shouldBe true
+      stream.cancel("enough", null)
+      stream.close()
+      releasedWithin(edge, 3000L)
+      rowsOf(edge, batch, 2).map(_.status) shouldBe List("ok")
+    finally edge.close()
+
+  it should "say cancelled after ok for a read sent over DoPut whose client left" in:
+    val edge = new Edge
+    try
+      val sql = s"EXPLAIN ANALYZE $Endless"
+      edge.startUpdate(sql)
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.relay.drop(reset = false)
+      rowsOf(edge, sql, 2).map(_.status) shouldBe List("ok", "cancelled")
+    finally edge.close()
+
+  it should "still release a read whose row could not be recorded" in:
+    val edge = new Edge
+    try
+      val stream = edge.client.getStream(edge.statementTicket(Endless))
+      stream.next() shouldBe true
+      edge.historyFails.set(true)
+      stream.cancel("enough", null)
+      stream.close()
+      edge.historyFailed.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.endlessClosed.await(3, TimeUnit.SECONDS) shouldBe true
+      noneRunning(edge)
+    finally edge.close()
+
+  it should "still release a read sent over DoPut whose row could not be recorded" in:
+    val edge = new Edge
+    try
+      edge.startUpdate(s"EXPLAIN ANALYZE $Endless")
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      rowsOf(edge, s"EXPLAIN ANALYZE $Endless", 1) should have size 1
+      edge.historyFails.set(true)
+      edge.relay.drop(reset = false)
+      edge.historyFailed.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.endlessClosed.await(3, TimeUnit.SECONDS) shouldBe true
+    finally edge.close()
+
+  it should "leave the row to the kill when an admin killed the read before its client left" in:
+    val edge = new Edge
+    try
+      val stream = edge.client.getStream(edge.statementTicket(Endless))
+      stream.next() shouldBe true
+      val killed = edge.router.registry.list().flatMap(s => edge.router.registry.kill(s.id))
+      killed should have size 1
+      edge.relay.drop(reset = false)
+      stream.close()
+      // The kill's own row is its caller's (ActiveStatementHandlers).
+      rowsOf(edge, Endless, 2).map(_.status) shouldBe List("ok")
+    finally edge.close()
+
+  "the cancel action" should "stop a read that blocks in PREPARE and end its stream as cancelled" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Read)
+      stoppedByAction(edge, ticket)(edge.cancel(ticket) shouldBe CancelStatus.CANCELLED)
+      edge.router.history.snapshot(10).map(r => (r.sql, r.status)) shouldBe List(
+        (Read, "cancelled")
+      )
+    finally edge.close()
+
+  it should "stop a read through the older CancelQuery action" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Read)
+      stoppedByAction(edge, ticket) {
+        new FlightSqlClient(edge.client).cancelQuery(edge.infoOf(ticket)) shouldBe
+          org.apache.arrow.flight.sql.CancelResult.CANCELLED
+      }
+    finally edge.close()
+
+  it should "stop a read by the FlightInfo the edge gave for it" in:
+    val edge = new Edge
+    try
+      val info = new FlightSqlClient(edge.client).execute(Read)
+      stoppedByAction(edge, info.getEndpoints.get(0).getTicket) {
+        edge.client
+          .cancelFlightInfo(new CancelFlightInfoRequest(info))
+          .getStatus shouldBe CancelStatus.CANCELLED
+      }
+    finally edge.close()
+
+  it should "stop an executed prepared read" in:
+    val edge = new Edge
+    try
+      val ticket = edge.preparedTicket(Read)
+      stoppedByAction(edge, ticket)(edge.cancel(ticket) shouldBe CancelStatus.CANCELLED)
+    finally edge.close()
+
+  it should "stop a read that the node answered but gave no first batch" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(BlockedAnswer)
+      stoppedByAction(edge, ticket)(edge.cancel(ticket) shouldBe CancelStatus.CANCELLED)
+    finally edge.close()
+
+  it should "stop a read whose client is reading its rows" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Endless)
+      stoppedByAction(edge, ticket)(edge.cancel(ticket) shouldBe CancelStatus.CANCELLED)
+    finally edge.close()
+
+  it should "stop a read whose client stopped reading its rows" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Endless)
+      val stream = edge.client.getStream(ticket)
+      stream.next() shouldBe true
+      // The edge holds the answer once the connection takes no more of it.
+      val held = System.nanoTime() + 20000000000L
+      var seen = -1L
+      while edge.endlessRows.get != seen && System.nanoTime() < held do
+        seen = edge.endlessRows.get
+        Thread.sleep(300)
+      edge.endlessRows.get shouldBe seen
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
+      edge.interruptedAt.get should not be Unset
+      releasedWithin(edge, 3000L)
+      noneRunning(edge)
+      val end = intercept[FlightRuntimeException](while stream.next() do ())
+      end.status().code() shouldBe FlightStatusCode.CANCELLED
+      stream.close()
+    finally edge.close()
+
+  it should "stop a read that waits for its suspended pool, and let the wake run on" in:
+    val edge = new Edge
+    try
+      edge.sup.suspendPool(poolKey, "rest").unsafeRunSync()
+      edge.stallWake.set(true)
+      val ticket = edge.statementTicket(Read)
+      val end    = ending(edge, ticket)
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
+      ended(end) shouldBe Some(FlightStatusCode.CANCELLED)
+      edge.wakeGate.countDown()
+      nodesWithin(edge, 5000L) shouldBe 1
+      edge.interruptedAt.get shouldBe Unset
+      noneRunning(edge)
+    finally edge.close()
+
+  it should "stop every run of a statement that one session runs twice at once" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Read)
+      val ends   = List.fill(2)(ending(edge, ticket))
+      val held   = System.nanoTime() + 10000000000L
+      while edge.enteredCount.get < 2 && System.nanoTime() < held do Thread.sleep(20)
+      edge.producer.runningCount shouldBe 2
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
+      ends.map(ended) shouldBe List.fill(2)(Some(FlightStatusCode.CANCELLED))
+      releasedWithin(edge, 3000L)
+      noneRunning(edge)
+    finally edge.close()
+
+  it should "leave another session's statement running and answer as for one that never ran" in:
+    val edge = new Edge
+    try
+      val ticket = edge.statementTicket(Read)
+      val end    = ending(edge, ticket)
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      val others = notFound(edge.cancel(ticket, as = Some(edge.otherPeer)))
+      val none   = notFound(edge.cancel(edge.statementTicket("SELECT 2"), Some(edge.otherPeer)))
+      others shouldBe none
+      Thread.sleep(300)
+      edge.interruptedAt.get shouldBe Unset
+      end.isCompleted shouldBe false
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
+      ended(end) shouldBe Some(FlightStatusCode.CANCELLED)
+    finally edge.close()
+
+  it should "not stop another session's prepared statement" in:
+    val edge = new Edge
+    try
+      val ticket = edge.preparedTicket(Read)
+      startReading(edge, ticket)
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      notFound(edge.cancel(ticket, as = Some(edge.otherPeer)))
+      Thread.sleep(300)
+      edge.interruptedAt.get shouldBe Unset
+    finally edge.close()
+
+  it should "answer that a write or a batch cannot be cancelled and let it run" in:
+    List("INSERT INTO t VALUES (1)", "SELECT 2; INSERT INTO t VALUES (1)").foreach { sql =>
+      withClue(s"$sql: ") {
+        val edge = new Edge
+        try
+          val ticket = edge.statementTicket(sql)
+          val end    = ending(edge, ticket)
+          edge.inserting.await(10, TimeUnit.SECONDS) shouldBe true
+          edge.cancel(ticket) shouldBe CancelStatus.NOT_CANCELLABLE
+          edge.writeDone.await(5, TimeUnit.SECONDS) shouldBe true
+          ended(end) shouldBe None
+          noneRunning(edge)
+        finally edge.close()
+      }
+    }
+
+  it should "find nothing before a statement starts, after it ended and once it was cancelled" in:
+    val edge = new Edge
+    try
+      val quick = edge.statementTicket(Answered)
+      notFound(edge.cancel(quick))
+      // A cancel that came first is not kept: the statement runs.
+      ended(ending(edge, quick)) shouldBe None
+      noneRunning(edge)
+      notFound(edge.cancel(quick))
+      val ticket = edge.statementTicket(Read)
+      stoppedByAction(edge, ticket)(edge.cancel(ticket) shouldBe CancelStatus.CANCELLED)
+      notFound(edge.cancel(ticket))
+    finally edge.close()
+
+  it should "answer that it is cancelling while the node has not stopped yet, and again when asked twice" in:
+    val edge = new Edge(cancelWait = scala.concurrent.duration.DurationInt(300).millis)
+    try
+      val ticket = edge.statementTicket(Deaf)
+      val end    = ending(edge, ticket)
+      edge.entered.await(10, TimeUnit.SECONDS) shouldBe true
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLING
+      edge.cancel(ticket) shouldBe CancelStatus.CANCELLING
+      edge.deafGate.countDown()
+      ended(end) shouldBe Some(FlightStatusCode.CANCELLED)
+      noneRunning(edge)
+      notFound(edge.cancel(ticket))
+    finally edge.close()
+
+  it should "refuse a metadata call's ticket as not cancellable and an unknown one as invalid" in:
+    val edge = new Edge
+    try
+      val catalogs = FlightSql.CommandGetCatalogs.newBuilder().build()
+      edge.cancel(new Ticket(ProtoAny.pack(catalogs).toByteArray)) shouldBe
+        CancelStatus.NOT_CANCELLABLE
+      List("nonsense".getBytes, Array.emptyByteArray).foreach { bytes =>
+        intercept[FlightRuntimeException](edge.cancel(new Ticket(bytes)))
+          .status()
+          .code() shouldBe FlightStatusCode.INVALID_ARGUMENT
+      }
+      intercept[FlightRuntimeException](
+        edge.client.cancelFlightInfo(new CancelFlightInfoRequest(edge.infoOf()))
+      ).status().code() shouldBe FlightStatusCode.INVALID_ARGUMENT
+    finally edge.close()
+
+  it should "refuse an anonymous peer" in:
+    val edge = new Edge
+    try
+      intercept[FlightRuntimeException](
+        edge.cancel(
+          edge.statementTicket(Read),
+          as = Some(s"${FlightEdgeServer.AnonymousPeerPrefix}1")
+        )
+      ).status().code() shouldBe FlightStatusCode.UNAUTHENTICATED
+    finally edge.close()
+
+  it should "be among the actions and the server's capabilities" in:
+    val edge = new Edge
+    try
+      val actions = scala.jdk.CollectionConverters
+        .IterableHasAsScala(edge.client.listActions())
+        .asScala
+        .map(_.getType)
+        .toList
+      actions should contain allOf ("CancelFlightInfo", "CancelQuery", "CreatePreparedStatement")
+      val sqlClient = new FlightSqlClient(edge.client)
+      val cancels   = FlightSql.SqlInfo.FLIGHT_SQL_SERVER_CANCEL
+      val stream    =
+        sqlClient.getStream(sqlClient.getSqlInfo(cancels).getEndpoints.get(0).getTicket)
+      try
+        stream.next() shouldBe true
+        stream.getRoot.getVector("value").getObject(0).toString shouldBe "true"
+      finally stream.close()
     finally edge.close()

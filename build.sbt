@@ -176,6 +176,14 @@ lazy val root = (project in file("."))
         out
       }
     }.taskValue,
+    // The PostgreSQL the jar bundles, from project/Versions.scala: EmbeddedDataFolder and the qod CLI
+    // (embedded_pg.py) compare a data folder's major version with it.
+    Compile / resourceGenerators += Def.task {
+      val out = (Compile / resourceManaged).value / "postgres" / "VERSION"
+      if (!out.exists || IO.read(out) != Versions.embeddedPostgresBinaries)
+        IO.write(out, Versions.embeddedPostgresBinaries)
+      Seq(out)
+    }.taskValue,
     // The pinned DuckDB release at runtime, from project/Versions.scala: QodNodeBinary checks the
     // node's engine against it, so a pin bump needs no source edit.
     Compile / sourceGenerators += Def.task {
@@ -203,7 +211,25 @@ lazy val root = (project in file("."))
       "io.netty" % "netty-transport"                    % Versions.netty,
       "io.netty" % "netty-transport-native-unix-common" % Versions.netty,
       "io.netty" % "netty-resolver"                     % Versions.netty,
-      "io.netty" % "netty-resolver-dns"                 % Versions.netty
+      "io.netty" % "netty-resolver-dns"                 % Versions.netty,
+      "io.netty" % "netty-codec-dns"                    % Versions.netty,
+      "io.netty" % "netty-codec-socks"                  % Versions.netty,
+      "io.netty" % "netty-handler-proxy"                % Versions.netty,
+      "io.netty" % "netty-resolver-dns-classes-macos"   % Versions.netty,
+      "io.netty" % "netty-resolver-dns-native-macos"    % Versions.netty,
+      "io.netty" % "netty-transport-classes-epoll"      % Versions.netty,
+      "io.netty" % "netty-transport-classes-kqueue"     % Versions.netty,
+      "io.netty" % "netty-transport-native-epoll"       % Versions.netty,
+      "io.netty" % "netty-transport-native-kqueue"      % Versions.netty,
+      "io.netty" % "netty-tcnative-classes"             % Versions.nettyTcnative,
+      "io.netty" % "netty-tcnative-boringssl-static"    % Versions.nettyTcnative,
+      "com.fasterxml.jackson.core" % "jackson-core"     % Versions.jackson,
+      "com.fasterxml.jackson.core" % "jackson-databind" % Versions.jackson,
+      "org.typelevel"             %% "jawn-parser"      % Versions.jawn,
+      "com.google.guava"           % "guava"            % Versions.guava
+    ) ++ Seq("linux-amd64", "linux-amd64-alpine", "windows-amd64").map(platform =>
+      "io.zonky.test.postgres" % s"embedded-postgres-binaries-$platform" %
+        Versions.embeddedPostgresBinaries
     ),
     libraryDependencies ++= Seq(
       Dependencies.tapirCore,

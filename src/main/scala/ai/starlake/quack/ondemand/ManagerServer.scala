@@ -411,9 +411,8 @@ final class ManagerServer(
     * neither. The read gets [[refusalDrainDeadline]]: past it, or on a read failure, the answer
     * says `Connection: close` too.
     *
-    * Only one `Content-Length` http4s can read counts as announced, as Ember frames a body by the
-    * last such header and by `toLong`: `Content-Length: 1` then a huge one would be drained past
-    * the limit, and `+100` would read as no body.
+    * Only a single `Content-Length` counts as announced. Ember itself refuses two that differ and
+    * one that is not digits; one repeated is left unread here.
     */
   private def refuse(req: Request[IO], resp: Response[IO]): OptionT[IO, Response[IO]] =
     val chunked = BoundedBody.asksChunked(req)
@@ -1454,8 +1453,8 @@ final class ManagerServer(
       )
       .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
       .withMaxHeaderSize(limits.maxHeaderBytes)
-      .withErrorHandler(
-        BoundedBody.headerLimitHandler(
+      .withMaxHeaderSizeErrorHandler(_ =>
+        IO.pure(
           bodyRefusal(
             Status.RequestHeaderFieldsTooLarge,
             "headers_too_large",

@@ -33,4 +33,7 @@
   <!-- A refused oversize FlightSQL message logs a WARN with its stack here, and a client with no
        credentials can send them as fast as it likes: 8 MB of log in 30 s (measured). -->
   <logger name="io.grpc.netty.NettyServerStream" level="ERROR" />
+  <!-- Ember warns about every failed TLS handshake with its stack, before the Quack front door's own
+       handler sees it, and a client needs no credential to fail one. -->
+  <logger name="org.http4s.ember.server.EmberServerBuilderCompanionPlatform" level="ERROR" />
 </configuration>

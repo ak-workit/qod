@@ -58,6 +58,22 @@ class SessionTokenStoreSpec extends AnyFlatSpec, Matchers:
     fired shouldBe 0
   }
 
+  "a revocation payload" should "go to the fallback when it is not two fields" in {
+    val store      = new SessionTokenStore(secret = TestSecret)
+    var unreadable = 0
+    List("", "jti", "jti|1|2").foreach(store.onRevocationBroadcast(_, () => unreadable += 1))
+    unreadable shouldBe 3
+  }
+
+  it should "throw on an expiry that is not a number, without the fallback" in {
+    val store = new SessionTokenStore(secret = TestSecret)
+    var fired = false
+    intercept[NumberFormatException](
+      store.onRevocationBroadcast("jti|soon", () => fired = true)
+    )
+    fired shouldBe false
+  }
+
   // revoke() keeps the store transparent: the local denylist is updated BEFORE
   // onRevoke fires, so even a throwing onRevoke (a Postgres blip in the Main
   // wiring) leaves the token denied. The best-effort try/catch that swallows the

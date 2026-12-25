@@ -57,6 +57,9 @@ final class StoppableReader(underlying: ArrowReader)
 
   @volatile private var lastRead = System.nanoTime()
 
+  /** The node's answer broke on its own: no stop came first. */
+  @volatile private var broke = false
+
   /** Makes a stop's disarm and mark one step for the end of a read. Never held over a read or a
     * COMMIT, so a stop does not wait for either.
     */
@@ -78,6 +81,9 @@ final class StoppableReader(underlying: ArrowReader)
   def stoppedWith: Option[RouterFailure] = state.get() match
     case State.Stopped(f) => Some(f)
     case _                => None
+
+  /** Whether the answer was left or stopped before its end, and the node had not failed. */
+  def cutShort: Boolean = !broke && state.get() != State.Finished
 
   /** The local half of a stop, which never blocks: marks the answer stopped with `failure` and
     * disarms a stamped write's COMMIT. False when that COMMIT was already taken: the write may
@@ -118,7 +124,9 @@ final class StoppableReader(underlying: ArrowReader)
         catch
           case t: Throwable =>
             // The node's answer to the interrupt, or a read the stop cut short: the stop's.
-            throw stopped().getOrElse(t)
+            val stop = stopped()
+            broke = stop.isEmpty
+            throw stop.getOrElse(t)
       if more then stopped().fold(true)(s => throw s)
       else
         ending.synchronized {

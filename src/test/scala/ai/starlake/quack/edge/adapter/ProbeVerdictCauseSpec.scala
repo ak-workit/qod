@@ -69,6 +69,8 @@ class ProbeVerdictCauseSpec extends AnyFlatSpec with Matchers:
     handle(s"qod-node: handle ${NodeHandles.KeyMismatchRefusal}") shouldBe
       NodeUnhealthy.HandleKeyMismatch
     handle(s"qod-node: ${NodeHandles.ClockRefusals.head}") shouldBe NodeUnhealthy.HandleClock
+    handle(s"qod-node: session handle refused: ${NodeHandles.VersionRefusal}") shouldBe
+      NodeUnhealthy.HandleVersion
     val other = handle("qod-node: nonce reused (node said 10.0.0.9)")
     other shouldBe NodeUnhealthy.HandleRefused
     other.detail should not include "10.0.0.9"

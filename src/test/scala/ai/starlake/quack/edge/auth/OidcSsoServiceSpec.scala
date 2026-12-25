@@ -50,7 +50,8 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       case _ => None
     },
     secrets = secrets,
-    discovery = discovery
+    discovery = discovery,
+    tenantDiscovery = discovery
   )
 
   private val mgmt = ManagementOidcConfig(
@@ -90,6 +91,7 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right(tokenJson),
+      tenantHttpExchange = (_, _) => Right(tokenJson),
       buildValidator = stubValidator(nonce),
       nowMillis = clock
     )
@@ -143,6 +145,7 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       "role",
       () => "https://qod.example.com",
       (_, _) => Right("""{"id_token":"x"}"""),
+      (_, _) => Right("""{"id_token":"x"}"""),
       stubValidator("the-wrong-nonce"),
       () => 1_000_000L
     )
@@ -171,6 +174,7 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right("""{"id_token":"x"}"""),
+      tenantHttpExchange = (_, _) => Right("""{"id_token":"x"}"""),
       buildValidator = buildValidator,
       nowMillis = () => 1_000_000L
     )
@@ -255,6 +259,7 @@ class OidcSsoServiceSpec extends AnyFlatSpec with Matchers:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, form) => { capturedForm = form; Right("""{"id_token":"jwt"}""") },
+      tenantHttpExchange = (_, form) => { capturedForm = form; Right("""{"id_token":"jwt"}""") },
       buildValidator = stubValidator(nonce),
       nowMillis = () => 1_000_000L
     )

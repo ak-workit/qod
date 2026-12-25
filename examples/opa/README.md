@@ -41,6 +41,13 @@ Superusers (users with no tenant) never reach OPA, in either mode.
 | `QOD_OPA_URL` | empty | OPA base URL for `opa` tenants that set none (an operator-run sidecar). |
 | `QOD_OPA_TIMEOUT_MS` | `2000` | Bound on one whole OPA exchange (connect, headers and body). |
 | `QOD_OPA_CACHE_TTL_SEC` | `5` | Seconds an allow / deny is cached. `0` disables the cache. |
+| `QOD_OPA_PRIVATE_HOSTS` | empty | Hosts a tenant's own OPA URL may use on your network, comma-separated, with no scheme or port. |
+
+A tenant admin picks the tenant's OPA URL, so the manager asks it only when its host resolves to
+public addresses. An internal OPA must be listed on every replica, here
+`QOD_OPA_PRIVATE_HOSTS=opa.acme.internal`. Otherwise the tenant's users are refused as when OPA is
+unreachable, and the manager's log names the host and the setting. `QOD_OPA_URL` is not checked, but
+a tenant that names the same URL itself is.
 
 ### Per tenant
 
@@ -202,7 +209,7 @@ Only a literal JSON `true` at `result.allow` allows.
 | `allow: false` | deny, with `reason` and `denied` |
 | `allow` missing, `"true"`, `1`, `null`; `result` missing (rule undefined); non-JSON body | deny, "policy error: ..." naming the problem |
 | `row_filter` or `masks` present (any value) | deny: reserved for a future version, rejected now |
-| timeout, connection refused, non-2xx status, body larger than 1 MiB, no URL configured | error |
+| timeout, connection refused, non-2xx status, body larger than 1 MiB, no URL configured, a tenant URL on a private address that is not listed | error |
 
 How each outcome reaches the client:
 
@@ -313,7 +320,7 @@ Run it locally:
 
 ```bash
 opa run --server --addr 127.0.0.1:8181 qod-authz.rego grants.json
-QOD_OPA_URL=http://127.0.0.1:8181 ...           # or per tenant: qod tenant set-acl acme --opa-url ...
+QOD_OPA_URL=http://127.0.0.1:8181 ...           # per tenant instead: --opa-url, and QOD_OPA_PRIVATE_HOSTS=127.0.0.1
 qod tenant set-acl acme --mode opa
 qod tenant opa-test acme --pool bi --user alice --sql "SELECT * FROM tpch.main.orders"
 ```

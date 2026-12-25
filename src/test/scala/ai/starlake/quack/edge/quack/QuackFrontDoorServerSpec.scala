@@ -4,8 +4,12 @@ import ai.starlake.quack.QuackNativeConfig
 import ai.starlake.quack.edge.{CertGen, ConnectionBudget}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import ch.qos.logback.classic.{Level, Logger}
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.slf4j.LoggerFactory
 
 import java.net.ServerSocket
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
@@ -14,6 +18,7 @@ import java.security.cert.X509Certificate
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import javax.net.ssl.{SSLContext, TrustManager, X509TrustManager}
 
 /** The HTTP shell around the dispatcher: framing, limits, the node-compatible GET and CORS answers,
@@ -309,8 +314,7 @@ class QuackFrontDoorServerSpec extends AnyFlatSpec with Matchers:
       base =>
         Seq(
           "Transfer-Encoding: chunked",
-          "transfer-encoding: CHUNKED",
-          "Transfer-Encoding: foo, chunked"
+          "transfer-encoding: CHUNKED"
         ).foreach { header =>
           withClue(s"$header: ") {
             val (status, head, _) = rawHead(base, header)
@@ -425,11 +429,9 @@ class QuackFrontDoorServerSpec extends AnyFlatSpec with Matchers:
       rawHead(base, s"X-Pad: ${"a" * 1000}")._1 should include("200")
     }
 
-  it should "answer an error it does not match as Ember does, a bare 500" in:
-    // The request fails to parse with an error that is not the limit's: the client hangs up in
-    // the middle of its headers, or sends a Content-Length that is no number. Ember applies a
-    // partial error handler to it with no guard: one that matched only the limit would drop the
-    // connection with no answer, where Ember with no handler answers 500.
+  it should "answer a request it cannot parse" in:
+    // Ember's own answers: 500 to a client that hangs up in the middle of its headers, 400 to a
+    // Content-Length that is no number.
     withServer(cfg(freePort())) { base =>
       val (hungUp, head, _) =
         rawText(base, "POST /quack HTTP/1.1\r\nHost: l\r\nX-Pa", halfClose = true)
@@ -437,7 +439,7 @@ class QuackFrontDoorServerSpec extends AnyFlatSpec with Matchers:
       head should include("content-length: 0")
       val (unreadable, _, _) =
         rawText(base, "POST /quack HTTP/1.1\r\nHost: l\r\nContent-Length: abc\r\n\r\n")
-      unreadable should include("500")
+      unreadable should include("400")
     }
 
   "The connection limit" should "hold a client until a connection leaves, then answer it" in:
@@ -555,6 +557,36 @@ class QuackFrontDoorServerSpec extends AnyFlatSpec with Matchers:
       resp.statusCode() shouldBe 200
       QuackWire.decodeErrorMessage(resp.body()) shouldBe Right("len=3")
     }
+
+  it should "log nothing for a client that speaks no TLS, at the WARN level too" in:
+    // Ember warns about a failed handshake with its stack, and anyone can fail one: logback.xml
+    // holds that logger at ERROR.
+    val (dir, client) = tlsFixture()
+    val root     = LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).asInstanceOf[Logger]
+    val level    = root.getLevel
+    val appender = new ListAppender[ILoggingEvent]
+    appender.start()
+    root.setLevel(Level.WARN)
+    root.addAppender(appender)
+    try
+      withServer(cfg(freePort(), tls = true, certDir = dir)) { base =>
+        val uri   = URI.create(base)
+        val plain = new java.net.Socket(uri.getHost, uri.getPort)
+        try
+          plain.setSoTimeout(15000)
+          plain.getOutputStream.write("GET / HTTP/1.1\r\nHost: l\r\n\r\n".getBytes("ISO-8859-1"))
+          // Until the server has refused the handshake and closed.
+          try while plain.getInputStream.read() >= 0 do ()
+          catch case _: java.net.SocketException => ()
+        finally plain.close()
+        post(client, base, Array.fill[Byte](3)(7)).statusCode() shouldBe 200
+      }
+    finally
+      root.detachAppender(appender)
+      root.setLevel(level)
+    appender.list.asScala.toList
+      .map(e => s"${e.getLevel} ${e.getLoggerName}: ${e.getFormattedMessage}")
+      .filter(_.contains("ember")) shouldBe Nil
 
   "the sweeper" should "call sweep with a fresh clock on every tick" in:
     val seen                       = scala.collection.mutable.ArrayBuffer.empty[Instant]

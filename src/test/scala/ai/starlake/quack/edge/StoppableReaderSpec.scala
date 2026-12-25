@@ -56,6 +56,31 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
       None
     catch case s: StatementStopped => Some(s.failure)
 
+  "cutShort" should "be true while rows are still to come, and once a stop ended the answer" in:
+    val reader = new StoppableReader(new Scripted(batches = 3))
+    reader.cutShort shouldBe true
+    reader.loadNextBatch() shouldBe true
+    reader.cutShort shouldBe true
+    reader.stop(killed) shouldBe true
+    stopOf(reader) shouldBe Some(killed)
+    reader.cutShort shouldBe true
+
+  it should "be false for an answer read to its end, whatever comes after" in:
+    val reader = new StoppableReader(new Scripted(batches = 1))
+    stopOf(reader) shouldBe None
+    reader.cutShort shouldBe false
+    reader.stop(killed) shouldBe false
+    reader.cutShort shouldBe false
+
+  it should "be false for an answer the node broke, also when a stop comes after" in:
+    val reader =
+      new StoppableReader(new Scripted(1, end = () => throw new RuntimeException("Out of Memory")))
+    reader.loadNextBatch() shouldBe true
+    a[RuntimeException] should be thrownBy reader.loadNextBatch()
+    reader.cutShort shouldBe false
+    reader.stop(killed)
+    reader.cutShort shouldBe false
+
   "a stopped answer" should "end with the stop at the next read, never as complete" in:
     val node   = new Scripted(batches = 3)
     val reader = new StoppableReader(node)

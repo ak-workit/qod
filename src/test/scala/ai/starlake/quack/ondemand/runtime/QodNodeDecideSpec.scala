@@ -568,29 +568,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   }
 
   "a data file's location" should "be refused to a tenant user and read by a superuser" in {
-    val mia      = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
-    val refusals = List(
-      // DuckLake's filename virtual column: each row's data file, a full URL.
-      "SELECT filename FROM lake.main.filed"                                -> "filename column",
-      "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'" -> "filename column",
-      // A reference the describer meets after the scan: correlated, LATERAL, unnest.
-      "SELECT (SELECT f.filename) FROM lake.main.filed f"                   -> "filename column",
-      "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s" -> "filename column",
-      "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"       -> "filename column",
-      // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
-      "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
-        "DuckLake catalog metadata",
-      "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
-      "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
-      "SELECT current_setting('s3_endpoint')"                             -> "superuser"
-    )
-    for (sql, why) <- refusals do
-      withClue(sql) {
-        val out = raw(mia, sql)
-        out.isLeft shouldBe true
-        out.left.toOption.get should include(why)
-      }
-    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
+    val mia = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
+    // `*.*.*` covers no attached catalog: mia holds no grant on the lake, this user reads it.
     val reader = NodePrincipal.of(
       Some(
         user("u-lia", "lake_reader", RolePermission("p-lake", "r-lake", "lake", "*", "*", "RO"))
@@ -598,6 +577,35 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       MemoryPool,
       DecidePurpose.Live
     )
+    def refused(principal: NodePrincipal, sql: String, why: String): Unit =
+      withClue(sql) {
+        val out = raw(principal, sql)
+        out.isLeft shouldBe true
+        out.left.toOption.get should include(why)
+      }
+    // DuckLake's filename virtual column: each row's data file, a full URL.
+    for sql <- List(
+        "SELECT filename FROM lake.main.filed",
+        "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'",
+        // A reference the describer meets after the scan: correlated, LATERAL, unnest.
+        "SELECT (SELECT f.filename) FROM lake.main.filed f",
+        "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s",
+        "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"
+      )
+    do
+      refused(reader, sql, "filename column")
+      // Without a grant on the table, the grants answer first.
+      refused(mia, sql, "lacks grants on lake.main.filed:read")
+    // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
+    for (sql, why) <- List(
+        "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
+          "DuckLake catalog metadata",
+        "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
+        "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
+        "SELECT current_setting('s3_endpoint')"                             -> "superuser"
+      )
+    do refused(mia, sql, why)
+    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
     raw(reader, "SELECT count(*) FROM lake.main.filed") shouldBe Right(List("2"))
     val analyzed = raw(reader, "EXPLAIN ANALYZE SELECT id FROM lake.main.filed")
     withClue(analyzed) {

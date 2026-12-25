@@ -164,6 +164,14 @@ named `default`.
 certificates) away from the platform user data dir; with `QOD_CONFIG_FILE` it
 gives a fully separate install.
 
+The embedded Postgres of `qod serve` is PostgreSQL 18. A data folder that an
+earlier release made with PostgreSQL 14 is moved at its first start, once, and
+the old one is kept beside it as `pgdata-14`: delete it once you are satisfied,
+as it holds passwords and keys. The move needs free disk for a second copy plus
+512 MB, and downloads the PostgreSQL 14 programs (27 to 97 MB), deleted
+afterwards. Without network access, or on a Linux with a glibc older than 2.34,
+set `QOD_PG14_BIN` to the `bin` folder of a PostgreSQL 14 you installed.
+
 | Setting | Env var | Default | Notes |
 |---|---|---|---|
 | `manager_url` | `QOD_MANAGER_URL` | `http://localhost:20900` | REST plane base URL. |

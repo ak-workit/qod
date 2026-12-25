@@ -330,7 +330,8 @@ class TenantSignInIsolationSpec
       resolver = new OidcEndpointResolver(
         loadTenant = id => sup.getTenantById(id),
         secrets = SecretRefResolver.fromEnv(Map(OperatorEnvName -> OperatorSecret).get),
-        discovery = idp.discovery
+        discovery = idp.discovery,
+        tenantDiscovery = idp.discovery
       ),
       // No system-scope IdP: these cases sign in through tenants only.
       mgmt = ManagementOidcConfig(),
@@ -338,6 +339,7 @@ class TenantSignInIsolationSpec
       roleClaim = "role",
       publicBaseUrlOf = () => "http://127.0.0.1",
       httpExchange = idp.exchange,
+      tenantHttpExchange = idp.exchange,
       buildValidator = idp.validator
     )
 
