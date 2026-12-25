@@ -2504,9 +2504,10 @@ qod node restart --tenant acme --db acme_tpch --pool bi --node-id bi-1
 qod node active-statements
 
 # Kill by statement id from the list above: the node interrupts the statement, then the manager
-# disconnects. Response is "accepted" or "already-completed" (statement finished before the kill
-# arrived). History shows the statement as "killed". Escalate with node restart only when a node
-# from before the upgrade keeps it running (restart every node after upgrading).
+# disconnects. Response is "accepted" or "already-completed" (the statement finished, or its write
+# was already committing, before the kill arrived). History shows a killed statement as "killed".
+# Escalate with node restart only when a node from before the upgrade keeps it running (restart
+# every node after upgrading).
 qod statement kill <statement-id>
 
 # A FlightSQL client can stop its own running read with the CancelFlightInfo action (or the older

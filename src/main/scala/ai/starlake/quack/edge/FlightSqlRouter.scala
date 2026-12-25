@@ -57,9 +57,14 @@ object QueryResults:
     * the write rolls back with its connection. Nothing for any other answer.
     */
   def disarm(answer: Any): Unit =
+    tryDisarm(answer)
+    ()
+
+  /** [[disarm]], false when the answer's COMMIT was already taken. */
+  def tryDisarm(answer: Any): Boolean =
     answer match
-      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.disarm()
-      case _                                               => ()
+      case c: ai.starlake.quack.edge.adapter.CommitOnClose => c.tryDisarm()
+      case _                                               => true
 
   /** Releases `qr` without letting it take effect: a stamped write's reader is disarmed before the
     * close, so the connection goes without its COMMIT and the write rolls back. For a caller that
@@ -217,24 +222,28 @@ final class FlightSqlRouter(
       )
     }
 
-  /** The registry cancel of `answer`, the node's answer to the statement registered as `id`, once
-    * it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped in
-    * place: the node interrupts the statement and the thread reading it gets the stop's failure,
-    * never a clean end, and closes it; one nobody reads is closed with `closeUnread` past
-    * [[StoppableReader.UnreadGrace]]. Any other answer (the native front door's relay, which has
-    * its own) is disarmed and closed with `release`, as a stamped write's must not COMMIT.
+  /** Attaches the registry stop of `answer`, the node's answer to the statement registered as `id`,
+    * once it is handed out (GHSA-5px6-7m8w-p99q). An Arrow answer ([[StoppableReader]]) is stopped
+    * in place: fenced at once, then the node interrupts the statement and the thread reading it
+    * gets the stop's failure, never a clean end, and closes it; one nobody reads is closed with
+    * `closeUnread` past [[StoppableReader.UnreadGrace]]. Any other answer (the native front door's
+    * relay, which has its own) is disarmed at once and closed with `release`.
     */
-  private def answerStop[B](
+  private def attachAnswerStop[B](
       id: String,
       limit: Option[FiniteDuration],
       answer: B,
       release: () => Unit,
       closeUnread: () => Unit
-  ): () => Unit =
+  ): Unit =
     answer match
       case reader: StoppableReader =>
-        () => StoppableReader.stopAndCloseUnread(reader, stopFailure(id, limit), closeUnread)
-      case _ => () => { QueryResults.disarm(answer); release() }
+        registry.attachCancel(
+          id,
+          () => StoppableReader.interruptAndCloseUnread(reader, closeUnread),
+          fence = () => reader.fence(stopFailure(id, limit))
+        )
+      case _ => registry.attachCancel(id, release, fence = () => QueryResults.tryDisarm(answer))
 
   /** A node call of the statement registered as `id`, handed an interrupt that a kill or the
     * statement's deadline completes (the entry's cancel while the call is in flight), so the node
@@ -1750,11 +1759,8 @@ final class FlightSqlRouter(
             }
             // The kill's handle first, then the check: a kill landing between the two closes the
             // answer itself. A later kill, or the statement's limit, stops the answer in place,
-            // as on one node (answerStop).
-            registry.attachCancel(
-              stmtId,
-              answerStop(stmtId, limit, value, closeOnce, closeAndDeregister)
-            )
+            // as on one node (attachAnswerStop).
+            attachAnswerStop(stmtId, limit, value, closeOnce, closeAndDeregister)
             if !registry.isRegistered(stmtId) then
               // Killed while the combine ran: its answer goes no further.
               closeOnce()
@@ -2286,18 +2292,15 @@ final class FlightSqlRouter(
                                       // A kill stops the statement: the node interrupts it and a
                                       // stamped write's reader is disarmed, so it never COMMITs
                                       // what the admin killed; the reader then ends with the stop
-                                      // (answerStop). The handle first, then the check: a kill or
-                                      // a deadline landing between the two is seen here, the
-                                      // answer then released unread.
-                                      registry.attachCancel(
+                                      // (attachAnswerStop). The handle first, then the check: a
+                                      // kill or a deadline landing between the two is seen here,
+                                      // the answer then released unread.
+                                      attachAnswerStop(
                                         stmtId,
-                                        answerStop(
-                                          stmtId,
-                                          limit,
-                                          reader,
-                                          closeOnce,
-                                          closeAndDeregister
-                                        )
+                                        limit,
+                                        reader,
+                                        closeOnce,
+                                        closeAndDeregister
                                       )
                                       if !registry.isRegistered(stmtId) then
                                         IO.blocking {
@@ -2799,10 +2802,7 @@ final class FlightSqlRouter(
                       }
                       // As on the primary path: a kill sends no COMMIT and ends the reader with
                       // the stop, and the handle goes first.
-                      registry.attachCancel(
-                        stmtId,
-                        answerStop(stmtId, limit, reader, closeOnce, closeAndDeregister)
-                      )
+                      attachAnswerStop(stmtId, limit, reader, closeOnce, closeAndDeregister)
                       if !registry.isRegistered(stmtId) then
                         try
                           QueryResults.disarm(reader)

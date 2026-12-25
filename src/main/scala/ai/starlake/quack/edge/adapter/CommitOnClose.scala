@@ -8,6 +8,13 @@ trait CommitOnClose:
   /** No COMMIT from now on, whether at the end of the stream or at close. */
   def disarm(): Unit
 
+  /** [[disarm]], saying whether it was in time: false when a COMMIT was already taken, under way or
+    * done, so the write may land whatever is done now. Never waits for that COMMIT.
+    */
+  def tryDisarm(): Boolean =
+    disarm()
+    !committedAtEnd
+
   /** True once the end of the stream ran the COMMIT and it succeeded: the write landed, whatever
     * stops the statement afterwards.
     */

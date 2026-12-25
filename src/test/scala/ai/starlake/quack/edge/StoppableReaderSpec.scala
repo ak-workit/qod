@@ -147,6 +147,44 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
     stopOf(reader) shouldBe Some(killed)
     node.committed shouldBe false
 
+  /** A stamped write through the reader production uses, counting its COMMITs. */
+  private def stamped() =
+    val commits = new AtomicInteger(0)
+    val reader  = new StoppableReader(
+      TestArrow.stampedReader { () => commits.incrementAndGet(); () }
+    )
+    (reader, commits)
+
+  "fence" should "disarm a stamped write without the node, at the read's end and at close" in:
+    val (reader, commits) = stamped()
+    reader.fence(killed) shouldBe true
+    reader.fence(tooLong) shouldBe true
+    reader.stop(tooLong) shouldBe false
+    stopOf(reader) shouldBe Some(killed)
+    reader.close()
+    commits.get shouldBe 0
+
+  it should "leave the node to interrupt" in:
+    val node   = new Scripted(batches = 3)
+    val reader = new StoppableReader(node)
+    reader.fence(killed) shouldBe true
+    node.disarmed.get shouldBe true
+    node.interrupts.get shouldBe 0
+    reader.interrupt()
+    node.interrupts.get shouldBe 1
+
+  it should "refuse a stamped write whose COMMIT was taken, at the read's end or at close" in:
+    val (read, readCommits) = stamped()
+    stopOf(read) shouldBe None
+    read.fence(killed) shouldBe false
+    read.stoppedWith shouldBe None
+    readCommits.get shouldBe 1
+
+    val (closed, closeCommits) = stamped()
+    closed.close()
+    closed.fence(killed) shouldBe false
+    closeCommits.get shouldBe 1
+
   "closeIfIdle" should "close a stopped answer nobody reads" in:
     val node   = new Scripted(batches = 3)
     val reader = new StoppableReader(node)

@@ -111,6 +111,12 @@ object TestArrow:
     override protected def closeReadSource(): Unit = ()
     override protected def readSchema(): Schema    = inner.getVectorSchemaRoot.getSchema
 
+  /** One row of a stamped write, through the reader production uses: `commit` runs once the client
+    * read it to its end, or when it is closed before that.
+    */
+  def stampedReader(commit: () => Unit): ArrowReader =
+    new StampedCommitArrowReader(sharedAllocator, oneRowReader(), commit)
+
   /** A success response with a small reader and a no-op close. */
   def okResponse(latencyMs: Long = 5L): QuackResponse =
     QuackResponse.Ok(oneRowReader(), latencyMs, () => ())
