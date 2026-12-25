@@ -4,6 +4,7 @@ the real curl and PowerShell, whose answers to a missing file are what the choic
 
 import hashlib
 import http.server
+import os
 import pathlib
 import re
 import shutil
@@ -48,9 +49,12 @@ def _powershell(url: str, cache: pathlib.Path):
     )
     script = cache.parent / "harness.ps1"
     script.write_text(harness, encoding="utf-8")
+    # A person starts run-jar.ps1 from their own shell. Here a CI step's PowerShell 7 would hand its
+    # PSModulePath down through pytest, where Windows PowerShell finds no Get-FileHash.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     return subprocess.run(
         [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, env=env,
     )
 
 
