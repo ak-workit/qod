@@ -4,10 +4,9 @@ import ai.starlake.quack.QuackNativeConfig
 import ai.starlake.quack.edge.{BoundedBody, CertGen, ConnectionBudget}
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
-import com.comcast.ip4s.{Host, Port, SocketAddress}
+import com.comcast.ip4s.{Host, Port}
 import com.typesafe.scalalogging.LazyLogging
-import fs2.{Chunk, Stream}
-import fs2.io.net.{Network, Socket, SocketGroup, SocketOption}
+import fs2.io.net.{Network, ReadDeadline}
 import fs2.io.net.tls.{TLSContext, TLSParameters}
 import org.http4s.{Header, HttpRoutes, MediaType, Request, Response, Status}
 import org.http4s.dsl.io.*
@@ -26,7 +25,6 @@ import java.util.Base64
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
-import scala.annotation.nowarn
 import scala.concurrent.duration.*
 
 /** The HTTP shell of the native Quack front door: `POST /quack` carries protocol messages, `GET /`
@@ -99,12 +97,25 @@ final class QuackFrontDoorServer(
         Network[IO].tlsContext.fromKeyStore(ks, QuackFrontDoorServer.StorePass).map(Some(_))
       )
 
+  /** Every read on a TLS listener's connection is bounded. Ember starts its header and idle
+    * timeouts once the TLS handshake is over, and the handshake has none: a connection that never
+    * speaks would hold its slot for ever, and `maxConnections` of them would lock every client out
+    * with no traffic at all.
+    *
+    * What it leaves open: the deadline is per read, not over the handshake, so a client that sends
+    * one byte just inside it, again and again, keeps its slot (spec section 12). A deadline over
+    * the whole handshake would have to lean on fs2 internals, since `TLSContext` is sealed: a
+    * listener with TLS on needs a proxy or firewall in front that limits this.
+    */
+  private def network: Network[IO] =
+    if cfg.tlsEnabled then ReadDeadline.network(tlsReadDeadline) else Network[IO]
+
   /** The listener plus its session sweeper, as one resource. */
   def resource: Resource[IO, org.http4s.server.Server] =
     for
       tls <- Resource.eval(tlsContext)
       base = EmberServerBuilder
-        .default[IO]
+        .default[IO](using IO.asyncForIO, network)
         .withHost(Host.fromString(cfg.host).getOrElse(Host.fromString("0.0.0.0").get))
         .withPort(Port.fromInt(cfg.port).getOrElse(Port.fromInt(9494).get))
         .withHttpApp(routes.orNotFound)
@@ -118,14 +129,14 @@ final class QuackFrontDoorServer(
         )
         .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
         .withMaxHeaderSize(cfg.maxHeaderBytes)
-        .withErrorHandler(BoundedBody.headerLimitHandler(BoundedBody.headersTooLarge))
+        .withMaxHeaderSizeErrorHandler(_ => IO.pure(BoundedBody.headersTooLarge))
         .withShutdownTimeout(1.second)
       built = tls.fold(base)(ctx =>
         base
           .withTLS(ctx, TLSParameters.Default)
-          .withSocketGroup(QuackFrontDoorServer.readDeadline(tlsReadDeadline))
           // Ember logs a connection error as an error with its stack. A client needs no credential
-          // to cause one: it goes silent, speaks no TLS, or drops in the handshake.
+          // to cause one: it goes silent or drops. A failed handshake does not come here: Ember
+          // warns about it, and logback.xml holds that logger at ERROR.
           .withConnectionErrorHandler {
             case _: TimeoutException =>
               IO(logger.debug("Quack front door: closed a TLS connection that went silent"))
@@ -168,45 +179,6 @@ object QuackFrontDoorServer:
 
   /** Ember's own idle timeout, so the deadline changes nothing for a client in use. */
   val TlsReadDeadline: FiniteDuration = 60.seconds
-
-  /** The network's sockets, every read on an accepted connection bounded by `deadline`. Ember
-    * starts its header and idle timeouts once the TLS handshake is over, and the handshake has
-    * none: a connection that never speaks would hold its slot for ever, and `maxConnections` of
-    * them would lock every client out with no traffic at all.
-    *
-    * What it leaves open: the deadline is per read, not over the handshake, so a client that sends
-    * one byte just inside it, again and again, keeps its slot (spec section 12). A deadline over
-    * the whole handshake would have to lean on fs2 internals, since `TLSContext` is sealed: a
-    * listener with TLS on needs a proxy or firewall in front that limits this.
-    */
-  @nowarn("cat=deprecation")
-  private[edge] def readDeadline(deadline: FiniteDuration): SocketGroup[IO] =
-    val network                            = Network[IO]
-    def bounded(s: Socket[IO]): Socket[IO] = new Socket[IO]:
-      def address                                          = s.address
-      def peerAddress                                      = s.peerAddress
-      def supportedOptions                                 = s.supportedOptions
-      def getOption[A](key: SocketOption.Key[A])           = s.getOption(key)
-      def setOption[A](key: SocketOption.Key[A], value: A) = s.setOption(key, value)
-      def read(maxBytes: Int)                              = s.read(maxBytes).timeout(deadline)
-      def readN(numBytes: Int)                             = s.readN(numBytes).timeout(deadline)
-      def reads                     = Stream.repeatEval(read(8192)).unNoneTerminate.unchunks
-      def endOfInput                = s.endOfInput
-      def endOfOutput               = s.endOfOutput
-      def write(bytes: Chunk[Byte]) = s.write(bytes)
-      def writes                    = s.writes
-      def isOpen                    = s.isOpen
-      def localAddress              = s.localAddress
-      def remoteAddress             = s.remoteAddress
-    new SocketGroup[IO]:
-      def client(to: SocketAddress[Host], options: List[SocketOption]) =
-        network.client(to, options).map(bounded)
-      def server(address: Option[Host], port: Option[Port], options: List[SocketOption]) =
-        network.server(address, port, options).map(bounded)
-      def serverResource(address: Option[Host], port: Option[Port], options: List[SocketOption]) =
-        network
-          .serverResource(address, port, options)
-          .map((bound, clients) => (bound, clients.map(bounded)))
 
 /** In-memory PKCS12 keystore from a PEM certificate chain and a PKCS8 private key: what fs2's
   * `TLSContext` wants, from the files `CertGen` writes (and what operators supply for the Flight

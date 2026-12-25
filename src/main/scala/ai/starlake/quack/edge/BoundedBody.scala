@@ -4,7 +4,7 @@ import cats.effect.IO
 import fs2.{Chunk, Stream}
 import org.http4s.{Request, Response, Status}
 import org.http4s.ember.core.EmberException
-import org.http4s.headers.{`Content-Length`, Connection}
+import org.http4s.headers.Connection
 import org.typelevel.ci.CIString
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -93,9 +93,9 @@ object BoundedBody:
 
   /** The body of `req`, at most `maxBytes`, within `deadline`. A declared length over the limit is
     * refused before any read. The limit itself holds on the stream Ember frames, however the client
-    * announced it: Ember and http4s' typed headers read `Content-Length: +32` or
-    * `Transfer-Encoding: foo, chunked` differently, so nothing here may decide from the headers
-    * that there is no body. A request with no body reads as empty at once.
+    * announced it: http4s' typed headers and Ember's parser are two readers of one header, so
+    * nothing here may decide from the headers that there is no body. A request with no body reads
+    * as empty at once.
     *
     * Each read goes into [[Kept]] as it arrives and nothing of it is kept. A chunk kept per read
     * costs a wrapper per read, about 3 heap bytes per body byte for a client sending small packets,
@@ -179,22 +179,3 @@ object BoundedBody:
     */
   def headersTooLarge: Response[IO] =
     Response[IO](Status.RequestHeaderFieldsTooLarge).putHeaders(Connection.close)
-
-  /** What Ember answers an error that no handler matches: a bare 500. */
-  private val ServerFailure: Response[IO] =
-    Response[IO](Status.InternalServerError).putHeaders(`Content-Length`.zero)
-
-  /** The error handler (`withErrorHandler`) of a listener with a header limit
-    * (`withMaxHeaderSize`): a request line or header block over the limit is answered `tooLarge`,
-    * and every other error as Ember answers one when it has no handler, a bare 500. The second case
-    * is why this exists: Ember applies the handler to a request that fails to parse as a plain
-    * function, so a partial one that matched only the limit throws `MatchError` for a client that
-    * hangs up in the middle of its headers or sends a `Content-Length` that is no number, and the
-    * connection is dropped with no answer where Ember answers 500. Anyone can send either.
-    */
-  def headerLimitHandler(
-      tooLarge: => Response[IO]
-  ): PartialFunction[Throwable, IO[Response[IO]]] = {
-    case _: EmberException.MessageTooLong => IO.pure(tooLarge)
-    case _                                => IO.pure(ServerFailure)
-  }
