@@ -6,7 +6,7 @@ import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.dictionary.Dictionary
 import org.apache.arrow.vector.ipc.ArrowReader
 
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Decorates the result reader of a stamped write (EPIC P1 bracket) so the transaction COMMIT fires
   * exactly once, after the client has consumed the statement's own result:
@@ -34,10 +34,19 @@ private[adapter] final class StampedCommitArrowReader(
     with InterruptsNode
     with LazyLogging:
 
-  private val commitAttempted     = AtomicBoolean(false)
+  private enum Commit:
+    case Armed, Taken, Disarmed
+
+  // One of the COMMIT and a disarm wins, so a caller can tell which.
+  private val commit              = AtomicReference(Commit.Armed)
   @volatile private var committed = false
 
-  def disarm(): Unit = commitAttempted.set(true)
+  def disarm(): Unit =
+    tryDisarm()
+    ()
+
+  override def tryDisarm(): Boolean =
+    commit.compareAndSet(Commit.Armed, Commit.Disarmed) || commit.get() == Commit.Disarmed
 
   override def committedAtEnd: Boolean = committed
 
@@ -47,7 +56,7 @@ private[adapter] final class StampedCommitArrowReader(
 
   override def loadNextBatch(): Boolean =
     val more = underlying.loadNextBatch()
-    if !more && commitAttempted.compareAndSet(false, true) then
+    if !more && commit.compareAndSet(Commit.Armed, Commit.Taken) then
       commitSync()
       committed = true
     more
@@ -65,7 +74,7 @@ private[adapter] final class StampedCommitArrowReader(
   override def bytesRead(): Long = underlying.bytesRead()
 
   override def close(closeReadSource: Boolean): Unit =
-    if commitAttempted.compareAndSet(false, true) then
+    if commit.compareAndSet(Commit.Armed, Commit.Taken) then
       try commitSync()
       catch
         case t: Throwable =>

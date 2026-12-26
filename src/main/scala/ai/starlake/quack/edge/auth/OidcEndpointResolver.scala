@@ -20,7 +20,8 @@ import ai.starlake.quack.secrets.SecretRefResolver
 class OidcEndpointResolver(
     loadTenant: String => Option[Tenant],
     secrets: SecretRefResolver,
-    discovery: OidcDiscovery
+    discovery: OidcDiscovery,
+    tenantDiscovery: OidcDiscovery
 ) extends com.typesafe.scalalogging.LazyLogging:
 
   private final case class ScopeOidc(
@@ -35,7 +36,12 @@ class OidcEndpointResolver(
       mgmt: ManagementOidcConfig
   ): Either[OidcSsoError, OidcEndpoints] =
     scopeConfig(scope, mgmt).flatMap { sc =>
-      discovery.resolve(sc.issuerUrl).left.map(_ => OidcSsoError.DiscoveryFailed).map { doc =>
+      // Two caches: the operator's document or failure is never answered for a tenant, nor the
+      // other way round.
+      val (from, tenantChosen) = scope match
+        case OidcScope.System    => (discovery, false)
+        case OidcScope.Tenant(_) => (tenantDiscovery, true)
+      from.resolve(sc.issuerUrl).left.map(_ => OidcSsoError.DiscoveryFailed).map { doc =>
         OidcEndpoints(
           provider = issuerHost(sc.issuerUrl),
           authorizeUrl = doc.authorizationEndpoint,
@@ -45,7 +51,8 @@ class OidcEndpointResolver(
           issuer = doc.issuer,
           clientId = sc.clientId,
           clientSecret = sc.clientSecret,
-          scopes = sc.scopes
+          scopes = sc.scopes,
+          tenantChosen = tenantChosen
         )
       }
     }

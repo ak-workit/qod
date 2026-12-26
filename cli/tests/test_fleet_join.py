@@ -127,6 +127,9 @@ def test_heartbeat_carries_identity_capacity_and_no_node_initially(tmp_path):
     assert body["name"] == "srv-1" and body["advertiseHost"] == "10.0.0.7" and body["nodePort"] == 21900
     assert body["cpus"] == 8 and body["memoryBytes"] == 64 << 30
     assert body["node"] == {"assignmentEpoch": 0, "nodeId": None, "state": "none", "pid": None, "error": None, "startedAt": None, "action": None}
+    # The manager claims no server reporting another node protocol than its own.
+    from qod_cli import qod_node
+    assert body["nodeProtocol"] == qod_node.NODE_PROTOCOL
 
 
 def test_heartbeat_carries_labels(tmp_path):

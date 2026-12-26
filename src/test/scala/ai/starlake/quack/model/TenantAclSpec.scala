@@ -21,8 +21,11 @@ class TenantAclSpec extends AnyFlatSpec with Matchers:
 
   "TenantAcl.effectiveUrl" should "prefer the tenant URL and ignore a blank manager URL" in:
     TenantAcl(opaUrl = Some("http://t:8181")).effectiveUrl("http://m:8181") shouldBe
-      Some("http://t:8181")
-    TenantAcl().effectiveUrl("http://m:8181") shouldBe Some("http://m:8181")
+      Some(OpaUrl("http://t:8181", byTenant = true))
+    TenantAcl(opaUrl = Some("http://m:8181")).effectiveUrl("http://m:8181") shouldBe
+      Some(OpaUrl("http://m:8181", byTenant = true))
+    TenantAcl().effectiveUrl("http://m:8181") shouldBe
+      Some(OpaUrl("http://m:8181", byTenant = false))
     TenantAcl().effectiveUrl("  ") shouldBe None
 
   "TenantAcl.effectivePolicyPath" should "default to qod/authz" in:

@@ -60,7 +60,11 @@ no external Postgres), use `qod serve <target>`.
 of them, a quoted glob or a remote prefix. In a directory, each file and each
 subdirectory becomes a view. A subdirectory's view reads its parquet or its csv
 files at any depth. One holding both is served as parquet, with a warning that
-names a csv file left out.
+names a csv file left out. It also warns about parquet files it reads under a
+name starting with `.` or `_` (`_temporary/`, `_delta_log/`), other than a
+partition such as `_year=2024/`, and about a subdirectory it cannot read. Never
+delete a `_delta_log/`: the Delta table needs it. Serve that table's data files
+with `--table` instead.
 
 Without `--name`, a glob is named after its pattern: `'lake/sales_*.parquet'` is
 `sales`, `'lake/*.parquet'` is `lake`. A path that exists is always taken as a
@@ -163,6 +167,14 @@ named `default`.
 `QOD_DATA_DIR` moves the durable state (embedded Postgres, DuckLake data,
 certificates) away from the platform user data dir; with `QOD_CONFIG_FILE` it
 gives a fully separate install.
+
+The embedded Postgres of `qod serve` is PostgreSQL 18. A data folder that an
+earlier release made with PostgreSQL 14 is moved at its first start, once, and
+the old one is kept beside it as `pgdata-14`: delete it once you are satisfied,
+as it holds passwords and keys. The move needs free disk for a second copy plus
+512 MB, and downloads the PostgreSQL 14 programs (27 to 97 MB), deleted
+afterwards. Without network access, or on a Linux with a glibc older than 2.34,
+set `QOD_PG14_BIN` to the `bin` folder of a PostgreSQL 14 you installed.
 
 | Setting | Env var | Default | Notes |
 |---|---|---|---|

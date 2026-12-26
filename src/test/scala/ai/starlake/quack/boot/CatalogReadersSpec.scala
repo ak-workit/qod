@@ -27,6 +27,9 @@ class CatalogReadersSpec extends AnyFlatSpec with Matchers:
 
   "CatalogReaders.catalogKey" should "name the catalog's server and database" in {
     CatalogReaders.catalogKey(meta("acme", "sales")) shouldBe "127.0.0.1:1/acme_sales"
+    // Two catalogs of one database number their tables alike.
+    CatalogReaders.catalogKey(meta("acme", "sales") + ("metadataSchema" -> "lake_metadata")) should
+      not be CatalogReaders.catalogKey(meta("acme", "sales"))
   }
 
   "CatalogReaders" should "use the resolved TLS policy for every tenant catalog" in {

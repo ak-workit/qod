@@ -291,6 +291,7 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     router
       .execute("acc-2", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
       .unsafeRunSync()
+      .foreach(_.close())
     journal.drainNow()
     val rows = store.searchStatements(StatementQuery())
     rows.map(_.event.status).toSet shouldBe Set("transient", "ok")
@@ -446,10 +447,22 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def refusedBy(message: String) = {
+  /** The record of a statement whose node answers `message`; `screened`: with the marker qod-node
+    * ends its parse screen's refusals with.
+    */
+  private def refusedBy(message: String, screened: Boolean = false) = {
+    import ai.starlake.quack.edge.authz.{HandleInspector, NodeHandles}
+    val (_, keys)                = rulesKeys()
+    val marker                   = new java.util.concurrent.atomic.AtomicReference("")
     val (router, journal, store) = setupWithJournal(
-      stub = () => QuackResponse.Failed(QuackError.Permanent(message), 1L),
-      recordAccess = true
+      stub = () => QuackResponse.Failed(QuackError.Permanent(message + marker.get), 1L),
+      recordAccess = true,
+      keys = keys,
+      node = Option.when(screened) { prelude =>
+        val handle               = HandleInspector.payload(prelude).hcursor
+        def field(names: String) = handle.get[String](names).fold(e => throw e, identity)
+        marker.set(NodeHandles.refusedMarker(keys.key(field("node")), field("nonce")))
+      }
     )
     router
       .execute("ref-6", "alice", poolKey, "SELECT 1", effectiveSet = Some(alice))
@@ -489,12 +502,18 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       // A path worded like another refusal is still a path.
       "ATTACH is reserved to superusers is a relative path" -> "fileLocation"
     )
-    // A user's error() can copy the screen's form, so no policy rule is read from it.
+    // The screen knows no policy, so no policy rule is read from its form.
     val expected = policies.map((text, name) => (Plain + text, name)) ++
       policies.map((text, _) => (Screen + text, "node")) ++
       List(Plain, Screen).flatMap(prefix => others.map((text, name) => (prefix + text, name)))
     expected.foreach { (text, name) =>
-      withClue(text)(refusedBy(text) shouldBe List("denied" -> rule(name)))
+      withClue(text) {
+        refusedBy(text, screened = text.startsWith(Screen)) shouldBe List("denied" -> rule(name))
+      }
+    }
+    // A user's error() can copy the screen's form, but not its marker: no refusal, so no rule.
+    others.foreach { (text, _) =>
+      withClue(text)(refusedBy(Screen + text) shouldBe List("permanent" -> None))
     }
     // A text that only quotes one, or says more than it, names no rule.
     List(
@@ -587,6 +606,220 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       .unsafeRunSync()
       .isLeft shouldBe true
     records(journal, store) shouldBe List("denied" -> rule("tooDeep"))
+  }
+
+  /** One batch, then `error`: how a node answers a request whose later statement failed once the
+    * first ones had begun to answer (GHSA-qqfh-fcq4-6fm9).
+    */
+  private def endingWith(error: => Throwable): org.apache.arrow.vector.ipc.ArrowReader =
+    new org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator) {
+      private var answered                  = false
+      override def loadNextBatch(): Boolean =
+        if answered then throw error
+        else {
+          answered = true
+          true
+        }
+      override def bytesRead(): Long                                                 = 0L
+      override protected def closeReadSource(): Unit                                 = ()
+      override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+        new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of())
+    }
+
+  private val Batch    = "SELECT * FROM range(3000000); SELECT x FROM secret"
+  private val Refusal  = "Permission Error: QoD: user:alice lacks grants on lake.main.secret:read"
+  private val Screened = "Invalid Input Error: Authorization callback failed: " + Refusal
+
+  /** What a node's late error comes to: what reading the answer raised, the rows and the audit. */
+  private case class LateEnd(
+      raised: Throwable,
+      rows: List[ai.starlake.quack.ondemand.telemetry.StatementEvent],
+      denials: List[ai.starlake.quack.ondemand.telemetry.AuditEvent],
+      router: FlightSqlRouter
+  ) {
+    def outcomes: List[(String, Option[String])] = rows.map(e => e.status -> e.error)
+  }
+
+  /** `sql` answered with one batch, then `error`, read to that end and closed. `marker` ends a
+    * Permanent error with the marker qod-node would compute for the statement's own handle.
+    * `firstTries` answer before the node that answers it, one per node.
+    */
+  private def lateEnd(
+      error: String => Throwable,
+      sql: String = Batch,
+      marker: (Array[Byte], String) => String = (_, _) => "",
+      firstTries: List[() => QuackResponse] = Nil,
+      recordExecution: Boolean = true,
+      beforeEnd: FlightSqlRouter => Unit = _ => ()
+  ): LateEnd = {
+    import ai.starlake.quack.edge.authz.HandleInspector
+    val (_, keys)                = rulesKeys()
+    val suffix                   = new java.util.concurrent.atomic.AtomicReference("")
+    val tries                    = scala.collection.mutable.Queue.from(firstTries)
+    val (router, journal, store) = setupWithJournal(
+      stub = () =>
+        if tries.nonEmpty then tries.dequeue()()
+        else QuackResponse.Ok(endingWith(error(suffix.get)), 5000L, () => ()),
+      keys = keys,
+      nodes = 1 + firstTries.size,
+      node = Some { prelude =>
+        val handle              = HandleInspector.payload(prelude).hcursor
+        def field(name: String) = handle.get[String](name).fold(e => throw e, identity)
+        suffix.set(marker(keys.key(field("node")), field("nonce")))
+      }
+    )
+    val answer = router
+      .execute(
+        "late-1",
+        "alice",
+        poolKey,
+        sql,
+        effectiveSet = Some(alice),
+        recordExecution = recordExecution,
+        patId = Some("pat-9")
+      )
+      .unsafeRunSync()
+      .toOption
+      .get
+    answer.rows.loadNextBatch() shouldBe true
+    beforeEnd(router)
+    val raised = intercept[Throwable](answer.rows.loadNextBatch())
+    answer.close()
+    router.registry.list() shouldBe empty
+    journal.drainNow()
+    LateEnd(
+      raised,
+      store.searchStatements(StatementQuery()).sortBy(_.id).map(_.event),
+      store.events.toList,
+      router
+    )
+  }
+
+  private def nodeError(message: String): String => Throwable =
+    marker => QuackWireError.Permanent(message + marker)
+
+  "an answer the node ends with a refusal" should "be recorded and audited as a denial" in {
+    val end = lateEnd(nodeError(Refusal))
+    end.outcomes shouldBe List("ok" -> None, "denied" -> Some(Refusal))
+    end.denials.map(e => (e.action, e.outcome, e.actor)) shouldBe
+      List(("sql.denied", "denied", "alice"))
+    val row = end.rows.last
+    row.sql shouldBe Batch
+    row.patId shouldBe Some("pat-9")
+    row.nodeId shouldBe end.rows.head.nodeId
+    // The time past its first row's, 5 s, which usage adds to it.
+    row.durationMs should be < 5000L
+    StatementStopped.in(end.raised).map(_.failure.reason) shouldBe Some(s"access denied: $Refusal")
+  }
+
+  it should "read as one from the parse screen's marker, never from its words" in {
+    val screened = lateEnd(
+      nodeError(Screened),
+      marker = ai.starlake.quack.edge.authz.NodeHandles.refusedMarker
+    )
+    screened.outcomes shouldBe List("ok" -> None, "denied" -> Some(Screened))
+    screened.raised.getMessage shouldBe s"access denied: $Screened"
+    // The same words from a user's error().
+    val forged = lateEnd(nodeError(Screened))
+    forged.outcomes shouldBe List("ok" -> None, "permanent" -> Some(Screened))
+    forged.denials shouldBe Nil
+  }
+
+  it should "be a denial on the node that took the retry too" in {
+    val end = lateEnd(
+      nodeError(Refusal),
+      firstTries =
+        List(() => QuackResponse.Failed(QuackError.Transient("gone", notSent = true), 1L))
+    )
+    end.rows.map(_.status) shouldBe List("transient", "ok", "denied")
+    end.rows.last.nodeId shouldBe end.rows(1).nodeId
+    end.denials should have size 1
+    StatementStopped.in(end.raised) should not be empty
+  }
+
+  it should "name in the access record the object the later statement was refused" in {
+    import ai.starlake.quack.edge.authz.AccessLog
+    val (minted, keys) = rulesKeys()
+    val why            = AccessLog.Refusal(
+      AccessLog.Rule.MissingGrant,
+      List(AccessLog.RefusedObject("lake", "main", "secret", "table", "read", "read", None))
+    )
+    var log                      = Option.empty[AccessLog]
+    val (router, journal, store) = setupWithJournal(
+      stub = () =>
+        QuackResponse.Ok(
+          endingWith {
+            // The manager's rules refuse the later statement while the first one's rows are read.
+            log.foreach(_.refused(why))
+            QuackWireError.Permanent(Refusal)
+          },
+          4L,
+          () => ()
+        ),
+      recordAccess = true,
+      keys = keys,
+      node = Some(prelude => log = logOf(minted, prelude))
+    )
+    val answer = router
+      .execute("late-2", "alice", poolKey, Batch, effectiveSet = Some(alice))
+      .unsafeRunSync()
+      .toOption
+      .get
+    answer.rows.loadNextBatch() shouldBe true
+    intercept[StatementStopped](answer.rows.loadNextBatch())
+    answer.close()
+    records(journal, store).takeRight(1) shouldBe
+      List("denied" -> Some(AccessLog.refusedRecord(why)))
+    // Nothing of it outlives the answer.
+    log.get.refused(why)
+    log.get.refusedRecord(AccessLog.Rule.Node) shouldBe NodeRecord
+  }
+
+  "an answer the node ends with another error" should "be recorded as failed, and raise it" in {
+    val overflow = "Out of Range Error: Overflow in multiplication of INT32"
+    val end      = lateEnd(nodeError(overflow), sql = "SELECT x * x FROM t")
+    end.outcomes shouldBe List("ok" -> None, "permanent" -> Some(overflow))
+    end.denials shouldBe Nil
+    end.raised shouldBe QuackWireError.Permanent(overflow)
+  }
+
+  it should "be a transient failure when the node's connection was lost" in {
+    val end = lateEnd(_ => QuackWireError.Transient("connection lost"))
+    end.outcomes shouldBe List("ok" -> None, "transient" -> Some("connection lost"))
+    end.raised shouldBe QuackWireError.Transient("connection lost")
+  }
+
+  it should "be an outage, not a denial, when no verdict could be had, and not one to retry in a batch" in {
+    val outage = "Permission Error: QoD: authorization unavailable, retry"
+    val end    = lateEnd(
+      nodeError(outage),
+      marker = ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker
+    )
+    end.outcomes shouldBe List("ok" -> None, "permanent" -> Some(outage))
+    end.denials shouldBe Nil
+    StatementStopped.in(end.raised).map(_.failure) shouldBe Some(
+      RouterFailure.BadRequest(s"permanent failure: $outage (${FlightSqlRouter.BatchNotRetried})")
+    )
+  }
+
+  it should "be cancelled when the node was asked to interrupt it" in {
+    lateEnd(nodeError("INTERRUPT Error: Interrupted!")).outcomes shouldBe
+      List("ok" -> None, "cancelled" -> None)
+  }
+
+  it should "leave the row of a kill alone" in {
+    val end = lateEnd(
+      nodeError(Refusal),
+      beforeEnd = router => router.registry.kill(router.registry.list().head.id) should not be empty
+    )
+    end.outcomes shouldBe List("ok" -> None)
+    StatementStopped.in(end.raised).map(_.failure.reason) shouldBe Some(
+      FlightSqlRouter.KilledReason
+    )
+  }
+
+  it should "record nothing for a probe" in {
+    lateEnd(nodeError(Refusal), recordExecution = false).rows shouldBe Nil
   }
 
   "an allowed statement" should "keep what was read to compute its file location" in {

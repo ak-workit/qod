@@ -45,6 +45,14 @@ object CatalogPgSecret:
   def metadataParameters(name: String): String =
     s"METADATA_PARAMETERS MAP {'SECRET': '${checked(name)}'}"
 
+  /** The ATTACH options for the row's `metadataSchema`, with their leading comma; empty when unset.
+    * A named schema holds a catalog that is already there: DuckLake creates none.
+    */
+  def metadataSchemaOption(schema: Option[String]): String =
+    schema.fold("")(s =>
+      s", METADATA_SCHEMA ${SqlLiterals.duckdbLiteral(s)}, CREATE_IF_NOT_EXISTS false"
+    )
+
   /** The DuckLake attach path: libpq keyword=value pairs, each value quoted and escaped, and no
     * password key.
     */

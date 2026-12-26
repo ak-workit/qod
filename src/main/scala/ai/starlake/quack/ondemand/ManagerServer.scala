@@ -411,9 +411,8 @@ final class ManagerServer(
     * neither. The read gets [[refusalDrainDeadline]]: past it, or on a read failure, the answer
     * says `Connection: close` too.
     *
-    * Only one `Content-Length` http4s can read counts as announced, as Ember frames a body by the
-    * last such header and by `toLong`: `Content-Length: 1` then a huge one would be drained past
-    * the limit, and `+100` would read as no body.
+    * Only a single `Content-Length` counts as announced. Ember itself refuses two that differ and
+    * one that is not digits; one repeated is left unread here.
     */
   private def refuse(req: Request[IO], resp: Response[IO]): OptionT[IO, Response[IO]] =
     val chunked = BoundedBody.asksChunked(req)
@@ -1316,21 +1315,7 @@ final class ManagerServer(
 
     val apiRoutes: HttpRoutes[IO] = interpreter.toRoutes(endpoints)
 
-    // Static UI from src/main/resources/ui, mounted at /ui/*.
-    // resourceServiceBuilder("/ui") sets the classpath prefix; Router("/ui" -> ...)
-    // sets the URL prefix.
-    val uiAssets = staticcontent.resourceServiceBuilder[IO]("/ui").toRoutes
-    // SPA fallback: any /ui/* path that doesn't match a real asset (incl. the
-    // bare /ui/ directory request, and React Router routes like /ui/create) gets
-    // index.html so the SPA can take over routing.
-    val spaFallback: HttpRoutes[IO] = HttpRoutes.of[IO] { req =>
-      StaticFile
-        .fromResource[IO]("/ui/index.html", Some(req))
-        .getOrElseF(IO.pure(Response[IO](Status.NotFound)))
-    }
-    val uiRoutes = Router("/ui" -> (uiAssets <+> spaFallback))
-
-    // Module static mounts (SPI): same shape as the /ui mount above, one per
+    // Module static mounts (SPI): served as the console is (ConsoleFiles), one per
     // registered ai.starlake.quack.spi.StaticMount. A mount with a diskDir
     // that exists on disk is served from the filesystem (live-updatable
     // content); classpath resources are the fallback. spaFallback=false
@@ -1454,8 +1439,8 @@ final class ManagerServer(
       )
       .withReceiveBufferSize(BoundedBody.ReadBufferBytes)
       .withMaxHeaderSize(limits.maxHeaderBytes)
-      .withErrorHandler(
-        BoundedBody.headerLimitHandler(
+      .withMaxHeaderSizeErrorHandler(_ =>
+        IO.pure(
           bodyRefusal(
             Status.RequestHeaderFieldsTooLarge,
             "headers_too_large",
@@ -1466,7 +1451,7 @@ final class ManagerServer(
       )
       .withHttpApp(
         (dataEdgeRoutes.getOrElse(HttpRoutes.empty[IO]) <+> apiKeyGuard(apiRoutes) <+>
-          mcpRoutes.getOrElse(HttpRoutes.empty[IO]) <+> uiRoutes <+> moduleStatic <+>
+          mcpRoutes.getOrElse(HttpRoutes.empty[IO]) <+> ConsoleFiles.routes <+> moduleStatic <+>
           rootRedirect).orNotFound
       )
       .build

@@ -106,7 +106,11 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    val producer = new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+    val producer = new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global
+    )
 
     val peer = s"peer-${java.util.UUID.randomUUID()}"
     ConnectionContext.bind(
@@ -482,6 +486,32 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
     listener.onErrorRef.get() should not be null
     listener.onErrorRef.get().asInstanceOf[FlightRuntimeException].status().code() shouldBe
       FlightStatusCode.UNAVAILABLE
+
+  // GHSA-qqfh-fcq4-6fm9: a node checks the grants of a batch's later statement once the first ones
+  // have begun to answer.
+  it should "surface UNAUTHORIZED, with the refusal, when the node refuses a later statement" in:
+    val refusal          = "Permission Error: QoD: user:alice lacks grants on lake.main.secret:read"
+    val (producer, peer) = setupProducer { _ =>
+      IO.pure(
+        QuackResponse.Ok(
+          new ThrowingArrowReader(TestArrow.sharedAllocator, QuackWireError.Permanent(refusal)),
+          5L,
+          () => ()
+        )
+      )
+    }
+    val ticket = FlightSql.TicketStatementQuery
+      .newBuilder()
+      .setStatementHandle(
+        com.google.protobuf.ByteString.copyFromUtf8("SELECT 1; SELECT x FROM secret")
+      )
+      .build()
+    val listener = new CapturingListener
+    producer.getStreamStatement(ticket, fakeContext(peer), listener)
+    listener.awaitTerminal()
+    val status = listener.onErrorRef.get().asInstanceOf[FlightRuntimeException].status()
+    status.code() shouldBe FlightStatusCode.UNAUTHORIZED
+    status.description() shouldBe s"access denied: $refusal"
 
   // Important 3(b): the coerced branch must still drain the real reader to exhaustion - that drain
   // is what fires StampedCommitArrowReader's deferred COMMIT in production. Dropping the drain

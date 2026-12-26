@@ -6,8 +6,9 @@ name: release
 #   1. build-jar       - sbt assembly (all 5 libquackwire platforms bundled
 #                        from the vendored git binaries, the 4 Linux and macOS
 #                        qod-node binaries from this run's qod-node job),
-#                        sha256, artifact
-#   2. github-release  - the canonical jar channel: jar + .sha256 + notes, and
+#                        then one smaller jar per platform cut from it
+#                        (platform_jars.py), sha256, artifact
+#   2. github-release  - the canonical jar channel: jars + .sha256 + notes, and
 #                        the Windows qod-node-windows-<arch>.exe the launchers
 #                        download (qod-node: the qod-node workflow, called),
 #                        each with a Sigstore build provenance attestation
@@ -52,6 +53,10 @@ on:
         description: 'Release version without the leading v (e.g. 0.5.3). Tag v<version> must already exist.'
         required: true
         type: string
+
+# A job that writes says so itself.
+permissions:
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -104,7 +109,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Set up Temurin 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -155,13 +160,25 @@ jobs:
           [[ -f "distrib/$jar" ]] || { echo "::error::distrib/$jar not produced" >&2; exit 1; }
           ( cd distrib && shasum -a 256 "$jar" > "$jar.sha256" )
 
-      - name: Upload jar + sha256
+      # What the qod CLI and run-jar download: the full jar minus the other platforms' native
+      # files. The full jar is still published, for the CLIs up to 0.19.0, which ask the latest
+      # release for it.
+      - name: Cut the platforms' jars
+        run: |
+          python3 scripts/release/platform_jars.py --out distrib \
+            "distrib/quack-on-demand-assembly-${{ needs.prepare.outputs.version }}.jar"
+
+      - name: Upload the jars + sha256
         uses: actions/upload-artifact@v7
         with:
           name: release-jar
           path: |
             distrib/quack-on-demand-assembly-${{ needs.prepare.outputs.version }}.jar
             distrib/quack-on-demand-assembly-${{ needs.prepare.outputs.version }}.jar.sha256
+            distrib/quack-on-demand-assembly-${{ needs.prepare.outputs.version }}-*.jar
+            distrib/quack-on-demand-assembly-${{ needs.prepare.outputs.version }}-*.jar.sha256
+          # A jar is compressed already.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -215,6 +232,7 @@ jobs:
           mkdir release-assets
           jar="quack-on-demand-assembly-${version}.jar"
           cp "distrib/$jar" "distrib/$jar.sha256" release-assets/
+          cp "distrib/${jar%.jar}"-*.jar "distrib/${jar%.jar}"-*.jar.sha256 release-assets/
           for arch in x86_64 aarch64; do
             exe="qod-node-windows-$arch.exe"
             cp "qod-node/qod-node-windows-$arch/qod-node.exe" "release-assets/$exe"
@@ -365,7 +383,7 @@ jobs:
 
   # -----------------------------------------------------------------------
   # 3b. release.json - one machine-readable file naming what the release is
-  #     made of: the jar, the qod files on PyPI and the Windows qod-node with
+  #     made of: the jars, the qod files on PyPI and the Windows qod-node with
   #     their sha256, the Java major, the DuckDB release (and the sha256 of
   #     each DuckDB asset the CLI downloads) and the node protocol. Built from
   #     what was published (the release's own assets, PyPI's own digests) and
@@ -408,10 +426,17 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
+          full="published/quack-on-demand-assembly-${version}"
+          platform_jars=()
+          for jar in "$full"-*.jar; do
+            platform="${jar#"$full"-}"
+            platform_jars+=(--platform-jar "${platform%.jar}=$jar")
+          done
           python3 scripts/release/release_manifest.py \
             --version "$version" \
             --commit "$(git rev-parse HEAD)" \
-            --jar "published/quack-on-demand-assembly-${version}.jar" \
+            --jar "$full.jar" \
+            "${platform_jars[@]}" \
             --qod-node-exe x86_64=published/qod-node-windows-x86_64.exe \
             --qod-node-exe aarch64=published/qod-node-windows-aarch64.exe \
             --pypi-json pypi.json \
@@ -603,7 +628,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: v3.16.4
 

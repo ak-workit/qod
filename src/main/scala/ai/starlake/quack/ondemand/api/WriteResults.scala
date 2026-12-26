@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.edge.QueryResult
+import ai.starlake.quack.edge.{QueryResult, StatementStopped}
 import ai.starlake.quack.edge.adapter.{QuackHttpClient, QuackWireError}
 
 import scala.util.control.NonFatal
@@ -40,4 +40,6 @@ object WriteResults:
 
   private def nodeRefused(e: Throwable): Boolean = e match
     case _: QuackWireError.Permanent | _: QuackHttpClient.HandleRefused => true
-    case _                                                              => false
+    // A refusal the router read in the node's error, which it carries; a kill carries none.
+    case s: StatementStopped if s.getCause != null => nodeRefused(s.getCause)
+    case _                                         => false

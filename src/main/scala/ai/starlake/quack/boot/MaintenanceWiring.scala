@@ -100,10 +100,26 @@ final class MaintenanceWiring(
           .as(None)
       }
 
+  /** The maintenance node's spec, or None for a lake whose data path another catalog of its
+    * database records: its orphan step would delete that catalog's files. Read on every replica
+    * that runs maintenance, before its node starts, as the leader's init block of such a lake is
+    * that replica's alone and a maintenance node does not read it.
+    */
+  private def maintenanceSpecOf(t: String, td: String): Option[NodeSpec] =
+    val others = catalogReader(t, td).catalogsSharingDataPath()
+    if others.nonEmpty then
+      logger.error(
+        s"maintenance: not run on $t/$td: the Postgres schema(s) " +
+          s"${others.map(s => s"'$s'").mkString(", ")} of its database hold another DuckLake " +
+          "catalog recording its data path; the pool listing says how to remove it"
+      )
+      None
+    else sup.maintenanceNodeSpec(t, td)
+
   private val runner =
     new MaintenanceRunner(
       store = store,
-      specOf = (t, td) => sup.maintenanceNodeSpec(t, td),
+      specOf = maintenanceSpecOf,
       start = startNode,
       stop = node => backend.stop(node.poolKey, node.nodeId).handleErrorWith(_ => IO.unit),
       // Right(rows returned): ducklake_cleanup_old_files returns one row per file it deleted.

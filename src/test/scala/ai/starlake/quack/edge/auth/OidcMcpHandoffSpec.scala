@@ -76,7 +76,8 @@ class OidcMcpHandoffSpec extends AnyFlatSpec with Matchers with EitherValues:
     secrets = new SecretRefResolver:
       def resolve(ref: String) = Right("resolved")
     ,
-    discovery = discovery
+    discovery = discovery,
+    tenantDiscovery = discovery
   )
 
   private def service(seed: String) =
@@ -87,6 +88,7 @@ class OidcMcpHandoffSpec extends AnyFlatSpec with Matchers with EitherValues:
       roleClaim = "role",
       publicBaseUrlOf = () => "https://qod.example.com",
       httpExchange = (_, _) => Right("""{"id_token":"x"}"""),
+      tenantHttpExchange = (_, _) => Right("""{"id_token":"x"}"""),
       buildValidator = _ =>
         new OidcBearerAuthenticator("oidc", "https://idp.example.com/jwks", "", "", "role"):
           override def authenticate(token: String) =

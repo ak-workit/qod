@@ -26,8 +26,10 @@ class TenantOidcRegistrySpec extends AnyFlatSpec with Matchers:
       authConfig = cfg
     )
 
+  private val keys = OidcBearerAuthenticator.jwksRetriever
+
   private def registryOf(t: Option[Tenant]): TenantOidcRegistry =
-    new TenantOidcRegistry(loadTenant = _ => t, roleClaim = "role")
+    new TenantOidcRegistry(loadTenant = _ => t, roleClaim = "role", tenantKeys = keys)
 
   private val GoogleClientId = "abc.apps.googleusercontent.com"
 
@@ -136,7 +138,8 @@ class TenantOidcRegistrySpec extends AnyFlatSpec with Matchers:
         loads += 1
         Some(tenant("t-6", cfg = Map("clientId" -> GoogleClientId)))
       },
-      roleClaim = "role"
+      roleClaim = "role",
+      tenantKeys = keys
     )
     r.forTenant("t-6") shouldBe defined
     r.invalidate("t-6")
@@ -163,7 +166,7 @@ class TenantOidcRegistrySpec extends AnyFlatSpec with Matchers:
     def load(id: String): Option[Tenant] = Option(rows.get(id))
     def put(t: Tenant): Unit             = { rows.put(t.id, t); () }
     def delete(id: String): Unit         = { rows.remove(id); () }
-    def registry(): TenantOidcRegistry   = new TenantOidcRegistry(load, "role")
+    def registry(): TenantOidcRegistry   = new TenantOidcRegistry(load, "role", keys)
 
   private def keycloak(id: String, realm: String): Tenant =
     tenant(
@@ -328,7 +331,8 @@ class TenantOidcRegistrySpec extends AnyFlatSpec with Matchers:
             read += k
             values.getOrElse(k, fail(s"read undeclared key '$k'"))
           },
-          "role"
+          "role",
+          keys
         )
         try read.toSet shouldBe provider.keys.toSet
         finally auth.close()

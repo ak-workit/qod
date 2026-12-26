@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.catalog
 
-import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
+import ai.starlake.quack.model.TenantDb
+import ai.starlake.quack.ondemand.{DuckLakeInitializer, PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.api.{
   CatalogColumnEntry,
   CatalogDataFileEntry,
@@ -1359,6 +1360,22 @@ class DuckLakeCatalogReader(private val ds: HikariDataSource)
   ): List[A] =
     DuckLakeCatalogReader.boundedQuery(ds, timeoutSec, sql, params*)(map)
 
+  /** The other schemas of the catalog's database holding a DuckLake catalog that records this one's
+    * data path ([[DuckLakeInitializer.catalogsSharingDataPath]]); empty when this catalog has
+    * recorded none. Maintenance runs on no such lake: its orphan step would delete the other
+    * catalog's files.
+    */
+  def catalogsSharingDataPath(): List[String] =
+    val c = ds.getConnection()
+    try
+      // The connection's schema is the row's metadataSchema, else public's catalog is the row's.
+      val own = Option(ds.getSchema).getOrElse("public")
+      DuckLakeInitializer.readMetadata(c, "data_path", Some(own)) match
+        case DuckLakeInitializer.MetadataRead.Value(path) =>
+          DuckLakeInitializer.catalogsSharingDataPath(c, own, path)
+        case _ => Nil
+    finally c.close()
+
   def close(): Unit = ds.close()
 
 object DuckLakeCatalogReader:
@@ -1511,6 +1528,9 @@ object DuckLakeCatalogReader:
     cfg.setJdbcUrl(
       PgJdbcUrl.build(meta("pgHost"), meta("pgPort"), meta("dbName"), tls)
     )
+    // The queries name the ducklake_* tables bare: each connection's search_path is the row's
+    // metadata schema alone, so a missing catalog fails instead of reading another in public.
+    TenantDb.metadataSchema(meta).foreach(cfg.setSchema)
     // No login is a row of another server that holds none of its own: it fails to connect, and
     // browsing degrades as for a catalog that is down.
     cfg.setUsername(meta.getOrElse("pgUser", "postgres"))

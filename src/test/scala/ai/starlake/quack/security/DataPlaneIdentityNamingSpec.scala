@@ -9,6 +9,7 @@ import ai.starlake.quack.edge.auth.{
   JwtBearerAuthenticator,
   OidcBearerAuthenticator,
   ResourceOwnerPasswordAuthenticator,
+  TenantIssuerGuard,
   TenantOidcRegistry
 }
 import ai.starlake.quack.edge.config.JwtAuthConfig
@@ -183,7 +184,14 @@ class DataPlaneIdentityNamingSpec extends AnyFlatSpec with Matchers:
         new OidcBearerAuthenticator("keycloak", s"${idp.baseUrl}/jwks", idp.issuer, "", "role")
       ),
       tenantOidcRegistry = Some(
-        new TenantOidcRegistry(id => fix.store.listTenants().find(_.id == id), "role")
+        new TenantOidcRegistry(
+          id => fix.store.listTenants().find(_.id == id),
+          "role",
+          // The stub IdP listens on loopback, so it is listed like an internal provider.
+          OidcBearerAuthenticator.tenantJwksRetriever(
+            new TenantIssuerGuard("localhost,127.0.0.1")
+          )
+        )
       ),
       config = InMemoryAuthService.emptyAuthConfig.copy(bearerSuperuser = bearerSuperuser)
     )

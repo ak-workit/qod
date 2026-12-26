@@ -3,10 +3,10 @@
 
 Run by .github/workflows/release.yml (job release-manifest) once the jar, the Windows qod-node and
 the qod wheel are published. It lists, in one file, what the release is made of and what each
-piece needs: the jar, the qod files on PyPI and the Windows qod-node with their sha256, the Java
-major the manager needs, the DuckDB release its nodes and native client link (with the sha256 of
-each DuckDB asset the qod CLI downloads) and the node protocol. The pins are read from the tagged
-tree, never restated: launcher.py and qod_node.py of the CLI, Versions.scala, qod-node's
+piece needs: the full jar and each platform's, the qod files on PyPI and the Windows qod-node with
+their sha256, the Java major the manager needs, the DuckDB release its nodes and native client link
+(with the sha256 of each DuckDB asset the qod CLI downloads) and the node protocol. The pins are
+read from the tagged tree, never restated: launcher.py and qod_node.py of the CLI, Versions.scala, qod-node's
 CMakeLists.txt and the three Dockerfiles that download DuckDB (its release and the sha256 of each
 asset they unpack); where two of them state one fact, they must agree or no manifest is written.
 
@@ -23,6 +23,7 @@ a release before it ships rather than after.
 Standard library only, so it runs on a bare runner.
 
 Usage: release_manifest.py --version X.Y.Z --commit SHA --jar FILE
+           --platform-jar PLATFORM=FILE [...]
            --qod-node-exe ARCH=FILE [...] --pypi-json FILE [--out release.json]
        release_manifest.py --check-pins [--repo DIR]
        release_manifest.py --add-release X.Y.Z [--repo DIR]
@@ -312,6 +313,7 @@ def build_manifest(
     jar: Path,
     qod_node_exes: dict[str, Path],
     pypi: dict[str, object],
+    platform_jars: dict[str, Path] | None = None,
 ) -> dict[str, object]:
     """Assemble release.json.
 
@@ -319,20 +321,26 @@ def build_manifest(
         pins: The tree's pins.
         version: The release version, without the leading v.
         commit: The commit the release tag names.
-        jar: The published manager jar.
+        jar: The published manager jar, the full one.
         qod_node_exes: The published Windows qod-node per architecture.
         pypi: PyPI's JSON answer for the qod release.
+        platform_jars: The published jar of each platform (scripts/release/platform_jars.py).
 
     Returns:
         The manifest.
 
     Raises:
-        ManifestError: When the jar is not this release's.
+        ManifestError: When a jar is not this release's, or not its platform's.
     """
-    expected_jar = f"quack-on-demand-assembly-{version}.jar"
-    if jar.name != expected_jar:
-        msg = f"the jar is {jar.name}, not {expected_jar}"
-        raise ManifestError(msg)
+    platform_jars = platform_jars or {}
+    expected_jar = f"quack-on-demand-assembly-{version}"
+    for path, expected in [
+        (jar, f"{expected_jar}.jar"),
+        *((path, f"{expected_jar}-{platform}.jar") for platform, path in platform_jars.items()),
+    ]:
+        if path.name != expected:
+            msg = f"the jar is {path.name}, not {expected}"
+            raise ManifestError(msg)
     tag = f"v{version}"
     assets = f"https://github.com/{pins.github_repo}/releases/download/{tag}"
     return {
@@ -344,6 +352,10 @@ def build_manifest(
         "duckdb_version": pins.duckdb_version,
         "qod_node_protocol": pins.qod_node_protocol,
         "jar": {"version": version, **release_file(jar, f"{assets}/{jar.name}")},
+        "platform_jars": [
+            {"platform": platform, **release_file(path, f"{assets}/{path.name}")}
+            for platform, path in sorted(platform_jars.items())
+        ],
         "wheel": {"package": "qod", "version": version, "files": pypi_files(pypi, "qod", version)},
         "qod_node_windows": [
             {"arch": arch, **release_file(path, f"{assets}/{path.name}")}
@@ -621,10 +633,10 @@ def upgrade_notes(entries: list[dict[str, object]], version: str) -> str:
     return "\n".join(lines)
 
 
-def _arch_path(value: str) -> tuple[str, Path]:
+def _named_path(value: str) -> tuple[str, Path]:
     arch, sep, path = value.partition("=")
     if not sep or not arch or not path:
-        msg = f"expected ARCH=FILE, got {value!r}"
+        msg = f"expected NAME=FILE, got {value!r}"
         raise argparse.ArgumentTypeError(msg)
     return arch, Path(path)
 
@@ -638,7 +650,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version")
     parser.add_argument("--commit")
     parser.add_argument("--jar", type=Path)
-    parser.add_argument("--qod-node-exe", action="append", default=[], type=_arch_path)
+    parser.add_argument("--platform-jar", action="append", default=[], type=_named_path)
+    parser.add_argument("--qod-node-exe", action="append", default=[], type=_named_path)
     parser.add_argument("--pypi-json", type=Path)
     parser.add_argument("--out", type=Path, default=Path("release.json"))
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
@@ -686,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
             args.jar,
             dict(args.qod_node_exe),
             json.loads(args.pypi_json.read_text(encoding="utf-8")),
+            dict(args.platform_jar),
         )
         manifest.update(upgrade_fields(read_upgrades(args.repo), args.version))
     except (ManifestError, OSError, KeyError, ValueError, TypeError, AttributeError, SyntaxError) as e:

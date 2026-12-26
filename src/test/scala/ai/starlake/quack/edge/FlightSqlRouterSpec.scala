@@ -12,6 +12,8 @@ import ai.starlake.quack.model.{
 }
 import ai.starlake.quack.observability.metrics.StatementInstruments
 import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.api.{KillStatementRequest, KillStatementResponse}
+import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
@@ -106,6 +108,23 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     QuackResponse.Failed(
       QuackError.Permanent(
         text + ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker(keys.key(nodeId), nonce)
+      ),
+      1L
+    )
+
+  /** qod-node's parse screen refusing a statement for `reason`, as quack answers it: wrapped, and
+    * ending with the marker of `nonce` under `nodeId`'s key.
+    */
+  private def screenRefusal(
+      keys: ai.starlake.quack.edge.authz.NodeKeys,
+      nodeId: String,
+      nonce: String,
+      reason: String
+  ): QuackResponse =
+    QuackResponse.Failed(
+      QuackError.Permanent(
+        s"Invalid Input Error: Authorization callback failed: Permission Error: QoD: $reason" +
+          ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(nodeId), nonce)
       ),
       1L
     )
@@ -935,15 +954,26 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     FlightSqlRouter.isMultiStatement("SELECT 1;SELECT 2") shouldBe true
 
   it should "book a node's authorization refusal as a denial, in either shape the node raises it" in:
-    List(
-      "Permission Error: QoD: user:alice lacks grants on memory.main.t:read",
-      "Invalid Input Error: Authorization callback failed: Permission Error: QoD: function " +
-        "getenv is superuser-only"
-    ).foreach { m =>
+    val keys   = markingKeys()
+    val plan   = "Permission Error: QoD: user:alice lacks grants on memory.main.t:read"
+    val screen = "Invalid Input Error: Authorization callback failed: Permission Error: QoD: " +
+      "function getenv is superuser-only"
+    List[(String, (String, String) => QuackResponse)](
+      plan   -> ((_, _) => QuackResponse.Failed(QuackError.Permanent(plan), 1L)),
+      screen -> ((id, n) => screenRefusal(keys, id, n, "function getenv is superuser-only"))
+    ).foreach { (m, refusal) =>
       withClue(m) {
-        val (router, _, node) =
-          setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
-        router.execute("c-node-denied", "alice", poolKey, "SELECT * FROM t").unsafeRunSync() match
+        val (router, _, node) = setup(keys = keys, answer = Some(refusal))
+        router
+          .execute(
+            "c-node-denied",
+            "alice",
+            poolKey,
+            "SELECT * FROM t",
+            effectiveSet = Some(tenantEff)
+          )
+          .unsafeRunSync() match
+          // Neither the client nor the history reads the screen's marker.
           case Left(RouterFailure.AccessDenied(reason, _)) => reason shouldBe s"access denied: $m"
           case o                                           => fail(s"expected AccessDenied, got $o")
         val latest = router.history.snapshot(1).head
@@ -959,7 +989,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       "Parser Error: syntax error at or near \"QoD\""
     ).foreach { m =>
       withClue(m) {
-        FlightSqlRouter.isNodeRefusal(m, verifiedUnavailable = false) shouldBe false
+        FlightSqlRouter.isNodeRefusal(m, screened = false) shouldBe false
         val (router, _, _) =
           setup(stub = () => QuackResponse.Failed(QuackError.Permanent(m), 1L))
         router
@@ -971,10 +1001,110 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
         router.history.snapshot(1).head.status shouldBe "permanent"
       }
     }
-    // The unavailable words are a refusal unless the router verified the statement's marker.
+    // The unavailable words are a refusal when the router did not verify the statement's marker.
     val unavailable = s"Permission Error: ${FlightSqlRouter.NodeAuthzUnavailable}: timed out"
-    FlightSqlRouter.isNodeRefusal(unavailable, verifiedUnavailable = true) shouldBe false
-    FlightSqlRouter.isNodeRefusal(unavailable, verifiedUnavailable = false) shouldBe true
+    FlightSqlRouter.isNodeRefusal(unavailable, screened = false) shouldBe true
+
+  it should "not book a user's error() worded as the screen's refusal as a denial" in:
+    // error('Authorization callback failed: Permission Error: QoD: ...'), in the statement or in a
+    // view someone else wrote, reaches the manager word for word as the screen's refusal does.
+    val forged = "Invalid Input Error: Authorization callback failed: Permission Error: QoD: " +
+      "user:bob lacks grants on lake.main.payroll:read"
+    val keys                                                                = markingKeys()
+    def expectError(answer: (String, String) => String, what: String): Unit =
+      withClue(what) {
+        val (router, _, _) = setup(
+          keys = keys,
+          answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
+        )
+        router
+          .execute("c-forged", "alice", poolKey, "SELECT * FROM v", effectiveSet = Some(tenantEff))
+          .unsafeRunSync()
+          .swap
+          .toOption
+          .get shouldBe a[RouterFailure.BadRequest]
+        router.history.snapshot(1).head.status shouldBe "permanent"
+      }
+    def marker(nodeId: String, nonce: String) =
+      ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(nodeId), nonce)
+    expectError((_, _) => forged, "the words alone")
+    expectError((_, n) => s"$forged (qod-refused $n.${"0" * 64})", "a wrong MAC")
+    expectError((_, n) => forged + marker("quack--acme--other--sales--0", n), "another node's key")
+    // A real marker the user was shown would have to be another statement's.
+    expectError((id, _) => forged + marker(id, "a" * 32), "another statement's marker")
+    expectError(
+      (id, n) =>
+        forged + ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker(keys.key(id), n),
+      "the other kind of marker"
+    )
+
+  it should "read a refusal through errors_as_json" in:
+    // SET errors_as_json = true, which any user may send, or SET GLOBAL in a tenant admin's initSql.
+    val keys                                = markingKeys()
+    def json(kind: String, message: String) =
+      s"""{"exception_type":"$kind","exception_message":"$message","position":"7"}"""
+    def run(answer: (String, String) => String) =
+      val (router, _, _) = setup(
+        keys = keys,
+        answer = Some((id, n) => QuackResponse.Failed(QuackError.Permanent(answer(id, n)), 1L))
+      )
+      val failure = router
+        .execute("c-json", "alice", poolKey, "SELECT 1", effectiveSet = Some(tenantEff))
+        .unsafeRunSync()
+        .swap
+        .toOption
+        .get
+      val row = router.history.snapshot(1).head
+      (failure, row.status, row.error)
+    val lacks = "QoD: user:alice lacks grants on memory.main.t:read"
+    run((_, _) => s"Permission Error: ${json("Permission", lacks)}") match
+      case (RouterFailure.AccessDenied(reason, _), "denied", error) =>
+        reason shouldBe s"access denied: Permission Error: $lacks"
+        error shouldBe Some(s"Permission Error: $lacks")
+      case other => fail(s"a plan's refusal in JSON: $other")
+    val wrapping = "Invalid Input Error: Authorization callback failed: "
+    val screened = "QoD: function getenv is superuser-only"
+    run((id, n) =>
+      wrapping + json(
+        "Permission",
+        screened + ai.starlake.quack.edge.authz.NodeHandles.refusedMarker(keys.key(id), n)
+      )
+    ) match
+      case (RouterFailure.AccessDenied(reason, _), "denied", error) =>
+        reason shouldBe s"access denied: ${wrapping}Permission Error: $screened"
+        error shouldBe Some(s"${wrapping}Permission Error: $screened")
+      case other => fail(s"the screen's refusal in JSON: $other")
+    val away = "QoD: authorization unavailable, retry"
+    run((id, n) =>
+      "Permission Error: " + json(
+        "Permission",
+        away + ai.starlake.quack.edge.authz.NodeHandles.unavailableMarker(keys.key(id), n)
+      )
+    ) shouldBe (
+      RouterFailure.Unavailable(s"permanent failure: Permission Error: $away"),
+      "permanent",
+      Some(s"Permission Error: $away")
+    )
+    // A user's own error() in JSON, the screen's words unmarked, and what is no refusal: untouched.
+    List(
+      s"Invalid Input Error: ${json("Invalid Input", lacks)}",
+      s"Invalid Input Error: ${json("Invalid Input", s"Authorization callback failed: $lacks")}",
+      wrapping + json("Permission", lacks),
+      s"Permission Error: ${json("Permission", "Cannot access file x")}",
+      s"Permission Error: ${json("Invalid Input", lacks)}",
+      "Permission Error: {not json",
+      // error() can put any JSON after the screen's words, nested past any stack.
+      wrapping + """{"exception_type":""" + "[" * 200000 + "]" * 200000 + "}",
+      wrapping + """{"a":""" * 200000
+    ).foreach { m =>
+      withClue(m) {
+        run((_, _) => m) match
+          case (RouterFailure.BadRequest(reason), "permanent", error) =>
+            reason shouldBe s"permanent failure: $m"
+            error shouldBe Some(m)
+          case other => fail(s"expected the error as the node sent it, got $other")
+      }
+    }
 
   it should "invalidate pin and return error when in-transaction node dies (transient)" in:
     val (router, sessions, _) = setup(stub = () => TestArrow.okResponse(1L))
@@ -2370,6 +2500,140 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     killed.close()
     commits.get() shouldBe 0
 
+  /** The kill and time limit handlers over `router`'s registry, recording into `history`. */
+  private def stopHandlers(router: FlightSqlRouter, history: StatementHistoryStore) =
+    new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
+      router.registry,
+      history,
+      new InMemoryControlPlaneStore(),
+      haEnabled = true
+    )
+
+  /** A router whose node answers every statement with a stamped write running `commit`, and the
+    * answer of one INSERT sent through it.
+    */
+  private def stampedWrite(
+      commit: () => Unit,
+      id: String,
+      timeout: Option[FiniteDuration] = None
+  ) =
+    val reader = TestArrow.stampedReader(commit)
+    val client = new QuackHttpClient(TestArrow.sharedAllocator):
+      override def query(
+          endpoint: String,
+          token: String,
+          sql: String,
+          session: Option[String],
+          authorize: () => String,
+          interrupt: Option[cats.effect.kernel.DeferredSource[IO, Unit]]
+      ) = IO(QuackResponse.Ok(reader, 5L, () => reader.close()))
+    val (base, _, _) = setup()
+    val router       = stopRouter(base, client, new ActiveStatementRegistry(), timeout)
+    val answer       = router
+      .execute(id, "alice", poolKey, "INSERT INTO t VALUES (1)", patId = Some("pat-a"))
+      .unsafeRunSync()
+      .toOption
+      .get
+    (router, answer)
+
+  it should "send no COMMIT for a stamped write recorded killed whose stop has not run yet" in:
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(() => { commits.incrementAndGet(); () }, "kill-apart")
+    // What a peer's revocation does, the fiber `stopApart` would start held back until the client
+    // is done. What the registry returns is what history records as killed.
+    val held = scala.collection.mutable.ListBuffer.empty[() => Unit]
+    router.registry.killByPats(
+      Set("pat-a"),
+      (stop: () => Unit) => { held += stop; () }
+    ) should have size 1
+    val read = scala.util.Try(while answer.rows.loadNextBatch() do ())
+    answer.close()
+    held.foreach(_())
+    withClue("COMMITs sent for a write recorded killed: ")(commits.get() shouldBe 0)
+    // And the client is told, rather than reading a complete answer.
+    read.failed.toOption.map(_.getClass) shouldBe Some(classOf[StatementStopped])
+
+  it should "send no COMMIT for a stamped write recorded timed out whose stop has not run yet" in:
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) =
+      stampedWrite(() => { commits.incrementAndGet(); () }, "expire-apart", Some(30.seconds))
+    val history = new StatementHistoryStore()
+    val held    = scala.collection.mutable.ListBuffer.empty[() => Unit]
+    stopHandlers(router, history).expireOverdue(
+      Instant.now().plusSeconds(31),
+      (stop: () => Unit) => { held += stop; () }
+    ) shouldBe 1
+    history.snapshot(10).map(_.status) shouldBe List("timeout")
+    val read = scala.util.Try(while answer.rows.loadNextBatch() do ())
+    answer.close()
+    held.foreach(_())
+    withClue("COMMITs sent for a write recorded timed out: ")(commits.get() shouldBe 0)
+    read.failed.toOption.collect { case s: StatementStopped => s.failure } shouldBe
+      Some(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(30.seconds))))
+
+  it should "send no COMMIT when a killed stamped write is closed unread before its stop runs" in:
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(() => { commits.incrementAndGet(); () }, "kill-unread")
+    val held             = scala.collection.mutable.ListBuffer.empty[() => Unit]
+    router.registry
+      .kill(
+        router.registry.list().head.id,
+        (stop: () => Unit) => { held += stop; () }
+      ) shouldBe defined
+    answer.close()
+    held.foreach(_())
+    commits.get() shouldBe 0
+
+  it should "record no kill or timeout for a stamped write whose COMMIT is under way" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val release          = new java.util.concurrent.CountDownLatch(1)
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(
+      () => {
+        started.countDown()
+        release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        commits.incrementAndGet()
+        ()
+      },
+      "kill-committing",
+      Some(30.seconds)
+    )
+    val history = new StatementHistoryStore()
+    val kills   = stopHandlers(router, history)
+    var read    = Option.empty[scala.util.Try[Unit]]
+    val reading =
+      new Thread(() => read = Some(scala.util.Try(while answer.rows.loadNextBatch() do ())))
+    reading.start()
+    try
+      started.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      kills.killByPats(Set("pat-a")) shouldBe 0
+      kills.expireOverdue(Instant.now().plusSeconds(31)) shouldBe 0
+      router.registry.timedOut(router.registry.list().head.id) shouldBe false
+      // Neither waited for the COMMIT.
+      commits.get() shouldBe 0
+    finally release.countDown()
+    reading.join(5000)
+    read.map(_.isSuccess) shouldBe Some(true)
+    commits.get() shouldBe 1
+    history.snapshot(10) shouldBe Nil
+    answer.close()
+    router.registry.list() shouldBe Nil
+
+  it should "record no kill for a stamped write that committed and is not closed yet" in:
+    val commits          = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (router, answer) = stampedWrite(() => { commits.incrementAndGet(); () }, "kill-committed")
+    while answer.rows.loadNextBatch() do ()
+    commits.get() shouldBe 1
+    val history = new StatementHistoryStore()
+    val kills   = stopHandlers(router, history)
+    kills.killByPats(Set("pat-a")) shouldBe 0
+    kills
+      .kill(KillStatementRequest(router.registry.list().head.id), None)(_ => SessionScope.Superuser)
+      .unsafeRunSync() shouldBe Right(KillStatementResponse("already-completed"))
+    history.snapshot(10) shouldBe Nil
+    answer.close()
+    router.registry.list() shouldBe Nil
+
   it should "keep the retry node's authorization-unavailable answer retryable" in:
     // The first node fails transiently; the fallback answers that it could get no verdict, which
     // a client may retry: the "retry failed" context must not make it a bad request. The marker is
@@ -3090,10 +3354,12 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   /** Like setup() but exposes the supervisor and lets tests tune the wake-and-hold knobs. The
     * backend's start can be flipped to fail AFTER pool creation (`failResumeStarts`), so a resume
-    * clears the suspended flag but never produces a node - exercising the hold-timeout arm.
+    * clears the suspended flag but never produces a node - exercising the hold-timeout arm. Every
+    * start after pool creation runs `beforeResumeStart` first.
     */
   private def setupWithSupervisor(
       failResumeStarts: Boolean = false,
+      beforeResumeStart: IO[Unit] = IO.unit,
       resumeHoldTimeout: FiniteDuration = 60.seconds,
       resumePollInterval: FiniteDuration = 250.millis,
       refusedQueries: Int = 0,
@@ -3117,6 +3383,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val refusals  = new java.util.concurrent.atomic.AtomicInteger(refusedQueries)
     val queries   = new java.util.concurrent.atomic.AtomicInteger(0)
     val failStart = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val created   = new java.util.concurrent.atomic.AtomicBoolean(false)
     // Asked each time: the row is made while local files are on, and outlives turning them off.
     val filesOff = new java.util.concurrent.atomic.AtomicBoolean(false)
     val backend  = new QuackBackend:
@@ -3126,7 +3393,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def start(s: NodeSpec) =
         if failStart.get() then IO.raiseError(new RuntimeException("spawn refused (test)"))
         else
-          IO {
+          IO.whenA(created.get())(beforeResumeStart) *> IO {
             val r = RunningNode(
               s.nodeId,
               s.poolKey,
@@ -3162,6 +3429,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup
       .createPool(poolKey, distribution, maxConcurrentPerNode = maxConcurrentPerNode)
       .unsafeRunSync()
+    created.set(true)
     if failResumeStarts then failStart.set(true)
     if localFilesOff then filesOff.set(true)
 
@@ -3343,6 +3611,51 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     // The node awaiting its check is full too: waiting for it would not help.
     waits(busy, waiting.copy(inFlight = 1)) shouldBe false
 
+  "awaitsWokenNode" should "wait only for a node still starting that could take the statement" in:
+    import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy, PoolSnapshot}
+    import ai.starlake.quack.model.StatementKind
+    val failing = NodeLoad(
+      inFlight = 0,
+      ewmaMs = 0.0,
+      healthy = false,
+      unhealthy = Some(NodeUnhealthy("unreachable", "nothing answers there", 0L))
+    )
+    def waits(kind: StatementKind, wanted: RoleDistribution, nodes: (Role, NodeLoad)*) =
+      val listed = nodes.toList.zipWithIndex.map { case ((role, load), i) =>
+        RunningNode(s"n$i", poolKey, role, "127.0.0.1", i, "t", None, None, Instant.EPOCH) -> load
+      }
+      FlightSqlRouter.awaitsWokenNode(
+        PoolSnapshot(poolKey, listed.map(_._1), listed.map((n, l) => n.nodeId -> l).toMap),
+        wanted,
+        kind
+      )
+    val oneOfEach = RoleDistribution(1, 1, 0)
+    // No node listed yet: the wake is starting those the pool asks for.
+    waits(StatementKind.Select, oneOfEach) shouldBe true
+    waits(StatementKind.Select, RoleDistribution(1, 0, 0)) shouldBe false
+    waits(StatementKind.Select, RoleDistribution(0, 0, 0)) shouldBe false
+    // Listed, and not serving yet.
+    waits(StatementKind.Select, oneOfEach, Role.ReadOnly -> failing) shouldBe true
+    waits(StatementKind.Dml, oneOfEach, Role.ReadOnly -> failing) shouldBe false
+    // One that serves takes it, at capacity or not: the router answers.
+    waits(
+      StatementKind.Select,
+      RoleDistribution(0, 0, 2),
+      Role.Dual -> NodeLoad.empty,
+      Role.Dual -> failing
+    ) shouldBe false
+    // Kept out by an operator or a drain, not by its start.
+    waits(
+      StatementKind.Select,
+      oneOfEach,
+      Role.ReadOnly -> failing.copy(quarantined = true)
+    ) shouldBe false
+    waits(
+      StatementKind.Select,
+      oneOfEach,
+      Role.ReadOnly -> failing.copy(draining = true)
+    ) shouldBe false
+
   "execute on a suspended pool" should "wake the pool and run the statement" in:
     val (router, sup, _) = setupWithSupervisor()
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
@@ -3353,6 +3666,86 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     r.isRight shouldBe true
     sup.get(poolKey).get.suspended shouldBe false
     sup.get(poolKey).get.nodes should not be empty
+
+  it should "hold a statement that comes while another one's wake starts the nodes" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val gate             = cats.effect.std.CountDownLatch[IO](1).unsafeRunSync()
+    val (router, sup, _) = setupWithSupervisor(
+      beforeResumeStart = IO(started.countDown()) *> gate.await,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    val waking = router.execute("wake-a", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    // The wake saved the pool as running and has no node to show yet.
+    sup.get(poolKey).map(st => (st.suspended, st.nodes)) shouldBe Some((false, Nil))
+    val meanwhile = router.execute("wake-b", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    Thread.sleep(200)
+    gate.release.unsafeRunSync()
+    val answers = List(waking, meanwhile)
+      .map(scala.concurrent.Await.result(_, 10.seconds))
+    answers.map(_.map(_ => "answered")) shouldBe List(Right("answered"), Right("answered"))
+
+  it should "hold a statement while the woken node fails its checks, as it does not listen yet" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    sup.resumePool(poolKey, "query").unsafeRunSync().isRight shouldBe true
+    val node  = sup.get(poolKey).get.nodes.head
+    val cause = ai.starlake.quack.route.NodeUnhealthy.unreachable(node.host, node.port)
+    probedLater(router.tracker, node, 0.millis, failure = Some(cause))
+    probedLater(router.tracker, node, 300.millis, failure = None)
+    val until = System.nanoTime() + 5_000_000_000L
+    while router.tracker.snapshot(node).awaitsCheck && System.nanoTime() < until do Thread.sleep(5)
+    val r = router.execute("wake-c", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    r.map(_ => "answered") shouldBe Right("answered")
+
+  it should "answer a statement that waited out its hold on another one's wake as resuming" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val gate             = cats.effect.std.CountDownLatch[IO](1).unsafeRunSync()
+    val (router, sup, _) = setupWithSupervisor(
+      beforeResumeStart = IO(started.countDown()) *> gate.await,
+      resumeHoldTimeout = 400.millis,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    val waking = router.execute("wake-d", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    router.execute("wake-e", "alice", poolKey, "SELECT 1").unsafeRunSync() shouldBe
+      Left(RouterFailure.Unavailable("pool is resuming, retry shortly"))
+    // Its own time limit first: timed out, as on the statement that woke the pool.
+    router
+      .execute("wake-f", "alice", poolKey, "SELECT 1", timeout = Some(100.millis))
+      .unsafeRunSync() shouldBe
+      Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(100.millis))))
+    gate.release.unsafeRunSync()
+    scala.concurrent.Await.result(waking, 10.seconds).isRight shouldBe true
+
+  it should "stop holding statements for a woken node that never serves once the hold has passed" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 400.millis,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    sup.resumePool(poolKey, "query").unsafeRunSync().isRight shouldBe true
+    val node  = sup.get(poolKey).get.nodes.head
+    val cause = ai.starlake.quack.route.NodeUnhealthy.unreachable(node.host, node.port)
+    router.tracker.probed(
+      node,
+      1L,
+      Some(cause),
+      listedAt = router.tracker.mark(),
+      enforcing = None
+    )
+    Thread.sleep(450)
+    val t0 = System.nanoTime()
+    router.execute("wake-g", "alice", poolKey, "SELECT 1").unsafeRunSync() match
+      case Left(RouterFailure.Unavailable(msg)) => msg should include("no node with role")
+      case other => fail(s"expected the router's own answer, got $other")
+    (System.nanoTime() - t0).nanos should be < 350.millis
 
   it should "hold the statement until the respawned node answers, not just until it is routable" in:
     val (router, sup, queries) =

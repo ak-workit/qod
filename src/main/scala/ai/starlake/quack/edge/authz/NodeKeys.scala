@@ -123,8 +123,8 @@ final class NodeKeys(
       stage = principal.stage
     )
     if bundle.nonEmpty then policyBundles.authorize(m)
-    // The statement's own record of its nonces: what its "authorization unavailable" marker is
-    // checked against, whatever the bounded registries below still hold.
+    // The statement's own record of its nonces: what the markers of its refusals are checked
+    // against, whatever the bounded registries below still hold.
     principal.context.foreach { c =>
       statementNonces.get(c, _ => ConcurrentHashMap.newKeySet[String]()).add(m.nonce)
     }
@@ -150,17 +150,42 @@ final class NodeKeys(
     * wrong MAC.
     */
   def marksUnavailable(nodeId: String, principal: NodePrincipal, message: String): Boolean =
-    principal.context.flatMap(c => Option(statementNonces.getIfPresent(c))) match
-      case Some(nonces) =>
+    marked(
+      nodeId,
+      principal,
+      NodeHandles.unavailableMarkers(message),
+      NodeHandles.unavailableMac
+    )
+
+  /** Whether `message`, node `nodeId`'s error for a statement of `principal`, carries the marker
+    * qod-node ends a refusal of its parse screen with ([[NodeHandles.refusedMarker]]), computed for
+    * that very statement: checked as [[marksUnavailable]] checks its own. A superuser's statement
+    * has a context too, so its refusals verify; the system principal's have none, and the screen
+    * refuses it nothing.
+    */
+  def marksRefused(nodeId: String, principal: NodePrincipal, message: String): Boolean =
+    marked(nodeId, principal, NodeHandles.refusedMarkers(message), NodeHandles.refusedMac)
+
+  /** Whether one of `markers`, (nonce, mac) pairs read in a node's error, names a handle of
+    * `principal`'s statement and holds the MAC `macOf` makes of it under node `nodeId`'s key.
+    */
+  private def marked(
+      nodeId: String,
+      principal: NodePrincipal,
+      markers: List[(String, String)],
+      macOf: (Array[Byte], String) => String
+  ): Boolean =
+    markers.nonEmpty &&
+      principal.context.flatMap(c => Option(statementNonces.getIfPresent(c))).exists { nonces =>
         lazy val nodeKey = key(nodeId)
-        NodeHandles.unavailableMarkers(message).exists { (nonce, mac) =>
+        markers.exists { (nonce, mac) =>
           nonces.contains(nonce) &&
           MessageDigest.isEqual(
-            NodeHandles.unavailableMac(nodeKey, nonce).getBytes(StandardCharsets.US_ASCII),
+            macOf(nodeKey, nonce).getBytes(StandardCharsets.US_ASCII),
             mac.getBytes(StandardCharsets.US_ASCII)
           )
         }
-      case None => false
+      }
 
   /** The open directive of receiving node `nodeId` for `run` ([[ExchangeTokens.open]]). */
   def openDirective(

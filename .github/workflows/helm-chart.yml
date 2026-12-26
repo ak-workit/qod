@@ -18,6 +18,10 @@ on:
       - scripts/ci/chart-checks.sh
       - .github/workflows/helm-chart.yml
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 jobs:
   render:
     name: chart render checks
@@ -25,7 +29,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: v3.16.4
       - name: PyYAML

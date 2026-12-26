@@ -114,15 +114,22 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var abortsTx: Boolean               = false
     @volatile var fetchChunksBeforeEnd: Int       = 1
     @volatile var fetchReply: Option[Array[Byte]] = None
-    val posted: ArrayBuffer[Frame]                = ArrayBuffer.empty
-    val prepared: ArrayBuffer[Prepared]           = ArrayBuffer.empty
-    val prepareUris: ArrayBuffer[URI]             = ArrayBuffer.empty
-    @volatile var unreachablePorts: Set[Int]      = Set.empty
-    private val connections                       = new AtomicInteger(0)
-    private val transactions                      = TrieMap.empty[String, Boolean] // id -> aborted
-    private var fetchesServed                     = 0
-    def types: List[Int]                          = posted.toList.map(_.header.msgType)
-    def preludes: List[String]                    = prepared.toList.filter(_.isHandle).map(_.sql)
+    @volatile var dataReply: Option[Array[Byte]]  = None
+
+    /** Runs once, while the next FETCH is with the node. */
+    @volatile var duringFetch: Option[() => Unit] = None
+
+    /** Fails every FETCH in transport. */
+    @volatile var losesFetches: Boolean      = false
+    val posted: ArrayBuffer[Frame]           = ArrayBuffer.empty
+    val prepared: ArrayBuffer[Prepared]      = ArrayBuffer.empty
+    val prepareUris: ArrayBuffer[URI]        = ArrayBuffer.empty
+    @volatile var unreachablePorts: Set[Int] = Set.empty
+    private val connections                  = new AtomicInteger(0)
+    private val transactions                 = TrieMap.empty[String, Boolean] // id -> aborted
+    private var fetchesServed                = 0
+    def types: List[Int]                     = posted.toList.map(_.header.msgType)
+    def preludes: List[String]               = prepared.toList.filter(_.isHandle).map(_.sql)
 
     /** Every PREPARE in arrival order, a session handle shown as [[HandleMarker]]. */
     def shape: List[String] = prepared.toList.map(_.label)
@@ -207,13 +214,18 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
                 else prepareError
               aborted.getOrElse(failure.map(encodeError).getOrElse(prepareResp(prepareNeedsMore)))
             case Type.FetchRequest =>
+              val during = duringFetch
+              duringFetch = None
+              during.foreach(_())
               fetchesServed += 1
+              if losesFetches then throw QuackWireError.Transient(StatementTransportError)
               fetchReply.getOrElse(
                 if fetchesServed <= fetchChunksBeforeEnd then fetchResp(true) else fetchResp(false)
               )
             // Refused, so a spec shows the interrupt is best effort: a node that refuses it still
             // gets its DISCONNECT.
             case Type.CancelRequest => encodeError("Unsupported message type for server")
+            case Type.DataRequest   => dataReply.getOrElse(success)
             case _                  => success
       if abortsTx then track(f, sent, resp)
       resp
@@ -968,6 +980,136 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     principal.get[Boolean]("system") shouldBe Right(true)
     principal.get[String]("id") shouldBe Right("system")
 
+  // ---- an answer the node ends with an error (GHSA-qqfh-fcq4-6fm9) ----
+
+  private val Batch   = "SELECT * FROM range(3000000); SELECT x FROM secret"
+  private val Refusal = "Permission Error: QoD: user:alice lacks grants on lake.main.secret:read"
+
+  /** Every history row so far, as its status and error. */
+  private def outcomes(fx: Fixture): List[(String, Option[String])] =
+    fx.journal.drainNow()
+    fx.store
+      .searchStatements(ai.starlake.quack.ondemand.telemetry.StatementQuery())
+      .sortBy(_.id)
+      .map(r => r.event.status -> r.event.error)
+
+  /** A session whose statement `sql` answered its first rows and has more to fetch. */
+  private def answering(sql: String): (Fixture, String) =
+    val fx = setup()
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx)
+    prepare(fx, connId, sql) shouldBe prepareResp(true)
+    fetch(fx, connId) shouldBe fetchResp(true)
+    outcomes(fx) shouldBe List("ok" -> None)
+    (fx, connId)
+
+  "a refusal a FETCH brings" should "be recorded, audited and answered as a denial" in:
+    val (fx, connId) = answering(Batch)
+    fx.transport.fetchReply = Some(encodeError(Refusal))
+    errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
+    outcomes(fx) shouldBe List("ok" -> None, "denied" -> Some(Refusal))
+    fx.store.events.map(e => (e.action, e.origin, e.outcome)).toList shouldBe
+      List(("sql.denied", "quack", "denied"))
+    fx.router.registry.list() shouldBe empty
+    fx.sessions.get(connId).get.current.get() shouldBe None
+    // A client fetches from several threads and shows the first error any of them reads.
+    errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
+    outcomes(fx) should have size 2
+
+  it should "be recorded whatever the client cancels" in:
+    val (fx, connId) = answering(Batch)
+    fx.door.handle(bare(Type.CancelRequest, connId)).unsafeRunSync()
+    fx.transport.fetchReply = Some(encodeError(Refusal))
+    fetch(fx, connId)
+    outcomes(fx).map(_._1) shouldBe List("ok", "denied")
+
+  it should "be recorded when a SEND_DATA brings it, plain or as JSON" in:
+    val json = """Permission Error: {"exception_type":"Permission","exception_message":""" +
+      s""""${Refusal.stripPrefix("Permission Error: ")}"}"""
+    for refusal <- List(Refusal, json) do
+      val (fx, connId) = answering(
+        "INSERT INTO t SELECT * FROM scan_data_from_quack_client('s'); SELECT x FROM secret"
+      )
+      fx.transport.dataReply = Some(encodeError(refusal))
+      errorText(fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync()) shouldBe
+        s"access denied: $Refusal"
+      outcomes(fx) shouldBe List("ok" -> None, "denied" -> Some(Refusal))
+
+  "any other error past the first rows" should "be recorded as a failure, once" in:
+    val overflow     = "Out of Range Error: Overflow in multiplication of INT32"
+    val (fx, connId) = answering("SELECT x * x FROM t")
+    fx.transport.fetchReply = Some(encodeError(overflow))
+    errorText(fetch(fx, connId)) shouldBe overflow
+    outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(overflow))
+    fx.store.events.toList shouldBe Nil
+
+  it should "be what the client's other threads read too, until its next statement" in:
+    val overflow     = "Out of Range Error: Overflow in multiplication of INT32"
+    val (fx, connId) = answering("SELECT x * x FROM t")
+    fx.transport.fetchReply = Some(encodeError(overflow))
+    errorText(fetch(fx, connId)) shouldBe overflow
+    errorText(fetch(fx, connId)) shouldBe overflow
+    errorText(fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync()) shouldBe overflow
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+
+  it should "be what a FETCH reads that was on its way when another one ended the result" in:
+    val overflow     = "Out of Range Error: Overflow in multiplication of INT32"
+    val (fx, connId) = answering("SELECT x * x FROM t")
+    // The first FETCH's error closes the node connection under the second.
+    fx.transport.duringFetch = Some { () =>
+      fx.transport.fetchReply = Some(encodeError(overflow))
+      errorText(fetch(fx, connId)) shouldBe overflow
+      fx.transport.fetchReply = Some(encodeError("Invalid connection id"))
+    }
+    errorText(fetch(fx, connId)) shouldBe overflow
+    outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(overflow))
+
+  it should "not be read from a SEND_DATA, as a client can cause one while its statement runs" in:
+    val (fx, connId) = answering("INSERT INTO t SELECT * FROM scan_data_from_quack_client('s')")
+    val unknown      = "No active data stream 'other'"
+    fx.transport.dataReply = Some(encodeError(unknown))
+    errorText(fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync()) shouldBe unknown
+    outcomes(fx) shouldBe List("ok" -> None)
+    // Still within reach of an admin's kill and of the time limit.
+    fx.router.registry.list() should have size 1
+
+  it should "be recorded when the node's connection is lost, and end the statement" in:
+    val (fx, connId) = answering("SELECT * FROM big")
+    fx.transport.losesFetches = true
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    outcomes(fx) shouldBe List("ok" -> None, "transient" -> Some(StatementTransportError))
+    // Nothing could stop it any more, so it is stopped now.
+    fx.transport.types.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.sessions.get(connId).get.current.get() shouldBe None
+
+  it should "leave a client transaction's statement within reach of a kill when a FETCH is lost" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesFetches = true
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    fx.router.registry.list().map(_.sql) shouldBe List("SELECT * FROM big")
+    fx.sessions.get(connId).get.txAborted.get() shouldBe None
+    fx.transport.types should not contain Type.CancelRequest
+
+  it should "be recorded as cancelled when the client had the node interrupt it" in:
+    val (fx, connId) = answering("SELECT * FROM big")
+    fx.door.handle(bare(Type.CancelRequest, connId)).unsafeRunSync()
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    fetch(fx, connId)
+    outcomes(fx) shouldBe List("ok" -> None, "cancelled" -> None)
+
+  it should "leave the row of a kill alone" in:
+    val (fx, connId) = answering(Batch)
+    fx.router.registry.kill(fx.router.registry.list().head.id) should not be empty
+    fx.transport.fetchReply = Some(encodeError(Refusal))
+    fetch(fx, connId)
+    outcomes(fx) shouldBe List("ok" -> None)
+
   // ---- author stamping: the DuckLake pools' writes (BEGIN, stamp, statement, COMMIT) ----
 
   private val StampedWrite = "INSERT INTO t VALUES (1)"
@@ -985,6 +1127,23 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     // One node connection, three handles of their own.
     log.map(_.uri).distinct.size shouldBe 1
     log.filter(_.isHandle).map(h => nonceOf(h.sql)).distinct.size shouldBe 3
+
+  it should "be recorded as failed when its COMMIT is refused, served in full or fetched" in:
+    val conflict = "Transaction conflict: catalog was modified by a concurrent transaction"
+    for more <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = more
+      fx.transport.fetchChunksBeforeEnd = 0
+      fx.transport.onPrepare =
+        p => if p.sql == "COMMIT" then fx.transport.prepareError = Some(conflict)
+      val connId = connect(fx)
+      val answer = prepare(fx, connId, StampedWrite)
+      withClue(s"more=$more: ") {
+        errorText(if more then fetch(fx, connId) else answer) should include("conflict")
+        if more then errorText(fetch(fx, connId)) should include("conflict")
+        outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(conflict))
+        fx.router.registry.list() shouldBe empty
+      }
 
   it should "never go out unstamped when its stamp's handle is refused" in:
     val fx     = setup(stamping = true)

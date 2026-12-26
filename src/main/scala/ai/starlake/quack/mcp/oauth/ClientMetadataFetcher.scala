@@ -103,7 +103,7 @@ object ClientMetadataFetcher:
   /** The fetcher the manager runs: the JDK's resolver and `BoundedHttp`. */
   def live(): ClientMetadataFetcher = new ClientMetadataFetcher(resolveLive, getLive)
 
-  private def resolveLive(host: String): Option[List[InetAddress]] =
+  private[quack] def resolveLive(host: String): Option[List[InetAddress]] =
     Try(InetAddress.getAllByName(host).toList).toOption
 
   private def getLive(url: String): Either[BoundedHttp.Unanswered, BoundedHttp.Answer] =

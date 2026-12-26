@@ -1,0 +1,96 @@
+# Known vulnerabilities (HIGH and CRITICAL) in the images and the jars, once a week:
+#   image  the published latest-snapshot: the OS packages, the Python packages, the Go binaries
+#   node   the Kubernetes node image's latest-snapshot: the OS packages. Only what has a fix, as
+#          Debian leaves many findings without one
+#   jars   the manager's runtime libraries. The image scan cannot see them: the assembly drops
+#          META-INF from its jar, and with it what names each library, so they are scanned as sbt
+#          resolves them.
+# Not covered: DuckDB, the native code and the PostgreSQL that `qod serve` and the demo unpack, which
+# Trivy cannot identify, and the UI's npm libraries, which are Dependabot's (dependabot.yml).
+#
+# Reports only: findings go to the Security tab and fail nothing. They are not printed, as this
+# repository's logs are public. A job of its own with no publish secret, so the scanner never runs
+# beside the Docker Hub or PyPI tokens.
+name: trivy
+
+on:
+  schedule:
+    - cron: "43 4 * * 1" # Mondays 04:43 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/trivy.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trivy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # By digest: a tag can be moved to another build. The vulnerability database is fetched at each run.
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  scan:
+    name: ${{ matrix.target }}
+    # Forks get the file too; only this repository runs it on a schedule.
+    if: github.event_name != 'schedule' || github.repository == 'starlake-ai/qod'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # security-events: the findings upload.
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [image, node, jars]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup JDK
+        if: matrix.target == 'jars'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: sbt
+
+      - name: Setup sbt
+        if: matrix.target == 'jars'
+        uses: sbt/setup-sbt@v1
+
+      - name: Collect the runtime jars
+        if: matrix.target == 'jars'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scan/jars"
+          sbt -no-colors "export Runtime/externalDependencyClasspath" | tee "$RUNNER_TEMP/classpath.log"
+          tail -n 1 "$RUNNER_TEMP/classpath.log" | tr ':' '\n' | xargs -I{} cp {} "$RUNNER_TEMP/scan/jars/"
+          # An empty folder would scan clean.
+          count="$(find "$RUNNER_TEMP/scan/jars" -name '*.jar' | wc -l)"
+          echo "$count jars"
+          [ "$count" -ge 100 ] || { echo "::error::only $count jars: the classpath was not read" >&2; exit 1; }
+
+      - name: Scan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scan"
+          case "${{ matrix.target }}" in
+            image) target=(image --image-src remote starlakeai/quack-on-demand:latest-snapshot) ;;
+            node)  target=(image --image-src remote --ignore-unfixed starlakeai/quack-on-demand-node:latest-snapshot) ;;
+            jars)  target=(rootfs /scan/jars) ;;
+          esac
+          docker run --rm -v "$RUNNER_TEMP/scan:/scan" "$TRIVY_IMAGE" "${target[@]}" \
+            --scanners vuln --severity HIGH,CRITICAL --timeout 30m --no-progress \
+            --format sarif --output /scan/trivy.sarif
+
+      # A pull request that edits this file only tries the scan.
+      - name: Upload the findings
+        if: github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/scan/trivy.sarif
+          category: trivy-${{ matrix.target }}

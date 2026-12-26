@@ -1,8 +1,16 @@
 package ai.starlake.quack.ondemand.ha
 
 import ai.starlake.quack.boot.{LeaderDuties, LeaderDutiesRunner, LeaderDuty, LeaderWake}
+import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.edge.{ActiveStatementRegistry, StatementHistoryStore}
-import ai.starlake.quack.ondemand.api.{ActiveStatementHandlers, KillBroadcast, PatKillBroadcast}
+import ai.starlake.quack.ondemand.api.{
+  ActiveStatementHandlers,
+  KillBroadcast,
+  PatKillBroadcast,
+  RevocationBroadcast,
+  SessionTokenStore
+}
+import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
 import ai.starlake.quack.ondemand.state.testkit.{StallProxy, TestPostgres}
 import cats.effect.IO
@@ -155,6 +163,44 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       )
       c.tickNow()
       registry.list().map(_.id) shouldBe List(kept)
+    finally c.close()
+  }
+
+  it should "end on this replica every session another one logged out in one tick (#493)" in {
+    requirePg()
+    // Two replicas sharing the session secret, wired as Main wires them.
+    val secret = SessionTokenStore.randomSecret()
+    val peer   = new SessionTokenStore(
+      secret,
+      onRevoke =
+        (jti, exp) => send(RevocationBroadcast.Channel -> RevocationBroadcast.encode(jti, exp))
+    )
+    val here = new SessionTokenStore(secret)
+    // A flag, as the coordinator only logs what a handler throws.
+    var unreadable = false
+    val c          = coordinator(
+      Map(
+        RevocationBroadcast.Channel -> Handler.Every(
+          here.onRevocationBroadcast(_, () => unreadable = true)
+        )
+      )
+    )
+    def login(user: String): String =
+      peer.mintWithScope(
+        AuthenticatedProfile(user, "admin", Set.empty, Map.empty, "db", Some("acme")),
+        SessionScope(superuser = false, Set("acme")),
+        SessionTokenStore.SessionBinding(user, "0123456789abcdef")
+      )
+    def live(tokens: List[String]): List[Boolean] = tokens.map(here.get(_).isDefined)
+    try
+      c.tickNow()
+      val loggedOut = List(login("alice"), login("bob"))
+      val kept      = login("carol")
+      live(loggedOut :+ kept) shouldBe List(true, true, true)
+      loggedOut.foreach(peer.revoke)
+      c.tickNow()
+      live(loggedOut :+ kept) shouldBe List(false, false, true)
+      unreadable shouldBe false
     finally c.close()
   }
 

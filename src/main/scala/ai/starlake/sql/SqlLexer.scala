@@ -311,7 +311,8 @@ private[starlake] object SqlLexer:
     Vector('\u00A0') ++ ('\u2000' to '\u200B') ++
       Vector('\u202F', '\u205F', '\u2060', '\u3000', '\uFEFF')
 
-  private def isPrepassSpace(c: Char): Boolean = PrepassSpaces.contains(c)
+  // Runs on every character of every statement, several times: ASCII skips the list.
+  private def isPrepassSpace(c: Char): Boolean = c >= 0x80 && PrepassSpaces.contains(c)
 
   private val StandInBase = '\uDC00'
 

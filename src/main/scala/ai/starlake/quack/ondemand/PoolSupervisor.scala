@@ -246,11 +246,16 @@ final class PoolSupervisor(
   private val pools = TrieMap.empty[PoolKey, PoolState]
   // PoolKey -> pool.id, so per-node mutations know the FK to qodstate_pool.
   private val poolIdByKey = TrieMap.empty[PoolKey, String]
-  // Why the last spawn attempt left a slot pending (`none_free` | `none_fits` | `none_match`), fed
+  // Why the last spawn attempt left a slot pending (`none_free` | `none_upgraded` | `none_fits` |
+  // `none_match`), fed
   // by NoFreeServer. Replica-local: it explains this replica's last attempt, which under HA is the
   // leader's reconcile or the replica that served the scale call. Read via pendingReason.
   private final case class PendingCause(reason: String, detail: Option[String])
   private val pendingReasons = TrieMap.empty[PoolKey, PendingCause]
+  // The last wake of each pool as this replica saw it ([[wokenWithin]]): None while a wake it runs
+  // is under way, else when it ended, or when a restore first showed a pool a peer had woken, on
+  // the monotonic clock. Replica-local, and empty after a restart.
+  private val wakes = TrieMap.empty[PoolKey, Option[Long]]
 
   /** The cause a pool shows once `next` joins the misses kept so far: `best` when it is strictly
     * more pressing ([[PendingDetail.precedence]]), else `next` (the later miss wins a tie, its
@@ -1140,6 +1145,7 @@ final class PoolSupervisor(
     // The same plumbing tells the bash spawn script it may create a missing catalog database: only
     // for a DuckLake row of QoD's own server, whatever the stored metastore says.
     if td.kind == TenantDbKind.DuckLake && TenantDb.onDefaultServer(td.metastore, defaultMetastore)
+      && !TenantDb.opensExistingCatalog(td)
     then stamped.updated(TenantDb.CreateDatabaseKey, "true")
     else stamped.removed(TenantDb.CreateDatabaseKey)
 
@@ -1273,7 +1279,7 @@ final class PoolSupervisor(
       .flatMap(poolRows.get)
       .flatMap(p => tenantDbs.get(p.tenantDbId))
       .flatMap(blockOf)
-      .map(b => textForTenant(b.reason))
+      .map(b => textForTenant(b.forTenant.getOrElse(b.reason)))
 
   /** What this replica found wrong while restoring and initializing its databases, for the boot
     * banner: every blocked tenant-db (its pools are never started), every tenant-db whose
@@ -1683,6 +1689,7 @@ final class PoolSupervisor(
     val removedPoolKeys = pools.keys.toList.filterNot(snapPoolKeys)
     removedPoolKeys.foreach(pools.remove)
     removedPoolKeys.foreach(pendingReasons.remove)
+    removedPoolKeys.foreach(wakes.remove)
     removedPoolKeys.foreach(strandedNodes.remove)
     removedPoolKeys.foreach(onPoolTeardown)
     poolIdByKey.keys.toList.filterNot(snapPoolKeys).foreach(poolIdByKey.remove)
@@ -1776,6 +1783,13 @@ final class PoolSupervisor(
         // back on - see the failure-path test in PoolSupervisorSpec).
         val extraSetupSql = resolvedBlobFor(td)
           .getOrElse(pools.get(key).map(_.extraSetupSql).getOrElse(""))
+        // A pool this replica held suspended runs again: a peer is waking it, or just did. A wake
+        // of this replica's own still under way says when it ends itself.
+        if !p.suspended && pools.get(key).exists(_.suspended) then
+          wakes.updateWith(key) {
+            case underWay @ Some(None) => underWay
+            case _                     => Some(Some(System.nanoTime()))
+          }
         pools.put(
           key,
           PoolState(
@@ -2025,7 +2039,8 @@ final class PoolSupervisor(
     PoolSupervisor.InitInput(
       effectiveMetastoreFor(td),
       td.encrypted,
-      TenantDb.onDefaultServer(td.metastore, defaultMetastore)
+      TenantDb.onDefaultServer(td.metastore, defaultMetastore) &&
+        !TenantDb.opensExistingCatalog(td)
     )
 
   /** Re-run the DuckLake init of every tenant-db whose last one hit a catalog lock timeout (see
@@ -2210,6 +2225,10 @@ final class PoolSupervisor(
               m.effective,
               m.recorded
             )
+          case m: DuckLakeInitializer.MissingCatalogException =>
+            PoolSupervisor.BlockReason(m.message, Nil, Some(m.forTenant))
+          case m: DuckLakeInitializer.SharedDataPathException =>
+            PoolSupervisor.BlockReason(m.message, List(m.fix), Some(m.forTenant))
           case other => PoolSupervisor.BlockReason(other.getMessage, Nil)
         settle {
           dataPathBlocked.put(td.id, block)
@@ -2883,7 +2902,14 @@ final class PoolSupervisor(
       val dataPathOpt =
         s"DATA_PATH ${SqlLiterals.duckdbLiteral(NodePaths.resolve(branchDataPath))}, READ_ONLY" +
           (if NodePaths.isRelativeLocal(branchDataPath) then ", OVERRIDE_DATA_PATH true" else "")
-      val opts = if parentEncrypted then s"$dataPathOpt, ENCRYPTED" else dataPathOpt
+      val encryptedOpt = if parentEncrypted then ", ENCRYPTED" else ""
+      // The branch row's own: the parent's may have changed since the clone.
+      val schemaOpt = CatalogPgSecret.metadataSchemaOption(
+        TenantDb.metadataSchema(
+          findTenantDb(tenantName, branchDbName).fold(m)(_.metastore)
+        )
+      )
+      val opts = s"$dataPathOpt$encryptedOpt$schemaOpt"
       // Same unquoted connection-string shape as spawn-quack-node.sh: every value passed
       // TenantDb.validateSafety (no quote, semicolon, backslash or newline). The password rides
       // a temporary secret dropped right after the ATTACH, never the attach path, which
@@ -3549,18 +3575,33 @@ final class PoolSupervisor(
     * would match policies against another database's columns.
     */
   def findTenantDbByCatalogName(tenantId: String, catalog: String): Option[TenantDb] =
+    if catalog == null || catalog.isEmpty then None
+    else
+      tenantDbsAnsweringTo(tenantId, catalog) match
+        case td :: Nil => Some(td)
+        case _         => None
+
+  private def tenantDbsAnsweringTo(tenantId: String, catalog: String): List[TenantDb] =
     def attachedAs(td: TenantDb): Boolean =
       td.kind == TenantDbKind.DuckLake && td.branchOf.isEmpty &&
         TenantDb.catalogAlias(effectiveMetastoreFor(td)).equalsIgnoreCase(catalog)
-    if catalog == null || catalog.isEmpty then None
-    else
-      tenantDbs.values
-        .filter(td =>
-          td.tenantId == tenantId && (td.name.equalsIgnoreCase(catalog) || attachedAs(td))
-        )
-        .toList match
-        case td :: Nil => Some(td)
-        case _         => None
+    tenantDbs.values
+      .filter(td =>
+        td.tenantId == tenantId && (td.name.equalsIgnoreCase(catalog) || attachedAs(td))
+      )
+      .toList
+
+  /** The refusal of a row with a `metadataSchema` whose name in SQL another database of the tenant
+    * has: grants and policies go by that name, so one would cover both.
+    */
+  private def takenCatalogName(td: TenantDb): Option[String] =
+    val name = TenantDb.catalogAlias(td.metastore, td.name)
+    Option
+      .when(TenantDb.opensExistingCatalog(td))(tenantDbsAnsweringTo(td.tenantId, name))
+      .flatMap(_.find(_.id != td.id))
+      .map(o =>
+        s"database '${o.name}' is already called '$name' in SQL. Set catalogAlias to another name."
+      )
 
   /** Fleet mode: the server currently hosting `nodeId`, from the in-memory topology. None for an
     * unknown id and on every other runtime.
@@ -3960,12 +4001,45 @@ final class PoolSupervisor(
             "database, which stays"
         )
       else
-        dbAdmin.dropDatabase(td.name) match
-          case Right(_)  => ()
-          case Left(err) =>
-            logger.warn(
-              s"$ctx: control-plane row removed but DROP DATABASE \"${td.name}\" failed: $err"
+        stillUsed(td) match
+          case Some(why) =>
+            val db = td.metastore.getOrElse("dbName", td.name)
+            logger.error(
+              s"$ctx: tenant-db row '${td.name}' removed; no Postgres database is dropped, as " +
+                s"$why. Its catalog stays in database '$db', and a later create that names it " +
+                "opens it"
             )
+          case None =>
+            dbAdmin.dropDatabase(td.name) match
+              case Right(_)  => ()
+              case Left(err) =>
+                logger.warn(
+                  s"$ctx: control-plane row removed but DROP DATABASE \"${td.name}\" failed: $err"
+                )
+
+  /** Why a removed row's Postgres database is not QoD's to drop. A branch's database is the
+    * manager's own copy of its parent's, and goes whole.
+    */
+  private def stillUsed(td: TenantDb): Option[String] =
+    if td.branchOf.isDefined then None
+    else if TenantDb.metadataSchema(td.metastore).isDefined then
+      Some("it opened a catalog that was already there (metadataSchema)")
+    else if td.metastore.get("dbName").exists(n => n.nonEmpty && n != td.name) then
+      Some("its catalog is in a database of another name")
+    else if tenantDbs.values.exists(o =>
+        o.id != td.id && o.kind == TenantDbKind.DuckLake &&
+          TenantDb.onDefaultServer(o.metastore, defaultMetastore) &&
+          o.metastore.getOrElse("dbName", o.name) == td.name
+      )
+    then Some("another database row uses it")
+    else
+      dbAdmin.catalogSchemas(td.name) match
+        case Left(err)  => Some(s"its schemas could not be read: $err")
+        case Right(all) =>
+          val others = all.filterNot(_ == TenantDb.catalogSchema(td.metastore))
+          Option.when(others.nonEmpty)(
+            s"it holds a DuckLake catalog in ${others.map(s => s"'$s'").mkString(", ")}"
+          )
 
   /** Where a new DuckLake row that names no data path lies, stored on the row so that it cannot
     * move: beside the manager's default data path, under its own composed name. A deployment with
@@ -4172,7 +4246,13 @@ final class PoolSupervisor(
                     // Per-kind prep. DuckLake auto-injects dbName and pre-provisions the Postgres
                     // database + metadata tables; DuckDbFile and InMemory skip both.
                     val effectiveMeta = kind match
-                      case TenantDbKind.DuckLake   => metastore.updated("dbName", full)
+                      // With a metadataSchema the lake is already there, in whatever database
+                      // the superuser names.
+                      case TenantDbKind.DuckLake =>
+                        if TenantDb.metadataSchema(metastore).isDefined &&
+                          metastore.get("dbName").exists(_.nonEmpty)
+                        then metastore
+                        else metastore.updated("dbName", full)
                       case TenantDbKind.DuckDbFile =>
                         // A DuckDB file needs the same key on every ATTACH forever. Mint one when
                         // the caller supplied none (path A); keep theirs when they did (path B).
@@ -4257,6 +4337,7 @@ final class PoolSupervisor(
                             .map(SupervisorError.OwnLoginRequired(_))
                         )
                         .orElse(TenantDb.validate(td, defaultMetastore).map(invalid))
+                        .orElse(takenCatalogName(td).map(invalid))
                         .orElse(
                           defaultDatabaseRefusal(td).map(SupervisorError.DefaultDatabaseMismatch(_))
                         )
@@ -4267,7 +4348,10 @@ final class PoolSupervisor(
                       case None      =>
                         kind match
                           case TenantDbKind.DuckLake =>
-                            (if onDefault then provisionCatalogDatabase(full, t.id, writerTrusted)
+                            val makesDatabase =
+                              onDefault && !TenantDb.opensExistingCatalog(td)
+                            (if makesDatabase then
+                               provisionCatalogDatabase(full, t.id, writerTrusted)
                              else Right(())) match
                               case Left(err) => Left(err)
                               case Right(_)  =>
@@ -4279,7 +4363,7 @@ final class PoolSupervisor(
                                       .withDefaults(effectiveMeta, defaultMetastore)
                                       .updated("dataPath", effectiveDataPath),
                                     encrypted,
-                                    onDefault
+                                    makesDatabase
                                   )
                                   store.upsertTenantDb(td)
                                   recordManagedPrefix()
@@ -4451,12 +4535,12 @@ final class PoolSupervisor(
   /** Merge a patch into a tenant-db, persist, refresh caches, and restart every node of its pools
     * when node-affecting fields (metastore, objectStore, initSql) changed. Restart is all-at-once
     * via restartNode's path; per-node failures are collected, not thrown (reconcile heals).
-    * Response-redacted keys (`TenantDb.SecretKeys`) are preserved when omitted; an empty value
-    * removes the key. For DuckLake on QoD's own server, clearing a required key such as
-    * `pgPassword` reverts that key to the manager default at runtime. A metastore naming another
-    * server brings its own login, a preserved password does not follow a change of server, a row
-    * moving onto QoD's own server meets the rule of a create there, and only a trusted writer
-    * chooses what [[TenantDb.superuserChoiceError]] guards.
+    * Response-redacted keys (`TenantDb.SecretKeys`) and `metadataSchema` are preserved when
+    * omitted; an empty value removes the key. For DuckLake on QoD's own server, clearing a required
+    * key such as `pgPassword` reverts that key to the manager default at runtime. A metastore
+    * naming another server brings its own login, a preserved password does not follow a change of
+    * server, a row moving onto QoD's own server meets the rule of a create there, and only a
+    * trusted writer chooses what [[TenantDb.superuserChoiceError]] guards.
     */
   def updateTenantDb(
       tenantName: String,
@@ -4481,7 +4565,13 @@ final class PoolSupervisor(
           else Map.empty[String, String]
         val merged = td.copy(
           metastore = patch.metastore
-            .fold(td.metastore)(sent => unshown ++ mergeSecretKeys(td.metastore, sent)),
+            .fold(td.metastore)(sent =>
+              TenantDb.withMetadataSchemaKept(
+                td.metastore,
+                sent,
+                unshown ++ mergeSecretKeys(td.metastore, sent)
+              )
+            ),
           objectStore = patch.objectStore.fold(td.objectStore)(mergeSecretKeys(td.objectStore, _)),
           defaultDatabase = patch.defaultDatabase.fold(td.defaultDatabase)(nonBlank),
           defaultSchema = patch.defaultSchema.fold(td.defaultSchema)(nonBlank),
@@ -4560,22 +4650,30 @@ final class PoolSupervisor(
             .map(SupervisorError.DefaultDatabaseMismatch(_))
         // A catalog alias the update moves to QoD's reserved prefix (decision 15); a stored one the
         // update leaves as it is, in any case, keeps taking updates.
+        val aliasMoved =
+          ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(merged.metastore)) !=
+            ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(td.metastore))
         val reservedAlias =
           TenantDb
             .reservedAliasError(merged.metastore)
-            .filter(_ =>
-              ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(merged.metastore)) !=
-                ai.starlake.sql.IdentifierFold.fold(TenantDb.catalogAlias(td.metastore))
-            )
+            .filter(_ => aliasMoved)
             .map(SupervisorError.ReservedName(_))
         // Only a row the update moves: one stored in a shared folder keeps taking other updates.
         lazy val folderTaken =
           Option.when(dataPathOf(merged) != dataPathOf(td))(ownFolderTaken(merged)).flatten
+        val takenAlias =
+          takenCatalogName(merged)
+            .filter(_ => aliasMoved)
+            .map(msg => SupervisorError.InvalidArgument(s"invalid: $msg"))
         (
           choice,
           TenantDb.validateSafety(merged),
-          refused
+          TenantDb
+            .metadataSchemaChangeError(td, merged)
+            .map(msg => SupervisorError.InvalidArgument(s"invalid: $msg"))
+            .orElse(refused)
             .orElse(reservedAlias)
+            .orElse(takenAlias)
             .orElse(defaultDatabaseMismatch)
             .orElse(blockedByUpdate)
             .orElse(folderTaken)
@@ -4705,7 +4803,8 @@ final class PoolSupervisor(
               // since it may create the database.
               val movesOntoQodServer = merged.kind == TenantDbKind.DuckLake &&
                 !TenantDb.onDefaultServer(td.metastore, defaultMetastore) &&
-                TenantDb.onDefaultServer(merged.metastore, defaultMetastore)
+                TenantDb.onDefaultServer(merged.metastore, defaultMetastore) &&
+                !TenantDb.opensExistingCatalog(merged)
               val provisioned: IO[Either[SupervisorError, Unit]] =
                 if movesOntoQodServer then
                   IO.blocking(
@@ -5685,7 +5784,9 @@ final class PoolSupervisor(
             case Some(p)                     =>
               val updated = p.copy(suspended = false)
               val cleared = state.copy(suspended = false)
-              IO.blocking {
+              (IO.blocking {
+                // Before the pool reads as running, which it does from here with no node yet.
+                wakes.put(key, None)
                 store.upsertPool(updated)
                 poolRows.put(updated.id, updated)
                 pools.put(key, cleared)
@@ -5696,8 +5797,18 @@ final class PoolSupervisor(
                  else IO.unit) *>
                 IO.delay(
                   events.emit(ManagerEvent.PoolResumed(key.tenant, key.tenantDb, key.pool, reason))
-                ).as(Right(updated))
+                ).as(Right(updated)))
+                .guarantee(IO.delay { wakes.put(key, Some(System.nanoTime())); () })
     }))
+
+  /** Whether the pool is waking, or woke less than `window` ago, as this replica saw it: while a
+    * wake it runs is under way, and from the end of that wake, or from the restore that showed a
+    * peer's. The nodes of such a pool may not be listed yet, or be listed and not serve yet, so the
+    * edge holds a statement for them rather than refuse it (`FlightSqlRouter.resolveSnapshot`). A
+    * pool that never slept, as far as this replica saw, did not wake.
+    */
+  def wokenWithin(key: PoolKey, window: scala.concurrent.duration.FiniteDuration): Boolean =
+    wakes.get(key).exists(_.forall(ended => System.nanoTime() - ended < window.toNanos))
 
   /** Remove the pool entirely: stop every node, then delete the pool and its node rows and forget
     * it in memory. The only path that deletes a pool; [[stopPool]] merely scales it to 0.
@@ -5761,6 +5872,7 @@ final class PoolSupervisor(
         }
         pools.remove(key)
         pendingReasons.remove(key)
+        wakes.remove(key)
         poolIdByKey.remove(key)
         leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
         publish.topologyChanged()
@@ -7633,7 +7745,12 @@ object PoolSupervisor:
   /** Why a tenant-db's pools are not started: what disagrees, and the operator's ways out, most
     * likely first (none when the reason carries its own, as an encryption mismatch does).
     */
-  final case class BlockReason(reason: String, fixes: List[String]):
+  final case class BlockReason(
+      reason: String,
+      fixes: List[String],
+      /** [[reason]] without what only a superuser is told. */
+      forTenant: Option[String] = None
+  ):
     def sentence: String =
       if fixes.isEmpty then reason else s"$reason. Fix: ${fixes.mkString("; or ")}"
 
@@ -7851,12 +7968,14 @@ object PoolSupervisor:
       }
       s"qod database update --tenant ${shellWord(tenant)} --name ${shellWord(td.name)} " +
         args.mkString(" ")
+    val in =
+      TenantDb.metadataSchema(td.metastore).fold("")(s => s" in Postgres schema '$s'")
     val derived =
       td.dataPath.isEmpty && !td.metastore.contains("dataPath") && rootDataPath.nonEmpty
     if derived then
       val reason =
         s"its dataPath $effective, derived from the manager's default data path " +
-          s"(QOD_DUCKLAKE_DATA_PATH = $rootDataPath), is not the path its DuckLake catalog " +
+          s"(QOD_DUCKLAKE_DATA_PATH = $rootDataPath), is not the path its DuckLake catalog$in " +
           s"recorded, $recorded"
       val viaEnv =
         if lastSegment(recorded) == td.name then
@@ -7867,14 +7986,14 @@ object PoolSupervisor:
       BlockReason(reason, viaEnv.toList :+ viaRow :+ shared)
     else if td.dataPath.isEmpty then
       BlockReason(
-        s"its metastore dataPath $effective is not the path its DuckLake catalog recorded, " +
+        s"its metastore dataPath $effective is not the path its DuckLake catalog$in recorded, " +
           recorded,
         List(s"if the data moved, point the database at it: ${pin(plainMetastore)}", shared)
       )
     else
       BlockReason(
-        s"its dataPath $effective, set when it was created, is not the path its DuckLake catalog " +
-          s"recorded, $recorded",
+        s"its dataPath $effective, set when it was created, is not the path its DuckLake " +
+          s"catalog$in recorded, $recorded",
         List(shared)
       )
 

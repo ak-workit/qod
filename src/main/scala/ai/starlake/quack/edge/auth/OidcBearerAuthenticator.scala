@@ -19,8 +19,9 @@ import java.util.Date
   * verifying signatures against the provider's JWKS endpoint.
   *
   * Uses Nimbus JOSE+JWT's DefaultJWTProcessor with a caching, rate-limited JWK source, which
-  * refreshes the JWK set for key rotation support. The set is read by
-  * [[OidcBearerAuthenticator.jwksRetriever]], under a size limit and a deadline.
+  * refreshes the JWK set for key rotation support. The set is read by `retriever`, under a size
+  * limit and a deadline: [[OidcBearerAuthenticator.jwksRetriever]] for a URL the operator chose,
+  * [[OidcBearerAuthenticator.tenantJwksRetriever]] for a tenant admin's.
   */
 class OidcBearerAuthenticator(
     val providerName: String,
@@ -28,7 +29,8 @@ class OidcBearerAuthenticator(
     val expectedIssuer: String,
     val expectedAudience: String,
     roleClaim: String,
-    groupsLookup: Option[String => Set[String]] = None
+    groupsLookup: Option[String => Set[String]] = None,
+    retriever: ResourceRetriever = OidcBearerAuthenticator.jwksRetriever
 ) extends BearerAuthProvider,
       LazyLogging:
 
@@ -36,7 +38,7 @@ class OidcBearerAuthenticator(
 
   private val jwkSource: JWKSource[SecurityContext] =
     JWKSourceBuilder
-      .create[SecurityContext](URI.create(jwksUrl).toURL(), OidcBearerAuthenticator.jwksRetriever)
+      .create[SecurityContext](URI.create(jwksUrl).toURL(), retriever)
       .build()
 
   private val jwtProcessor: DefaultJWTProcessor[SecurityContext] =
@@ -221,7 +223,38 @@ object OidcBearerAuthenticator extends LazyLogging:
         logger.warn(s"JWKS read failed: $why")
         throw new IOException(JwksUnavailable)
 
-  private[edge] val jwksRetriever: ResourceRetriever =
+  private[quack] val jwksRetriever: ResourceRetriever =
     retrieverOver((request, cap, timeoutMs, what, exchanges, redirects) =>
       BoundedHttp.send(request, cap, timeoutMs, what, exchanges, redirects, secret = None)
     )
+
+  private val MaxRedirects = 5
+
+  private val RedirectStatuses = Set(301, 302, 303, 307, 308)
+
+  /** [[jwksRetriever]] for a key set a tenant admin chose: `guard` is asked for the URL and for
+    * every redirect hop, so the hops are followed here and not by the JDK, under the same rules (5
+    * at most, never from https to http) and one deadline over all of them.
+    */
+  private[quack] def tenantJwksRetriever(guard: TenantIssuerGuard): ResourceRetriever =
+    retrieverOver { (request, cap, timeoutMs, what, exchanges, _) =>
+      val guarded  = guard.guarded(exchanges)
+      val deadline = System.nanoTime() + timeoutMs * 1000000L
+
+      def hop(uri: URI, redirects: Int): Either[String, (Int, String)] =
+        val left = (deadline - System.nanoTime()) / 1000000L
+        if left <= 0 then Left(s"$what request timed out after $timeoutMs ms")
+        else
+          val get = HttpRequest.newBuilder(uri).GET().build()
+          BoundedHttp.sendHop(get, cap, left, what, guarded).flatMap {
+            case (code, Some(location), body) if RedirectStatuses(code) =>
+              val next = uri.resolve(location)
+              val down =
+                uri.getScheme.equalsIgnoreCase("https") && !next.toString.startsWith("https:")
+              if redirects >= MaxRedirects || down then Right((code, body))
+              else hop(next, redirects + 1)
+            case (code, _, body) => Right((code, body))
+          }
+
+      hop(request.uri, 0)
+    }

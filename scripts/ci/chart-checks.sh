@@ -7,6 +7,9 @@
 # on (QOD_K8S_QUACK_PORT, from quackNode.port), at the default and at another value (#419). The
 # removed networkPolicy.nodePortRange and a QOD_K8S_QUACK_PORT set through env must be refused, and so
 # must a quackNode.port of 65535, which leaves no exchange port above it.
+#
+# The manager must have a startup probe: a single manager opens its port only once its catalogs are
+# initialized and its nodes started, and the liveness probe alone would restart it meanwhile.
 set -euo pipefail
 
 chart=deploy/charts/quack-on-demand
@@ -65,6 +68,31 @@ refused() { # <message fragment> <extra helm args...>
   echo "ok: refused $*"
 }
 
+# The manager container's startup probe, as "<path> <port> <seconds allowed>", or "none".
+startup() { # <want> <extra helm args...>
+  want=$1
+  shift
+  got=$(helm template qod "$chart" "${base[@]}" "$@" | "${PYTHON:-python3}" -I -c '
+import sys, yaml
+found = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment"]
+assert len(found) == 1, len(found)
+managers = [c for c in found[0]["spec"]["template"]["spec"]["containers"] if "livenessProbe" in c]
+assert len(managers) == 1, len(managers)
+p = managers[0].get("startupProbe")
+print("none" if p is None else "%s %s %s" % (
+    p["httpGet"]["path"], p["httpGet"]["port"], p["periodSeconds"] * p["failureThreshold"]))
+')
+  if [ "$got" != "$want" ]; then
+    echo "FAIL: startup probe with '$*': $got (want $want)" >&2
+    exit 1
+  fi
+  echo "ok: startup probe with '$*': $got"
+}
+
+startup "/health rest-ui 1800"
+startup "/health rest-ui 3600" --set probes.startup.failureThreshold=720
+# As with values kept from a release without it (helm upgrade --reuse-values), and to turn it off.
+startup none --set probes.startup=null
 expect 8080
 expect 9090 --set quackNode.port=9090
 refused "networkPolicy.nodePortRange was removed" --set networkPolicy.nodePortRange.from=8080

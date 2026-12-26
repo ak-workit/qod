@@ -44,6 +44,10 @@ on:
       - '.github/workflows/quack-node-snapshot.yml'
   workflow_dispatch:
 
+# A job that writes says so itself.
+permissions:
+  contents: read
+
 concurrency:
   group: quack-node-snapshot-${{ github.ref }}
   cancel-in-progress: true

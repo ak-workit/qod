@@ -5,7 +5,8 @@ name: snapshot
 #                      platforms. The jar and the image bundle its Linux and macOS binaries (git
 #                      tracks none); qod-node-windows-assets uploads its Windows ones to the
 #                      snapshot pre-release.
-#   1. publish-jar   - assembly uber-jar -> Sonatype OSSRH snapshots
+#   1. publish-jar   - assembly uber-jar -> the snapshot pre-release, with one smaller jar per
+#                      platform cut from it (platform_jars.py), and -> Sonatype OSSRH snapshots
 #                      (https://s01.oss.sonatype.org/content/repositories/snapshots/ai/starlake/...)
 #   2. docker-build  - multi-arch Docker image (linux/amd64 + linux/arm64),
 #                      pushed by digest to Docker Hub `starlakeai/quack-on-demand`.
@@ -41,6 +42,10 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+
+# A job that writes says so itself.
+permissions:
+  contents: read
 
 # Cancel any in-flight snapshot for the same ref so a fresh push doesn't
 # leave two parallel publishes racing each other into OSSRH/Docker Hub.
@@ -141,7 +146,7 @@ jobs:
         run: scripts/release/stage-qod-node-binaries.sh "$RUNNER_TEMP/qod-node"
 
       - name: Set up Temurin 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -179,7 +184,7 @@ jobs:
           QOD_WITH_WINDOWS_NATIVE: 'true'
         run: sbt -no-colors update clean publish
 
-      - name: Upload snapshot jar to the rolling GitHub pre-release
+      - name: Upload the snapshot jars to the rolling GitHub pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -197,6 +202,7 @@ jobs:
           # downloading mid-publish).
           cp "$src" quack-on-demand-assembly-snapshot.jar
           shasum -a 256 quack-on-demand-assembly-snapshot.jar > quack-on-demand-assembly-snapshot.jar.sha256
+          python3 scripts/release/platform_jars.py --out . quack-on-demand-assembly-snapshot.jar
           printf '%s %s %s\n' "$version" "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > VERSION
           if ! gh release view snapshot >/dev/null 2>&1; then
             gh release create snapshot --prerelease --title "snapshot" \
@@ -205,6 +211,8 @@ jobs:
           gh release upload snapshot --clobber \
             quack-on-demand-assembly-snapshot.jar \
             quack-on-demand-assembly-snapshot.jar.sha256 \
+            quack-on-demand-assembly-snapshot-*.jar \
+            quack-on-demand-assembly-snapshot-*.jar.sha256 \
             VERSION
 
   # -----------------------------------------------------------------------

@@ -32,9 +32,9 @@ final case class OidcCallbackResult(
 )
 
 /** Server-side authorization-code flow for admin-UI SSO. Provider-agnostic: endpoints come from
-  * `OidcEndpointResolver` (OIDC Discovery). `httpExchange` (token endpoint POST) and
-  * `buildValidator` (JWKS id_token validation) are injected so the unit suite runs without network
-  * or a live IdP.
+  * `OidcEndpointResolver` (OIDC Discovery). `httpExchange` (token endpoint POST),
+  * `tenantHttpExchange` (the same for a tenant's issuer) and `buildValidator` (JWKS id_token
+  * validation) are injected so the unit suite runs without network or a live IdP.
   */
 class OidcSsoService(
     resolver: OidcEndpointResolver,
@@ -43,6 +43,7 @@ class OidcSsoService(
     roleClaim: String,
     publicBaseUrlOf: () => String,
     httpExchange: (String, String) => Either[String, String],
+    tenantHttpExchange: (String, String) => Either[String, String],
     buildValidator: OidcEndpoints => OidcBearerAuthenticator,
     nowMillis: () => Long = () => System.currentTimeMillis()
 ) extends LazyLogging:
@@ -115,7 +116,8 @@ class OidcSsoService(
                 s"&redirect_uri=${enc(publicBaseUrlOf() + CALLBACK_PATH)}" +
                 s"&client_id=${enc(ep.clientId)}&client_secret=${enc(ep.clientSecret)}" +
                 s"&code_verifier=${enc(verifier)}"
-              httpExchange(ep.tokenUrl, form).left
+              val exchange = if ep.tenantChosen then tenantHttpExchange else httpExchange
+              exchange(ep.tokenUrl, form).left
                 .map(_ => OidcSsoError.IdpError)
                 .flatMap { body =>
                   JsonField.first(body, "id_token").toRight(OidcSsoError.IdpError).flatMap {

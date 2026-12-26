@@ -691,3 +691,22 @@ def test_perform_stop_sweeps_the_demo_store_last_and_survives_its_failure(monkey
     stop_cmd.perform_stop()
     assert log == ["manager", "pg", "store"]
     assert "could not sweep the demo S3 store" in capsys.readouterr().err
+
+
+def test_sweep_also_stops_a_server_left_on_an_unfinished_copy(tmp_path, monkeypatch):
+    from qod_cli.commands import stop as stop_cmd
+
+    pgdata = tmp_path / "pg" / "pgdata"
+    _write_pidfile(pgdata, "4242\n")
+    _write_pidfile(tmp_path / "pg" / "pgdata-18.partial", "4343\n")
+    _write_pidfile(tmp_path / "pg" / "pgdata-14", "4444\n")  # a backup: never looked at
+    monkeypatch.setattr(stop_cmd, "_embedded_pgdata_dir", lambda: pgdata)
+
+    killed = []
+    stop_cmd.sweep_orphaned_embedded_postgres(
+        is_alive=lambda pid: True,
+        process_name=lambda pid: "postgres" if pid != 4242 else "vim",
+        terminate=killed.append,
+        echo=lambda line: None,
+    )
+    assert killed == [4343]

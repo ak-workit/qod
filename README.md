@@ -148,7 +148,7 @@ qod pool set-split --tenant acme --db sales --pool bi --split   # off by default
 # QOD_SPLIT_ENABLED=false on the manager keeps every pool on one node, whatever its setting
 ```
 
-- **Only when it pays.** The manager asks a node for DuckDB's own optimized plan, prices one node against the best distributed plan from the tables' sizes and rates it learns from past runs, and splits only when one node is predicted to take at least 5 s and the split to be at least 1.5 times faster. Everything else runs on one node, as before.
+- **Only when it pays.** The manager asks a node for DuckDB's own optimized plan, prices one node against the best distributed plan from the tables' sizes and what past runs measured of them, and splits only when one node is predicted to take at least 5 s and the split to be at least 1.5 times faster. Everything else runs on one node, as before.
 - **Same answer, same rights.** Every task runs as the caller, under the caller's grants and row and column policies, and every task reads the same DuckLake snapshot. A run that fails before its first result byte reruns the statement on one node: the client loses time, never an answer.
 - **Visible.** In the console, a distributed statement's detail shows its stage graph (operators, cuts, exchanges and the bytes they moved) above a timeline of every task on every node; `qod history run <id>` prints the same profile.
 
@@ -225,7 +225,8 @@ uvx qod@latest serve                         # a fresh, empty DuckLake to load i
 One command provisions a tenant, a database, and a pool around the target, then
 prints the JDBC / ADBC / ODBC strings. The control plane runs on a bundled
 embedded Postgres under your user data dir, and it persists: restart and
-everything is still there. To add a second database beside the first, give it its
+everything is still there. After an upgrade that bundles a newer PostgreSQL, the
+first start moves it there and keeps the old folder beside it. To add a second database beside the first, give it its
 own pool, since the default one, `bi`, already serves the first:
 `qod serve ./other.duckdb --pool other`.
 

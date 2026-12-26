@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.HandshakeBound
+import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.adapter.QuackError
 import ai.starlake.quack.model.StatementKind
 import cats.effect.IO
 import cats.effect.std.Mutex
@@ -22,7 +23,8 @@ import scala.collection.concurrent.TrieMap
   * ([[ai.starlake.quack.edge.policy.StatementExcerpt]]). `retire` ends the router's registration of
   * a statement served in full (its kill handle and its deadline) and leaves the link open for the
   * drain grace: a kill or a time limit then has nothing to stop, and must not end a client
-  * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q).
+  * transaction the statement no longer runs in (GHSA-5px6-7m8w-p99q). `failed` tells the router of
+  * the error that ended the answer ([[ai.starlake.quack.edge.Routed]]).
   */
 final case class QuackStatement(
     link: QuackNodeLink,
@@ -31,7 +33,8 @@ final case class QuackStatement(
     clientQueryId: Long,
     close: () => Unit,
     excerptWithheld: Boolean,
-    retire: () => Unit = () => ()
+    retire: () => Unit = () => (),
+    failed: QuackError => Option[RouterFailure] = _ => None
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val pendingCommit: AtomicBoolean                = new AtomicBoolean(false)
@@ -41,6 +44,11 @@ final case class QuackStatement(
     * finishing it later interrupts nothing more.
     */
   val stopped: AtomicBoolean = new AtomicBoolean(false)
+
+  /** The error the client read when it ended this statement's answer: the first one, as what the
+    * node says after it is about a connection already closed.
+    */
+  val failure: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
 
 /** One client connection to the front door: the bound principal, the client's hello (its protocol
   * generation and DuckDB version drive what the relay may forward), the heartbeat lease, the
@@ -57,6 +65,12 @@ final class QuackSession(
 ):
   val current: AtomicReference[Option[QuackStatement]]         = new AtomicReference(None)
   val txLink: AtomicReference[Option[(String, QuackNodeLink)]] = new AtomicReference(None)
+
+  /** The [[QuackStatement.failure]] of the last statement to leave `current`. A client fetches and
+    * sends data from several threads and shows the first error any of them reads, so each reads
+    * this one, not that the result is closed.
+    */
+  val lastFailure: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
 
   /** The text of the client's latest PREPARE: what an error relayed for it may echo, which the
     * front door leaves as written ([[QuackFrontDoor]]'s `shownToSession`).

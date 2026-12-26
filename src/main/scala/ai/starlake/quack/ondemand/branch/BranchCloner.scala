@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.branch
 
-import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
+import ai.starlake.quack.model.TenantDb
+import ai.starlake.quack.ondemand.{DuckLakeInitializer, PgJdbcUrl, PgTls}
 import ai.starlake.quack.ondemand.runtime.NodePaths
 import com.typesafe.scalalogging.LazyLogging
 import org.postgresql.PGConnection
@@ -39,7 +40,8 @@ final class BranchCloner(
     pgPort: String,
     pgUser: String,
     pgPassword: String,
-    tls: PgTls = PgTls.fromEnv()
+    tls: PgTls = PgTls.fromEnv(),
+    metadataSchema: Option[String] = None
 ) extends LazyLogging:
 
   Class.forName("org.postgresql.Driver")
@@ -64,9 +66,12 @@ final class BranchCloner(
       // A first read pins the snapshot for the rest of the transaction.
       val pinned =
         for
-          schema <- metaSchema(src).toRight(
-            s"database '$parentDb' holds no DuckLake metadata (ducklake_metadata missing)"
-          )
+          schema <- DuckLakeInitializer
+            .catalogSchema(src, Some(metadataSchema.getOrElse("public")))
+            .toRight(
+              s"database '$parentDb' holds no DuckLake metadata (ducklake_metadata missing" +
+                s"${metadataSchema.fold("")(s => s" in schema '$s'")})"
+            )
           fork <- maxSnapshot(src, schema).toRight(s"database '$parentDb' has no snapshots")
         yield (schema, fork)
       pinned.flatMap((schema, fork) =>
@@ -110,17 +115,6 @@ final class BranchCloner(
         catch case NonFatal(_) => ()
         Left(s"clone failed: ${e.getMessage}")
     finally dst.close()
-
-  private def metaSchema(c: Connection): Option[String] =
-    val ps = c.prepareStatement(
-      "SELECT table_schema FROM information_schema.tables WHERE table_name = 'ducklake_metadata' " +
-        "ORDER BY (table_schema = 'public') DESC LIMIT 1"
-    )
-    try
-      val rs = ps.executeQuery()
-      try if rs.next() then Some(rs.getString(1)) else None
-      finally rs.close()
-    finally ps.close()
 
   private def maxSnapshot(c: Connection, schema: String): Option[Long] =
     val st = c.createStatement()
@@ -286,12 +280,15 @@ final class BranchCloner(
     finally st.close()
 
 object BranchCloner:
-  /** Build from a resolved DuckLake metastore map (`pgHost`, `pgPort`, `pgUser`, `pgPassword`). */
+  /** Build from a resolved DuckLake metastore map (`pgHost`, `pgPort`, `pgUser`, `pgPassword`,
+    * `metadataSchema`). The branch keeps the parent's schema name.
+    */
   def apply(meta: Map[String, String], tls: PgTls = PgTls.fromEnv()): BranchCloner =
     new BranchCloner(
       pgHost = meta.getOrElse("pgHost", "localhost"),
       pgPort = meta.getOrElse("pgPort", "5432"),
       pgUser = meta.getOrElse("pgUser", "postgres"),
       pgPassword = meta.getOrElse("pgPassword", ""),
-      tls = tls
+      tls = tls,
+      metadataSchema = TenantDb.metadataSchema(meta)
     )

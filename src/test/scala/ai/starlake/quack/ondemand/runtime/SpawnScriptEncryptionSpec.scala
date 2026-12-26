@@ -57,6 +57,7 @@ private trait SpawnScriptTempDir extends BeforeAndAfterEach:
 
 /** The DuckLake ATTACH option naming the catalog password's temporary secret. */
 private val CatalogSecretParam = "METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'}"
+private val CreateParam        = "CREATE_IF_NOT_EXISTS getvariable('qod_create_catalog')"
 
 class SpawnScriptEncryptionSpec extends AnyFlatSpec with Matchers with SpawnScriptTempDir:
 
@@ -83,7 +84,7 @@ class SpawnScriptEncryptionSpec extends AnyFlatSpec with Matchers with SpawnScri
       "pgUser"     -> "u",
       "pgPassword" -> "p"
     )
-    sql should include(s"(DATA_PATH '$dataPath', $CatalogSecretParam);")
+    sql should include(s"(DATA_PATH '$dataPath', $CatalogSecretParam, $CreateParam);")
     sql should not include "ENCRYPTED"
   }
 
@@ -98,7 +99,7 @@ class SpawnScriptEncryptionSpec extends AnyFlatSpec with Matchers with SpawnScri
       "pgUser"     -> "u",
       "pgPassword" -> "p"
     )
-    sql should include(s"(DATA_PATH '$dataPath', ENCRYPTED, $CatalogSecretParam);")
+    sql should include(s"(DATA_PATH '$dataPath', ENCRYPTED, $CatalogSecretParam, $CreateParam);")
     sql should include("INSTALL httpfs;")
     sql should include("LOAD httpfs;")
     sql.indexOf("INSTALL httpfs") should be < sql.indexOf("ENCRYPTED")
@@ -157,7 +158,7 @@ class SpawnScriptEncryptionWindowsSpec extends AnyFlatSpec with Matchers with Sp
       "pgUser"     -> "u",
       "pgPassword" -> "p"
     )
-    sql should include(s"(DATA_PATH '$dataPath', $CatalogSecretParam);")
+    sql should include(s"(DATA_PATH '$dataPath', $CatalogSecretParam, $CreateParam);")
     sql should not include "ENCRYPTED"
   }
 
@@ -173,7 +174,7 @@ class SpawnScriptEncryptionWindowsSpec extends AnyFlatSpec with Matchers with Sp
       "pgUser"     -> "u",
       "pgPassword" -> "p"
     )
-    sql should include(s"(DATA_PATH '$dataPath', ENCRYPTED, $CatalogSecretParam);")
+    sql should include(s"(DATA_PATH '$dataPath', ENCRYPTED, $CatalogSecretParam, $CreateParam);")
     sql should include("INSTALL httpfs;")
     sql should include("LOAD httpfs;")
     sql.indexOf("INSTALL httpfs") should be < sql.indexOf("ENCRYPTED")

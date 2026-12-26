@@ -50,7 +50,8 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       memoryBytes: Option[Long] = Some(64L << 30),
       node: NodeReport = NodeReport(0, None, "none", None, None, None),
       autoApprove: Boolean = true,
-      source: Option[String] = Some("10.0.0.1")
+      source: Option[String] = Some("10.0.0.1"),
+      protocol: Option[Int] = Some(FleetServerStore.RequiredNodeProtocol)
   ): Heartbeat =
     Heartbeat(
       name,
@@ -63,7 +64,8 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
       memoryBytes,
       node,
       sourceAddr = source,
-      autoApprove = autoApprove
+      autoApprove = autoApprove,
+      nodeProtocol = protocol
     )
 
   def assignment(nodeId: String): FleetAssignment =
@@ -239,6 +241,27 @@ trait FleetServerStoreBehaviour { this: AnyFlatSpec & Matchers =>
     }
 
     val ssd = Map("disktype" -> "ssd")
+
+    it should "claim only a server reporting this release's node protocol" in withStore { h =>
+      val s       = h.store
+      val current = FleetServerStore.RequiredNodeProtocol
+      s.recordHeartbeat(hb("old", protocol = Some(current - 1))); h.backdate("old", 2)
+      s.recordHeartbeat(hb("silent", protocol = None)); h.backdate("silent", 1)
+      // Neither runs this release's node, whatever its labels or memory: NoneUpgraded, judged
+      // before the selector and the memory.
+      s.claim(assignment("n1"), 30, None) shouldBe Left(ClaimMiss.NoneUpgraded)
+      s.claim(assignment("n1"), 30, Some(1L << 50), ssd) shouldBe Left(ClaimMiss.NoneUpgraded)
+      s.claimReplacing(assignment("n1"), 30, None) shouldBe Left(ClaimMiss.NoneUpgraded)
+      s.get("old").get.nodeProtocol shouldBe Some(current - 1)
+      s.get("silent").get.nodeProtocol shouldBe None
+      // A current server is claimed, though the others joined first.
+      s.recordHeartbeat(hb("new"))
+      s.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("new")
+      // Upgraded, the old one is claimed again.
+      s.recordHeartbeat(hb("old"))
+      s.claim(assignment("n2"), 30, None).map(_.name) shouldBe Right("old")
+      s.get("silent").get.assignedNodeId shouldBe None
+    }
 
     it should "claim only a server whose labels contain the selector" in withStore { h =>
       val s = h.store
@@ -1098,7 +1121,8 @@ class HeartbeatSpec extends AnyFlatSpec with Matchers:
         None,
         NodeReport(0, None, "none", None, None, None),
         sourceAddr = None,
-        autoApprove = true
+        autoApprove = true,
+        nodeProtocol = Some(ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol)
       )
     }
 

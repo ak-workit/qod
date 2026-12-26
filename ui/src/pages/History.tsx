@@ -16,7 +16,7 @@ import type { TrendBucketEntry, StatementHistoryRowEntry } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { useTenantScope } from '../nav/TenantScope';
 import { StatementTable } from '../components/StatementTable';
-import { StatementDrawer } from '../components/StatementDrawer';
+import { StatementDrawer } from '../components/LazyStatementDrawer';
 
 // Granularity thresholds: ranges <= 48 h use per-hour buckets, else per-day.
 type Range = '1h' | '24h' | '7d' | '30d';

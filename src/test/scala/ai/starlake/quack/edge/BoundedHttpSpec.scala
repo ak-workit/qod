@@ -643,6 +643,47 @@ class BoundedHttpSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll w
     exchanges.available shouldBe 2
   }
 
+  it should "send nothing to a URL its check refuses, and give the permits back" in {
+    val exchanges = new BoundedHttp.Exchanges(2)
+    val server    = new MalformedServer(Array.emptyByteArray)
+    try
+      val asked   = new AtomicReference[java.net.URI]()
+      val checked = exchanges.checkedBy { uri => asked.set(uri); Left("not there") }
+      send(getFrom(server.base + "/x"), 1000, 5000L, "probe", checked) shouldBe Left("not there")
+      asked.get shouldBe java.net.URI.create(server.base + "/x")
+      server.connections shouldBe 0
+      exchanges.available shouldBe 2
+    finally server.close()
+    send(get("/small"), 1000, 5000L, "probe", exchanges.checkedBy(_ => Right(())))
+      .map(_._1) shouldBe Right(200)
+  }
+
+  it should "run a slow check under the permits of all and within the deadline" in {
+    val exchanges = new BoundedHttp.Exchanges(1)
+    val release   = new CountDownLatch(1)
+    val checked   = exchanges.checkedBy { _ => release.await(); Right(()) }
+    val slow      = new AtomicReference[(Either[String, (Int, String)], Long)]()
+    val waiting   =
+      new Thread(() => slow.set(timed(send(get("/small"), 1000, 1000L, "probe", checked))))
+    waiting.setDaemon(true)
+    waiting.start()
+    try
+      eventually(exchanges.available shouldBe 0)
+      send(get("/small"), 1000, 1000L, "probe", checked) shouldBe Left(BoundedHttp.Busy)
+      waiting.join(15000L)
+      slow.get._1 shouldBe Left("probe request timed out after 1000 ms, resolving its host")
+      slow.get._2 should be < 5000L
+      exchanges.available shouldBe 1
+    finally release.countDown()
+  }
+
+  it should "count the time of its check against the deadline of the exchange" in {
+    val exchanges    = new BoundedHttp.Exchanges(2).checkedBy { _ => Thread.sleep(700L); Right(()) }
+    val (answer, ms) = timed(send(get("/slow-start"), 1000, 1500L, "probe", exchanges))
+    answer.left.getOrElse("") should startWith("probe request timed out after ")
+    ms should (be >= 1400L and be < 2100L)
+  }
+
   it should "answer Busy at once, starting no thread and asking nobody, while every permit is taken" in {
     val exchanges = new BoundedHttp.Exchanges(1)
     val hanging   = new MalformedServer(Array.emptyByteArray) // reads the request, never answers

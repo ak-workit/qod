@@ -10,7 +10,8 @@ import java.util.concurrent.ConcurrentHashMap
   * [[ExchangeRates.MinBytes]] (a smaller one measures its statement's start, not the network);
   * [[CostModel.DefaultExchangeBytesPerSec]] until a pool has one. Per replica and in memory: a
   * restart, or another replica, starts from the default. The stage overhead stays fixed. With
-  * `learning` off (`QOD_SPLIT_LEARN=false`) every pool stays at the default.
+  * `learning` off (`QOD_SPLIT_LEARN`, off by default) every pool stays at the default. A task's
+  * duration covers its scan and joins too, so the rate reads low for a task that scans.
   */
 final class ExchangeRates(
     default: Double = CostModel.DefaultExchangeBytesPerSec,

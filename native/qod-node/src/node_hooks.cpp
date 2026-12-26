@@ -95,6 +95,15 @@ unique_ptr<const BaseSecret> UserSecret(const UserCredential &credential) {
 	return std::move(secret);
 }
 
+//! What the planner and optimizer hooks share: the identity checks and the decision callback.
+struct Gate : std::enable_shared_from_this<Gate> {
+	std::shared_ptr<NodeAuthz> authz;
+	PlanDecider decider;
+};
+
+void CheckUnboundGrants(ClientContext &context, Gate *gate, const Installed *installed, SQLStatement &statement,
+                        const ErrorData &error);
+
 //! The principal installed on one connection by its qod_session calls. It stays for the
 //! connection's life: a later handle may only refresh it (RefreshRefusal).
 class SessionState : public ClientContextState {
@@ -330,6 +339,7 @@ public:
 	void QueryBegin(ClientContext &context) override {
 		std::lock_guard<std::mutex> guard(lock_);
 		query_active_ = true;
+		undecided_ = false;
 		pending_.reset();
 		answer_ = nullptr;
 #ifdef QOD_NODE_ENGINE
@@ -369,17 +379,35 @@ public:
 	}
 #endif
 
-	//! A statement that failed to bind, for a principal that is neither superuser nor system: the
-	//! call-name walk's refusal replaces the binder's error, which can quote the value of a call DuckDB
-	//! folded while binding (CONTRACT Addendum 4 item 32). DuckDB rethrows its own error otherwise
+	//! The gate this connection's statements are decided by (CheckUnboundGrants).
+	void SetGate(std::shared_ptr<Gate> gate) {
+		std::lock_guard<std::mutex> guard(lock_);
+		gate_ = std::move(gate);
+	}
+
+	//! The replica gave no verdict on the current statement's plan (it is away, or this is a dry run).
+	void RecordUndecided() {
+		std::lock_guard<std::mutex> guard(lock_);
+		undecided_ = true;
+	}
+
+	//! A statement that failed to bind or was refused, for a principal that is neither superuser nor
+	//! system. The call-name walk's refusal replaces the error, which can quote the value of a call
+	//! DuckDB folded while binding (CONTRACT Addendum 4 item 32); else the grant check on the tables it
+	//! names does (CheckUnboundGrants). DuckDB rethrows its own error otherwise
 	//! (ClientContext::CreatePreparedStatement).
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
 		bool judged;
+		bool undecided;
 		NodeAuthz *authz;
+		std::shared_ptr<Gate> gate;
 		{
 			std::lock_guard<std::mutex> guard(lock_);
 			judged = installed_ && !current_.principal.superuser && !current_.principal.system;
 			authz = authz_;
+			gate = gate_;
+			undecided = undecided_;
+			undecided_ = false;
 		}
 		if (judged) {
 			try {
@@ -391,6 +419,13 @@ public:
 					authz->Stats().local_refusals++;
 				}
 				throw;
+			}
+			// A refusal the node made alone is checked too: made after binding, it says that every column
+			// named exists. A plan the replica gave no verdict on is not asked about again.
+			if (error.Type() != ExceptionType::PERMISSION || !undecided) {
+				Installed installed;
+				auto current = authz && Snapshot(authz->Now(), installed);
+				CheckUnboundGrants(context, gate.get(), current ? &installed : nullptr, statement, error);
 			}
 		}
 		return RebindQueryInfo::DO_NOT_REBIND;
@@ -458,6 +493,8 @@ private:
 	//! The node's checks (its clock), set at the first install; outlives the connection.
 	NodeAuthz *authz_ = nullptr;
 	bool query_active_ = false;
+	std::shared_ptr<Gate> gate_;
+	bool undecided_ = false;
 	//! The current statement's facts-call answer, if it is one (RecordAnswer).
 	const LogicalOperator *answer_ = nullptr;
 	std::optional<Admitted> pending_;
@@ -490,12 +527,6 @@ struct AuthzScalarInfo : public ScalarFunctionInfo {
 	explicit AuthzScalarInfo(std::shared_ptr<NodeAuthz> authz_p) : authz(std::move(authz_p)) {
 	}
 	std::shared_ptr<NodeAuthz> authz;
-};
-
-//! What the planner and optimizer hooks share: the identity checks and the decision callback.
-struct Gate {
-	std::shared_ptr<NodeAuthz> authz;
-	PlanDecider decider;
 };
 
 struct GatePlannerInfo : public PlannerExtensionInfo {
@@ -806,6 +837,10 @@ void ScreenFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto refusal = authz.Screen(connection_id.GetValue<string>(), text, &recorded);
 		if (refusal.empty() && !recorded.handle.empty()) {
 			refusal = ScreenContent(state.GetContext(), authz, recorded, text);
+			if (!refusal.empty()) {
+				// The one place a content refusal leaves the screen, so every one is marked.
+				refusal += RefusedMarker(authz.NodeKey(), recorded.nonce);
+			}
 		}
 		if (!refusal.empty()) {
 			throw PermissionException(refusal);
@@ -1000,16 +1035,66 @@ std::string RefusalMessage(const DecideResult &decided, const NodeAuthz &authz, 
 	return "QoD: " + unavailable + ", retry" + rest + UnavailableMarker(authz.NodeKey(), nonce);
 }
 
-//! The verdict on `described` for `installed`: a local allow for a superuser or system principal,
-//! else the decider's (from Task 7's cache or the issuing replica). Throws the refusal.
-Admitted Decide(Gate &gate, const Installed &installed, const Described &described) {
-	Admitted admitted {
-	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
-	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
-	    installed.task,        installed.stage};
-	if (installed.principal.superuser || installed.principal.system) {
-		return admitted;
+//! The refusals of a described statement that need no verdict: writes to a table under a policy, writes to
+//! a read-only catalog, a reserved catalog's name.
+void RefuseLocally(const Described &described, const Installed &installed) {
+	auto privileged = installed.principal.superuser || installed.principal.system;
+	// One parse and object walk for both policy kinds, with one schema-DDL rule.
+	if (!privileged && (!installed.row_policies.empty() || !installed.column_policies.empty())) {
+		auto description = ParseJson(described.canonical);
+		for (auto &object : description.Get("objects", JsonValue::Kind::ARRAY).array) {
+			auto access = object.Get("access", JsonValue::Kind::STRING).string;
+			auto kind = object.Get("kind", JsonValue::Kind::STRING).string;
+			// RLS governs table rows, not unrelated catalog objects. CREATE OR REPLACE
+			// also describes the old entry's drop, so it remains protected.
+			if (access == "read" || access == "create" || (kind != "table" && kind != "schema")) {
+				continue;
+			}
+			auto &catalog = object.Get("catalog", JsonValue::Kind::STRING).string;
+			auto &schema = object.Get("schema", JsonValue::Kind::STRING).string;
+			auto &name = object.Get("name", JsonValue::Kind::STRING).string;
+			auto schema_ddl = object.Get("kind", JsonValue::Kind::STRING).string == "schema" &&
+			                  (access == "drop" || access == "alter");
+			for (auto &policy : installed.row_policies) {
+				if (RowPolicyMatches(policy, catalog, schema, schema_ddl ? policy.table : name)) {
+					throw PermissionException("QoD: writes to a row-policy table require write-check policies, "
+					                          "which node RLS does not yet support");
+				}
+			}
+			for (auto &policy : installed.column_policies) {
+				if (ColumnPolicyMatches(policy, catalog, schema, schema_ddl ? policy.table : name)) {
+					throw PermissionException(
+					    "QoD: writes to a column-policy table are not supported in native CLS");
+				}
+			}
+		}
 	}
+	// Decision 24: a read-only catalog refuses every principal's writes, superusers and the manager
+	// itself included, before the verdict the statement holds, the node's verdict cache or the replica.
+	auto read_only = ReadOnlyRefusal(described.written_catalogs, installed.read_only);
+	if (!read_only.empty()) {
+		throw PermissionException(read_only);
+	}
+	// QoD's own catalog names (node protocol 13), which only the manager's own statements (the system
+	// principal) use, refused to every other principal before any verdict.
+	auto reserved = ReservedCatalogRefusal(described.catalogs, installed.principal.system);
+	if (!reserved.empty()) {
+		throw PermissionException(reserved);
+	}
+}
+
+//! Counts `error` as a refusal the node made alone (decision 26), before any verdict.
+void CountLocalRefusal(NodeAuthz &authz, const PermissionException &error) {
+	auto reason = std::string(error.what());
+	if (reason.find("row-policy") != std::string::npos || reason.find("row policy") != std::string::npos ||
+	    reason.find("row policies") != std::string::npos) {
+		authz.Stats().row_policy_refusals++;
+	}
+	authz.Stats().local_refusals++;
+}
+
+//! The request for the replica's verdict on `described`.
+DecideCall PlanCall(const Installed &installed, const Described &described) {
 	DecideCall call;
 	call.replica = installed.replica;
 	call.handle = installed.handle;
@@ -1018,8 +1103,73 @@ Admitted Decide(Gate &gate, const Installed &installed, const Described &describ
 	call.principal = installed.principal;
 	call.policy_version = installed.policy_version;
 	call.ctx = installed.ctx;
-	auto result = gate.decider(call);
+	return call;
+}
+
+//! Said in place of an error when the statement's tables could not all be checked: it quotes nothing.
+constexpr const char *kUncheckedError =
+    "QoD: the statement failed, and the tables it reads could not be checked against your grants";
+
+//! For a statement DuckDB could not bind, or one that was refused: asks the decision a bound plan would
+//! get, on the tables and views its text names, and throws the refusal. So a column that exists and one
+//! that does not answer alike, and the binder's error, which lists a table's columns and types, reaches
+//! only a principal allowed those tables. `installed` is null when no principal is current.
+void CheckUnboundGrants(ClientContext &context, Gate *gate, const Installed *installed, SQLStatement &statement,
+                        const ErrorData &error) {
+	auto failed_to_bind = error.Type() != ExceptionType::PERMISSION;
+	auto unbound = DescribeUnbound(context, statement);
+	// A refused plan was judged on what it reads. The names alone would answer for today's table, not the
+	// one at the snapshot.
+	if (!failed_to_bind && unbound.unsure) {
+		return;
+	}
+	if (gate && installed && unbound.described) {
+		// As a plan of these tables would be refused, without a verdict.
+		try {
+			RefuseLocally(*unbound.described, *installed);
+		} catch (PermissionException &refusal) {
+			if (failed_to_bind) {
+				CountLocalRefusal(*gate->authz, refusal);
+			}
+			throw;
+		}
+		auto result = gate->decider(PlanCall(*installed, *unbound.described));
+		if (result.status != DecideResult::Status::Allow) {
+			if (result.status == DecideResult::Status::Refuse && result.retryable) {
+				return;
+			}
+			throw PermissionException(RefusalMessage(result, *gate->authz, installed->nonce));
+		}
+	}
+	// DuckLake's error for a snapshot that does not exist names no table or column.
+	if (error.Type() == ExceptionType::INVALID_INPUT && error.RawMessage().rfind("No snapshot found at ", 0) == 0) {
+		return;
+	}
+	auto unchecked = unbound.unsure || (unbound.described && (!gate || !installed));
+	if (unchecked && failed_to_bind) {
+		if (gate) {
+			gate->authz->Stats().local_refusals++;
+		}
+		throw PermissionException(kUncheckedError);
+	}
+}
+
+//! The verdict on `described` for `installed`: a local allow for a superuser or system principal,
+//! else the decider's (from Task 7's cache or the issuing replica). Throws the refusal.
+Admitted Decide(Gate &gate, const Installed &installed, const Described &described, SessionState *session) {
+	Admitted admitted {
+	    described.fingerprint, installed.principal.id, installed.policy_version, installed.ctx,
+	    kNeverExpires,         installed.read_only,    installed.row_policies,   installed.column_policies,
+	    installed.task,        installed.stage};
+	if (installed.principal.superuser || installed.principal.system) {
+		return admitted;
+	}
+	auto result = gate.decider(PlanCall(installed, described));
 	if (result.status != DecideResult::Status::Allow) {
+		// Only a dry run's refusal is retryable.
+		if (session && (result.status != DecideResult::Status::Refuse || result.retryable)) {
+			session->RecordUndecided();
+		}
 		throw PermissionException(RefusalMessage(result, *gate.authz, installed.nonce));
 	}
 	// Capped as the verdict cache caps it (VerdictCache::Put): a far-future expiry (an OPA tenant's
@@ -1038,6 +1188,7 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		throw PermissionException(kNoPrincipal);
 	}
 	if (IsPrelude(plan)) {
+		session->SetGate(gate.shared_from_this());
 		session->AdmitPrelude();
 		return;
 	}
@@ -1079,64 +1230,18 @@ void Enforce(ClientContext &context, Gate &gate, LogicalOperator &plan) {
 		}
 		described = Describe(context, plan, installed.principal, text ? &*text : nullptr, &installed.row_policies,
 		                     &installed.column_policies);
-		// One parse and object walk for both policy kinds, with one schema-DDL rule.
-		if (!privileged && (!installed.row_policies.empty() || !installed.column_policies.empty())) {
-			auto description = ParseJson(described.canonical);
-			for (auto &object : description.Get("objects", JsonValue::Kind::ARRAY).array) {
-				auto access = object.Get("access", JsonValue::Kind::STRING).string;
-				auto kind = object.Get("kind", JsonValue::Kind::STRING).string;
-				// RLS governs table rows, not unrelated catalog objects. CREATE OR REPLACE
-				// also describes the old entry's drop, so it remains protected.
-				if (access == "read" || access == "create" || (kind != "table" && kind != "schema")) {
-					continue;
-				}
-				auto &catalog = object.Get("catalog", JsonValue::Kind::STRING).string;
-				auto &schema = object.Get("schema", JsonValue::Kind::STRING).string;
-				auto &name = object.Get("name", JsonValue::Kind::STRING).string;
-				auto schema_ddl = object.Get("kind", JsonValue::Kind::STRING).string == "schema" &&
-				                  (access == "drop" || access == "alter");
-				for (auto &policy : installed.row_policies) {
-					if (RowPolicyMatches(policy, catalog, schema, schema_ddl ? policy.table : name)) {
-						throw PermissionException("QoD: writes to a row-policy table require write-check policies, "
-						                          "which node RLS does not yet support");
-					}
-				}
-				for (auto &policy : installed.column_policies) {
-					if (ColumnPolicyMatches(policy, catalog, schema, schema_ddl ? policy.table : name)) {
-						throw PermissionException(
-						    "QoD: writes to a column-policy table are not supported in native CLS");
-					}
-				}
-			}
-		}
-		// Decision 24: a read-only catalog refuses every principal's writes, superusers and the manager
-		// itself included, before the verdict the statement holds, the node's verdict cache or the replica.
-		auto read_only = ReadOnlyRefusal(described.written_catalogs, installed.read_only);
-		if (!read_only.empty()) {
-			throw PermissionException(read_only);
-		}
-		// QoD's own catalog names (node protocol 13), which only the manager's own statements (the system
-		// principal) use, refused to every other principal before any verdict.
-		auto reserved = ReservedCatalogRefusal(described.catalogs, installed.principal.system);
-		if (!reserved.empty()) {
-			throw PermissionException(reserved);
-		}
+		RefuseLocally(described, installed);
 		if (!privileged) {
 			RefuseForeignCopyFunction(context, plan);
 		}
 	} catch (PermissionException &error) {
-		auto reason = std::string(error.what());
-		if (reason.find("row-policy") != std::string::npos || reason.find("row policy") != std::string::npos ||
-			reason.find("row policies") != std::string::npos)
-			gate.authz->Stats().row_policy_refusals++;
-		// Decision 26: a refusal the node made alone, before any verdict.
-		gate.authz->Stats().local_refusals++;
+		CountLocalRefusal(*gate.authz, error);
 		throw;
 	}
 	if (session->Covers(described.fingerprint)) {
 		return;
 	}
-	session->Admit(Decide(gate, installed, described), plan);
+	session->Admit(Decide(gate, installed, described, session.get()), plan);
 }
 
 #ifdef QOD_NODE_ENGINE
@@ -1194,6 +1299,7 @@ void PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		// them here, and leave later refusals to Enforce so every refusal increments once.
 		try {
 			if (!privileged) {
+				QualifyViewTables(context, *statement.plan);
 				ApplyColumnPolicies(context, input.binder, statement.plan, installed.column_policies);
 				ApplyRowPolicies(context, statement.plan, installed.row_policies,
 							 [&](const RowPolicy &p, const std::string &cause) {

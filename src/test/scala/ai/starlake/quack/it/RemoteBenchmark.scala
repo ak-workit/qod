@@ -477,7 +477,7 @@ final class RemoteBenchmark(r: Remote, token: String, log: String => Unit) exten
     )
     if r.expect == Expect.Pinned && learned(bases).nonEmpty then
       failure += s"decisions used learned rates (${learned(bases).mkString(", ")}): run a pinned " +
-        "pass on a manager started with QOD_SPLIT_LEARN=false"
+        "pass on a manager started without QOD_SPLIT_LEARN=true"
     verdicts.collect { case (n, Verdict.Fail(why)) => failure += s"$n: ${why.mkString("; ")}" }
     val noted = r.suite match
       case Suite.Tpch  => Nil

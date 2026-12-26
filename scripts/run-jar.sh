@@ -3,7 +3,8 @@
 # Run the quack-on-demand manager from the assembly uber-jar.
 #
 # One knob, QOD_VERSION, picks where the jar comes from:
-#   unset / latest    - download the latest GitHub release asset
+#   unset / latest    - download the latest GitHub release's jar for this
+#                       platform (its full jar when it has none)
 #                       (github.com/starlake-ai/quack-on-demand/releases),
 #                       cache it under $JAR_CACHE_DIR, run `java -jar`.
 #   <version>         - download that exact release (e.g. QOD_VERSION=0.3.2).
@@ -636,35 +637,53 @@ else
     [[ "$local_sha" == "$remote_sha" ]]
   }
 
+  # The platform whose own jar this host runs (JAR_PLATFORMS in the qod CLI's
+  # launcher.py); nothing for a host that has only the full jar.
+  jar_platform() {
+    case "$(uname -s)-$(uname -m)" in
+      Linux-x86_64)              echo linux-x86_64 ;;
+      Linux-aarch64|Linux-arm64) echo linux-aarch64 ;;
+      Darwin-arm64)              echo osx-aarch64 ;;
+    esac
+  }
+
+  # fetch_jar <release URL> <version|snapshot> - sets JAR to the release's jar,
+  # downloaded unless the cached one is current: this host's own platform's jar,
+  # else the full one, which is all a release made before platform jars has.
+  # Only a 404 says so; after any other failure the full jar, about twice the
+  # size, would not come down either.
+  fetch_jar() {
+    local base_url="$1" label="$2" platform name code
+    local names=("${ASSEMBLY}-${label}.jar")
+    platform="$(jar_platform)"
+    [[ -z "$platform" ]] || names=("${ASSEMBLY}-${label}-${platform}.jar" "${names[@]}")
+    for name in "${names[@]}"; do
+      JAR="$JAR_CACHE_DIR/$name"
+      if jar_is_current "$JAR" "$base_url/$name.sha256"; then
+        echo "$label cached (sha256 matches GitHub); skipping download."
+        return 0
+      fi
+    done
+    for name in "${names[@]}"; do
+      JAR="$JAR_CACHE_DIR/$name"
+      echo "downloading $name from GitHub releases..."
+      code="$(curl -fsSL -w '%{http_code}' "$base_url/$name" -o "$JAR" 2>/dev/null)" && return 0
+      [[ "$code" == 404 ]] || return 1
+    done
+    return 1
+  }
+
   if [[ -z "$version" ]]; then
     # Resolution failed -> reuse local jar if present, else build.
     use_local_jar_or_build
   elif [[ "$version" == "snapshot" ]]; then
-    base_url="https://github.com/${GH_REPO}/releases/download/snapshot"
-    JAR="$JAR_CACHE_DIR/${ASSEMBLY}-snapshot.jar"
-    jar_url="$base_url/${ASSEMBLY}-snapshot.jar"
-    if jar_is_current "$JAR" "${jar_url}.sha256"; then
-      echo "snapshot cached (sha256 matches GitHub); skipping download."
-    else
-      echo "downloading latest snapshot from GitHub releases..."
-      if ! curl -fsSL "$jar_url" -o "$JAR" 2>/dev/null; then
-        echo "WARN: snapshot download failed (has snapshot.yml published the rolling pre-release yet?); falling back to local jar / build." >&2
-        use_local_jar_or_build
-      fi
+    if ! fetch_jar "https://github.com/${GH_REPO}/releases/download/snapshot" snapshot; then
+      echo "WARN: snapshot download failed (has snapshot.yml published the rolling pre-release yet?); falling back to local jar / build." >&2
+      use_local_jar_or_build
     fi
-  else
-    base_url="https://github.com/${GH_REPO}/releases/download/v${version}"
-    JAR="$JAR_CACHE_DIR/${ASSEMBLY}-${version}.jar"
-    jar_url="$base_url/${ASSEMBLY}-${version}.jar"
-    if jar_is_current "$JAR" "${jar_url}.sha256"; then
-      echo "release $version cached (sha256 matches GitHub); skipping download."
-    else
-      echo "downloading $version from GitHub releases..."
-      if ! curl -fsSL "$jar_url" -o "$JAR" 2>/dev/null; then
-        echo "WARN: release download failed; falling back to local jar / build." >&2
-        use_local_jar_or_build
-      fi
-    fi
+  elif ! fetch_jar "https://github.com/${GH_REPO}/releases/download/v${version}" "$version"; then
+    echo "WARN: release download failed; falling back to local jar / build." >&2
+    use_local_jar_or_build
   fi
 fi
 

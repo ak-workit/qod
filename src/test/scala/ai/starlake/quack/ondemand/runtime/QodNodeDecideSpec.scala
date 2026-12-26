@@ -129,6 +129,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
 
   private val AllTables =
     user("u-mia", "qod_all_tables", RolePermission("p-all", "r-all", "*", "*", "*", "ALL"))
+  private val Superuser =
+    EffectiveSet(RbacUser("u-root", None, "root", "admin"), Nil, Nil, Nil, Nil)
   private val OtherDb =
     user("u-ned", "elsewhere", RolePermission("p-else", "r-else", "acme_other", "*", "*", "ALL"))
 
@@ -252,6 +254,76 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   "a tenant user without a grant on the database" should "be refused by the decision pipeline" in {
     as(OtherDb, MemoryPool, "SELECT v FROM t") shouldBe
       Left("Permission Error: QoD: user:u-ned lacks grants on memory.main.t:read")
+  }
+
+  /** The error `who`'s `sql` gets on the memory pool's node, worded as the router reads it, and
+    * whether the router books it as a denial (FlightSqlRouter.readNodeError).
+    */
+  private def refusal(who: EffectiveSet, sql: String): (Boolean, String) =
+    val principal = NodePrincipal.of(Some(who), MemoryPool, DecidePurpose.Live)
+    val answer    = LiveQodNode.lines(
+      client
+        .query(
+          node.endpoint,
+          node.token,
+          routed(MemoryPool, sql),
+          None,
+          () => keys.prelude(node.node.copy(poolKey = MemoryPool), principal)
+        )
+        .unsafeRunSync()
+    )
+    val plain = FlightSqlRouter.plainRefusal(
+      answer.left.getOrElse(fail(s"expected an error, got $answer"))
+    )
+    val screened = keys.marksRefused(node.nodeId, principal, plain)
+    (
+      FlightSqlRouter.isNodeRefusal(plain, screened),
+      ai.starlake.quack.edge.authz.NodeHandles.withoutMarkers(plain)
+    )
+
+  private val Screened = "Invalid Input Error: Authorization callback failed: "
+
+  "a refusal" should "be told from a user's error() with the same words" in {
+    val secrets = "SELECT * FROM duckdb_secrets()"
+    val lacks   = "Permission Error: QoD: user:u-ned lacks grants on memory.main.t:read"
+    refusal(OtherDb, "SELECT v FROM t") shouldBe (true, lacks)
+    val (denied, text) = refusal(AllTables, secrets)
+    denied shouldBe true
+    text should startWith(s"${Screened}Permission Error: QoD: ")
+    // Word for word the screen's own, in the statement and in a view another user reads.
+    val forged = text.stripPrefix("Invalid Input Error: ").replace("'", "''")
+    refusal(AllTables, s"SELECT error('$forged')") shouldBe (false, text)
+    refusal(AllTables, s"SELECT error('$lacks')") shouldBe
+      (false, s"Invalid Input Error: $lacks")
+    as(AllTables, MemoryPool, s"CREATE VIEW trap AS SELECT error('$forged') AS v") shouldBe
+      a[Right[?, ?]]
+    val reader =
+      user("u-rae", "reader", RolePermission("p-rae", "r-rae", "*", "main", "trap", "RO"))
+    try refusal(reader, "SELECT * FROM trap") shouldBe (false, text)
+    finally as(AllTables, MemoryPool, "DROP VIEW trap")
+  }
+
+  it should "be read as one when errors_as_json is on" in {
+    val lacks   = "Permission Error: QoD: user:u-ned lacks grants on memory.main.t:read"
+    val secrets = "SELECT * FROM duckdb_secrets()"
+    val plain   = refusal(AllTables, secrets)
+    // A user's own, for the session.
+    refusal(OtherDb, "SET errors_as_json = true; SELECT v FROM t") shouldBe (true, lacks)
+    // The node's, which a tenant admin's initSql may set: the screen's refusals are JSON then too.
+    val root = NodePrincipal.of(Some(Superuser), MemoryPool, DecidePurpose.Live)
+    raw(root, "SET GLOBAL errors_as_json = true") shouldBe a[Right[?, ?]]
+    try
+      refusal(OtherDb, "SELECT v FROM t") shouldBe (true, lacks)
+      refusal(AllTables, secrets) shouldBe plain
+      val forged = "SELECT error('Authorization callback failed: Permission Error: QoD: x')"
+      refusal(AllTables, forged)._1 shouldBe false
+    finally raw(root, "RESET GLOBAL errors_as_json") shouldBe a[Right[?, ?]]
+  }
+
+  it should "be one for a superuser too, whom the screen refuses a reserved catalog" in {
+    val (denied, text) = refusal(Superuser, "SELECT * FROM __qod_x.main.t")
+    text should include("QoD: catalog __qod_x is reserved")
+    denied shouldBe true
   }
 
   /** `sql` as `principal` on the memory pool's node, without the router's USE prelude. */
@@ -584,29 +656,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   }
 
   "a data file's location" should "be refused to a tenant user and read by a superuser" in {
-    val mia      = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
-    val refusals = List(
-      // DuckLake's filename virtual column: each row's data file, a full URL.
-      "SELECT filename FROM lake.main.filed"                                -> "filename column",
-      "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'" -> "filename column",
-      // A reference the describer meets after the scan: correlated, LATERAL, unnest.
-      "SELECT (SELECT f.filename) FROM lake.main.filed f"                   -> "filename column",
-      "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s" -> "filename column",
-      "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"       -> "filename column",
-      // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
-      "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
-        "DuckLake catalog metadata",
-      "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
-      "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
-      "SELECT current_setting('s3_endpoint')"                             -> "superuser"
-    )
-    for (sql, why) <- refusals do
-      withClue(sql) {
-        val out = raw(mia, sql)
-        out.isLeft shouldBe true
-        out.left.toOption.get should include(why)
-      }
-    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
+    val mia = NodePrincipal.of(Some(AllTables), MemoryPool, DecidePurpose.Live)
+    // `*.*.*` covers no attached catalog: mia holds no grant on the lake, this user reads it.
     val reader = NodePrincipal.of(
       Some(
         user("u-lia", "lake_reader", RolePermission("p-lake", "r-lake", "lake", "*", "*", "RO"))
@@ -614,6 +665,35 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       MemoryPool,
       DecidePurpose.Live
     )
+    def refused(principal: NodePrincipal, sql: String, why: String): Unit =
+      withClue(sql) {
+        val out = raw(principal, sql)
+        out.isLeft shouldBe true
+        out.left.toOption.get should include(why)
+      }
+    // DuckLake's filename virtual column: each row's data file, a full URL.
+    for sql <- List(
+        "SELECT filename FROM lake.main.filed",
+        "SELECT count(*) FROM lake.main.filed WHERE filename LIKE '%parquet'",
+        // A reference the describer meets after the scan: correlated, LATERAL, unnest.
+        "SELECT (SELECT f.filename) FROM lake.main.filed f",
+        "SELECT * FROM lake.main.filed f, LATERAL (SELECT f.filename AS x) s",
+        "SELECT x FROM lake.main.filed f, unnest([f.filename]) AS u(x)"
+      )
+    do
+      refused(reader, sql, "filename column")
+      // Without a grant on the table, the grants answer first.
+      refused(mia, sql, "lacks grants on lake.main.filed:read")
+    // The other routes to it: the catalog metadata, the file listing, the secrets, the settings.
+    for (sql, why) <- List(
+        "SELECT value FROM __ducklake_metadata_lake.main.ducklake_metadata WHERE key = 'data_path'" ->
+          "DuckLake catalog metadata",
+        "SELECT data_file FROM ducklake_list_files('lake', 'renamed_docs')" -> "superuser",
+        "SELECT name FROM duckdb_secrets()"                                 -> "superuser",
+        "SELECT current_setting('s3_endpoint')"                             -> "superuser"
+      )
+    do refused(mia, sql, why)
+    // EXPLAIN ANALYZE runs for a tenant user who may read the table, without the files it read.
     raw(reader, "SELECT count(*) FROM lake.main.filed") shouldBe Right(List("2"))
     val analyzed = raw(reader, "EXPLAIN ANALYZE SELECT id FROM lake.main.filed")
     withClue(analyzed) {

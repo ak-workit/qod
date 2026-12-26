@@ -89,11 +89,16 @@ object NodeHandles:
     * `show_tables_expanded` are refused to every principal but a superuser and the system one, and
     * a bare word is never a table function's string argument, and a protocol 14 node admits both
     * (it lists every table name of the catalog to a tenant user, and loops on `summary(<bare
-    * word>)`), so such a node never serves. This keeps an older node unhealthy and never routed to
-    * on every backend (Kubernetes pods and fleet servers are not checked by
-    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * word>)`), so such a node never serves. Version 14 is node protocol 16's: the spawn script that
+    * starts the node attaches a catalog kept in its own Postgres schema (`metadataSchema`) there
+    * and nowhere else, and a protocol 15 node's script ignores the key and attaches the database's
+    * `public` schema, where DuckLake then creates an empty catalog holding the real lake's data
+    * path, so such a node never serves. It also ends no refusal of its parse screen with a
+    * [[refusedMarker]], without which the router books none of them as a denial. This keeps an
+    * older node unhealthy and never routed to on every backend (Kubernetes pods and fleet servers
+    * are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 13
+  val Version: Int = 14
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024
@@ -114,6 +119,11 @@ object NodeHandles:
     * it by more than the node's slack).
     */
   val ClockRefusals: List[String] = List("handle expired", "valid too long")
+
+  /** Part of qod-node's refusal of a handle of another [[Version]] (handle.cpp): the node runs a
+    * release of another node protocol, an older one after an upgrade.
+    */
+  val VersionRefusal: String = "unsupported handle version"
 
   /** qod-node's refusal of a session handle's prelude when it cannot fetch the principal's policy
     * snapshot from the replica that minted the handle (`SessionBind` in node_hooks.cpp: the
@@ -295,6 +305,11 @@ object NodeHandles:
     */
   val UnavailableMarkerLabel: String = "qod-authz-unavailable/v1|"
 
+  /** What the MAC of a parse screen refusal's marker covers before the handle's nonce (qod-node's
+    * kRefusedMarkerLabel): a label of its own, so neither marker passes for the other.
+    */
+  val RefusedMarkerLabel: String = "qod-authz-refused/v1|"
+
   /** The marker qod-node appends to its "authorization unavailable" refusal of a statement that ran
     * under the handle `nonce` names (native/qod-node/src/authz.cpp, UnavailableMarker): one space,
     * then `(qod-retry <nonce>.<mac>)`, `mac` the lowercase hex HMAC-SHA256 under `nodeKey` of
@@ -306,25 +321,52 @@ object NodeHandles:
   def unavailableMarker(nodeKey: Array[Byte], nonce: String): String =
     s" (qod-retry $nonce.${unavailableMac(nodeKey, nonce)})"
 
+  /** The marker qod-node ends every refusal of its parse screen with (RefusedMarker there):
+    * `(qod-refused <nonce>.<mac>)`, made as [[unavailableMarker]] is under [[RefusedMarkerLabel]].
+    * quack wraps that refusal in text a user's `error()` can spell, so the router books it as a
+    * denial only with the marker ([[NodeKeys.marksRefused]]).
+    */
+  def refusedMarker(nodeKey: Array[Byte], nonce: String): String =
+    s" (qod-refused $nonce.${refusedMac(nodeKey, nonce)})"
+
   /** The MAC of [[unavailableMarker]]: 64 lowercase hex digits. */
   def unavailableMac(nodeKey: Array[Byte], nonce: String): String =
-    hex(hmac(nodeKey, (UnavailableMarkerLabel + nonce).getBytes(StandardCharsets.UTF_8)))
+    markerMac(UnavailableMarkerLabel, nodeKey, nonce)
+
+  /** The MAC of [[refusedMarker]]: 64 lowercase hex digits. */
+  def refusedMac(nodeKey: Array[Byte], nonce: String): String =
+    markerMac(RefusedMarkerLabel, nodeKey, nonce)
+
+  private def markerMac(label: String, nodeKey: Array[Byte], nonce: String): String =
+    hex(hmac(nodeKey, (label + nonce).getBytes(StandardCharsets.UTF_8)))
 
   private val UnavailableMarkerPattern = """\(qod-retry ([0-9a-f]{32})\.([0-9a-f]{64})\)""".r
+  private val RefusedMarkerPattern     = """\(qod-refused ([0-9a-f]{32})\.([0-9a-f]{64})\)""".r
 
   /** Every `(qod-retry <nonce>.<mac>)` in `message`, as (nonce, mac), in order. A user's text can
     * hold any number of them; only one qod-node computed can verify.
     */
   def unavailableMarkers(message: String): List[(String, String)] =
-    UnavailableMarkerPattern.findAllMatchIn(message).map(m => (m.group(1), m.group(2))).toList
+    markersOf(UnavailableMarkerPattern, message)
 
-  /** `message` without its [[unavailableMarker]]s (each with the space before it): what a client
-    * and the history read of a refusal the router honored as "authorization unavailable".
+  /** Every `(qod-refused <nonce>.<mac>)` in `message`, as [[unavailableMarkers]] reads its own. */
+  def refusedMarkers(message: String): List[(String, String)] =
+    markersOf(RefusedMarkerPattern, message)
+
+  private def markersOf(
+      pattern: scala.util.matching.Regex,
+      message: String
+  ): List[(String, String)] =
+    pattern.findAllMatchIn(message).map(m => (m.group(1), m.group(2))).toList
+
+  /** `message` without its markers of either kind (each with the space before it): what a client
+    * and the history read of a refusal the router honored by its marker.
     */
-  def withoutUnavailableMarkers(message: String): String =
-    UnavailableMarkerWithSpace.replaceAllIn(message, "")
+  def withoutMarkers(message: String): String =
+    MarkerWithSpace.replaceAllIn(message, "")
 
-  private val UnavailableMarkerWithSpace = (" ?" + UnavailableMarkerPattern.regex).r
+  private val MarkerWithSpace =
+    s" ?(?:${UnavailableMarkerPattern.regex}|${RefusedMarkerPattern.regex})".r
 
   /** `text`, a handle a node presents to this replica, read back: the MAC under `nodeKey`
     * (constant-time, over the payload bytes as sent), then `v`, the node, `exp` (with

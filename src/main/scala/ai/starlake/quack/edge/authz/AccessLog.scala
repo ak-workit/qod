@@ -367,9 +367,9 @@ object AccessLog:
         .exists(_.matches(text))
 
   /** The rule behind a refusal the node made alone, from its whole text after the `QoD: ` prefix:
-    * anything else, a text that only quotes one included, is [[Rule.Node]]. `screened`: it came
-    * from the parse screen, which knows no policy. A user's `error()` can copy that form, so it
-    * never names a policy rule.
+    * anything else, a text that only quotes one included, is [[Rule.Node]]. `screened`: it has the
+    * parse screen's form. The screen knows no policy and a user's `error()` can copy its form (the
+    * router then books no denial), so that form never names a policy rule.
     */
   def nodeRule(text: String, screened: Boolean): Rule =
     NodeTexts

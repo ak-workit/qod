@@ -11,7 +11,8 @@ object PendingDetail:
   private val States = List("pending approval", "drained", "unreachable", "busy", "free")
 
   /** `selector` is the slot's cohort nodeSelector: `none_match` names it, and `none_fits` measures
-    * only the free servers that carry it (the claim's own rule).
+    * only the free servers that carry it (the claim's own rule). `none_upgraded` names the free
+    * servers and the release each reports.
     */
   def describe(
       reason: String,
@@ -25,6 +26,7 @@ object PendingDetail:
       .filter(r => carries(r, selector) && r.memoryBytes.isDefined)
       .maxByOption(_.memoryBytes.get)
     (reason, requiredMemoryBytes, largestFree) match
+      case ("none_upgraded", _, _)                   => noneUpgraded(free)
       case ("none_match", _, _) if selector.nonEmpty => noneMatch(selector, free)
       case ("none_fits", Some(need), Some(big))      =>
         s"needs ${gib(need)}; the largest free server (${big.name}) reports " +
@@ -32,19 +34,34 @@ object PendingDetail:
           "memory request"
       case _ => noneFree(rows, liveness)
 
-  /** Which reason a pool shows when its slots miss for different ones: lower is more pressing. A
-    * label or memory miss needs an operator action; a free-server miss can clear on its own when a
-    * server joins or frees up.
+  /** Which reason a pool shows when its slots miss for different ones: lower is more pressing. An
+    * upgrade, a label or a memory miss needs an operator action; a free-server miss can clear on
+    * its own when a server joins or frees up.
     */
   def precedence(reason: String): Int = reason match
-    case "none_match" => 0
-    case "none_fits"  => 1
-    case "none_free"  => 2
-    case _            => 3
+    case "none_upgraded" => 0
+    case "none_match"    => 1
+    case "none_fits"     => 2
+    case "none_free"     => 3
+    case _               => 4
 
   // The claim's rule (labels @> selector): exact, case-sensitive pairs.
   private def carries(r: FleetServerRow, selector: Map[String, String]): Boolean =
     selector.forall((k, v) => r.labels.get(k).contains(v))
+
+  // A server that reports no node protocol runs a qod fleet join of an earlier release.
+  private def noneUpgraded(free: List[FleetServerRow]): String =
+    val wanted = ai.starlake.quack.ondemand.state.FleetServerStore.RequiredNodeProtocol
+    val listed = free
+      .filterNot(_.nodeProtocol.contains(wanted))
+      .sortBy(_.name)
+      .map(r =>
+        s"${r.name} (qod ${r.qodVersion.getOrElse("unknown")}, node protocol " +
+          s"${r.nodeProtocol.fold("not reported")(_.toString)})"
+      )
+    val shown = if listed.isEmpty then "" else s": ${capped(listed)}"
+    s"no free server runs this release's qod fleet join (node protocol $wanted)$shown: upgrade " +
+      "qod on a server and restart its qod fleet join, or join a server that runs this release"
 
   private def noneMatch(selector: Map[String, String], free: List[FleetServerRow]): String =
     val wanted = FleetLabels.render(selector)

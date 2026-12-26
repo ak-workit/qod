@@ -138,7 +138,11 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         .builder(
           allocator,
           Location.forGrpcInsecure("127.0.0.1", 0),
-          new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+          new FlightProducerImpl(
+            router,
+            preparedIdleTtlSec = 3600L,
+            answerThreads = scala.concurrent.ExecutionContext.fromExecutor(pool)
+          )
         )
         .headerAuthenticator(authenticator)
         .executor(pool)
@@ -268,6 +272,56 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     finally
       through.drop(reset = false)
       client.close()
+  }
+
+  "a FlightSQL client that sends the cancel action" should "stop its cross join on the node" in {
+    assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
+    List(CountSql, RowsSql).foreach { sql =>
+      val (through, client) = connect()
+      val ended             = scala.concurrent.Promise[FlightStatusCode]()
+      val rowsRead          = new java.util.concurrent.atomic.AtomicLong(0)
+      val reader            = new Thread(
+        new Runnable:
+          def run(): Unit =
+            try
+              val stream = client.getStream(ticket(sql))
+              try while stream.next() do rowsRead.addAndGet(stream.getRoot.getRowCount)
+              finally stream.close()
+              ended.success(FlightStatusCode.OK)
+            catch
+              case e: FlightRuntimeException => ended.success(e.status().code())
+              case t: Throwable              => ended.failure(t)
+      )
+      reader.setDaemon(true)
+      reader.start()
+      try
+        val statement = new FlightInfo(
+          new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of()),
+          FlightDescriptor.command(Array.emptyByteArray),
+          java.util.List.of(new FlightEndpoint(ticket(sql))),
+          -1L,
+          -1L
+        )
+        // The second one is cancelled while its rows are read, however long the node takes to them.
+        if sql == RowsSql then eventually(60.seconds)(rowsRead.get > 0) shouldBe true
+        busyThenIdle("cancel action") {
+          val asked  = System.nanoTime()
+          val status = client.cancelFlightInfo(new CancelFlightInfoRequest(statement)).getStatus
+          val took   = (System.nanoTime() - asked) / 1000000L
+          info(s"$status after $took ms")
+          status shouldBe CancelStatus.CANCELLED
+          took should be < 5000L
+          scala.concurrent.Await.result(ended.future, 5.seconds) shouldBe FlightStatusCode.CANCELLED
+          // The node had answered the second one, whose rows were being read.
+          val rows = router.history.snapshot(100).filter(_.sql == sql).map(_.status)
+          rows.head shouldBe "cancelled"
+          if sql == RowsSql then rows.take(2) shouldBe List("cancelled", "ok")
+        }
+        stillServes()
+      finally
+        through.drop(reset = false)
+        client.close()
+    }
   }
 
   "a FlightSQL client whose connection is cut" should "stop a cross join on the node" in {

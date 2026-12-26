@@ -27,7 +27,7 @@ object Dependencies {
   val flightSql   = "org.apache.arrow" % "flight-sql"   % Versions.arrow
   // arrow-memory-unsafe avoids arrow-memory-netty's reflection on Netty
   // internals (PooledByteBufAllocatorL.chunkSize, removed in Netty 4.1.100+).
-  // The K8s mock pulls Vert.x → Netty 4.1.118; unsafe is the only path that
+  // The K8s mock pulls Vert.x → Netty 4.1; unsafe is the only path that
   // satisfies both classpaths.
   val arrowMemoryUnsafe = "org.apache.arrow" % "arrow-memory-unsafe" % Versions.arrow
   // arrow-c-data exposes ArrowArrayStream, which DuckDB JDBC's

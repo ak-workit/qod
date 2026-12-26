@@ -113,7 +113,7 @@ final class ActiveStatementHandlers(
           // Cross-tenant: 404, never 403 (no existence leak across tenants).
           Left((StatusCode.NotFound, ErrorResponse("not_found", s"statement ${req.id} not found")))
         case Some(s) =>
-          killAndRecord(req.id)
+          val killed = killAndRecord(req.id)
           audit.rest(
             apiKey,
             "control-plane",
@@ -122,7 +122,7 @@ final class ActiveStatementHandlers(
             tenant = Some(s.tenant),
             target = Some(req.id)
           )
-          Right(KillStatementResponse("accepted"))
+          Right(KillStatementResponse(if killed then "accepted" else "already-completed"))
         case None if haEnabled =>
           // Another replica may own it: fan out, carrying the caller's tenant scope.
           store.notifyListeners(
@@ -151,7 +151,9 @@ final class ActiveStatementHandlers(
       case Right(kb) =>
         val owned   = registry.list().find(_.id == kb.id)
         val allowed = owned.exists(s => kb.tenants.forall(_.contains(s.tenant)))
-        if allowed then killAndRecord(kb.id, ActiveStatementHandlers.stopApart)
+        if allowed then
+          killAndRecord(kb.id, ActiveStatementHandlers.stopApart)
+          ()
 
   /** Revocation: kill the tokens' running statements and drop their FlightSQL sessions. Runs on the
     * replica that revoked and, through qod_pat_kill, on every other. Each stop runs apart
@@ -177,8 +179,10 @@ final class ActiveStatementHandlers(
   private def killAndRecord(
       id: String,
       runStop: (() => Unit) => Unit = ActiveStatementRegistry.quietly
-  ): Unit =
-    registry.kill(id, runStop).foreach(recordKilled)
+  ): Boolean =
+    val killed = registry.kill(id, runStop)
+    killed.foreach(recordKilled)
+    killed.isDefined
 
   /** The statement time limit's sweep (GHSA-5px6-7m8w-p99q), run every second by `Main`: stops
     * every statement past its deadline as a kill does (the node interrupts it) and records each

@@ -23,6 +23,8 @@
 #   schemaName                         (DuckLake schema under the alias; default `main`.
 #                                       MUST differ from the alias or 2-part identifiers
 #                                       like "$dbName"."customer" resolve as ambiguous.)
+#   metadataSchema                     (optional Postgres schema holding the catalog's ducklake_*
+#                                       tables, DuckLake's METADATA_SCHEMA; `public` when unset)
 #   dataPath                           (DuckLake data files directory)
 #   encrypted                          (`true` for an encrypted database, stamped by the manager)
 #   createDatabase                     (`true` on a DuckLake database of QoD's own Postgres server,
@@ -138,6 +140,7 @@ pgPassword="${pgPassword:-}"
 dbName="${dbName:-db1}"
 catalogAlias="${catalogAlias:-$dbName}"
 schemaName="${schemaName:-main}"
+metadataSchema="${metadataSchema:-}"
 dataPath="${dataPath:-}"
 
 kind="${kind:?kind env var is required (ducklake | duckdb-file | memory)}"
@@ -818,17 +821,27 @@ case "$kind" in
     INIT_SQL+="CREATE OR REPLACE TEMPORARY SECRET qod_catalog_pg (TYPE postgres, PASSWORD '$pg_password_sql');"$'\n'
     INIT_SQL+="ATTACH 'host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS qod_init_pg (TYPE postgres, SECRET qod_catalog_pg);"$'\n'
     INIT_SQL+="SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_lock(hashtext(''qod-ducklake-init:$dbName''))');"$'\n'
+    # A named metadataSchema opens a catalog that is already there. With none named, a catalog is
+    # created only in a database that holds none, in any schema.
+    INIT_SQL+="SET VARIABLE qod_create_catalog = (SELECT * FROM postgres_query('qod_init_pg', 'SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relname = ''ducklake_metadata'' AND relkind IN (''r'', ''p''))'));"$'\n'
     INIT_SQL+="ATTACH 'ducklake:postgres:host=$pgHost port=$pgPort dbname=$dbName user=$pgUser' AS \"$catalogAlias\""$'\n'
+    metadata_schema_sql=""
+    create_sql="CREATE_IF_NOT_EXISTS getvariable('qod_create_catalog')"
+    if [[ -n "$metadataSchema" ]]; then
+      metadata_schema_sql=", METADATA_SCHEMA '$(sql_quote "$metadataSchema")'"
+      create_sql="CREATE_IF_NOT_EXISTS false"
+    fi
     # Nodes attach as-is: the manager's DuckLakeInitializer migrates older catalogs when it
     # initializes them, which the leader does once per process for each database, again only when
     # the database's row changed or its last init did not succeed.
     if [[ "${encrypted:-}" == "true" ]]; then
-      INIT_SQL+="  (DATA_PATH '$data_path_sql', ENCRYPTED$DATA_PATH_OVERRIDE, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});"$'\n'
+      INIT_SQL+="  (DATA_PATH '$data_path_sql', ENCRYPTED$DATA_PATH_OVERRIDE$metadata_schema_sql, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'}, $create_sql);"$'\n'
     else
-      INIT_SQL+="  (DATA_PATH '$data_path_sql'$DATA_PATH_OVERRIDE, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'});"$'\n'
+      INIT_SQL+="  (DATA_PATH '$data_path_sql'$DATA_PATH_OVERRIDE$metadata_schema_sql, METADATA_PARAMETERS MAP {'SECRET': 'qod_catalog_pg'}, $create_sql);"$'\n'
     fi
     INIT_SQL+="SELECT * FROM postgres_query('qod_init_pg', 'SELECT pg_advisory_unlock(hashtext(''qod-ducklake-init:$dbName''))');"$'\n'
     INIT_SQL+=$'DETACH qod_init_pg;\n'
+    INIT_SQL+=$'RESET VARIABLE qod_create_catalog;\n'
     INIT_SQL+=$'DROP SECRET IF EXISTS qod_catalog_pg;\n'
     INIT_SQL+="USE \"$catalogAlias\";"$'\n'
     INIT_SQL+="CREATE SCHEMA IF NOT EXISTS \"$schemaName\";"$'\n'
