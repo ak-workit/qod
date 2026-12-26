@@ -968,9 +968,14 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   /** Every thread parked and the queue read from the pool itself, exact at each step: it holds what
     * the check reads, so at each step a spec knows which side of the limit it is on.
     */
-  private def stalled(h: FlightEdgeHarness.Harness, passwords: ParkingPasswords, queued: Int) =
+  private def stalled(
+      h: FlightEdgeHarness.Harness,
+      passwords: ParkingPasswords,
+      queued: Int,
+      parked: Int = SmallestPool
+  ) =
     soon {
-      passwords.parked.get shouldBe SmallestPool
+      passwords.parked.get shouldBe parked
       h.queuedTasks() shouldBe queued
     }
 
@@ -994,14 +999,22 @@ class FlightEdgeLimitsSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       proven.open("GetFlightInfo", rightPassword)
       proven.await(10000)(proven.lifted) shouldBe true
       passwords.park()
-      // 32 calls: as many on the threads as behind them.
-      (1 to 4).foreach { _ =>
+      // 32 calls: as many on the threads as behind them. Each connection's calls settle before the
+      // next connects: on their way to a thread they all wait for a moment, which can pass the
+      // limit and close the connection that comes then.
+      (1 to 4).foreach { connections =>
         val filling = connect()
         (1 to ConnectionProbation.MaxStreams).foreach(_ =>
           filling.open("GetFlightInfo", rightPassword)
         )
+        val calls = connections * ConnectionProbation.MaxStreams
+        stalled(
+          h,
+          passwords,
+          queued = math.max(0, calls - SmallestPool),
+          parked = math.min(calls, SmallestPool)
+        )
       }
-      stalled(h, passwords, SmallestPool)
       val atTheLimit = connect()
       atTheLimit.await(5000)(atTheLimit.advertisedStreams.nonEmpty) shouldBe true
       atTheLimit.open("GetFlightInfo", rightPassword)
