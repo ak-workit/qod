@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import Login from './pages/Login';
@@ -62,21 +62,6 @@ function SsoError({ code, onRetry }: { code: string; onRetry: () => void }) {
     </div>
   );
 }
-import Audit from './pages/Audit';
-import History from './pages/History';
-import Usage from './pages/Usage';
-import TenantList from './pages/TenantList';
-import PoolDetail from './pages/PoolDetail';
-import Nodes from './pages/Nodes';
-import Servers from './pages/Servers';
-import Catalog from './pages/Catalog';
-import CatalogTableDetail from './pages/CatalogTableDetail';
-import IcebergTableDetail from './pages/IcebergTableDetail';
-import UsersPage, { GroupsPage, RolesPage } from './pages/Users';
-import {
-  AccessControlPage, AuthProviderPage, BranchesPage, DatabasesPage, MaintenancePage, PoolsPage,
-  WorkloadIdentitiesPage,
-} from './pages/TenantPages';
 import { ScopedLayout, usePrincipal } from './nav/TenantScope';
 import { TenantsProvider } from './nav/TenantsContext';
 import { defaultScope, parseScope, SCOPE_CATCH_ALL, scopeRedirect, type Scope } from './nav/scope';
@@ -85,16 +70,41 @@ import TenantSwitcher from './nav/TenantSwitcher';
 import { NAV, visibleNav } from './nav/navModel';
 import { landingPath, layoutFor, platformNavItems, staffNavCtx } from './nav/platformNav';
 import { consoleLinkItems, groupedLinkItems, linksFor, linkViewer, withGroupLinks } from './nav/consoleLinks';
-import LinkPanel from './modules/LinkPanel';
 import { useConsolePages } from './modules/useConsolePages';
-import ModulePage from './modules/ModulePage';
-import Config from './pages/Config';
-import Profile from './pages/Profile';
 import { DEFAULT_PROFILE_SECTION, profileSectionPath } from './pages/profileSections';
-import SecurityAudit from './pages/SecurityAudit';
-import Staff from './pages/Staff';
-import QuickConnect from './pages/QuickConnect';
 import { CONNECT_PATH, QUICK_CONNECT_NAV, adminCatchAll, profileLanding } from './nav/quickConnectNav';
+
+// Each page is a file of its own, loaded when it is first opened (PageBoundary shows it loading, or
+// why it could not be), so a first visit does not wait for the charts or the SQL formatter.
+const Audit = lazy(() => import('./pages/Audit'));
+const History = lazy(() => import('./pages/History'));
+const Usage = lazy(() => import('./pages/Usage'));
+const TenantList = lazy(() => import('./pages/TenantList'));
+const PoolDetail = lazy(() => import('./pages/PoolDetail'));
+const Nodes = lazy(() => import('./pages/Nodes'));
+const Servers = lazy(() => import('./pages/Servers'));
+const Catalog = lazy(() => import('./pages/Catalog'));
+const CatalogTableDetail = lazy(() => import('./pages/CatalogTableDetail'));
+const IcebergTableDetail = lazy(() => import('./pages/IcebergTableDetail'));
+const Config = lazy(() => import('./pages/Config'));
+const Profile = lazy(() => import('./pages/Profile'));
+const SecurityAudit = lazy(() => import('./pages/SecurityAudit'));
+const Staff = lazy(() => import('./pages/Staff'));
+const QuickConnect = lazy(() => import('./pages/QuickConnect'));
+const LinkPanel = lazy(() => import('./modules/LinkPanel'));
+const ModulePage = lazy(() => import('./modules/ModulePage'));
+const users = () => import('./pages/Users');
+const UsersPage = lazy(users);
+const GroupsPage = lazy(() => users().then(m => ({ default: m.GroupsPage })));
+const RolesPage = lazy(() => users().then(m => ({ default: m.RolesPage })));
+const tenantPages = () => import('./pages/TenantPages');
+const DatabasesPage = lazy(() => tenantPages().then(m => ({ default: m.DatabasesPage })));
+const PoolsPage = lazy(() => tenantPages().then(m => ({ default: m.PoolsPage })));
+const MaintenancePage = lazy(() => tenantPages().then(m => ({ default: m.MaintenancePage })));
+const BranchesPage = lazy(() => tenantPages().then(m => ({ default: m.BranchesPage })));
+const AuthProviderPage = lazy(() => tenantPages().then(m => ({ default: m.AuthProviderPage })));
+const WorkloadIdentitiesPage = lazy(() => tenantPages().then(m => ({ default: m.WorkloadIdentitiesPage })));
+const AccessControlPage = lazy(() => tenantPages().then(m => ({ default: m.AccessControlPage })));
 
 /** The Profile page, one section per route (`/settings/profile/<section>`); the bare path opens the
  *  first section. Shared by every layout. */
@@ -304,7 +314,9 @@ function AuthGate() {
 
 export default function App() {
   return (
-    <BrowserRouter basename="/ui">
+    // Without transitions a click shows at once: with them the old page stays, and nothing says
+    // that the new one's file is on its way.
+    <BrowserRouter basename="/ui" useTransitions={false}>
       <AuthProvider>
         <AuthGate />
       </AuthProvider>

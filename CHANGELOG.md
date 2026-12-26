@@ -247,6 +247,11 @@
   start, it was restarted before it was ready, each time again. The chart now has a startup probe that
   allows 30 minutes (`probes.startup`). An upgrade with `--reuse-values` does not get it: set
   `probes.startup.periodSeconds=5`, `timeoutSeconds=5` and `failureThreshold=360`.
+- **The admin console opens faster.** Its files are sent compressed and kept by the browser until the
+  next upgrade, and each page is loaded when it is first opened, so a first visit no longer downloads
+  the charts and the SQL formatter. A page that cannot be loaded or fails now says so and leaves the
+  sidebar working, where the whole console went blank, and a console left open over an upgrade loads
+  itself again.
 
 ### Upgrading
 
