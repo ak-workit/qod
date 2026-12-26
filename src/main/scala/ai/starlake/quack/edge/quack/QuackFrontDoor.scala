@@ -107,8 +107,8 @@ final class QuackFrontDoor(
   private def dispatch(s: QuackSession, f: Frame): IO[Array[Byte]] =
     f.header.msgType match
       case Type.PrepareRequest => s.mutex.lock.surround(prepare(s, f))
-      case Type.DataRequest    => forwardToCurrent(s, f, encodeError("No active data stream"))
-      case Type.FetchRequest   => forwardToCurrent(s, f, encodeError("Result has been closed"))
+      case Type.DataRequest    => forwardToCurrent(s, f, failedOr(s, "No active data stream"))
+      case Type.FetchRequest   => forwardToCurrent(s, f, failedOr(s, "Result has been closed"))
       case Type.CancelRequest | Type.Acknowledgement =>
         forwardToCurrent(s, f, encodeSuccess())
       case Type.HeartbeatRequest =>
@@ -1023,15 +1023,25 @@ final class QuackFrontDoor(
 
   /** What the client reads for an error that ended `st`'s answer, once the router recorded it
     * ([[Routed.failed]]): the node's refusal of a later statement of the request as a refused
-    * PREPARE reads (GHSA-qqfh-fcq4-6fm9), else `relayed`. Before the statement is finished, which
-    * ends its registration.
+    * PREPARE reads (GHSA-qqfh-fcq4-6fm9), else `relayed`; the first such error, when one came
+    * before. Before the statement is finished, which ends its registration.
     */
   private def answerFailed(
       st: QuackStatement,
       error: QuackError,
       relayed: Array[Byte]
   ): Array[Byte] =
-    st.failed(error).fold(relayed)(refused => encodeError(refused.reason))
+    firstFailure(st, st.failed(error).fold(relayed)(refused => encodeError(refused.reason)))
+
+  /** `answer`, kept as what ended `st`'s answer, or the one that did before it. */
+  private def firstFailure(st: QuackStatement, answer: Array[Byte]): Array[Byte] =
+    st.failure.updateAndGet(_.orElse(Some(answer))).getOrElse(answer)
+
+  /** What a FETCH or a SEND_DATA reads when the session has no statement: the error that ended the
+    * last one, else `closed`.
+    */
+  private def failedOr(s: QuackSession, closed: String): Array[Byte] =
+    s.lastFailure.get().getOrElse(encodeError(closed))
 
   private def errorOf(fail: LinkFailure): QuackError = fail match
     case LinkFailure.Permanent(m) => QuackError.Permanent(m)
@@ -1049,7 +1059,7 @@ final class QuackFrontDoor(
       }
     else IO.pure(None)
 
-  private def forwardToCurrent(s: QuackSession, f: Frame, onNone: Array[Byte]): IO[Array[Byte]] =
+  private def forwardToCurrent(s: QuackSession, f: Frame, onNone: => Array[Byte]): IO[Array[Byte]] =
     s.current.get() match
       case None     => IO.pure(onNone)
       case Some(st) =>
@@ -1070,8 +1080,10 @@ final class QuackFrontDoor(
               // link itself stays open for the drain grace (late fetches from the client's other
               // threads must still reach the node), the sweeper releases it.
               commitPending(st).flatMap {
-                case Some(err) => finishStatement(s, st, commit = false).as(encodeError(err))
-                case None      =>
+                case Some(err) =>
+                  val answer = firstFailure(st, encodeError(err))
+                  finishStatement(s, st, commit = false).as(answer)
+                case None =>
                   // Served in full: its registration ends (no kill or time limit reaches a
                   // statement that ran to its end), and its link stays for the drain grace.
                   IO {
@@ -1123,6 +1135,8 @@ final class QuackFrontDoor(
       case QuackFrontDoor.StopRunning.Always             => true)
     if !st.finished.compareAndSet(false, true) then IO.pure(None)
     else
+      // Before the statement goes, as whoever finds none reads it.
+      if s.current.get().exists(_ eq st) then s.lastFailure.set(st.failure.get())
       // Clear only if this statement is still the current one (identity, not Option equality).
       s.current.updateAndGet(cur => if cur.exists(_ eq st) then None else cur)
       val commitIO: IO[Option[String]] = if commit then commitPending(st) else IO.pure(None)
