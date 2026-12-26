@@ -1,0 +1,88 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0074-query-export
+      author: qod
+      # No rollback block: Liquibase inverts createTable, createIndex, addUniqueConstraint and
+      # addForeignKeyConstraint itself, and a written drop reads as one way to the release check.
+      changes:
+        # A tenant's export destinations (issue 495): the object-store folders its users' query
+        # exports go to. The keys are write-only (responses say only whether one is set) and stored
+        # as plain text, like every other secret of the control plane. Names are stored lowercase.
+        # Not on the policy-version trigger: the manager writes exports, so no node verdict reads
+        # this table.
+        - createTable:
+            tableName: qodstate_export_destination
+            columns:
+              - column: { name: id,                type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: tenant_id,         type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_export_destination_tenant, references: 'qodstate_tenant(id)', deleteCascade: true } }
+              - column: { name: name,              type: TEXT, constraints: { nullable: false } }
+              - column: { name: location,          type: TEXT, constraints: { nullable: false } }
+              - column: { name: endpoint,          type: TEXT }
+              - column: { name: region,            type: TEXT }
+              - column: { name: url_style,         type: TEXT }
+              - column: { name: access_key_id,     type: TEXT, constraints: { nullable: false } }
+              - column: { name: secret_access_key, type: TEXT, constraints: { nullable: false } }
+              - column: { name: max_bytes,         type: BIGINT }
+              - column: { name: link_seconds,      type: INTEGER, defaultValueNumeric: 900, constraints: { nullable: false } }
+              - column: { name: created_at,        type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: updated_at,        type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: created_by,        type: TEXT }
+        - sql:
+            sql: "ALTER TABLE qodstate_export_destination ADD CONSTRAINT qodstate_export_destination_id_check CHECK (id ~ '^[0-9a-f]{32}$')"
+        - addUniqueConstraint:
+            tableName:      qodstate_export_destination
+            columnNames:    tenant_id, name
+            constraintName: qodstate_export_destination_name_unique
+        # One query export (issue 495): its caller, its statement, its state and its record. One
+        # running job per user (the partial unique index), so two replicas never both start one.
+        # Deleted 30 days after it ends by the leader's sweep, with its tenant or its user before.
+        - createTable:
+            tableName: qodstate_export_job
+            columns:
+              - column: { name: id,               type: TEXT, constraints: { primaryKey: true, nullable: false } }
+              - column: { name: tenant_id,        type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_export_job_tenant, references: 'qodstate_tenant(id)', deleteCascade: true } }
+              - column: { name: user_id,          type: TEXT, constraints: { nullable: false, foreignKeyName: fk_qodstate_export_job_user, references: 'qodstate_user(id)', deleteCascade: true } }
+              - column: { name: username,         type: TEXT, constraints: { nullable: false } }
+              - column: { name: pat_id,           type: TEXT }
+              - column: { name: destination_id,   type: TEXT }
+              - column: { name: destination_name, type: TEXT, constraints: { nullable: false } }
+              - column: { name: tenant_db,        type: TEXT, constraints: { nullable: false } }
+              - column: { name: pool,             type: TEXT, constraints: { nullable: false } }
+              - column: { name: sql,              type: TEXT, constraints: { nullable: false } }
+              - column: { name: format,           type: TEXT, constraints: { nullable: false } }
+              - column: { name: spreadsheet,      type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
+              - column: { name: status,           type: TEXT, constraints: { nullable: false } }
+              - column: { name: tries,            type: INTEGER, defaultValueNumeric: 1, constraints: { nullable: false } }
+              - column: { name: location,         type: TEXT, constraints: { nullable: false } }
+              - column: { name: upload_id,        type: TEXT }
+              - column: { name: row_count,        type: BIGINT }
+              - column: { name: byte_count,       type: BIGINT }
+              - column: { name: error_code,       type: TEXT }
+              - column: { name: error,            type: TEXT }
+              - column: { name: cancel_requested, type: BOOLEAN, defaultValueBoolean: false, constraints: { nullable: false } }
+              - column: { name: created_at,       type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: heartbeat_at,     type: TIMESTAMP WITH TIME ZONE, defaultValueComputed: "NOW()", constraints: { nullable: false } }
+              - column: { name: finished_at,      type: TIMESTAMP WITH TIME ZONE }
+        - addForeignKeyConstraint:
+            baseTableName:         qodstate_export_job
+            baseColumnNames:       destination_id
+            constraintName:        fk_qodstate_export_job_destination
+            referencedTableName:   qodstate_export_destination
+            referencedColumnNames: id
+            onDelete:              SET NULL
+        - sql:
+            sql: "ALTER TABLE qodstate_export_job ADD CONSTRAINT qodstate_export_job_id_check CHECK (id ~ '^exp-[0-9a-f]{32}$')"
+        - sql:
+            sql: "ALTER TABLE qodstate_export_job ADD CONSTRAINT qodstate_export_job_format_check CHECK (format IN ('csv', 'parquet'))"
+        - sql:
+            sql: "ALTER TABLE qodstate_export_job ADD CONSTRAINT qodstate_export_job_status_check CHECK (status IN ('running', 'succeeded', 'failed', 'cancelled', 'killed'))"
+        - sql:
+            sql: "CREATE UNIQUE INDEX qodstate_export_job_one_running ON qodstate_export_job (user_id) WHERE status = 'running'"
+        - createIndex:
+            tableName: qodstate_export_job
+            indexName: ix_qodstate_export_job_tenant
+            columns:
+              - column: { name: tenant_id }
+              - column: { name: created_at }
+        - sql:
+            sql: "CREATE INDEX ix_qodstate_export_job_finished ON qodstate_export_job (finished_at) WHERE finished_at IS NOT NULL"
