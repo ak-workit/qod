@@ -1,0 +1,70 @@
+package ai.starlake.quack.ondemand.exports
+
+/** The export tables (Liquibase 0074). Every job write but [[insertJob]] applies only to a running
+  * job and says whether it did, so a reaped or finished job is never written again. A destination's
+  * name is stored lowercase ([[ExportDestination.storedName]]): inserts and lookups by name read it
+  * so, whatever case the caller sends.
+  */
+trait ExportStore:
+  /** Insert `d` unless its tenant holds a destination of that name or holds
+    * [[ExportDestination.MaxPerTenant]] already.
+    */
+  def insertDestination(d: ExportDestination): ExportStore.Insert
+
+  /** Replace destination `d.id` of tenant `d.tenantId`; None when that tenant has no such one. The
+    * name, the creation time and the creator stay as stored.
+    */
+  def updateDestination(d: ExportDestination): Option[ExportDestination]
+
+  /** Delete destination `name` of `tenantId` and return it. Jobs keep their record. */
+  def deleteDestination(tenantId: String, name: String): Option[ExportDestination]
+
+  /** `tenantId`'s destinations, by name. */
+  def listDestinations(tenantId: String): List[ExportDestination]
+
+  def destination(tenantId: String, name: String): Option[ExportDestination]
+
+  def destinationById(id: String): Option[ExportDestination]
+
+  /** Insert a running job. False, with nothing written, when its user already runs one. */
+  def insertJob(j: ExportJob): Boolean
+
+  def job(id: String): Option[ExportJob]
+
+  /** Jobs, newest first, of a tenant and or a user (None: any). */
+  def listJobs(tenantId: Option[String], userId: Option[String], limit: Int): List[ExportJob]
+
+  /** Record the multipart upload a try started, so the sweep can abort it. */
+  def startUpload(id: String, uploadId: String): Boolean
+
+  /** Count one more try and forget the previous try's upload. */
+  def nextTry(id: String): Boolean
+
+  def finishJob(id: String, outcome: ExportOutcome): Boolean
+
+  /** Bump the heartbeat of a running job and read its cancel flag. */
+  def heartbeat(id: String): ExportStore.Beat
+
+  def requestCancel(id: String): Boolean
+
+  /** Fail every running job silent for more than `silentSec` seconds (`replica_lost`), and answer
+    * them as reaped, their upload ids kept, so the sweep can abort those uploads.
+    */
+  def reapSilent(silentSec: Int): List[ExportJob]
+
+  /** Delete jobs that ended more than `keepDays` days ago; how many. */
+  def purgeFinished(keepDays: Int): Int
+
+object ExportStore:
+  enum Insert:
+    case Inserted, NameTaken, TooMany
+
+  enum Beat:
+    case Running(cancelRequested: Boolean)
+
+    /** No longer running: ended, reaped or deleted. */
+    case Gone
+
+  val ReplicaLost: String     = "replica_lost"
+  val ReplicaLostText: String =
+    "the manager replica running the export stopped answering; nothing was published"
