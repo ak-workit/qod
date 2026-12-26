@@ -1,0 +1,129 @@
+package ai.starlake.quack.ondemand.exports
+
+import ai.starlake.quack.model.{FederatedSecret, UserS3CredentialRules}
+
+/** What a tenant's export destination may be (issue 495, decision 6), checked on every write.
+  * Location, keys, region, URL style and the endpoint allowlist are a user S3 credential's rules
+  * ([[UserS3CredentialRules]]); a destination is also never a bucket's root, never QoD's managed
+  * storage bucket, and its limits stay within the manager's. Whether it lies in a database's data
+  * folder needs the live data paths: the service checks that. No refusal quotes a key.
+  */
+object ExportDestinationRules:
+
+  val DefaultLinkSeconds: Int = 900
+
+  private val NameRe = "^[a-z0-9][a-z0-9_-]{0,62}$".r
+
+  private val LocationRefusal =
+    "invalid_location" -> ("a destination is s3://<bucket>/<folder>/: a lowercase bucket, whole " +
+      "path segments, no empty, '.' or '..' segment, and no '%', '?', '#', '\\' or glob character")
+
+  final case class Input(
+      name: String,
+      location: String,
+      accessKeyId: String,
+      secretAccessKey: String,
+      region: Option[String] = None,
+      endpoint: Option[String] = None,
+      urlStyle: Option[String] = None,
+      maxBytes: Option[Long] = None,
+      linkSeconds: Option[Int] = None
+  ):
+    override def toString: String =
+      s"Input(name=$name,location=$location,accessKeyId=$accessKeyId," +
+        s"secretAccessKey=${FederatedSecret.RedactedMarker},region=$region,endpoint=$endpoint," +
+        s"urlStyle=$urlStyle,maxBytes=$maxBytes,linkSeconds=$linkSeconds)"
+
+  final case class Accepted(
+      name: String,
+      location: String,
+      accessKeyId: String,
+      secretAccessKey: String,
+      region: Option[String],
+      endpoint: Option[String],
+      urlStyle: Option[String],
+      maxBytes: Option[Long],
+      linkSeconds: Int
+  ):
+    override def toString: String =
+      s"Accepted(name=$name,location=$location,accessKeyId=$accessKeyId," +
+        s"secretAccessKey=${FederatedSecret.RedactedMarker},region=$region,endpoint=$endpoint," +
+        s"urlStyle=$urlStyle,maxBytes=$maxBytes,linkSeconds=$linkSeconds)"
+
+  /** The manager's side: `QOD_USER_S3_ALLOWED_ENDPOINTS` (normalized), `QOD_EXPORT_MAX_BYTES`,
+    * `QOD_EXPORT_MAX_LINK_SEC`, and the managed storage bucket when managed storage is on.
+    */
+  final case class Limits(
+      allowedEndpoints: List[String],
+      maxBytes: Long,
+      maxLinkSec: Int,
+      managedBucket: Option[String]
+  )
+
+  /** A destination name as a request carries it, read as the store keeps it: trimmed, then
+    * [[ExportDestination.storedName]], the one lowercasing rule, so an insert and a lookup by name
+    * never read one name two ways.
+    */
+  def normalizeName(raw: String): String = ExportDestination.storedName(raw.trim)
+
+  def bucketOf(location: String): String = location.stripPrefix("s3://").takeWhile(_ != '/')
+
+  def validate(in: Input, limits: Limits): Either[(String, String), Accepted] =
+    val name = normalizeName(in.name)
+    for
+      _ <- Either.cond(
+        NameRe.matches(name),
+        (),
+        "invalid_name" -> ("a destination name is 1 to 63 lowercase letters, digits, '_' or " +
+          "'-', starting with a letter or a digit")
+      )
+      s3 <- UserS3CredentialRules
+        .validate(
+          UserS3CredentialRules.Input(
+            in.location,
+            in.accessKeyId,
+            in.secretAccessKey,
+            None,
+            in.region,
+            in.endpoint,
+            in.urlStyle
+          ),
+          limits.allowedEndpoints
+        )
+        .left
+        .map((code, msg) => if code == "invalid_scope" then LocationRefusal else (code, msg))
+      _ <- Either.cond(
+        s3.scope.stripPrefix("s3://").count(_ == '/') >= 2,
+        (),
+        "invalid_location" -> ("a destination is a folder of a bucket, never the bucket's root: " +
+          "s3://<bucket>/<folder>/")
+      )
+      _ <- Either.cond(
+        !limits.managedBucket.contains(bucketOf(s3.scope)),
+        (),
+        "managed_bucket" -> "a destination never lies in QoD's managed storage bucket"
+      )
+      maxBytes <- in.maxBytes match
+        case Some(b) if b < 1 || b > limits.maxBytes =>
+          Left(
+            "invalid_max_bytes" -> s"maxBytes is 1 to ${limits.maxBytes} (QOD_EXPORT_MAX_BYTES)"
+          )
+        case other => Right(other)
+      link <- in.linkSeconds.getOrElse(math.min(DefaultLinkSeconds, limits.maxLinkSec)) match
+        case s if s < 0 || s > limits.maxLinkSec =>
+          Left(
+            "invalid_link_seconds" -> (s"linkSeconds is 0 (no links) to ${limits.maxLinkSec} " +
+              "(QOD_EXPORT_MAX_LINK_SEC)")
+          )
+        case s => Right(s)
+    yield Accepted(
+      name,
+      s3.scope,
+      s3.accessKeyId,
+      s3.secretAccessKey,
+      s3.region,
+      s3.endpoint,
+      s3.urlStyle,
+      maxBytes,
+      link
+    )
