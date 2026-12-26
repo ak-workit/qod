@@ -7,6 +7,7 @@ import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.dictionary.Dictionary
 import org.apache.arrow.vector.ipc.ArrowReader
+import org.apache.arrow.vector.types.pojo.{ArrowType, Field, Schema}
 import org.duckdb.DuckDBConnection
 
 import java.nio.file.{Files, Path}
@@ -19,7 +20,41 @@ import scala.util.{Failure, Success, Try}
 /** An Arrow result to a Parquet file of the manager's (issue 495, decision 12), through an
   * in-process DuckDB: `registerArrowStream`, then `COPY ... (FORMAT parquet)` into `dir`, with
   * `dir` the one folder allowed and external access off, set in that order before the registration.
-  * No caller text reaches its statements: the stream's name and the path are the manager's.
+  * The stream's name and the path are the manager's; of the caller's text only column names reach a
+  * statement, each as a quoted identifier with every `"` doubled. Each write opens its own
+  * `jdbc:duckdb:` instance, so one write's settings never reach another's.
+  *
+  * Memory and spills, set before the lock-down as named constants (no setting of the operator's):
+  *   - [[MemoryLimit]] (256 MB), DuckDB's own bound, in native memory outside the JVM heap. Its
+  *     default is 80% of the host (or of the container's cgroup limit on Linux): one wide export
+  *     reached 752 MB of resident memory there. The Arrow input is read where it lies, in the
+  *     routed reader's own allocator, so the bound holds what the writer buffers: measured on this
+  *     path, a 32 MB row group needed at most about 140 MB (rows of 50 KB to 200 KB, compressible
+  *     or not, and 200 narrow columns, in batches of 1024 or 2048 rows), and 128 MB was too little
+  *     for compressible wide rows; 256 MB leaves that much again. Four exports at once
+  *     (`QOD_EXPORT_MAX_CONCURRENT`'s default) take at most 1 GiB of native memory as DuckDB counts
+  *     it, and 64 (its maximum) 16 GiB.
+  *   - [[RowGroupBytes]] (`ROW_GROUP_SIZE_BYTES '32MB'`): without it the writer buffers a whole
+  *     122880-row group before it writes any, which for rows of 2 KB already passes 256 MB. A
+  *     memory limit alone therefore breaks wide exports; the two go together. Narrow rows still
+  *     reach the 122880 rows first.
+  *   - [[Threads]] (1): one worker, which keeps the rows in the answer's order and the instance at
+  *     one thread (as [[InProcessDuckDb.properties]] does; set again here, as the order depends on
+  *     it).
+  *   - [[SpillFolder]] under `dir` as `temp_directory`: DuckDB's default is `.tmp` under the
+  *     manager's working directory, which every instance shares (one closing deletes the others'
+  *     `duckdb_temp_*` files) and which may be read-only in the image. Under `dir` it lies inside
+  *     the one folder allowed and goes with it.
+  *
+  * `USE_TMP_FILE false`: DuckDB writes the path itself, never a file beside it it renames at the
+  * end, so the watcher reads the size of what is being written.
+  *
+  * The COPY reads every column as DuckDB names it (its scan renames a repeated name), each column
+  * whose type holds an INTERVAL anywhere (at the top, or in a list, struct, map or union) cast to
+  * VARCHAR under its own name, in its place (owner ruling): Parquet's INTERVAL holds no
+  * microseconds, its text keeps them. Which columns is read from the answer's Arrow schema, their
+  * names from DuckDB's description of the stream, matched by position; an answer with no such
+  * column is read as `*`.
   *
   * Limits (decisions 14 and 15): a watcher cancels the COPY once the file passes `maxBytes`, and
   * stops the routed reader too when it is a [[StoppableReader]], since DuckDB checks its interrupt
@@ -39,10 +74,14 @@ import scala.util.{Failure, Success, Try}
   *
   * Types: a column is written with the type DuckDB reads from its Arrow form, which is its own type
   * but for these, each pinned by `ParquetExportFileSpec`: an ENUM is written as VARCHAR with its
-  * values (the dictionary-encoded column is read as its values; owner ruling O4); a HUGEINT, which
-  * a node exports as Decimal128(38, 0), as DECIMAL(38,0), every value kept; a UHUGEINT likewise,
-  * one at or past 2^127 already negative in the routed answer; a UUID, which a node exports as
-  * text, as VARCHAR; an INTERVAL to the millisecond, Parquet's INTERVAL holding no microseconds.
+  * values (the dictionary-encoded column is read as its values; owner ruling O4); a column holding
+  * an INTERVAL, as VARCHAR (above), its values as DuckDB writes them, to the microsecond; a
+  * HUGEINT, which a node exports as Decimal128(38, 0), as DECIMAL(38,0), every value kept as DuckDB
+  * reads it back, though one of magnitude 10^38 or more sits past the column's declared precision,
+  * which another Parquet reader may refuse; a UHUGEINT likewise, one at or past 2^127 already
+  * negative in the routed answer; a UUID, which a node exports as text, as VARCHAR. A column whose
+  * name repeats an earlier one, ignoring case, is written as `<name>_1` (DuckDB's scan renames it),
+  * its values kept.
   */
 object ParquetExportFile:
 
@@ -55,7 +94,8 @@ object ParquetExportFile:
     * took the exported stream; `released`, the stream was released by the end; `viewClosed`, the
     * release closed the view DuckDB read; `leftAllocated`, the bytes the export's allocator held
     * once the connection and the stream were closed; `copyError`, the COPY's own error; `overrunAt`
-    * and `copyEndedAt`, `System.nanoTime` when the file passed `maxBytes` and when the COPY ended.
+    * and `copyEndedAt`, `System.nanoTime` when the file passed `maxBytes` and when the COPY ended;
+    * `settings`, `memory_limit`, `threads` and `temp_directory` as the instance read them once set.
     * Read by tests.
     */
   private[exports] final case class Ended(
@@ -65,13 +105,29 @@ object ParquetExportFile:
       leftAllocated: Long,
       copyError: Option[String],
       overrunAt: Option[Long],
-      copyEndedAt: Long
+      copyEndedAt: Long,
+      settings: Map[String, String]
   )
 
   private val StreamName = "qod_export_src"
 
   /** How often the watcher reads the file's size. */
   private val WatchEveryMs = 100L
+
+  /** DuckDB's memory bound for one export (see the class doc for why this value). */
+  private[exports] val MemoryLimit = "256MB"
+
+  /** The writer's row group bound in bytes, which keeps a wide export under [[MemoryLimit]]. */
+  private[exports] val RowGroupBytes = "32MB"
+
+  /** One worker: the rows keep the answer's order. */
+  private[exports] val Threads = 1
+
+  /** The folder under the write's own where DuckDB spills. */
+  private[exports] val SpillFolder = "spill"
+
+  /** The settings [[Ended.settings]] reports. */
+  private val ReportedSettings = List("memory_limit", "threads", "temp_directory")
 
   private def literal(s: String): String = "'" + s.replace("'", "''") + "'"
 
@@ -103,6 +159,7 @@ object ParquetExportFile:
     val copyEnd   = new AtomicReference[java.lang.Long](null)
     val moved     = new AtomicBoolean(false)
     val released  = new AtomicBoolean(false)
+    val settings  = new AtomicReference[Map[String, String]](Map.empty)
 
     /** The failure a COPY that failed with `e` answers. */
     def failureOf(e: SQLException): Throwable =
@@ -111,7 +168,7 @@ object ParquetExportFile:
         .orElse(Option.when(overrunAt.get != null)(ExportLimitExceeded.tooLarge(maxBytes)))
         .getOrElse(e)
 
-    def copy(st: Statement): Unit =
+    def copy(st: Statement, select: String): Unit =
       val finished = new CountDownLatch(1)
       val watcher  = new Thread(
         () => {
@@ -131,8 +188,8 @@ object ParquetExportFile:
       watcher.start()
       try
         st.execute(
-          s"COPY (SELECT * FROM $StreamName) TO ${literal(path.toString)} " +
-            "(FORMAT parquet, COMPRESSION zstd)"
+          s"COPY (SELECT $select FROM $StreamName) TO ${literal(path.toString)} (FORMAT parquet, " +
+            s"COMPRESSION zstd, ROW_GROUP_SIZE_BYTES ${literal(RowGroupBytes)}, USE_TMP_FILE false)"
         )
       catch
         case e: SQLException =>
@@ -154,12 +211,16 @@ object ParquetExportFile:
         try
           val st = conn.createStatement()
           try
+            st.execute(s"SET threads = $Threads")
+            st.execute(s"SET memory_limit = ${literal(MemoryLimit)}")
+            st.execute(s"SET temp_directory = ${literal(allowed.resolve(SpillFolder).toString)}")
+            settings.set(read(st, ReportedSettings))
             st.execute(s"SET allowed_directories = [${literal(allowed.toString + "/")}]")
             st.execute("SET enable_external_access = false")
             Data.exportArrayStream(allocator, view, stream)
             conn.registerArrowStream(StreamName, stream)
             moved.set(stream.snapshot().release == 0L)
-            copy(st)
+            copy(st, projection(columnNames(st), view.getVectorSchemaRoot.getSchema))
           finally st.close()
         finally conn.close()
       finally
@@ -178,7 +239,8 @@ object ParquetExportFile:
         left,
         Option(copyError.get),
         Option(overrunAt.get).map(_.longValue),
-        Option(copyEnd.get).fold(System.nanoTime())(_.longValue)
+        Option(copyEnd.get).fold(System.nanoTime())(_.longValue),
+        settings.get
       )
     )
     outcome match
@@ -189,6 +251,49 @@ object ParquetExportFile:
         if size > maxBytes || overrunAt.get != null then
           throw ExportLimitExceeded.tooLarge(maxBytes)
         Written(path, size, view.rows)
+
+  /** The registered stream's columns as DuckDB names them, in order. */
+  private def columnNames(st: Statement): List[String] =
+    val rs = st.executeQuery(s"DESCRIBE SELECT * FROM $StreamName")
+    try Iterator.continually(rs.next()).takeWhile(identity).map(_ => rs.getString(1)).toList
+    finally rs.close()
+
+  /** The COPY's projection over columns DuckDB names `names`, whose Arrow fields are `schema`'s:
+    * `*` when no column holds an INTERVAL, else each column in its place, one that holds an
+    * INTERVAL cast to VARCHAR under its own name.
+    */
+  private[exports] def projection(names: List[String], schema: Schema): String =
+    val fields = schema.getFields.asScala.toList
+    if fields.size != names.size then
+      throw new IllegalStateException(
+        s"the answer has ${fields.size} columns and DuckDB reads ${names.size}"
+      )
+    if !fields.exists(holdsInterval) then "*"
+    else
+      names
+        .zip(fields)
+        .map { (name, field) =>
+          val id = identifier(name)
+          if holdsInterval(field) then s"CAST($id AS VARCHAR) AS $id" else id
+        }
+        .mkString(", ")
+
+  /** Whether `field`, or any field within it, is an INTERVAL. */
+  private def holdsInterval(field: Field): Boolean =
+    field.getType.isInstanceOf[ArrowType.Interval] ||
+      field.getChildren.asScala.exists(holdsInterval)
+
+  private def identifier(name: String): String = "\"" + name.replace("\"", "\"\"") + "\""
+
+  /** Each of `names` as `current_setting` reads it. */
+  private def read(st: Statement, names: List[String]): Map[String, String] =
+    val rs = st.executeQuery(
+      names.map(n => s"current_setting(${literal(n)})::VARCHAR").mkString("SELECT ", ", ", "")
+    )
+    try
+      rs.next()
+      names.zipWithIndex.map((n, i) => n -> rs.getString(i + 1)).toMap
+    finally rs.close()
 
   /** A child of the root that owns `reader`'s buffers, read from its vectors: the stream must be
     * exported under that root.
@@ -242,7 +347,7 @@ private[exports] final class CountingReader(underlying: ArrowReader, maxRows: Op
 
   override def close(closeReadSource: Boolean): Unit = wasClosed = true
 
-  override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+  override protected def readSchema(): Schema =
     underlying.getVectorSchemaRoot.getSchema
 
   override protected def closeReadSource(): Unit = ()
