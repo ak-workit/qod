@@ -117,6 +117,10 @@
 
 ### Fixed
 
+- **A misspelled table function no longer reads as one reserved to superusers.** `SELECT * FROM
+  read_csvv(...)` answered `table function read_csvv is not available to non-superusers`. It now
+  answers `function read_csvv is not classified`, as a misspelled function does anywhere else in a
+  statement. Nothing else is allowed or refused.
 - **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
   only its `ok` row, written when the node answers, as if every row had been taken. It now gets a
   second row, `cancelled`, with the time from its start, as a kill part way adds `killed`. This holds

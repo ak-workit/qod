@@ -366,8 +366,8 @@ object AccessLog:
       List(SuperuserText, ReservedNameText, ReservedSettingText)
         .exists(_.matches(text))
 
-  /** The node has one text for a table function reserved to superusers and for a name nobody
-    * classified, a typo included.
+  /** The node has one text for a table function reserved to superusers and for a name it knows as
+    * another kind of function only (`FROM lower('x')`).
     */
   private def tableFunctionRule(text: String): Option[Rule] = text match
     case TableFunctionText(name) if FunctionClasses.isTableFunction(name) =>

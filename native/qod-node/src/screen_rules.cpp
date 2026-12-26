@@ -1305,7 +1305,7 @@ private:
 	//! A table function in table position (FROM, JOIN, PIVOT source, CALL): DuckDB binds it before any plan
 	//! exists, so only the judged readers and query functions and the classified Allowed / Listing table
 	//! functions may bind (Task 2's kAdmittedTableFunctions); a superuser function, a table macro or an
-	//! unclassified one is refused.
+	//! unclassified one is refused, the last (a misspelled name included) in UnclassifiedCall's words.
 	void TableFunction(const unique_ptr<ParsedExpression> &function) {
 		if (!function || function->GetExpressionClass() != ExpressionClass::FUNCTION) {
 			Refuse("statement uses a table function the screen cannot read, which QoD does not support");
@@ -1315,6 +1315,7 @@ private:
 		if (!IsJudgedCall(name) && !IsRefusedCall(name) && !Contains(kAdmittedTableFunctions, name) &&
 		    !IsLinkedAdmittedTableFunction(name)) {
 			Reach(ReachedName::Kind::TABLE_CALL, call.GetQualifiedName(), false, call.GetArguments().size());
+			UnclassifiedCall(name);
 			Refuse("table function " + name + " is not available to non-superusers");
 		}
 		Deeper deeper(depth_);

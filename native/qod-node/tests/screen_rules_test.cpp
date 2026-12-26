@@ -173,7 +173,7 @@ int main() {
 	        "a superuser function whose bind reads its path");
 	Refused("SELECT * FROM quack_query('quack:127.0.0.1:9494', 'SELECT 1')",
 	        "table function quack_query is not available to non-superusers", "a function that connects out");
-	Refused("SELECT * FROM no_such_function_qod()", "table function no_such_function_qod is not available",
+	Refused("SELECT * FROM no_such_function_qod()", "QoD: function no_such_function_qod is not classified",
 	        "an unclassified function");
 	Refused("CALL iceberg_scan('s3://acme-etl/ice/t')", "table function iceberg_scan is not available",
 	        "the same through CALL");
@@ -434,9 +434,9 @@ int main() {
 	// table_changes macros in every schema of a lake), or a qualification outside system.main.
 	Refused("SELECT * FROM lake.main.ducklake_table_changes('lake', 'main', 't', 1, 3)",
 	        "is not DuckDB's own", "the change feed qualified with a user catalog");
-	Refused("SELECT * FROM lake.table_changes('t', 1, 3)", "table function table_changes is not available",
+	Refused("SELECT * FROM lake.table_changes('t', 1, 3)", "function table_changes is not classified",
 	        "DuckLake's per-schema table_changes macro");
-	Refused("SELECT * FROM table_insertions('t', 1, 3)", "table function table_insertions is not available",
+	Refused("SELECT * FROM table_insertions('t', 1, 3)", "function table_insertions is not classified",
 	        "DuckLake's per-schema table_insertions macro, bare");
 	Refused("SELECT ducklake_table_insertions('lake', 'main', 't', 1, 3)", "is a table function",
 	        "the change feed called as a scalar");
@@ -712,8 +712,13 @@ int main() {
 	Refused("SELECT stem('running', 'porter')", "QoD: function stem is not classified",
 	        "an extension function loaded at runtime, on constants");
 	Refused("SELECT upper(my_fn(v)) FROM t", "QoD: function my_fn is not classified", "nested, on a column");
-	Refused("SELECT * FROM my_table_fn(1)", "QoD: table function my_table_fn is not available",
-	        "an unclassified table function (the table-position rule refuses it first)");
+	Refused("SELECT * FROM my_table_fn(1)", "QoD: function my_table_fn is not classified",
+	        "an unclassified table function");
+	Refused("SELECT * FROM read_csvv('s3://acme-etl/x.csv')", "QoD: function read_csvv is not classified",
+	        "a misspelled reader");
+	Refused("CALL lake.main.my_table_fn(1)", "QoD: function my_table_fn is not classified", "qualified, through CALL");
+	Refused("SELECT * FROM lower('x')", "QoD: table function lower is not available to non-superusers",
+	        "a classified name that is no table function");
 	Refused("SELECT lake.main.my_macro(1)", "QoD: function my_macro is not classified", "a qualified macro");
 	Refused("SELECT my_window() OVER () FROM t", "QoD: function my_window is not classified",
 	        "an unclassified window function");
