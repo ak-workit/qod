@@ -275,12 +275,13 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     List(CountSql, RowsSql).foreach { sql =>
       val (through, client) = connect()
       val ended             = scala.concurrent.Promise[FlightStatusCode]()
+      val rowsRead          = new java.util.concurrent.atomic.AtomicLong(0)
       val reader            = new Thread(
         new Runnable:
           def run(): Unit =
             try
               val stream = client.getStream(ticket(sql))
-              try while stream.next() do ()
+              try while stream.next() do rowsRead.addAndGet(stream.getRoot.getRowCount)
               finally stream.close()
               ended.success(FlightStatusCode.OK)
             catch
@@ -297,6 +298,8 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
           -1L,
           -1L
         )
+        // The second one is cancelled while its rows are read, however long the node takes to them.
+        if sql == RowsSql then eventually(60.seconds)(rowsRead.get > 0) shouldBe true
         busyThenIdle("cancel action") {
           val asked  = System.nanoTime()
           val status = client.cancelFlightInfo(new CancelFlightInfoRequest(statement)).getStatus
