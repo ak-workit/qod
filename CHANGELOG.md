@@ -103,6 +103,14 @@
   `metadataSchema` or its `dbName` is not its own name, when it holds another catalog or another
   database uses it, or when its schemas cannot be read. And with no `metadataSchema`, no catalog is
   created in `public` while another schema of the same Postgres database holds one.
+- **Distributed queries no longer learn speeds from past runs by default.** On a pool with
+  distributed queries on, the manager measured how fast nodes read and exchange rows, and used that
+  to decide whether to split a query. The exchange speed also counted the time spent reading, so
+  exchanges looked slower than they are, and after a few runs large queries that several nodes run
+  faster stayed on one. Decisions now use the configured read speed
+  (`QOD_SPLIT_DEFAULT_SEC_PER_GIB`) and a fixed exchange speed. If your nodes read much faster than
+  that setting, a query may be split for little gain: lower it. `QOD_SPLIT_LEARN=true` brings the
+  previous behaviour back. The row counts that runs measure are still learned.
 
 ### Fixed
 
@@ -219,6 +227,17 @@
   result failed after its first rows, a client that fetches from several threads could show
   `Result has been closed` instead of the reason, such as an overflow or a refused statement. Every
   thread now reads that error.
+- **Clients that stop reading no longer hold up everyone's prepared statements.** On 0.19.0 the
+  answer of a prepared FlightSQL statement, which is how JDBC sends its queries, was sent from a
+  pool with one thread per core of the manager, and a client that stayed connected without reading
+  kept its thread. As many such clients as cores, and no other prepared query got a row. Answers
+  are now sent from the edge's own threads (`PROXY_FLIGHT_THREADS`, 512), as those of statements
+  sent without a prepare already were.
+- **A pool that wakes no longer refuses the queries that arrive meanwhile.** Only the queries that
+  found the pool still suspended waited for it. One that came a moment later was refused with `pool
+  is empty`, or with `no node with role ...` while the node was starting, so most of a dashboard's
+  first queries failed. They now all wait for the node, for at most `PROXY_RESUME_HOLD_TIMEOUT_SEC`
+  or their own time limit, on every door and on every replica.
 
 ### Upgrading
 

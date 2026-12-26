@@ -242,8 +242,16 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
           throw new IllegalStateException("no server lookup")
         None)
     )
-    val producer =
-      new FlightProducerImpl(router, preparedIdleTtlSec = 3600L, cancelWait = cancelWait)
+    // The edge's executors (FlightEdgeServer.edgeExecutors): each call's work on `pool`, gRPC's own
+    // tasks, the close of a call whose client left among them, on `grpc`.
+    private val pool = FlightEdgeServer.boundedExecutor(threads, () => "client-gone")
+    private val grpc = FlightEdgeServer.grpcExecutor(() => "client-gone")
+    val producer     = new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.fromExecutor(pool),
+      cancelWait = cancelWait
+    )
     private val peer = s"peer-${java.util.UUID.randomUUID()}"
     val otherPeer    = s"peer-${java.util.UUID.randomUUID()}"
     private def bind(session: String, connection: String): Unit =
@@ -259,10 +267,6 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     bind(peer, connId)
     bind(otherPeer, s"$connId-other")
 
-    // The edge's executors (FlightEdgeServer.edgeExecutors): each call's work on `pool`, gRPC's own
-    // tasks, the close of a call whose client left among them, on `grpc`.
-    private val pool = FlightEdgeServer.boundedExecutor(threads, () => "client-gone")
-    private val grpc = FlightEdgeServer.grpcExecutor(() => "client-gone")
     private val tune: java.util.function.Consumer[io.grpc.netty.NettyServerBuilder] =
       nb => FlightEdgeServer.edgeExecutors(nb, pool, grpc)
     private val authenticator = new CallHeaderAuthenticator:
@@ -371,12 +375,16 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     * false when its stream ended or failed first.
     */
   private def answering(edge: Edge, sql: String): scala.concurrent.Future[Boolean] =
+    answering(edge.client, edge.statementTicket(sql))
+
+  /** The same for `ticket`, on the connection of `client`. */
+  private def answering(client: FlightClient, ticket: Ticket): scala.concurrent.Future[Boolean] =
     val answer = scala.concurrent.Promise[Boolean]()
     val reader = new Thread(
       new Runnable:
         def run(): Unit =
           try
-            val stream = edge.client.getStream(edge.statementTicket(sql))
+            val stream = client.getStream(ticket)
             try answer.success(stream.next())
             finally stream.close()
           catch case _: Throwable => answer.trySuccess(false)
@@ -384,6 +392,17 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
     reader.setDaemon(true)
     reader.start()
     answer.future
+
+  /** Waits until the edge sends no more rows of the [[Endless]] answers it streams: their
+    * connection takes no more of them, as nobody reads them.
+    */
+  private def untilNoneSent(edge: Edge): Unit =
+    val held = System.nanoTime() + 20000000000L
+    var seen = 0L
+    while (seen == 0L || edge.endlessRows.get != seen) && System.nanoTime() < held do
+      seen = edge.endlessRows.get
+      Thread.sleep(300)
+    edge.endlessRows.get shouldBe seen
 
   /** How many nodes the pool holds once it holds any, waiting up to `bound` ms. */
   private def nodesWithin(edge: Edge, bound: Long): Int =
@@ -538,6 +557,30 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
         .result(second, scala.concurrent.duration.Duration(10, "s")) shouldBe true
       edge.sup.snapshot(poolKey).map(_.nodes.size) shouldBe Some(1)
     finally edge.close()
+
+  it should "answer a prepared read while more clients than the host has cores read nothing of theirs" in:
+    // An answer nobody reads holds the thread that sends it. A pool with a thread per core, shared
+    // by every executed prepared read, is all held then, and no other client gets a row.
+    val unread = Runtime.getRuntime.availableProcessors() + 1
+    val edge   = new Edge(threads = unread + 16)
+    // On a connection of its own, as the unread answers fill theirs.
+    val other = FlightClient
+      .builder(edge.allocator, Location.forGrpcInsecure("127.0.0.1", edge.relay.port))
+      .build()
+    val streams = scala.collection.mutable.ListBuffer.empty[FlightStream]
+    try
+      val prompt = edge.preparedTicket(Answered)
+      val slow   = List.fill(unread)(edge.preparedTicket(Endless))
+      slow.foreach(ticket => streams += edge.client.getStream(ticket))
+      untilNoneSent(edge)
+      scala.concurrent.Await.result(
+        answering(other, prompt),
+        scala.concurrent.duration.Duration(10, "s")
+      ) shouldBe true
+    finally
+      streams.foreach(_.close())
+      other.close()
+      edge.close()
 
   it should "interrupt the probe of a Prepare that blocks when its client's connection is closed" in:
     val edge = new Edge
@@ -806,13 +849,7 @@ class FlightProducerClientGoneSpec extends AnyFlatSpec with Matchers:
       val ticket = edge.statementTicket(Endless)
       val stream = edge.client.getStream(ticket)
       stream.next() shouldBe true
-      // The edge holds the answer once the connection takes no more of it.
-      val held = System.nanoTime() + 20000000000L
-      var seen = -1L
-      while edge.endlessRows.get != seen && System.nanoTime() < held do
-        seen = edge.endlessRows.get
-        Thread.sleep(300)
-      edge.endlessRows.get shouldBe seen
+      untilNoneSent(edge)
       edge.cancel(ticket) shouldBe CancelStatus.CANCELLED
       edge.interruptedAt.get should not be Unset
       releasedWithin(edge, 3000L)

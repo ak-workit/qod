@@ -252,6 +252,10 @@ final class PoolSupervisor(
   // leader's reconcile or the replica that served the scale call. Read via pendingReason.
   private final case class PendingCause(reason: String, detail: Option[String])
   private val pendingReasons = TrieMap.empty[PoolKey, PendingCause]
+  // The last wake of each pool as this replica saw it ([[wokenWithin]]): None while a wake it runs
+  // is under way, else when it ended, or when a restore first showed a pool a peer had woken, on
+  // the monotonic clock. Replica-local, and empty after a restart.
+  private val wakes = TrieMap.empty[PoolKey, Option[Long]]
 
   /** The cause a pool shows once `next` joins the misses kept so far: `best` when it is strictly
     * more pressing ([[PendingDetail.precedence]]), else `next` (the later miss wins a tie, its
@@ -1685,6 +1689,7 @@ final class PoolSupervisor(
     val removedPoolKeys = pools.keys.toList.filterNot(snapPoolKeys)
     removedPoolKeys.foreach(pools.remove)
     removedPoolKeys.foreach(pendingReasons.remove)
+    removedPoolKeys.foreach(wakes.remove)
     removedPoolKeys.foreach(strandedNodes.remove)
     removedPoolKeys.foreach(onPoolTeardown)
     poolIdByKey.keys.toList.filterNot(snapPoolKeys).foreach(poolIdByKey.remove)
@@ -1778,6 +1783,13 @@ final class PoolSupervisor(
         // back on - see the failure-path test in PoolSupervisorSpec).
         val extraSetupSql = resolvedBlobFor(td)
           .getOrElse(pools.get(key).map(_.extraSetupSql).getOrElse(""))
+        // A pool this replica held suspended runs again: a peer is waking it, or just did. A wake
+        // of this replica's own still under way says when it ends itself.
+        if !p.suspended && pools.get(key).exists(_.suspended) then
+          wakes.updateWith(key) {
+            case underWay @ Some(None) => underWay
+            case _                     => Some(Some(System.nanoTime()))
+          }
         pools.put(
           key,
           PoolState(
@@ -5772,7 +5784,9 @@ final class PoolSupervisor(
             case Some(p)                     =>
               val updated = p.copy(suspended = false)
               val cleared = state.copy(suspended = false)
-              IO.blocking {
+              (IO.blocking {
+                // Before the pool reads as running, which it does from here with no node yet.
+                wakes.put(key, None)
                 store.upsertPool(updated)
                 poolRows.put(updated.id, updated)
                 pools.put(key, cleared)
@@ -5783,8 +5797,18 @@ final class PoolSupervisor(
                  else IO.unit) *>
                 IO.delay(
                   events.emit(ManagerEvent.PoolResumed(key.tenant, key.tenantDb, key.pool, reason))
-                ).as(Right(updated))
+                ).as(Right(updated)))
+                .guarantee(IO.delay { wakes.put(key, Some(System.nanoTime())); () })
     }))
+
+  /** Whether the pool is waking, or woke less than `window` ago, as this replica saw it: while a
+    * wake it runs is under way, and from the end of that wake, or from the restore that showed a
+    * peer's. The nodes of such a pool may not be listed yet, or be listed and not serve yet, so the
+    * edge holds a statement for them rather than refuse it (`FlightSqlRouter.resolveSnapshot`). A
+    * pool that never slept, as far as this replica saw, did not wake.
+    */
+  def wokenWithin(key: PoolKey, window: scala.concurrent.duration.FiniteDuration): Boolean =
+    wakes.get(key).exists(_.forall(ended => System.nanoTime() - ended < window.toNanos))
 
   /** Remove the pool entirely: stop every node, then delete the pool and its node rows and forget
     * it in memory. The only path that deletes a pool; [[stopPool]] merely scales it to 0.
@@ -5848,6 +5872,7 @@ final class PoolSupervisor(
         }
         pools.remove(key)
         pendingReasons.remove(key)
+        wakes.remove(key)
         poolIdByKey.remove(key)
         leaderSkips.keys.filter(_._2 == key).foreach(leaderSkips.remove)
         publish.topologyChanged()

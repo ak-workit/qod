@@ -70,7 +70,11 @@ class StreamArrowBackpressureSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new ai.starlake.quack.edge.meta.MetadataFilterRewriter(true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+    new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global
+    )
 
   /** A node's answer of `batches` batches of [[RowsPerBatch]] BIGINT rows, counting those read. */
   private final class CountingReader(batches: Int, alloc: BufferAllocator)

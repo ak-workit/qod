@@ -1421,10 +1421,11 @@ final case class SplitConfig(
     @field @ConfigField(
       envVar = "QOD_SPLIT_LEARN",
       description =
-        "Whether decisions learn from measured runs and statement history: false keeps every " +
-          "rate at QOD_SPLIT_DEFAULT_SEC_PER_GIB and every exchange at the default throughput."
+        "Whether decisions learn from measured runs and statement history: false (the default) " +
+          "keeps every rate at QOD_SPLIT_DEFAULT_SEC_PER_GIB and every exchange at the default " +
+          "throughput. On, a query that several nodes run faster can stay on one node."
     )
-    learn: Boolean = true
+    learn: Boolean = false
 ):
   require(minBytes >= 0, "split: minBytes must be >= 0")
   require(minSeconds >= 0, "split: minSeconds must be >= 0")

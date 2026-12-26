@@ -138,7 +138,11 @@ class ClientGoneLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         .builder(
           allocator,
           Location.forGrpcInsecure("127.0.0.1", 0),
-          new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+          new FlightProducerImpl(
+            router,
+            preparedIdleTtlSec = 3600L,
+            answerThreads = scala.concurrent.ExecutionContext.fromExecutor(pool)
+          )
         )
         .headerAuthenticator(authenticator)
         .executor(pool)

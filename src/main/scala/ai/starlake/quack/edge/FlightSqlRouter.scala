@@ -2657,6 +2657,14 @@ final class FlightSqlRouter(
     * answered [[FlightSqlRouter.CannotWakeLocalFilesOff]] at once. With `wake` false (the OPA dry
     * run) a suspended pool is answered [[FlightSqlRouter.PoolNotWoken]] instead.
     *
+    * A pool just woken ([[PoolSupervisor.wokenWithin]] resumeHoldTimeout) holds the statements that
+    * come after it reads as running, by another statement's wake, a peer's or an operator's: while
+    * it lists no node yet, or only nodes that do not serve yet
+    * ([[FlightSqlRouter.awaitsWokenNode]]: a node is listed as soon as it is started, and its
+    * checks fail until it listens). Such a statement waits as the one that woke the pool does and
+    * ends the same way, "pool is resuming" or its own time limit. Past that time a pool whose nodes
+    * never came up is answered by the router at once, as any other.
+    *
     * A pool that is not suspended waits too, while no node can take a statement of `kind` and one
     * that could is out of routing only until this replica's health probe checks it
     * ([[FlightSqlRouter.awaitsFirstCheck]]): a node just started, adopted or restarted elsewhere,
@@ -2714,12 +2722,15 @@ final class FlightSqlRouter(
       deadline: Option[java.time.Instant],
       limit: Option[FiniteDuration]
   ): IO[Either[RouterFailure, PoolSnapshot]] =
+    val (hold, statementEnds) = holdFor(deadline)
+    def stillWaking           =
+      if statementEnds then RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
+      else RouterFailure.Unavailable("pool is resuming, retry shortly")
     supervisor.get(poolKey) match
       case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
       case Some(st) if st.suspended && !st.disabled && !wake =>
         IO.pure(Left(RouterFailure.Unavailable(FlightSqlRouter.PoolNotWoken)))
       case Some(st) if st.suspended && !st.disabled =>
-        val (hold, statementEnds) = holdFor(deadline)
         // IO.defer is load-bearing: without it the snapshot check (and the recursive
         // poll construction) would run eagerly, BEFORE resumePool executes, and the
         // whole chain would pre-resolve to the timeout against the still-empty pool.
@@ -2739,14 +2750,7 @@ final class FlightSqlRouter(
           }
         def retry(deadline: FiniteDuration): IO[Either[RouterFailure, PoolSnapshot]] =
           IO.monotonic.flatMap { now =>
-            if now >= deadline then
-              IO.pure(
-                Left(
-                  if statementEnds then
-                    RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(limit))
-                  else RouterFailure.Unavailable("pool is resuming, retry shortly")
-                )
-              )
+            if now >= deadline then IO.pure(Left(stillWaking))
             else IO.sleep(resumePollInterval.min(deadline - now)) *> poll(deadline)
           }
         // The wake runs on a fiber of its own and the statement only waits for it: a statement
@@ -2762,21 +2766,34 @@ final class FlightSqlRouter(
           case _ => IO.monotonic.flatMap(now => poll(now + hold))
         }
       case Some(_) =>
+        def waking(snap: PoolSnapshot): Boolean =
+          supervisor.wokenWithin(poolKey, resumeHoldTimeout) &&
+            supervisor
+              .get(poolKey)
+              .exists(st =>
+                !st.suspended && !st.disabled &&
+                  FlightSqlRouter.awaitsWokenNode(snap, st.distribution, kind)
+              )
         def checked(deadline: FiniteDuration): IO[Either[RouterFailure, PoolSnapshot]] =
+          def held(
+              over: Either[RouterFailure, PoolSnapshot]
+          ): IO[Either[RouterFailure, PoolSnapshot]] =
+            IO.monotonic.flatMap { now =>
+              if now >= deadline then IO.pure(over)
+              else IO.sleep(resumePollInterval.min(deadline - now)) *> checked(deadline)
+            }
           IO.defer {
             supervisor.snapshot(poolKey) match
               case None => IO.pure(Left(RouterFailure.NotFound(s"pool not found: $poolKey")))
-              case Some(snap)
-                  if pinIn(snap).isEmpty && FlightSqlRouter.awaitsFirstCheck(snap, kind) =>
-                IO.monotonic.flatMap { now =>
-                  if now >= deadline then IO.pure(Right(snap))
-                  else IO.sleep(resumePollInterval.min(deadline - now)) *> checked(deadline)
-                }
-              case Some(snap) => IO.pure(Right(snap))
+              case Some(snap) if pinIn(snap).nonEmpty => IO.pure(Right(snap))
+              case Some(snap) if waking(snap)         => held(Left(stillWaking))
+              // Past the statement's deadline it routes as it would without the hold, and is then
+              // refused unsent (stoppable).
+              case Some(snap) if FlightSqlRouter.awaitsFirstCheck(snap, kind) => held(Right(snap))
+              case Some(snap)                                                 =>
+                IO.pure(Right(snap))
           }
-        // Past the statement's deadline it routes as it would without the hold, and is then
-        // refused unsent (stoppable).
-        IO.monotonic.flatMap(now => checked(now + holdFor(deadline)._1))
+        IO.monotonic.flatMap(now => checked(now + hold))
 
   /** Whether `sql` is a lone read ([[FlightSqlRouter.repeatable]]): the statements that the edge
     * stops on their node when their client goes away ([[ClientGoneWatch]]).
@@ -3034,6 +3051,27 @@ object FlightSqlRouter:
       val w = waiting
       w.nonEmpty && Router.eligible(snap, kind, routable ++ w).exists(w.contains)
     }
+
+  /** Whether no node of `snap`, a pool just woken, serves statements of `kind` yet, and one still
+    * starting could: none is listed and `wanted`, the pool's own distribution, asks for one of a
+    * role that takes it, or a listed one of such a role does not serve, for no other reason than
+    * its health (neither draining nor quarantined). A node that serves and is at capacity is not
+    * waited for: the router answers, as on any pool.
+    */
+  private[edge] def awaitsWokenNode(
+      snap: PoolSnapshot,
+      wanted: ai.starlake.quack.model.RoleDistribution,
+      kind: StatementKind
+  ): Boolean =
+    def takes(roles: List[ai.starlake.quack.model.Role]) =
+      RoleMatcher.fallback(kind, roles.toSet).nonEmpty
+    val (serving, others) = snap.nodes.partition(n => snap.loadOf(n.nodeId).routable)
+    val starting          = others.filter { n =>
+      val l = snap.loadOf(n.nodeId)
+      !l.draining && !l.quarantined
+    }
+    !takes(serving.map(_.role)) &&
+    takes(if snap.nodes.isEmpty then wanted.asRoleList else starting.map(_.role))
 
   /** `UNDROP TABLE` inside a client transaction (review M5): refused on both doors, since its
     * recovery commits on a connection of its own and the client's ROLLBACK would not undo it.

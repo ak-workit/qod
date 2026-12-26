@@ -75,7 +75,11 @@ class FlightProducerImplTypeInfoSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+    new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global
+    )
 
   private val emptyHeaders = new org.apache.arrow.flight.CallHeaders:
     def get(k: String)                          = null

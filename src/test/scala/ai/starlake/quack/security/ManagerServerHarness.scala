@@ -1092,20 +1092,14 @@ object ManagerServerHarness:
     val port    = server.address.getPort
     val baseUrl = s"http://127.0.0.1:$port"
 
-    // One HttpClient per harness so we can close its internal thread
-    // pool in shutdown(). Java 21's HttpClient implements AutoCloseable
-    // but the project still compiles against JDK 17's class-path API
-    // where `close()` is absent -- reach it reflectively so the harness
-    // works under both. We swallow any close failure so it can't mask
-    // a server release failure.
+    // One HttpClient per harness, shut down with it: a connection it keeps open holds the server's
+    // release below for its whole 3 s, on every test. Looked up on the public class, as the JDK's
+    // own subclass is not accessible, and by name, as a build can compile against an API without it.
     val httpClient = HttpClient.newHttpClient()
 
     def closeHttpClient(): Unit =
-      try
-        val m = httpClient.getClass.getMethod("close")
-        m.invoke(httpClient)
-        ()
-      catch case _: Throwable => ()
+      classOf[HttpClient].getMethod("shutdownNow").invoke(httpClient)
+      ()
 
     Harness(
       baseUrl = baseUrl,
@@ -1118,19 +1112,20 @@ object ManagerServerHarness:
       supervisor = sup,
       platformCallerOf = credentials.platformCallerOf,
       standing = standing,
-      shutdown = () => {
-        closeHttpClient()
-        // Release the server. Ember's default shutdown drain is 30 s which
-        // makes the test suite unacceptably slow. We run the release on a
-        // background thread and wait at most 3 s; if it doesn't finish in
-        // time we abandon the fiber (the port will be released by the OS
-        // when the JVM exits, and each test uses a fresh ephemeral port).
-        val future = release.unsafeToFuture()
-        try
-          scala.concurrent.Await.result(
-            future,
-            scala.concurrent.duration.FiniteDuration(3, java.util.concurrent.TimeUnit.SECONDS)
-          )
-        catch case _: Throwable => ()
-      }
+      shutdown = () =>
+        try closeHttpClient()
+        finally
+          // Release the server. Ember's default shutdown drain is 30 s which
+          // makes the test suite unacceptably slow. We run the release on a
+          // background thread and wait at most 3 s; if it doesn't finish in
+          // time we abandon the fiber (the port will be released by the OS
+          // when the JVM exits, and each test uses a fresh ephemeral port).
+          val future = release.unsafeToFuture()
+          try
+            scala.concurrent.Await.result(
+              future,
+              scala.concurrent.duration.FiniteDuration(3, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            ()
+          catch case _: Throwable => ()
     )

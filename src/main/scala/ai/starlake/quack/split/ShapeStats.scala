@@ -22,8 +22,8 @@ final case class Rate(secPerGib: Double, basis: RateBasis)
   * median across its shapes' recent runs, recomputed at most every [[ShapeStats.PoolRateCacheMs]];
   * otherwise the default. A pool keeps at most `maxShapesPerPool` shapes, the least recently used
   * dropped. Loaded from statement history at boot and taught by every measured statement this
-  * replica runs; replicas may disagree for a while. With `learning` off (`QOD_SPLIT_LEARN=false`)
-  * it learns nothing, so every rate is the default.
+  * replica runs; replicas may disagree for a while. With `learning` off (`QOD_SPLIT_LEARN`, off by
+  * default) it learns nothing, so every rate is the default.
   *
   * The cool-down and the shuffle mark (spec: "Feedback") live here too: plan C only reads the
   * cool-down; plan E writes both after a distributed run.
