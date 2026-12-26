@@ -116,6 +116,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var fetchReply: Option[Array[Byte]] = None
     @volatile var dataReply: Option[Array[Byte]]  = None
 
+    /** Runs once, while the next FETCH is with the node. */
+    @volatile var duringFetch: Option[() => Unit] = None
+
     /** Fails every FETCH in transport. */
     @volatile var losesFetches: Boolean      = false
     val posted: ArrayBuffer[Frame]           = ArrayBuffer.empty
@@ -211,6 +214,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
                 else prepareError
               aborted.getOrElse(failure.map(encodeError).getOrElse(prepareResp(prepareNeedsMore)))
             case Type.FetchRequest =>
+              val during = duringFetch
+              duringFetch = None
+              during.foreach(_())
               fetchesServed += 1
               if losesFetches then throw QuackWireError.Transient(StatementTransportError)
               fetchReply.getOrElse(
@@ -1006,8 +1012,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       List(("sql.denied", "quack", "denied"))
     fx.router.registry.list() shouldBe empty
     fx.sessions.get(connId).get.current.get() shouldBe None
-    // A client fetches from several threads: the others find the result closed.
-    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+    // A client fetches from several threads and shows the first error any of them reads.
+    errorText(fetch(fx, connId)) shouldBe s"access denied: $Refusal"
     outcomes(fx) should have size 2
 
   it should "be recorded whatever the client cancels" in:
@@ -1036,6 +1042,29 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     errorText(fetch(fx, connId)) shouldBe overflow
     outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(overflow))
     fx.store.events.toList shouldBe Nil
+
+  it should "be what the client's other threads read too, until its next statement" in:
+    val overflow     = "Out of Range Error: Overflow in multiplication of INT32"
+    val (fx, connId) = answering("SELECT x * x FROM t")
+    fx.transport.fetchReply = Some(encodeError(overflow))
+    errorText(fetch(fx, connId)) shouldBe overflow
+    errorText(fetch(fx, connId)) shouldBe overflow
+    errorText(fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync()) shouldBe overflow
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    errorText(fetch(fx, connId)) shouldBe "Result has been closed"
+
+  it should "be what a FETCH reads that was on its way when another one ended the result" in:
+    val overflow     = "Out of Range Error: Overflow in multiplication of INT32"
+    val (fx, connId) = answering("SELECT x * x FROM t")
+    // The first FETCH's error closes the node connection under the second.
+    fx.transport.duringFetch = Some { () =>
+      fx.transport.fetchReply = Some(encodeError(overflow))
+      errorText(fetch(fx, connId)) shouldBe overflow
+      fx.transport.fetchReply = Some(encodeError("Invalid connection id"))
+    }
+    errorText(fetch(fx, connId)) shouldBe overflow
+    outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(overflow))
 
   it should "not be read from a SEND_DATA, as a client can cause one while its statement runs" in:
     val (fx, connId) = answering("INSERT INTO t SELECT * FROM scan_data_from_quack_client('s')")
@@ -1111,6 +1140,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       val answer = prepare(fx, connId, StampedWrite)
       withClue(s"more=$more: ") {
         errorText(if more then fetch(fx, connId) else answer) should include("conflict")
+        if more then errorText(fetch(fx, connId)) should include("conflict")
         outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(conflict))
         fx.router.registry.list() shouldBe empty
       }

@@ -45,6 +45,11 @@ final case class QuackStatement(
     */
   val stopped: AtomicBoolean = new AtomicBoolean(false)
 
+  /** The error the client read when it ended this statement's answer: the first one, as what the
+    * node says after it is about a connection already closed.
+    */
+  val failure: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
+
 /** One client connection to the front door: the bound principal, the client's hello (its protocol
   * generation and DuckDB version drive what the relay may forward), the heartbeat lease, the
   * session TTL, and the current statement. `txLink` is the node connection kept open across
@@ -60,6 +65,12 @@ final class QuackSession(
 ):
   val current: AtomicReference[Option[QuackStatement]]         = new AtomicReference(None)
   val txLink: AtomicReference[Option[(String, QuackNodeLink)]] = new AtomicReference(None)
+
+  /** The [[QuackStatement.failure]] of the last statement to leave `current`. A client fetches and
+    * sends data from several threads and shows the first error any of them reads, so each reads
+    * this one, not that the result is closed.
+    */
+  val lastFailure: AtomicReference[Option[Array[Byte]]] = new AtomicReference(None)
 
   /** The text of the client's latest PREPARE: what an error relayed for it may echo, which the
     * front door leaves as written ([[QuackFrontDoor]]'s `shownToSession`).
