@@ -91,6 +91,12 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.destination("acme", "finance") shouldBe None
   }
 
+  "listDestinations" should "list by name in code point order, as both stores sort" in withStore {
+    s =>
+      List("a_1", "a1", "a-2").foreach(n => s.insertDestination(dest(n)))
+      s.listDestinations("acme").map(_.name) shouldBe List("a-2", "a1", "a_1")
+  }
+
   "updateDestination" should "replace a destination of its own tenant only" in withStore { s =>
     val d = dest("finance")
     s.insertDestination(d)
@@ -130,6 +136,12 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.insertJob(job()) shouldBe true
   }
 
+  it should "refuse a job naming a destination the store does not hold" in withStore { s =>
+    an[Exception] should be thrownBy s.insertJob(job(d = Some(dest("gone"))))
+    s.listJobs(None, Some("u-alice"), 10) shouldBe Nil
+    s.insertJob(job()) shouldBe true
+  }
+
   "finishJob" should "end a running job once" in withStore { s =>
     val j = job()
     s.insertJob(j)
@@ -164,6 +176,15 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
       s.heartbeat(ExportJob.newId()) shouldBe ExportStore.Beat.Gone
   }
 
+  it should "keep a running job alive past the silence the sweep reaps" in withStore { s =>
+    val j = job()
+    s.insertJob(j)
+    Thread.sleep(1100)
+    s.heartbeat(j.id) shouldBe ExportStore.Beat.Running(false)
+    s.reapSilent(1) shouldBe Nil
+    s.job(j.id).map(_.status) shouldBe Some(ExportStatus.Running)
+  }
+
   "listJobs" should "filter by tenant and user, newest first" in withStore { s =>
     val a1 = job()
     s.insertJob(a1)
@@ -177,7 +198,10 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.insertJob(c)
     s.listJobs(None, Some("u-alice"), 10).map(_.id) shouldBe List(a2.id, a1.id)
     s.listJobs(Some("acme"), None, 10).map(_.id).toSet shouldBe Set(a1.id, a2.id, b.id)
-    s.listJobs(Some("acme"), None, 1).size shouldBe 1
+    val all = s.listJobs(Some("acme"), None, 10)
+    val top = s.listJobs(Some("acme"), None, 1)
+    top.map(_.id) shouldBe all.take(1).map(_.id)
+    top.map(_.createdAt) shouldBe List(all.map(_.createdAt).max)
     s.listJobs(Some("globex"), Some("u-alice"), 10) shouldBe Nil
   }
 

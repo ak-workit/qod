@@ -53,6 +53,7 @@ final class InMemoryExportStore extends ExportStore:
   }
 
   def listDestinations(tenantId: String): List[ExportDestination] = synchronized {
+    // Names are ASCII, so String order is the byte order of Postgres's COLLATE "C".
     destinations.values.filter(_.tenantId == tenantId).toList.sortBy(_.name)
   }
 
@@ -63,6 +64,9 @@ final class InMemoryExportStore extends ExportStore:
   def destinationById(id: String): Option[ExportDestination] = synchronized(destinations.get(id))
 
   def insertJob(j: ExportJob): Boolean = synchronized {
+    // The foreign key Postgres checks: a job names a destination the store holds, or none.
+    if j.destinationId.exists(id => !destinations.contains(id)) then
+      throw new IllegalArgumentException("insertJob: the job names no stored destination")
     val busy =
       jobs.contains(j.id) ||
         jobs.values.exists(x => x.userId == j.userId && x.status == ExportStatus.Running)
@@ -95,6 +99,7 @@ final class InMemoryExportStore extends ExportStore:
       jobs.values
         .filter(j => tenantId.forall(_ == j.tenantId) && userId.forall(_ == j.userId))
         .toList
+        // As Postgres orders them: created, newest first, then id.
         .sortBy(j => (-j.createdAt, j.id))
         .take(limit)
     }

@@ -1,10 +1,11 @@
 package ai.starlake.quack.ondemand.exports
 
+import ai.starlake.quack.edge.authz.FailureText
 import ai.starlake.quack.ondemand.state.ReadCommitted
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
-import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp, Types}
+import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Timestamp, Types}
 
 /** [[ExportStore]] over the control-plane database, in a pool of its own (as the PATs and the OAuth
   * grants are), so a burst of exports takes no connection from the registry's pool. Every rule that
@@ -51,7 +52,14 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     finally c.setAutoCommit(true)
   }
 
-  def insertDestination(d: ExportDestination): ExportStore.Insert = inTransaction { c =>
+  /** `f`, a database failure rethrown as [[ExportStore.WriteFailed]], with no cause: for a refused
+    * write pgjdbc quotes the failing row, the destination's secret included.
+    */
+  private def withoutRow[A](f: => A): A =
+    try f
+    catch case e: SQLException => throw new ExportStore.WriteFailed(FailureText.of(e))
+
+  def insertDestination(d: ExportDestination): ExportStore.Insert = withoutRow(inTransaction { c =>
     // The tenant row's lock orders two inserts of one tenant, so neither reads a count the other
     // is about to raise. NO KEY UPDATE leaves the row's foreign key checks free.
     val lock = c.prepareStatement("SELECT id FROM qodstate_tenant WHERE id = ? FOR NO KEY UPDATE")
@@ -81,31 +89,33 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         if ps.executeUpdate() == 1 then ExportStore.Insert.Inserted
         else ExportStore.Insert.NameTaken
       finally ps.close()
-  }
+  })
 
-  def updateDestination(d: ExportDestination): Option[ExportDestination] = withConn { c =>
-    val ps = c.prepareStatement(
-      s"""UPDATE qodstate_export_destination SET location = ?, endpoint = ?, region = ?,
+  def updateDestination(d: ExportDestination): Option[ExportDestination] = withoutRow(
+    withConn { c =>
+      val ps = c.prepareStatement(
+        s"""UPDATE qodstate_export_destination SET location = ?, endpoint = ?, region = ?,
          |  url_style = ?, access_key_id = ?, secret_access_key = ?, max_bytes = ?,
          |  link_seconds = ?, updated_at = ?
          |WHERE tenant_id = ? AND id = ?
          |RETURNING $DestinationColumns""".stripMargin
-    )
-    try
-      ps.setString(1, d.location)
-      nullable(ps, 2, d.endpoint)
-      nullable(ps, 3, d.region)
-      nullable(ps, 4, d.urlStyle)
-      ps.setString(5, d.accessKeyId)
-      ps.setString(6, d.secretAccessKey)
-      nullableLong(ps, 7, d.maxBytes)
-      ps.setInt(8, d.linkSeconds)
-      ps.setTimestamp(9, new Timestamp(d.updatedAt))
-      ps.setString(10, d.tenantId)
-      ps.setString(11, d.id)
-      one(ps)(readDestination)
-    finally ps.close()
-  }
+      )
+      try
+        ps.setString(1, d.location)
+        nullable(ps, 2, d.endpoint)
+        nullable(ps, 3, d.region)
+        nullable(ps, 4, d.urlStyle)
+        ps.setString(5, d.accessKeyId)
+        ps.setString(6, d.secretAccessKey)
+        nullableLong(ps, 7, d.maxBytes)
+        ps.setInt(8, d.linkSeconds)
+        ps.setTimestamp(9, new Timestamp(d.updatedAt))
+        ps.setString(10, d.tenantId)
+        ps.setString(11, d.id)
+        one(ps)(readDestination)
+      finally ps.close()
+    }
+  )
 
   def deleteDestination(tenantId: String, name: String): Option[ExportDestination] =
     withConn { c =>
@@ -123,7 +133,8 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
   def listDestinations(tenantId: String): List[ExportDestination] = withConn { c =>
     val ps = c.prepareStatement(
       s"SELECT $DestinationColumns FROM qodstate_export_destination WHERE tenant_id = ? " +
-        "ORDER BY name"
+        // Code point order, whatever the database's collation, as the in-memory store sorts.
+        "ORDER BY name COLLATE \"C\""
     )
     try
       ps.setString(1, tenantId)
@@ -208,13 +219,14 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
   def startUpload(id: String, uploadId: String): Boolean =
     running("UPDATE qodstate_export_job SET upload_id = ?, heartbeat_at = NOW()", id) { ps =>
       ps.setString(1, uploadId)
+      1
     }
 
   def nextTry(id: String): Boolean =
     running(
       "UPDATE qodstate_export_job SET tries = tries + 1, upload_id = NULL, heartbeat_at = NOW()",
       id
-    )(_ => ())
+    )(_ => 0)
 
   def finishJob(id: String, o: ExportOutcome): Boolean =
     running(
@@ -227,10 +239,11 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
       nullableLong(ps, 3, o.byteCount)
       nullable(ps, 4, o.errorCode)
       nullable(ps, 5, o.error)
+      5
     }
 
   def requestCancel(id: String): Boolean =
-    running("UPDATE qodstate_export_job SET cancel_requested = TRUE", id)(_ => ())
+    running("UPDATE qodstate_export_job SET cancel_requested = TRUE", id)(_ => 0)
 
   def heartbeat(id: String): ExportStore.Beat = withConn { c =>
     val ps = c.prepareStatement(
@@ -270,15 +283,15 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     finally ps.close()
   }
 
-  /** `UPDATE <set> WHERE id = ? AND status = 'running'`: `bind` fills the SET's parameters, the id
-    * goes last. No SET clause here holds a `?` other than a parameter's.
+  /** `UPDATE <set> WHERE id = ? AND status = 'running'`: `bind` fills the SET's parameters from 1
+    * and answers how many it set, so the id goes right after them.
     */
-  private def running(set: String, id: String)(bind: PreparedStatement => Unit): Boolean =
+  private def running(set: String, id: String)(bind: PreparedStatement => Int): Boolean =
     withConn { c =>
       val ps = c.prepareStatement(s"$set WHERE id = ? AND status = 'running'")
       try
-        bind(ps)
-        ps.setString(set.count(_ == '?') + 1, id)
+        val bound = bind(ps)
+        ps.setString(bound + 1, id)
         ps.executeUpdate() == 1
       finally ps.close()
     }

@@ -7,12 +7,16 @@ package ai.starlake.quack.ondemand.exports
   */
 trait ExportStore:
   /** Insert `d` unless its tenant holds a destination of that name or holds
-    * [[ExportDestination.MaxPerTenant]] already.
+    * [[ExportDestination.MaxPerTenant]] already. A write the store refuses throws
+    * [[ExportStore.WriteFailed]], whose message names the failure's class and SQLState only, never
+    * the row, which holds the secret.
     */
   def insertDestination(d: ExportDestination): ExportStore.Insert
 
   /** Replace destination `d.id` of tenant `d.tenantId`; None when that tenant has no such one. The
-    * name, the creation time and the creator stay as stored.
+    * name, the creation time and the creator stay as stored. A write the store refuses throws
+    * [[ExportStore.WriteFailed]], whose message names the failure's class and SQLState only, never
+    * the row, which holds the secret.
     */
   def updateDestination(d: ExportDestination): Option[ExportDestination]
 
@@ -64,6 +68,13 @@ object ExportStore:
 
     /** No longer running: ended, reaped or deleted. */
     case Gone
+
+  /** A destination write the database refused. Its message is
+    * [[ai.starlake.quack.edge.authz.FailureText.of]] of the failure (the exception's class and its
+    * SQLState) and it carries no cause: the database's own message quotes the failing row, the
+    * secret included, and a logged cause prints its message.
+    */
+  final class WriteFailed(message: String) extends RuntimeException(message)
 
   val ReplicaLost: String     = "replica_lost"
   val ReplicaLostText: String =
