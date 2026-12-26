@@ -1,13 +1,19 @@
 package ai.starlake.quack.ondemand.exports
 
-import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.{BeforeAndAfterAll, Tag}
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails
+import software.amazon.awssdk.services.s3.model.S3Exception
 
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 
+/** The tests tagged [[S3ExportObjectStoreSpec.Weed]] run against a real SeaweedFS store and cancel
+  * without one; the others need no store.
+  */
 class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
+  import S3ExportObjectStoreSpec.Weed
 
   private var weed: WeedStore.Running = null
 
@@ -19,13 +25,32 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
   override def afterAll(): Unit = if weed != null then weed.stop()
 
   override def withFixture(test: NoArgTest): org.scalatest.Outcome =
-    if WeedStore.bin.isEmpty then
+    if test.tags.contains(Weed.name) && WeedStore.bin.isEmpty then
       org.scalatest.Canceled("no weed: set QOD_DEMO_WEED_BIN or put one on PATH")
     else super.withFixture(test)
 
   private def bytes(n: Int, fill: Char) = Array.fill(n)(fill.toByte)
 
-  "S3ExportObjectStore" should "publish an upload of two parts, readable through its link" in {
+  /** A destination on AWS itself: no endpoint, virtual-hosted, keys that are never used. */
+  private def onAws(region: Option[String]) =
+    ExportDestination(
+      id = ExportDestination.newId(),
+      tenantId = "acme",
+      name = "aws",
+      location = "s3://exports/a/",
+      endpoint = None,
+      region = region,
+      urlStyle = None,
+      accessKeyId = "AKIDEXAMPLE",
+      secretAccessKey = "spec-secret-never-sent",
+      maxBytes = None,
+      linkSeconds = 900,
+      createdAt = 0L,
+      updatedAt = 0L,
+      createdBy = None
+    )
+
+  "S3ExportObjectStore" should "publish an upload of two parts, readable through its link" taggedAs Weed in {
     val s = new S3ExportObjectStore(weed.destination("exports", "a/"))
     try
       val key = "a/x.csv"
@@ -35,10 +60,14 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       weed.keys("exports", "a/") shouldBe Nil
       s.complete(key, id, List(p1, p2)) shouldBe Right(())
       weed.keys("exports", "a/") shouldBe List(key)
+      weed.uploads("exports", "a/") shouldBe Nil
+      val link = s.link(key, 60)
+      link should include("X-Amz-Expires=60")
+      URI.create(link).getPath should endWith("/exports/a/x.csv")
       val got = HttpClient
         .newHttpClient()
         .send(
-          HttpRequest.newBuilder(URI.create(s.link(key, 60))).build(),
+          HttpRequest.newBuilder(URI.create(link)).build(),
           HttpResponse.BodyHandlers.ofByteArray()
         )
       got.statusCode() shouldBe 200
@@ -47,35 +76,103 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     finally s.close()
   }
 
-  it should "leave nothing after an abort" in {
+  it should "leave no upload after an abort" taggedAs Weed in {
     val s = new S3ExportObjectStore(weed.destination("exports", "b/"))
     try
       val id = s.start("b/y.csv").toOption.get
       s.part("b/y.csv", id, 1, bytes(10, 'a'), 10).isRight shouldBe true
+      weed.uploads("exports", "b/") shouldBe List(id)
       s.abort("b/y.csv", id) shouldBe Right(())
+      weed.uploads("exports", "b/") shouldBe Nil
       weed.keys("exports", "b/") shouldBe Nil
     finally s.close()
   }
 
-  it should "prove good keys and answer a refusal with its status only" in {
+  it should "prove good keys, leaving nothing, and answer a refusal with its status only" taggedAs Weed in {
     val good = new S3ExportObjectStore(weed.destination("exports", "c/"))
     val bad  = new S3ExportObjectStore(weed.destination("exports", "c/", secret = "wrong-secret"))
     try
       ExportObjectStore.probe(good, "c/") shouldBe Right(())
+      weed.uploads("exports", "c/") shouldBe Nil
       weed.keys("exports", "c/") shouldBe Nil
       val refused = ExportObjectStore.probe(bad, "c/")
-      refused.left.map(_.transient) shouldBe Left(false)
-      refused.left.map(_.status.exists(s => s == 403 || s == 400)) shouldBe Left(true)
-      refused.left.map(_.text).left.toOption.get should not include "wrong-secret"
+      refused shouldBe Left(StoreFailure(Some(403), transient = false))
+      refused.left.map(_.text) shouldBe Left("the object store answered HTTP 403")
+      weed.uploads("exports", "c/") shouldBe Nil
     finally
       good.close()
       bad.close()
   }
 
-  it should "call a missing store transient" in {
+  it should "call a missing store transient" taggedAs Weed in {
     val s = new S3ExportObjectStore(
       weed.destination("exports", "d/").copy(endpoint = Some("http://127.0.0.1:1"))
     )
     try s.start("d/z.csv").left.map(_.transient) shouldBe Left(true)
     finally s.close()
   }
+
+  it should "answer an interrupted call as not transient" taggedAs Weed in {
+    val s = new S3ExportObjectStore(weed.destination("exports", "e/"))
+    try
+      Thread.currentThread().interrupt()
+      val r        = s.start("e/z.csv")
+      val stillSet = Thread.currentThread().isInterrupted
+      Thread.interrupted()
+      info(s"interrupt flag after the call: ${if stillSet then "still set" else "cleared"}")
+      r.left.map(_.transient) shouldBe Left(false)
+      weed.uploads("exports", "e/") shouldBe Nil
+    finally
+      Thread.interrupted()
+      s.close()
+  }
+
+  it should "sign a link for AWS's own endpoint whatever the environment names" in {
+    val property = "aws.endpointUrl"
+    val before   = Option(System.getProperty(property))
+    System.setProperty(property, "http://127.0.0.1:1")
+    try
+      val us = new S3ExportObjectStore(onAws(None))
+      val cn = new S3ExportObjectStore(onAws(Some("cn-north-1")))
+      try
+        val usLink = URI.create(us.link("a/x.csv", 60))
+        usLink.getScheme shouldBe "https"
+        usLink.getHost should startWith("exports.s3.")
+        usLink.getHost should endWith(".amazonaws.com")
+        usLink.getPath shouldBe "/a/x.csv"
+        val cnLink = URI.create(cn.link("a/x.csv", 60))
+        cnLink.getHost should startWith("exports.s3.")
+        cnLink.getHost should endWith(".amazonaws.com.cn")
+      finally
+        us.close()
+        cn.close()
+    finally before.fold(System.clearProperty(property))(System.setProperty(property, _))
+  }
+
+  private def refusal(status: Int, code: Option[String]) =
+    val b = S3Exception.builder().statusCode(status).message("spec-store-message")
+    S3ExportObjectStore.failureOf(
+      code.fold(b)(c => b.awsErrorDetails(AwsErrorDetails.builder().errorCode(c).build())).build()
+    )
+
+  it should "read a store's answer by its status and error code" in {
+    refusal(503, Some("ServiceUnavailable")) shouldBe StoreFailure(Some(503), transient = true)
+    refusal(429, None) shouldBe StoreFailure(Some(429), transient = true)
+    refusal(400, Some("SlowDown")) shouldBe StoreFailure(Some(400), transient = true)
+    refusal(400, Some("RequestTimeout")) shouldBe StoreFailure(Some(400), transient = true)
+    refusal(403, Some("AccessDenied")) shouldBe StoreFailure(Some(403), transient = false)
+    refusal(403, Some("AccessDenied")).text shouldBe "the object store answered HTTP 403"
+    refusal(0, None) shouldBe StoreFailure(None, transient = true)
+    refusal(200, Some("InternalError")) shouldBe StoreFailure(None, transient = true)
+    refusal(200, Some("AccessDenied")) shouldBe StoreFailure(None, transient = false)
+    refusal(200, Some("InternalError")).text shouldBe "the object store did not answer"
+  }
+
+  it should "read an endpoint as UserS3CredentialRules stores it" in {
+    S3ExportObjectStore.endpointUri("host:9000") shouldBe URI.create("https://host:9000")
+    S3ExportObjectStore.endpointUri("http://h:9000") shouldBe URI.create("http://h:9000")
+    S3ExportObjectStore.endpointUri("https://h") shouldBe URI.create("https://h")
+  }
+
+object S3ExportObjectStoreSpec:
+  object Weed extends Tag("ai.starlake.quack.ondemand.exports.Weed")

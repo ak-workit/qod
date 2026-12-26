@@ -3,12 +3,13 @@ package ai.starlake.quack.ondemand.exports
 import scala.collection.mutable
 
 /** An [[ExportObjectStore]] in memory: what was started, uploaded, completed and aborted. Each
-  * `fail*` makes the matching call answer that failure.
+  * `fail*` makes the matching call answer that failure and record nothing.
   */
 final class FakeExportObjectStore extends ExportObjectStore:
   @volatile var failStart: Option[StoreFailure]    = None
   @volatile var failPart: Option[StoreFailure]     = None
   @volatile var failComplete: Option[StoreFailure] = None
+  @volatile var failAbort: Option[StoreFailure]    = None
 
   private var uploads = 0
   val parts           = mutable.Map.empty[String, mutable.ArrayBuffer[(Int, Array[Byte])]]
@@ -52,8 +53,10 @@ final class FakeExportObjectStore extends ExportObjectStore:
     }
 
   def abort(key: String, uploadId: String): Either[StoreFailure, Unit] = synchronized {
-    aborted += ((key, uploadId))
-    Right(())
+    failAbort.toLeft {
+      aborted += ((key, uploadId))
+      ()
+    }
   }
 
   def link(key: String, seconds: Int): String = s"https://fake.invalid/$key?expires=$seconds"

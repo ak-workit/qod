@@ -3,7 +3,11 @@ package ai.starlake.quack.ondemand.exports
 import software.amazon.awssdk.auth.credentials.{AwsBasicCredentials, StaticCredentialsProvider}
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.S3Client
-import software.amazon.awssdk.services.s3.model.{CreateBucketRequest, ListObjectsV2Request}
+import software.amazon.awssdk.services.s3.model.{
+  CreateBucketRequest,
+  ListMultipartUploadsRequest,
+  ListObjectsV2Request
+}
 
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.net.{InetAddress, ServerSocket, URI}
@@ -89,6 +93,20 @@ object WeedStore:
           .contents()
           .asScala
           .map(_.key())
+          .toList
+      finally c.close()
+
+    /** The ids of the multipart uploads under `prefix` that are neither completed nor aborted: an
+      * unfinished upload is never listed as an object, so only this shows whether one was aborted.
+      */
+    def uploads(bucket: String, prefix: String): List[String] =
+      val c = client()
+      try
+        c.listMultipartUploads(
+          ListMultipartUploadsRequest.builder().bucket(bucket).prefix(prefix).build()
+        ).uploads()
+          .asScala
+          .map(_.uploadId())
           .toList
       finally c.close()
 

@@ -1,9 +1,15 @@
 package ai.starlake.quack.ondemand.exports
 
 import software.amazon.awssdk.auth.credentials.{AwsBasicCredentials, StaticCredentialsProvider}
+import software.amazon.awssdk.awscore.exception.AwsServiceException
+import software.amazon.awssdk.core.checksums.{
+  RequestChecksumCalculation,
+  ResponseChecksumValidation
+}
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
-import software.amazon.awssdk.core.exception.SdkClientException
+import software.amazon.awssdk.core.exception.{AbortedException, SdkClientException}
 import software.amazon.awssdk.core.sync.RequestBody
+import software.amazon.awssdk.profiles.ProfileFile
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.model.*
 import software.amazon.awssdk.services.s3.presigner.S3Presigner
@@ -22,38 +28,61 @@ import scala.util.control.NonFatal
   *
   * Every SDK failure is turned into a [[StoreFailure]] here and the exception dropped: its message
   * can quote the store's answer (a bucket policy, an account, a key id), so none is logged,
-  * rethrown or kept.
+  * rethrown or kept. An interrupted call (a cancel or a kill) is never transient, as a stopped
+  * export is not run again; the SDK leaves the thread's interrupt flag set.
+  *
+  * Only the destination says where the store is and how to sign: both the client and the presigner
+  * get an explicit endpoint (AWS's own for the region when the destination names none, so no
+  * `AWS_ENDPOINT_URL*` variable or `aws.endpointUrl*` property moves it), explicit keys and region,
+  * FIPS and dual-stack off, and an empty profile file in place of `~/.aws/config` and
+  * `~/.aws/credentials`. A store other than AWS gets checksums only where an operation requires
+  * one, as many such stores refuse the SDK's default trailing checksums.
   */
 final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
 
   private val credentials =
     StaticCredentialsProvider.create(AwsBasicCredentials.create(d.accessKeyId, d.secretAccessKey))
   private val region    = Region.of(d.region.getOrElse("us-east-1"))
-  private val endpoint  = d.endpoint.map(S3ExportObjectStore.endpointUri)
+  private val endpoint  = S3ExportObjectStore.endpointOf(d.endpoint, region)
   private val pathStyle = d.urlStyle.contains("path")
+  private val noProfile = ProfileFile.aggregator().build()
 
   private val client: S3Client =
     val b = S3Client
       .builder()
       .region(region)
+      .endpointOverride(endpoint)
       .credentialsProvider(credentials)
       .forcePathStyle(pathStyle)
+      .fipsEnabled(false)
+      .dualstackEnabled(false)
       .overrideConfiguration(
         ClientOverrideConfiguration
           .builder()
+          .defaultProfileFile(noProfile)
           .apiCallAttemptTimeout(Duration.ofMinutes(2))
           .apiCallTimeout(Duration.ofMinutes(5))
           .build()
       )
-    endpoint.fold(b)(b.endpointOverride).build()
+    val checked =
+      if d.endpoint.isEmpty then b
+      else
+        b.requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
+          .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED)
+    checked.build()
 
   private val presigner: S3Presigner =
-    val b = S3Presigner
+    S3Presigner
       .builder()
       .region(region)
+      .endpointOverride(endpoint)
       .credentialsProvider(credentials)
-      .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(pathStyle).build())
-    endpoint.fold(b)(b.endpointOverride).build()
+      .fipsEnabled(false)
+      .dualstackEnabled(false)
+      .serviceConfiguration(
+        S3Configuration.builder().profileFile(noProfile).pathStyleAccessEnabled(pathStyle).build()
+      )
+      .build()
 
   def start(key: String): Either[StoreFailure, String] = call {
     client
@@ -137,35 +166,37 @@ final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
   private def call[A](f: => A): Either[StoreFailure, A] =
     try Right(f)
     catch
-      case e: S3Exception =>
-        Left(
-          S3ExportObjectStore.failureOf(
-            e.statusCode(),
-            Option(e.awsErrorDetails()).flatMap(x => Option(x.errorCode()))
-          )
-        )
-      case _: SdkClientException => Left(StoreFailure(None, transient = true))
-      case NonFatal(_)           => Left(StoreFailure(None, transient = false))
+      case e: AwsServiceException => Left(S3ExportObjectStore.failureOf(e))
+      case _: AbortedException    => Left(StoreFailure(None, transient = false))
+      case _: SdkClientException  => Left(StoreFailure(None, transient = true))
+      case NonFatal(_)            => Left(StoreFailure(None, transient = false))
 
 object S3ExportObjectStore:
 
   /** `host[:port]` is TLS, `http://host[:port]` plain, as `UserS3CredentialRules` stores them. */
-  def endpointUri(e: String): URI =
+  private[exports] def endpointUri(e: String): URI =
     if e.startsWith("http://") || e.startsWith("https://") then URI.create(e)
     else URI.create(s"https://$e")
 
-  private val Throttling =
-    Set(
-      "SlowDown",
-      "Throttling",
-      "ThrottlingException",
-      "RequestLimitExceeded",
-      "TooManyRequestsException"
+  /** The destination's endpoint, else AWS's own S3 endpoint for the region (its partition's: a
+    * China region's is under `amazonaws.com.cn`).
+    */
+  private[exports] def endpointOf(endpoint: Option[String], region: Region): URI =
+    endpoint.fold(URI.create(s"https://${S3Client.serviceMetadata().endpointFor(region)}"))(
+      endpointUri
     )
 
-  /** A store's refusal by its HTTP status and error code only. A status the SDK could not read (0)
-    * is no answer, and transient.
+  /** Error codes worth another try besides the SDK's throttling ones. */
+  private val TransientCodes = Set("InternalError", "RequestTimeout")
+
+  /** A store's refusal by its HTTP status and error code only, never its message. A status below
+    * 300 is no answer of the store's (CompleteMultipartUpload can answer 200 with an error in its
+    * body), so it is reported as none, and transient unless its error code says otherwise; a status
+    * the SDK could not read (0) likewise.
     */
-  def failureOf(status: Int, code: Option[String]): StoreFailure =
-    if status <= 0 then StoreFailure(None, transient = true)
-    else StoreFailure(Some(status), status >= 500 || status == 429 || code.exists(Throttling))
+  private[exports] def failureOf(e: AwsServiceException): StoreFailure =
+    val status = e.statusCode()
+    val code   = Option(e.awsErrorDetails()).flatMap(x => Option(x.errorCode())).filter(_.nonEmpty)
+    val again  = e.isThrottlingException || code.exists(TransientCodes)
+    if status < 300 then StoreFailure(None, transient = again || code.isEmpty)
+    else StoreFailure(Some(status), again || status >= 500 || status == 429)
