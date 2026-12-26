@@ -101,8 +101,7 @@
   and proxies normally never send one: check only those that write their headers themselves.
 - **A long statement spends less time in the manager.** It compared every character of a statement
   with a list of Unicode spaces, each time it read the text, and it reads the text many times. ASCII
-  characters now skip that list. On one machine a 120,000-character query went from about 1190 ms to
-  430 ms, and a 4,000-character one from 48 ms to 27 ms.
+  characters now skip that list.
 - **Deleting a database drops less.** Its Postgres database is now kept when the database sets
   `metadataSchema` or its `dbName` is not its own name, when it holds another catalog or another
   database uses it, or when its schemas cannot be read. And with no `metadataSchema`, no catalog is
