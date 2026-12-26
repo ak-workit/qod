@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.edge.adapter.TestArrow
+import ai.starlake.quack.edge.rest.RestResultEncoder
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -15,11 +16,19 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     def write(bytes: Array[Byte], offset: Int, length: Int): Unit = out.write(bytes, offset, length)
     def text: String = new String(out.toByteArray, UTF_8)
 
-  private def csv(sql: String, spreadsheet: Boolean = false, maxRows: Option[Long] = None) =
-    val sink = new Collect
-    val rows = Using.resource(TestArrow.readerFor(sql)) { reader =>
+  private def into(
+      sink: ExportSink,
+      sql: String,
+      spreadsheet: Boolean = false,
+      maxRows: Option[Long] = None
+  ): Long =
+    Using.resource(TestArrow.readerFor(sql)) { reader =>
       new CsvExportEncoder(spreadsheet, maxRows).write(reader, sink)
     }
+
+  private def csv(sql: String, spreadsheet: Boolean = false, maxRows: Option[Long] = None) =
+    val sink = new Collect
+    val rows = into(sink, sql, spreadsheet, maxRows)
     (rows, sink)
 
   "CsvExportEncoder" should "write the data edge's form, header first" in {
@@ -64,11 +73,33 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       "a,b,c,d,n,e,g\r\n'=1+1,'+x,'-y,'@z,-5,ok,\"'=a,b\"\r\n"
   }
 
-  it should "with spreadsheet, defuse a number the data edge writes as text" in {
-    csv(
-      "SELECT -1::HUGEINT AS h, '-infinity'::DOUBLE AS f, -1.5::DOUBLE AS d",
+  it should "with spreadsheet, keep a number's sign, a HUGEINT's and an integer sum's too" in {
+    val sum = "(SELECT sum(x) FROM (VALUES (-40), (-2)) v(x))"
+    // The data edge writes the sum, a HUGEINT, as a JSON string: the guard must not go by that.
+    val edge =
+      Using.resource(TestArrow.readerFor(s"SELECT $sum AS s"))(RestResultEncoder.json(_, 10))
+    edge.body shouldBe "[{\"s\":\"-42\"}]"
+    val (_, sink) = csv(
+      s"SELECT -1::HUGEINT AS h, $sum AS s, -1.50::DECIMAL(4,2) AS d, -5::BIGINT AS b, " +
+        "-1.5::DOUBLE AS f, '-infinity'::DOUBLE AS ni, 'infinity'::DOUBLE AS pi, " +
+        "'nan'::DOUBLE AS nan",
       spreadsheet = true
-    )._2.text.drop(1) shouldBe "h,f,d\r\n'-1,'-Infinity,-1.5\r\n"
+    )
+    sink.text.drop(1) shouldBe
+      "h,s,d,b,f,ni,pi,nan\r\n-1,-42,-1.50,-5,-1.5,'-Infinity,Infinity,NaN\r\n"
+  }
+
+  it should "with spreadsheet, defuse an ENUM's text, whose vector holds integer indexes" in {
+    csv(
+      "SELECT '-x'::ENUM('-x', 'y') AS en, ['=a'::ENUM('=a', 'b')] AS le",
+      spreadsheet = true
+    )._2.text.drop(1) shouldBe "en,le\r\n'-x,\"[\"\"=a\"\"]\"\r\n"
+  }
+
+  it should "with spreadsheet, defuse a header name as a text cell, and only then" in {
+    val sql = "SELECT 1 AS \"=x\", 2 AS \"=a,b\", 3 AS ok"
+    csv(sql)._2.text shouldBe "=x,\"=a,b\",ok\r\n1,2,3\r\n"
+    csv(sql, spreadsheet = true)._2.text.drop(1) shouldBe "'=x,\"'=a,b\",ok\r\n1,2,3\r\n"
   }
 
   it should "refuse a result past the row limit" in {
@@ -76,4 +107,43 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       csv("SELECT i FROM range(0, 10) t(i)", maxRows = Some(9))
     ).code shouldBe "too_many_rows"
     csv("SELECT i FROM range(0, 10) t(i)", maxRows = Some(10))._1 shouldBe 10
+  }
+
+  it should "check the row limit before a batch is written, across batches" in {
+    val sql = "SELECT i FROM range(0, 2048) t(i)"
+    // The limits below sit at and around a batch boundary only while a batch holds 1024 rows.
+    Using.resource(TestArrow.readerFor(sql)) { reader =>
+      reader.loadNextBatch() shouldBe true
+      reader.getVectorSchemaRoot.getRowCount
+    } shouldBe 1024
+    csv(sql, maxRows = Some(2048))._1 shouldBe 2048
+    for limit <- List(2047L, 1024L, 1023L) do
+      val sink = new Collect
+      intercept[ExportLimitExceeded](into(sink, sql, maxRows = Some(limit))).code shouldBe
+        "too_many_rows"
+      val lines = sink.text.split("\r\n").toVector
+      lines.head shouldBe "i"
+      withClue(s"limit $limit: ")((lines.size - 1).toLong should be <= limit)
+    val first = new Collect
+    intercept[ExportLimitExceeded](into(first, sql, maxRows = Some(1023L)))
+    first.text shouldBe "i\r\n"
+  }
+
+  it should "write exactly the data edge's CSV" in {
+    val sql =
+      "SELECT range AS i, 'b'::ENUM('a', 'b') AS en, " +
+        "['a'::ENUM('a', 'b'), NULL, 'b'::ENUM('a', 'b')] AS le, " +
+        "(-170141183460469231731687303715884105727 + range)::HUGEINT AS h, " +
+        "'\\x00\\xFF,'::BLOB AS bl, '2024-01-01 12:00:00+02'::TIMESTAMPTZ AS tz, " +
+        "MAP {'k': range, 'z': NULL} AS m, " +
+        "CASE WHEN range % 2 = 0 THEN union_value(n := range::INTEGER) " +
+        "ELSE union_value(s := 'v,' || range) END::UNION(n INTEGER, s VARCHAR) AS u, " +
+        "{'a': [1, NULL], 'b': 'x,y'} AS st, 'say \"hi\"' AS q, NULL::VARCHAR AS nul, " +
+        "'' AS e, '=1+1' AS f FROM range(0, 3000)"
+    val edge = Using.resource(TestArrow.readerFor(sql))(RestResultEncoder.csv(_, Int.MaxValue))
+    edge.rows shouldBe 3000
+    edge.more shouldBe false
+    val (rows, sink) = csv(sql)
+    rows shouldBe 3000
+    sink.text shouldBe edge.body
   }
