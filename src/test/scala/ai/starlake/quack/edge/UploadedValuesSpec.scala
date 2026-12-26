@@ -1,15 +1,14 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.edge.BindMessages.*
 import ai.starlake.quack.edge.BoundStatement.Value
-import com.google.flatbuffers.FlatBufferBuilder
 import com.google.protobuf.ByteString
 import org.apache.arrow.flatbuf
 import org.apache.arrow.flight.impl.Flight.FlightData
 import org.apache.arrow.memory.{ArrowBuf, RootAllocator}
 import org.apache.arrow.vector.*
 import org.apache.arrow.vector.complex.{FixedSizeListVector, LargeListVector, ListVector}
-import org.apache.arrow.vector.ipc.message.{IpcOption, MessageSerializer}
-import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType, Schema}
+import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 import org.apache.arrow.vector.types.{DateUnit, FloatingPointPrecision, TimeUnit}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.flatspec.AnyFlatSpec
@@ -32,39 +31,17 @@ class UploadedValuesSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
   // Throws when a buffer was not given back.
   override def afterEach(): Unit = allocator.close()
 
-  private def bytesOf(buffer: ByteBuffer): Array[Byte] =
-    val copy  = buffer.duplicate()
-    val bytes = new Array[Byte](copy.remaining)
-    copy.get(bytes)
-    bytes
-
-  private def schemaMessage(fields: Field*): Array[Byte] =
-    bytesOf(MessageSerializer.serializeMetadata(new Schema(fields.asJava), IpcOption.DEFAULT))
-
-  /** The header and body Arrow's own writer makes of `columns`. */
-  private def batchMessage(columns: FieldVector*): (Array[Byte], Array[Byte]) =
-    val root = new VectorSchemaRoot(columns.asJava)
-    root.setRowCount(1)
-    val batch = new VectorUnloader(root).getRecordBatch
-    try
-      val header = bytesOf(MessageSerializer.serializeMetadata(batch, IpcOption.DEFAULT))
-      val body   = new Array[Byte](batch.computeBodyLength().toInt)
-      batch.getBuffers.asScala.zip(batch.getBuffersLayout.asScala).foreach { (buffer, at) =>
-        buffer.getBytes(0, body, at.getOffset.toInt, buffer.readableBytes().toInt)
-      }
-      header -> body
-    finally batch.close()
-
   /** What the producer is given of a message, as it comes off the stream. */
   private def withMessage[A](header: Array[Byte], body: Array[Byte])(use: ArrowBuf => A): A =
     val message = FlightData
       .newBuilder()
+      .setFlightDescriptor(bindDescriptor(ByteString.copyFromUtf8("handle")))
       .setDataHeader(ByteString.copyFrom(header))
       .setDataBody(ByteString.copyFrom(body))
       .build()
       .toByteArray
     val kept = FlightData
-      .parseFrom(PutMessages.commandOnly(new ByteArrayInputStream(message), keepValues = true))
+      .parseFrom(new PutMessages.Put().read(new ByteArrayInputStream(message)))
       .getAppMetadata
     val metadata = allocator.buffer(kept.size)
     metadata.writeBytes(kept.toByteArray)
@@ -197,6 +174,20 @@ class UploadedValuesSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     })
     try read(many*).map(_.size) shouldBe Right(BoundStatement.MaxParameters)
     finally many.foreach(_.close())
+    val each  = BoundStatement.MaxListElements / BoundStatement.MaxParameters
+    val lists = Vector.fill(BoundStatement.MaxParameters) {
+      val l = ListVector.empty("p", allocator)
+      l.addOrGetVector[BitVector](nullable(new ArrowType.Bool))
+      one(l) { l =>
+        l.startNewValue(0)
+        (0 until each).foreach(l.getDataVector.asInstanceOf[BitVector].setSafe(_, 1))
+        l.endValue(0, each)
+      }
+    }
+    try
+      read(lists*).map(_.map { case Value.Many(items) => items.size; case _ => 0 }.sum) shouldBe
+        Right(each * lists.size)
+    finally lists.foreach(_.close())
   }
 
   it should "be refused past the size a message keeps" in {
@@ -224,42 +215,6 @@ class UploadedValuesSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     why(new Field("p", coded, null)) shouldBe
       Left("dictionary encoded parameters are not supported")
   }
-
-  // ---- Messages that lie. `batch` writes a header with any numbers in it. ----
-
-  private def batch(
-      rows: Long = 1,
-      nodes: Seq[(Long, Long)] = Seq(1L -> 0L),
-      buffers: Seq[(Long, Long)] = Seq(0L -> 0L, 0L -> 8L),
-      views: Seq[Long] = Nil,
-      compressed: Boolean = false,
-      kind: Byte = flatbuf.MessageHeader.RecordBatch
-  ): Array[Byte] =
-    val b = new FlatBufferBuilder()
-    flatbuf.RecordBatch.startNodesVector(b, nodes.size)
-    nodes.reverse.foreach((n, nulls) => flatbuf.FieldNode.createFieldNode(b, n, nulls))
-    val nodesAt = b.endVector()
-    flatbuf.RecordBatch.startBuffersVector(b, buffers.size)
-    buffers.reverse.foreach((at, n) => flatbuf.Buffer.createBuffer(b, at, n))
-    val buffersAt = b.endVector()
-    val viewsAt   = flatbuf.RecordBatch.createVariadicBufferCountsVector(b, views.toArray)
-    val codec     =
-      if compressed then
-        flatbuf.BodyCompression.createBodyCompression(b, flatbuf.CompressionType.ZSTD, 0)
-      else 0
-    flatbuf.RecordBatch.startRecordBatch(b)
-    flatbuf.RecordBatch.addLength(b, rows)
-    flatbuf.RecordBatch.addNodes(b, nodesAt)
-    flatbuf.RecordBatch.addBuffers(b, buffersAt)
-    if views.nonEmpty then flatbuf.RecordBatch.addVariadicBufferCounts(b, viewsAt)
-    if compressed then flatbuf.RecordBatch.addCompression(b, codec)
-    val batchAt = flatbuf.RecordBatch.endRecordBatch(b)
-    flatbuf.Message.startMessage(b)
-    flatbuf.Message.addVersion(b, flatbuf.MetadataVersion.V5)
-    flatbuf.Message.addHeaderType(b, kind)
-    flatbuf.Message.addHeader(b, batchAt)
-    flatbuf.Message.finishMessageBuffer(b, flatbuf.Message.endMessage(b))
-    b.sizedByteArray()
 
   private val threads =
     java.lang.management.ManagementFactory.getThreadMXBean
@@ -331,14 +286,47 @@ class UploadedValuesSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val schema         = schemaMessage(honest.getField)
     honest.close()
     read(schema, header, body) shouldBe Right(Vector(Value.Many(Vector(Value.Integer(1)))))
-    // The validity takes the body's first 8 bytes, then come the two offsets.
     List(50000000, Int.MaxValue, 2, -1).foreach { end =>
-      val forged = body.clone()
-      ByteBuffer.wrap(forged).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(12, end)
       withClue(s"$end: ")(
-        small(read(schema, header, forged)).left.getOrElse("read") should include("outside")
+        small(read(schema, header, listEndingAt(body, end))).left
+          .getOrElse("read") should include("outside")
       )
     }
+  }
+
+  it should "be refused for a schema whose parts name one another, without following them" in {
+    small(read(nested(30), batch(), Array.emptyByteArray)).left.getOrElse("read") should include(
+      "Struct"
+    )
+  }
+
+  it should "be refused when many lists each claim the most items a list may have" in {
+    val lists  = BoundStatement.MaxParameters
+    val items  = new Field("p", nullable(bigint), null)
+    val schema = schemaMessage(
+      Vector.fill(lists)(new Field("p", nullable(new ArrowType.List), List(items).asJava))*
+    )
+    val one    = Seq(1L -> 0L, BoundStatement.MaxListElements.toLong -> 0L)
+    val none   = 0L -> 0L
+    val claims = batch(
+      nodes = Seq.fill(lists)(one).flatten,
+      buffers = Seq.fill(lists)(Seq(none, 0L -> 8L, none, none)).flatten
+    )
+    read(schema, claims, new Array[Byte](8)) shouldBe Bad
+    allocator.getPeakMemoryAllocation should be < (1L << 20) + (1L << 19)
+  }
+
+  it should "be refused when a column brings a long list of metadata, which many may share" in {
+    val one    = batch(buffers = Seq(0L -> 0L, 0L -> 16L))
+    val shared = sharedMetadata(columns = BoundStatement.MaxParameters, entries = 400000)
+    val start  = System.nanoTime()
+    read(shared, one, new Array[Byte](16)) shouldBe Bad
+    (System.nanoTime() - start) / 1000000L should be < 2000L
+    val uuid = new java.util.LinkedHashMap[String, String]()
+    (1 to 64).foreach(i => uuid.put(s"k$i", "v"))
+    uuid.putAll(BoundStatement.UuidMetadata.asJava)
+    val bytes = new FieldType(true, new ArrowType.FixedSizeBinary(16), null, uuid)
+    read(schemaMessage(new Field("p", bytes, null)), one, new Array[Byte](16)) shouldBe Bad
   }
 
   /** `schema` with the length of the String `text` changed to `length`. */

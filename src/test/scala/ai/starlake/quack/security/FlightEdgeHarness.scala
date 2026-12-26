@@ -85,6 +85,8 @@ object FlightEdgeHarness:
     *   [[FlightEdgeServer.callsInProgress]].
     * @param anonymousCalls
     *   [[FlightEdgeServer.anonymousCalls]]: the calls with no credentials holding a place now.
+    * @param arrow
+    *   [[FlightEdgeServer.arrow]]: the server's own Arrow memory, never the clients'.
     */
   final case class Harness(
       host: String,
@@ -96,7 +98,8 @@ object FlightEdgeHarness:
       queuedTasks: () => Int,
       refuseNewCalls: () => Unit,
       callsInProgress: () => Int,
-      anonymousCalls: () => Int
+      anonymousCalls: () => Int,
+      arrow: org.apache.arrow.memory.BufferAllocator
   ):
     /** Build a fresh [[FlightClient]] pointed at this harness.
       *
@@ -286,5 +289,6 @@ object FlightEdgeHarness:
       queuedTasks = () => srv.queuedTasks,
       refuseNewCalls = () => srv.refuseNewCalls(),
       callsInProgress = () => srv.callsInProgress,
-      anonymousCalls = () => srv.anonymousCalls
+      anonymousCalls = () => srv.anonymousCalls,
+      arrow = srv.arrow
     )

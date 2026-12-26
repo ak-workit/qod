@@ -99,14 +99,18 @@ final class UploadedValues:
         vector.loadFieldBuffers(new ArrowFieldNode(node.length, node.nullCount), own.asJava)
         vector.getChildrenFromFields.asScala.foreach(load)
 
-      // A column can only hold buffers of its own allocator's root.
-      val allocator = body.getReferenceManager.getAllocator
-      val columns   = fields.map(_.createVector(allocator))
+      // A column can only hold buffers of its own allocator's root. What Arrow makes for the columns
+      // themselves, whatever the message claims, is held to a limit of its own.
+      val allocator =
+        body.getReferenceManager.getAllocator.newChildAllocator("bind", 0, MaxRoomBytes)
       try
-        columns.foreach(load)
-        if buffers.hasNext || views.hasNext then Left(Unreadable)
-        else BoundStatement.valuesOf(columns)
-      finally columns.foreach(_.close())
+        val columns = fields.map(_.createVector(allocator))
+        try
+          columns.foreach(load)
+          if buffers.hasNext || views.hasNext then Left(Unreadable)
+          else BoundStatement.valuesOf(columns)
+        finally columns.foreach(_.close())
+      finally allocator.close()
 
 object UploadedValues:
 
@@ -116,6 +120,11 @@ object UploadedValues:
       rows: Long,
       values: () => Either[String, Vector[BoundStatement.Value]]
   )
+
+  /** The most Arrow may make room for beside the message: which items are NULL, for as many as each
+    * list claims. What a bind may hold at the limits of [[BoundStatement]] fits.
+    */
+  private[edge] val MaxRoomBytes = 1L << 20
 
   private val Unreadable = "the values could not be read"
   private val Dictionary = "dictionary encoded parameters are not supported"
@@ -153,13 +162,20 @@ object UploadedValues:
       else fieldOf(field.children(0), item = true).map(items => made(field, List(items)))
     else if !Plain(kind) then
       Left(s"parameters of type ${flatbuf.Type.name(kind)} are not supported")
-    else if field.childrenLength != 0 || !zoneFits(field) then Left(Unreadable)
+    else if field.childrenLength != 0 || field.customMetadataLength > MaxMetadata ||
+      !zoneFits(field)
+    then Left(Unreadable)
     else Right(made(field, Nil))
 
   private def made(field: flatbuf.Field, items: List[Field]): Field =
     val tpe      = ArrowType.getTypeForField(field)
     val metadata = if isUuid(field) then BoundStatement.UuidMetadata else Map.empty
     new Field("", new FieldType(true, tpe, null, metadata.asJava), items.asJava)
+
+  /** The most entries of metadata a column may bring, which are searched for what tells a UUID:
+    * many columns may name one long list of them.
+    */
+  private val MaxMetadata = 64
 
   private val MaxZoneBytes = 256
 
