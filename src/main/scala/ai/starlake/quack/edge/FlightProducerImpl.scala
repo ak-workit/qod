@@ -773,7 +773,8 @@ final class FlightProducerImpl(
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
-                adminDispatch = entry.adminDialect
+                adminDispatch = entry.adminDialect,
+                recordAs = None
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -876,7 +877,8 @@ final class FlightProducerImpl(
                 call.effectiveSet,
                 recordExecution = false,
                 patId = call.patId,
-                adminDispatch = call.adminDialect
+                adminDispatch = call.adminDialect,
+                recordAs = None
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -965,11 +967,10 @@ final class FlightProducerImpl(
       case Right(p) =>
         val sql   = p.exec.bound.getOrElse(p.sql)
         val bound = p.exec.bound.isDefined
-        // What a failure says can repeat a bound value, so only its class is logged. A stop keeps
-        // its own status, which is not logged.
+        // What a failure says can repeat a bound value. A stop keeps its own status, which is not
+        // logged.
         def shown(t: Throwable): Throwable =
-          if bound && StatementStopped.in(t).isEmpty then new RuntimeException(t.getClass.getName)
-          else t
+          if bound && StatementStopped.in(t).isEmpty then BoundStatement.withoutMessages(t) else t
         val run = (
           p.exec.ownerPeer,
           RunningStatements.Statement.Prepared(command.getPreparedStatementHandle)
@@ -1127,7 +1128,8 @@ final class FlightProducerImpl(
             listSql,
             eff,
             patId = entry.patId,
-            adminDispatch = entry.adminDialect
+            adminDispatch = entry.adminDialect,
+            recordAs = None
           )
         )
         tablesAttempt match
@@ -1216,7 +1218,8 @@ final class FlightProducerImpl(
         probe,
         effectiveSet,
         patId = patId,
-        adminDispatch = adminDialect
+        adminDispatch = adminDialect,
+        recordAs = None
       )
     ) match
       case scala.util.Success(Right(qr)) =>
@@ -1576,7 +1579,8 @@ final class FlightProducerImpl(
                 sql,
                 eff,
                 patId = entry.patId,
-                adminDispatch = entry.adminDialect
+                adminDispatch = entry.adminDialect,
+                recordAs = None
               )
             )
           case Left(err) =>
@@ -1611,7 +1615,8 @@ final class FlightProducerImpl(
                 p.preferredNode,
                 prepareDurationMs = p.prepareDurationMs,
                 patId = p.patId,
-                adminDispatch = p.adminDialect
+                adminDispatch = p.adminDialect,
+                recordAs = None
               )
             )
 
@@ -2124,7 +2129,8 @@ final class FlightProducerImpl(
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
-                adminDispatch = entry.adminDialect
+                adminDispatch = entry.adminDialect,
+                recordAs = None
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -2191,7 +2197,8 @@ final class FlightProducerImpl(
             sql,
             eff,
             patId = entry.patId,
-            adminDispatch = entry.adminDialect
+            adminDispatch = entry.adminDialect,
+            recordAs = None
           )
         )(
           stream = { result =>

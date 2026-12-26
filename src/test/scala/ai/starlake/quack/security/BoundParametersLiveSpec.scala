@@ -56,9 +56,10 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
   private val journal                      = new EventJournal(telemetry)
   private def statements                   =
     telemetry.searchStatements(ai.starlake.quack.ondemand.telemetry.StatementQuery(limit = 100))
-  private val logs      = new ListAppender[ILoggingEvent]
-  private def decideLog = LoggerFactory.getLogger(classOf[DecideRoute]).asInstanceOf[Logger]
-  private def path      = h.supervisor.get(Pool).flatMap(FlightSqlRouter.usePath).getOrElse("")
+  // All the manager writes, whatever the level.
+  private val logs    = new ListAppender[ILoggingEvent]
+  private def ourLogs = LoggerFactory.getLogger("ai.starlake").asInstanceOf[Logger]
+  private def path    = h.supervisor.get(Pool).flatMap(FlightSqlRouter.usePath).getOrElse("")
 
   override def beforeAll(): Unit =
     if QodNodeTestBinary.path.nonEmpty then
@@ -160,13 +161,15 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
         keys = keys
       )
       logs.start()
-      decideLog.addAppender(logs)
-      decideLog.setLevel(Level.INFO)
+      ourLogs.addAppender(logs)
+      ourLogs.setLevel(Level.TRACE)
+      ourLogs.setAdditive(false)
 
   override def afterAll(): Unit =
     if live != null then
-      decideLog.detachAppender(logs)
-      decideLog.setLevel(null)
+      ourLogs.detachAppender(logs)
+      ourLogs.setLevel(null)
+      ourLogs.setAdditive(true)
       live.stop()
     if h != null then h.shutdown()
     if server != null then server.stop(0)
@@ -231,6 +234,16 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       .shouldBe(Right(List("3")))
   }
 
+  /** Each log line, with the messages of what it was logged for. */
+  private def logged: List[String] =
+    logs.list.asScala.toList.map(e =>
+      Iterator
+        .iterate(e.getThrowableProxy)(_.getCause)
+        .takeWhile(_ != null)
+        .map(_.getMessage)
+        .mkString(e.getFormattedMessage, " <- ", "")
+    )
+
   private def kept: List[String] =
     journal.drainNow()
     (statements.map(_.toString) ++ telemetry.events.map(_.toString)).toList ++
@@ -252,7 +265,8 @@ class BoundParametersLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       .getOrElse(fail("ran")) should include("s3cret-value")
     h.router.history.snapshot(1).head.error.getOrElse("") should include("details hidden")
     kept.filter(_.contains("s3cret-value")) shouldBe empty
-    logs.list.asScala.map(_.getFormattedMessage).filter(_.contains("s3cret-value")) shouldBe empty
+    logged.filter(_.contains("s3cret-value")) shouldBe empty
+    logged.filter(_.contains("native query failed: Conversion Error")) should not be empty
   }
 
   it should "say in history why Prepare refused, when no value is bound yet" in {

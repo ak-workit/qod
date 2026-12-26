@@ -8,8 +8,9 @@
   numbers, booleans, dates, times, timestamps, UUIDs and NULL, and a list for `IN ?` or `IN (?)`.
   The manager writes the values into the statement as literals before any check, so grants, row
   policies, column policies and the metadata filter judge the query that runs. JDBC can bind text
-  only. History and audit show the `?`, mark that values were bound and keep only the kind of an
-  error, or the whole text of a refusal that names a table or a function. A `?` cannot be an
+  only. History and audit show the `?` and mark that values were bound. They keep QoD's own refusals
+  with a `?` for any value one quotes, the reason of a kill or a time limit, and only the kind of any
+  other error or of a refusal that names a file. No log line holds a value. A `?` cannot be an
   argument of a table function that reads something, so a value never chooses what a statement
   reads. A bind takes at most 1000 parameters, 10000 list values and 1 MiB of text, and the finished
   statement at most 4 MiB.
@@ -140,6 +141,8 @@
   counts keep the `ok` row alone, as they do for a kill part way.
 - **Values sent with a Flight SQL update are refused.** They were dropped without a word and the
   statement ran without them.
+- **A failed statement's DEBUG log line names the kind of the node's error, not its text**, which
+  repeats what the statement holds. The client, history and audit get the text as before.
 - **A console session ends when its account changes** (GHSA-4wr4-7rgg-v3fj). A session kept the
   rights it was opened with for up to 8 hours, whatever happened to its user: an admin who had been
   locked, demoted or deleted, or whose password had been reset, could go on administering, create

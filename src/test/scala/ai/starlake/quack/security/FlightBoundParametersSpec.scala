@@ -1,9 +1,10 @@
 package ai.starlake.quack.security
 
-import ai.starlake.quack.edge.FlightSqlRouter
+import ai.starlake.quack.edge.{BoundStatement, FlightProducerImpl, FlightSqlRouter}
 import ai.starlake.quack.edge.adapter.{QuackError, QuackResponse, QuackWireError, TestArrow}
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.edge.policy.ProtectedWriteGuard
+import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import org.apache.arrow.flight.auth2.{ClientBearerHeaderHandler, ClientIncomingAuthHeaderMiddleware}
 import org.apache.arrow.flight.sql.FlightSqlClient
 import org.apache.arrow.flight.{
@@ -281,6 +282,19 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
     row.toString should not include "hidden-value-3"
   }
 
+  it should "stay out of the log, which keeps where a failure came from" in {
+    val (_, events) = LogCapture.logged(classOf[FlightProducerImpl].getName)(
+      endedBy("Conversion Error: Could not convert string 'hidden-value-3'")
+    )
+    val event = events.filter(_.getThrowableProxy != null).last
+    val chain = Iterator.iterate(event.getThrowableProxy)(_.getCause).takeWhile(_ != null).toList
+    (event.getFormattedMessage :: chain.map(_.getMessage)).mkString should
+      not include "hidden-value-3"
+    chain.head.getMessage should endWith("QuackWireError$Permanent (Conversion Error)")
+    // Its own stack, down to the reader that raised it.
+    chain.head.getStackTraceElementProxyArray.mkString should include("loadNextBatch")
+  }
+
   it should "not turn a refusal that ends the answer part way into an internal error" in {
     val (code, row) =
       endedBy("Permission Error: QoD: user:alice lacks grants on lake.main.secret:read")
@@ -317,7 +331,7 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
     for why <- List(
         "Permission Error: QoD: /data/hidden-value-3.csv is outside the tenant's authorized locations",
         "Permission Error: QoD: hidden-value-3.csv is a relative path",
-        "Permission Error: QoD: user:alice denied by policy on lake.main.t: hidden-value-3",
+        "Permission Error: QoD: user:alice denied by policy on lake.main.t: s3://b/hidden-value-3",
         // What a user's error() can spell.
         "Invalid Input Error: Authorization callback failed: Permission Error: QoD: " +
           "function hidden-value-3 is superuser-only",
@@ -331,26 +345,106 @@ class FlightBoundParametersSpec extends AnyFlatSpec with Matchers with BeforeAnd
       }
   }
 
-  it should "leave the reason of a stop and of a refusal by name in history" in {
-    def kept(error: String, status: String) = FlightSqlRouter.quotesNothing(error, status)
+  it should "be a ? in the row of a refusal that quotes it" in {
+    val (code, row) =
+      endedBy("Permission Error: QoD: user:alice denied by policy on lake.main.t: hidden-value-3")
+    code shouldBe FlightStatusCode.UNAUTHORIZED
+    row.error.get should endWith("QoD: user:alice denied by policy on lake.main.t: ?")
+    row.toString should not include "hidden-value-3"
+  }
+
+  /** What the row of a statement that ran with `values` keeps of `error`. */
+  private def kept(error: String, status: String, values: BoundStatement.Value*): String =
+    val client = "SELECT 'abc' FROM t WHERE a IN (" + values.map(_ => "?").mkString(", ") + ")"
+    FlightSqlRouter.boundError(
+      error,
+      status,
+      client,
+      BoundStatement.bind(client, values).fold(fail(_), identity)
+    )
+
+  private val Hidden = "Permission Error: details hidden, the statement had bound values"
+
+  it should "leave the reason of a stop in history" in {
     import scala.concurrent.duration.DurationInt
-    kept(FlightSqlRouter.KilledReason, "denied") shouldBe true
-    kept(FlightSqlRouter.timedOutReason(Some(30.seconds)), "permanent") shouldBe true
-    kept(FlightSqlRouter.timedOutReason(None), "permanent") shouldBe true
+    for reason <- List(
+        FlightSqlRouter.KilledReason,
+        FlightSqlRouter.timedOutReason(Some(30.seconds)),
+        FlightSqlRouter.timedOutReason(None)
+      )
+    do kept(reason, "permanent", BoundStatement.Value.Integer(30)) shouldBe reason
+  }
+
+  it should "leave QoD's own refusals in history" in {
+    val value = BoundStatement.Value.Text("hidden-value-5")
     for text <- List(
-        "function getenv is superuser-only",
-        "function nope is not classified",
-        "table function read_blob is not available to non-superusers",
-        "setting threads is superuser-only",
-        "catalog lake is read-only"
+        "Permission Error: QoD: function getenv is superuser-only",
+        "Permission Error: QoD: function nope is not classified",
+        "Permission Error: QoD: table function read_blob is not available to non-superusers",
+        "Permission Error: QoD: catalog lake is read-only",
+        "Permission Error: QoD: access to a column is denied by a column policy",
+        "Permission Error: QoD: reading the filename column of lake.main.t names where its data " +
+          "is stored, which only superusers read",
+        "Permission Error: QoD: statement uses a statement whose text cannot be read, so its calls",
+        // The gateway's own.
+        "access denied: t is protected by a column/row policy and cannot be read in a " +
+          "multi-statement batch; send that query on its own",
+        "a filtered system-catalog query cannot also use integer division (//) or a time-travel " +
+          "clause; split the statement"
       )
     do
       withClue(text) {
-        kept(s"Permission Error: QoD: $text", "denied") shouldBe true
-        kept(s"Permission Error: QoD: $text\nLINE 1: SELECT 'x'", "denied") shouldBe false
-        kept(s"Permission Error: QoD: $text", "permanent") shouldBe false
-        kept(text, "denied") shouldBe false
+        kept(text, "denied", value) shouldBe text
+        // A user's error() can copy the words, but is never recorded as denied.
+        kept(text, "permanent", value) should include("details hidden")
       }
+  }
+
+  it should "be a ? wherever a refusal quotes it, and only there" in {
+    import BoundStatement.Value.*
+    val policy = "Permission Error: QoD: user:al denied by policy on orders: "
+    def shown(quoted: String, values: BoundStatement.Value*) =
+      kept(policy + quoted, "denied", values*).stripPrefix(policy)
+    shown("no 'o''k' for o'k", Text("o'k")) shouldBe "no '?' for ?"
+    shown("17 is over 5", Integer(17), Integer(5)) shouldBe "? is over ?"
+    shown("on 2026-01-02", Date(java.time.LocalDate.of(2026, 1, 2))) shouldBe "on ?"
+    shown("a-b and a", Text("a"), Text("a-b")) shouldBe "? and ?"
+    shown("(CAST('x y' AS TEXT))", Text("x y")) shouldBe "(CAST('?' AS TEXT))"
+    // A part of a longer word is no value, nor is what holds no letter or digit.
+    shown("t17, main_17 and maintain: 1", Text("t"), Text("main"), Integer(17), Text(":")) shouldBe
+      "t17, main_17 and maintain: 1"
+    // The client's own text stands in the row already.
+    shown("abc", Text("x")) shouldBe "abc"
+    shown("abc", Text("abc")) shouldBe "?"
+    shown("nothing", Text(""), Null) shouldBe "nothing"
+  }
+
+  it should "stay out of a refusal that names a file or repeats DuckDB's words" in {
+    val value = BoundStatement.Value.Text("hidden-value-6 and more")
+    for text <- List(
+        "/data/hidden is outside the tenant's authorized locations",
+        "/data/hidden is outside the tenant's authorized locations (it is a database data folder)",
+        "/data/hidden is a database data folder",
+        "s3://b/hidden would be signed with this node's own S3 keys",
+        "hidden.csv is a relative path",
+        "user:al denied by policy on t: C:\\hidden",
+        "user:al denied by policy on t: hidden-val\nLINE 1: 'hidden-val"
+      )
+    do
+      withClue(text) {
+        kept(s"Permission Error: QoD: $text", "denied", value) shouldBe Hidden
+        kept(s"access denied: Permission Error: QoD: $text", "denied", value) should
+          endWith("details hidden, the statement had bound values")
+      }
+    kept("Permission Error: QoD: " + "x" * 20000, "denied", value) shouldBe Hidden
+    for before <- List(
+        "Permission Error: QoD: the statement cannot be screened: ",
+        "Permission Error: QoD: the statement does not parse: ",
+        "policy rewrite: the rewritten statement cannot be authorized (parse error: "
+      )
+    do
+      kept(before + "syntax error at \"hidden-val", "denied", value) shouldBe
+        before + "details hidden, the statement had bound values"
   }
 
   "A statement with ?" should "not run while nothing is bound" in

@@ -405,13 +405,83 @@ object BoundStatement:
       }
     }
 
+  private val Hidden = "details hidden, the statement had bound values"
+
   /** An error of a statement that ran with bound values, as history and audit keep it. DuckDB
     * repeats values in many shapes (quoted, cast, cut short), so only the kind of error is kept.
-    * The router keeps QoD's own refusals whole (`FlightSqlRouter.quotesNothing`).
+    * QoD's own refusals keep their text ([[hideValues]]).
     */
-  def hideError(error: String): String =
-    val hidden = "details hidden, the statement had bound values"
-    ErrorKind.findFirstIn(error).fold(hidden)(kind => s"$kind: $hidden")
+  def hideError(error: String): String = errorKind(error).fold(Hidden)(kind => s"$kind: $Hidden")
+
+  /** What kind of error DuckDB or QoD says `error` is. */
+  def errorKind(error: String): Option[String] = ErrorKind.findFirstIn(error)
+
+  /** `t` as the log keeps the failure of a statement with bound values: the class, the kind and the
+    * stack of it and of each cause, never a message, which can repeat a value.
+    */
+  def withoutMessages(t: Throwable): Throwable = withoutMessages(t, MaxCauses)
+
+  private def withoutMessages(t: Throwable, causes: Int): Throwable =
+    val kind  = Option(t.getMessage).flatMap(errorKind).fold("")(k => s" ($k)")
+    val cause = Option(t.getCause).filter(_ => causes > 0).map(withoutMessages(_, causes - 1))
+    val shown = new RuntimeException(t.getClass.getName + kind, cause.orNull)
+    shown.setStackTrace(t.getStackTrace)
+    if causes > 0 then
+      t.getSuppressed.foreach(s => shown.addSuppressed(withoutMessages(s, causes - 1)))
+    shown
+
+  /** The most causes followed: one can name itself. */
+  private val MaxCauses = 8
+
+  /** `refusal`, QoD's own, of the client's statement `client` that ran as `bound`, as history and
+    * audit keep it: a `?` for each bound value it quotes. It is hidden like any other error when it
+    * names a file, and what it repeats of DuckDB's or the gateway's parser always is, as those can
+    * cut a value short.
+    */
+  def hideValues(refusal: String, client: String, bound: String): String =
+    if refusal.length > MaxShownRefusal || AbsolutePath.findFirstIn(refusal).isDefined then
+      hideError(refusal)
+    else
+      // Every value but NULL is written as a string of its own.
+      val quoted = strings(bound)
+        .diff(strings(client))
+        .flatMap(s => List(s, s.replace("''", "'")))
+        .distinct
+        .filter(v => v.exists(Character.isLetterOrDigit) && refusal.contains(v))
+        .sortBy(-_.length)
+      // A value inside a longer word is that word's own letters.
+      def alone(v: String) =
+        val before = if inWord(v.head) then "(?<![\\p{L}\\p{N}_])" else ""
+        val after  = if inWord(v.last) then "(?![\\p{L}\\p{N}_])" else ""
+        before + java.util.regex.Pattern.quote(v) + after
+      val shown =
+        if quoted.isEmpty then refusal
+        else quoted.map(alone).mkString("|").r.replaceAllIn(refusal, "?")
+      ParserMessage.findFirstMatchIn(shown) match
+        case Some(m)                          => shown.substring(0, m.end) + Hidden
+        case None if shown.indexOf('\n') >= 0 => hideError(refusal)
+        case None                             => shown
+
+  private def inWord(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_'
+
+  /** What stands between the quotes of each plain string of `sql`. */
+  private def strings(sql: String): Vector[String] =
+    SqlLexer
+      .tokens(sql)
+      .filter(t => t.kind == Kind.Literal && t.end - t.start >= 2 && sql.charAt(t.start) == '\'')
+      .map(t => sql.substring(t.start + 1, t.end - 1))
+
+  /** The longest refusal kept: a longer one can only repeat the client's own names. */
+  private val MaxShownRefusal = 10000
+
+  /** A URL or an absolute path, as every location a refusal names is written, but for one refused
+    * for being relative.
+    */
+  private val AbsolutePath = "://|(?<![\\p{L}\\p{N}_/])[/\\\\][^\\s/)]".r
+
+  /** What comes before a message of DuckDB's parser or of the gateway's. */
+  private val ParserMessage =
+    "(?:the statement cannot be screened|the statement does not parse|parse error): ".r
 
   private val ErrorKind =
     ("access denied|(?:Binder|Catalog|Conversion|Constraint|Invalid Input|Out of Range|Parser|" +

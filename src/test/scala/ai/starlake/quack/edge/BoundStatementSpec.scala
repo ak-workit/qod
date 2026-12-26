@@ -363,6 +363,24 @@ class BoundStatementSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     BoundStatement.hideError("s3cret") shouldBe "details hidden, the statement had bound values"
   }
 
+  "A failure without its messages" should "keep the class, stack and kind of each cause" in {
+    val cause = new IllegalStateException("Binder Error: hidden-value-7")
+    val why   = new RuntimeException("hidden-value-7", cause)
+    why.addSuppressed(new java.io.IOException("hidden-value-7"))
+    val shown = BoundStatement.withoutMessages(why)
+    val text  = new java.io.StringWriter
+    shown.printStackTrace(new java.io.PrintWriter(text))
+    text.toString should not include "hidden-value-7"
+    text.toString should (include("java.lang.RuntimeException") and
+      include("java.lang.IllegalStateException (Binder Error)") and include("java.io.IOException"))
+    shown.getStackTrace shouldBe why.getStackTrace
+    shown.getCause.getStackTrace shouldBe cause.getStackTrace
+    // One that names itself as a cause ends.
+    val loop = new RuntimeException("a")
+    loop.initCause(new RuntimeException("b", loop))
+    BoundStatement.withoutMessages(loop).getMessage shouldBe "java.lang.RuntimeException"
+  }
+
   "An access record" should "say values were bound and keep the rest" in {
     val refused = AccessLog.refusedRecord(
       AccessLog.Refusal(AccessLog.Rule.FileLocation, location = Some("s3://acme/x.csv")),
