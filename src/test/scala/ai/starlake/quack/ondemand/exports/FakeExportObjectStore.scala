@@ -1,0 +1,64 @@
+package ai.starlake.quack.ondemand.exports
+
+import scala.collection.mutable
+
+/** An [[ExportObjectStore]] in memory: what was started, uploaded, completed and aborted. Each
+  * `fail*` makes the matching call answer that failure.
+  */
+final class FakeExportObjectStore extends ExportObjectStore:
+  @volatile var failStart: Option[StoreFailure]    = None
+  @volatile var failPart: Option[StoreFailure]     = None
+  @volatile var failComplete: Option[StoreFailure] = None
+
+  private var uploads = 0
+  val parts           = mutable.Map.empty[String, mutable.ArrayBuffer[(Int, Array[Byte])]]
+  val completed       = mutable.Map.empty[String, Array[Byte]]
+  val aborted         = mutable.ArrayBuffer.empty[(String, String)]
+  val started         = mutable.ArrayBuffer.empty[String]
+
+  def start(key: String): Either[StoreFailure, String] = synchronized {
+    failStart.toLeft {
+      uploads += 1
+      val id = s"up-$uploads"
+      started += key
+      parts(id) = mutable.ArrayBuffer.empty
+      id
+    }
+  }
+
+  def part(
+      key: String,
+      uploadId: String,
+      number: Int,
+      bytes: Array[Byte],
+      length: Int
+  ): Either[StoreFailure, UploadedPart] = synchronized {
+    failPart.toLeft {
+      parts(uploadId) += ((number, java.util.Arrays.copyOf(bytes, length)))
+      UploadedPart(number, s"etag-$number")
+    }
+  }
+
+  def complete(
+      key: String,
+      uploadId: String,
+      done: List[UploadedPart]
+  ): Either[StoreFailure, Unit] =
+    synchronized {
+      failComplete.toLeft {
+        val byNumber = parts(uploadId).toMap
+        completed(key) = done.sortBy(_.number).flatMap(p => byNumber(p.number)).toArray
+      }
+    }
+
+  def abort(key: String, uploadId: String): Either[StoreFailure, Unit] = synchronized {
+    aborted += ((key, uploadId))
+    Right(())
+  }
+
+  def link(key: String, seconds: Int): String = s"https://fake.invalid/$key?expires=$seconds"
+
+  def close(): Unit = ()
+
+  def text(key: String): String =
+    new String(completed(key), java.nio.charset.StandardCharsets.UTF_8)
