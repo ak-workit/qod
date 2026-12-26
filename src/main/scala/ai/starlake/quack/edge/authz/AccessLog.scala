@@ -356,15 +356,24 @@ object AccessLog:
     ("(PRAGMA )?\\S+ is reserved to superusers" +
       "(: it runs SQL no screen sees|: it lists the objects of every catalog)?").r
   private val ReservedSettingText = "SET and RESET of \\S+ are reserved to superusers".r
-  private val TableFunctionText   = "table function \\S+ is not available to non-superusers".r
+  private val TableFunctionText   = "table function ([^\n]+) is not available to non-superusers".r
 
   private def isPathText(text: String): Boolean =
     !text.contains('\n') && PathReasons.exists(r => text.length > r.length && text.endsWith(r))
 
   private def isSuperuserText(text: String): Boolean =
     SuperuserTexts(text) ||
-      List(SuperuserText, ReservedNameText, ReservedSettingText, TableFunctionText)
+      List(SuperuserText, ReservedNameText, ReservedSettingText)
         .exists(_.matches(text))
+
+  /** The node has one text for a table function reserved to superusers and for a name nobody
+    * classified, a typo included.
+    */
+  private def tableFunctionRule(text: String): Option[Rule] = text match
+    case TableFunctionText(name) if FunctionClasses.isTableFunction(name) =>
+      Some(Rule.SuperuserOnly)
+    case TableFunctionText(_) => Some(Rule.Unclassified)
+    case _                    => None
 
   /** The rule behind a refusal the node made alone, from its whole text after the `QoD: ` prefix:
     * anything else, a text that only quotes one included, is [[Rule.Node]]. `screened`: it has the
@@ -381,7 +390,7 @@ object AccessLog:
         else if isSuperuserText(text) then Rule.SuperuserOnly
         else if UnclassifiedText.matches(text) then Rule.Unclassified
         else if LocationText.matches(text) || isPathText(text) then Rule.FileLocation
-        else Rule.Node
+        else tableFunctionRule(text).getOrElse(Rule.Node)
       )
 
   /** What a rule refused: `verb` is the grant it takes, on `via` when the object is read through a

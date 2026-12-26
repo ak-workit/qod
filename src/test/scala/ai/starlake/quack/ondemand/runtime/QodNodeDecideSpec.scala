@@ -495,8 +495,11 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     )
     (answer, principal.context.flatMap(_.access).get)
 
+  /** The record of the refusal `answer` holds, read without the screen's marker, as the router
+    * reads it.
+    */
   private def refusedRecord(answer: Either[String, List[String]], log: AccessLog): io.circe.Json =
-    val text = answer.left.toOption.get
+    val text = ai.starlake.quack.edge.authz.NodeHandles.withoutMarkers(answer.left.toOption.get)
     io.circe.parser.parse(log.refusedRecord(FlightSqlRouter.nodeRule(text))).toOption.get
 
   private def tables(record: io.circe.Json): List[(String, String)] =
@@ -524,7 +527,8 @@ class QodNodeDecideSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       "SELECT * FROM read_csv('https://example.com/x.csv')"    -> "fileLocation",
       "ATTACH ':memory:' AS other"                             -> "superuserOnly",
       "CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 'secret')" -> "superuserOnly",
-      "SELECT * FROM duckdb_secrets()"                         -> "superuserOnly"
+      "SELECT * FROM duckdb_secrets()"                         -> "superuserOnly",
+      "SELECT * FROM read_csvv('/data/x.csv')"                 -> "unclassified"
     ).foreach { (sql, rule) =>
       val (answer, log) = recorded(AllTables, sql)
       withClue(s"$sql: $answer") {

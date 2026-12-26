@@ -69,6 +69,12 @@ object FunctionClasses:
       val key = Key(lower(sch), lower(name), lower(tpe))
       all.get(key).orElse(extra.get(key))
 
+  /** Whether `name` is a classified table function or table macro, in any schema. */
+  def isTableFunction(name: String): Boolean = tableFunctionNames(lower(name))
+
+  private lazy val tableFunctionNames: Set[String] =
+    all.keysIterator.filter(k => k.tpe == "table" || k.tpe == "table_macro").map(_.name).toSet
+
   @volatile private var extra: Map[Key, FunctionClass] = Map.empty
 
   private val ExtraTypes: Set[String] = Set("scalar", "aggregate", "table")

@@ -499,6 +499,12 @@ class FlightSqlRouterHistorySpec extends AnyFlatSpec with Matchers {
       "main.duckdb_logs is reserved to superusers: it lists the objects of every catalog" ->
         "superuserOnly",
       "table function duckdb_secrets is not available to non-superusers" -> "superuserOnly",
+      // A table macro is known too; a name QoD does not know, a typo included, is not.
+      "table function whoami is not available to non-superusers"    -> "superuserOnly",
+      "table function read_csvv is not available to non-superusers" -> "unclassified",
+      "table function my fn is not available to non-superusers"     -> "unclassified",
+      // Known as a scalar function only.
+      "table function lower is not available to non-superusers" -> "unclassified",
       // A path worded like another refusal is still a path.
       "ATTACH is reserved to superusers is a relative path" -> "fileLocation"
     )
