@@ -308,6 +308,12 @@
     commit the catalog refused) also gets a second row, with its own status and reason. Before, it
     was recorded nowhere. Usage counts it as an error, and its time is what passed since the first
     row was written.
+- **A slow OPA server no longer holds up the whole manager.** Before a statement of MCP, the REST
+  data edge or a catalog preview, the manager checks that the caller may use the pool: it reads the
+  control plane and, for a tenant on OPA, asks its server. It did so on the few threads that also
+  serve REST, the Quack front door and the timers, so a handful of such statements at once stopped
+  them all, for every tenant, for seconds at a time: up to `QOD_OPA_TIMEOUT_MS` (2 seconds) for each
+  round of them.
 
 ## 0.19.0
 

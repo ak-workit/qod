@@ -28,8 +28,13 @@ import org.scalatest.matchers.should.Matchers
 class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
 
   private final class Fixture:
-    val store = new InMemoryControlPlaneStore()
-    val sup   =
+    /** The threads the user's row was read on. */
+    val readOn = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val store  = new InMemoryControlPlaneStore():
+      override def findUserForLogin(tenantId: String, username: String): Option[RbacUser] =
+        readOn.add(Thread.currentThread().getName)
+        super.findUserForLogin(tenantId, username)
+    val sup =
       new PoolSupervisor(
         StubQuackBackend.noop(countingPorts = true),
         new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed),
@@ -88,6 +93,14 @@ class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
     out.left.toOption.collect { case RouterFailure.AccessDenied(r, _) => r }.getOrElse("") should
       include("no access to pool")
     f.routed shouldBe Nil
+  }
+
+  it should "ask whether the caller may use the pool off the compute threads" in {
+    val f = new Fixture
+    f.readOn.clear()
+    f.exec(ExecCaller.unrestricted("preview-acme", "superuser", superuserAdmissible = false))
+    f.readOn.size shouldBe 1
+    f.readOn.forEach(_ should not fullyMatch regex("io-compute-\\d+"))
   }
 
   it should "evaluate a PAT whose owner is named 'superuser' as that user" in {

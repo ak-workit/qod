@@ -71,7 +71,13 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
 
   // ---- control plane ----------------------------------------------------------------------------
 
-  private lazy val store = new InMemoryControlPlaneStore()
+  /** The threads a user's row was read on. */
+  private val readOn = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+
+  private lazy val store = new InMemoryControlPlaneStore():
+    override def findUserForLogin(tenantId: String, username: String): Option[RbacUser] =
+      readOn.add(Thread.currentThread().getName)
+      super.findUserForLogin(tenantId, username)
 
   private lazy val sup: PoolSupervisor =
     val s = new PoolSupervisor(
@@ -834,6 +840,16 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     // A user no pool admits gets the 404 of an ungranted object, before any statement.
     val dave = probedPool("qod_pat_d", RbacUser("u-pat-dave", Some("acme"), "dave", "user"))
     dave shouldBe ""
+  }
+
+  // No IO.blocking of its own: it runs on the thread the token's was moved to, as nothing between
+  // the two waits.
+  it should "be picked off the compute threads" in {
+    val fx = fixture()
+    readOn.clear()
+    okOf(rows(fx, "customer"))
+    readOn.isEmpty shouldBe false
+    readOn.forEach(_ should not fullyMatch regex("io-compute-\\d+"))
   }
 
   it should "follow the token's pools axis" in {
