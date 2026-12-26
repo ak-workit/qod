@@ -205,8 +205,9 @@ final class ExportRunner(
     }
 
   /** The upload of `answer`, aborted on every end that settled nothing. Its start is masked: a
-    * cancel then waits for the store's answer, which names the upload to abort. The store's client
-    * is closed after its last call, a writer's that outlived its stop included.
+    * cancel then waits for the store's answer, which names the upload to abort. One that fails ends
+    * the try as the statement's kill or deadline when one came by then, which is never run again.
+    * The store's client is closed after its last call, a writer's that outlived its stop included.
     */
   private def upload(
       task: ExportTask,
@@ -218,7 +219,12 @@ final class ExportRunner(
       .bracket { os =>
         IO.uncancelable { poll =>
           storeCall(os.start(task.job.key)).flatMap {
-            case Left(f)         => IO.pure(ExportFailures.ofStore(f))
+            case Left(f) =>
+              // No writer has the answer yet. Closed first, as in `write`: a later kill finds no
+              // statement, and says so.
+              answer.release >> IO(
+                answer.stoppedByRouter.fold(ExportFailures.ofStore(f))(ExportFailures.ofRouter)
+              )
             case Right(uploadId) =>
               val upload = new Upload(task.job, os, uploadId)
               poll(IO.blocking(store.startUpload(task.job.id, uploadId)).flatMap {
@@ -304,12 +310,15 @@ final class ExportRunner(
       }
     }
 
-  private def outlived(task: ExportTask): IO[Unit] = IO(
+  private def outlived(task: ExportTask): IO[Unit] = IO {
+    val folder =
+      if task.plan.format == ExportFormat.Parquet then " and its temporary folder" else ""
     log.error(
       s"export ${task.job.id}: its writer did not end within $stopBound of its stop; the export " +
-        "ends without it, and its statement's answer stays open until it does"
+        s"ends without it, and the writer keeps its node slot$folder until its node connection " +
+        "breaks"
     )
-  )
+  }
 
   /** The last checks and the upload's completion, as one step nothing cancels: once the store was
     * asked to complete, what that came to is the job's end, whatever came meanwhile.

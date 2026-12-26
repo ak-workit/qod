@@ -111,7 +111,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       checkBound: FiniteDuration = 20.seconds,
       writer: Option[ExportWriter] = None,
       retryPause: FiniteDuration = 10.millis,
-      stopBound: FiniteDuration = 50.seconds
+      stopBound: FiniteDuration = 50.seconds,
+      opened: ExportObjectStore => ExportObjectStore = identity
   ):
     val store         = new InMemoryExportStore
     val stored        = new HookedStore(store)
@@ -152,8 +153,9 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       new ExportRecheck(_ => true, _ => patLive, _ => true, _ => true, store.destinationById)
     val runner = new ExportRunner(
       store = stored,
-      execute = (_, _, _) => IO.defer { calls.incrementAndGet(); queue.dequeue() },
-      objectStore = _ => hooks,
+      // Not deferred here: with no answer left it throws in the runner's own call.
+      execute = (_, _, _) => { calls.incrementAndGet(); queue.dequeue() },
+      objectStore = _ => opened(hooks),
       writer = writer.getOrElse(new ManagerExportWriter(Files.createTempDirectory("qod-runner"))),
       recheck = recheck,
       audit = new ExportAudit(e => events.synchronized { events += e; () }),
@@ -397,6 +399,33 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     mid.run() shouldBe ExportOutcome.Killed
     mid.calls.get shouldBe 1
     mid.objects.aborted.size shouldBe 1
+  }
+
+  it should "end as its statement was stopped when the upload's start then fails" in {
+    val stops = List[(Registered => Boolean, String)](
+      (_.kill(), "killed"),
+      (_.expire(), "timeout")
+    )
+    // A failure that may not repeat, and one that would: the stop came first either way.
+    val failures =
+      List(StoreFailure(Some(503), transient = true), StoreFailure(Some(403), transient = false))
+    for (stop, code) <- stops; failure <- failures do
+      val statement = new Registered(TestArrow.readerFor("SELECT 1 AS x"))
+      val w         = new World(List(statement.answer.io, rows("SELECT 1 AS x")))
+      val stopped   = new AtomicInteger(0)
+      w.objects.failStart = Some(failure)
+      // The second try, were there one, would find a store that answers.
+      w.hooks.onStarted = () => {
+        if stop(statement) then stopped.incrementAndGet()
+        w.objects.failStart = None
+      }
+      w.run().errorCode shouldBe Some(code)
+      stopped.get shouldBe 1
+      w.row.errorCode shouldBe Some(code)
+      w.calls.get shouldBe 1
+      w.order shouldBe List("start", "close")
+      w.objects.completed shouldBe empty
+      statement.answer.ends shouldBe List("close")
   }
 
   it should "leave no statement to kill once it may publish" in {
@@ -680,6 +709,33 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     answer.ends shouldBe List("left", "close")
   }
 
+  it should "fail when running its statement throws, and not run it once more" in
+    // Thrown by the call itself (no answer is queued), then raised by what it returned.
+    List(Nil, List(IO.raiseError(new IllegalStateException("router")))).foreach { answers =>
+      val w      = new World(answers)
+      val (o, _) = logged(w.run())
+      (o.status, o.errorCode) shouldBe (ExportStatus.Failed, Some("failed"))
+      w.row.errorCode shouldBe Some("failed")
+      w.calls.get shouldBe 1
+      w.order shouldBe Nil
+      w.actions shouldBe List("export.fail")
+    }
+
+  it should "fail and close its answer when its store's client cannot be made" in {
+    val answer = served("SELECT 1 AS x")
+    val w      = new World(
+      List(answer.io, rows("SELECT 1 AS x")),
+      opened = _ => throw new IllegalStateException("client")
+    )
+    val (o, _) = logged(w.run())
+    (o.status, o.errorCode) shouldBe (ExportStatus.Failed, Some("failed"))
+    w.row.errorCode shouldBe Some("failed")
+    w.calls.get shouldBe 1
+    w.order shouldBe Nil
+    answer.ends shouldBe List("left", "close")
+    w.actions shouldBe List("export.fail")
+  }
+
   it should "fail when its second try cannot be recorded, and not run it" in {
     val w = new World(List(refused(NoNode), rows("SELECT 1 AS x")), heartbeat = 1.hour)
     w.stored.onNextTry = () => throw new IllegalStateException("control plane down")
@@ -747,15 +803,21 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       answer: Served,
       writer: Option[ExportWriter],
       go: CountDownLatch,
-      limit: Option[FiniteDuration] = None
+      limit: Option[FiniteDuration] = None,
+      format: ExportFormat = ExportFormat.Csv
   )(stopping: Deferred[IO, ExportOutcome] => IO[Unit]): ExportOutcome =
     val w = new World(List(answer.io), writer = writer, stopBound = 200.millis)
     try
       val (o, lines) =
-        logged(w.stoppedBy(w.task(limit = limit), within = 10.seconds)(stopping))
+        logged(w.stoppedBy(w.task(limit = limit, format = format), within = 10.seconds)(stopping))
       w.row.status shouldBe o.status
       w.objects.aborted.size shouldBe 1
-      errorsOf(lines).count(_.contains(w.job.id)) shouldBe 1
+      val told = errorsOf(lines).filter(_.contains(w.job.id))
+      told.size shouldBe 1
+      // What the writer keeps meanwhile, and no path.
+      told.head should include("its node slot")
+      told.head.contains("temporary folder") shouldBe (format == ExportFormat.Parquet)
+      told.head should not include "/"
       // The writer still reads the answer, and may still use the store's client.
       answer.ends shouldBe Nil
       w.called("close") shouldBe 0
@@ -792,6 +854,21 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     endsWithoutItsWriter(answer, None, go)(stop =>
       awaiting(reading, "the read") >> stop.complete(ExportOutcome.Cancelled).void
     ) shouldBe ExportOutcome.Cancelled
+  }
+
+  it should "say that a Parquet writer it ends without keeps its temporary folder" in {
+    val reading = new CountDownLatch(1)
+    val go      = new CountDownLatch(1)
+    val root    = Files.createTempDirectory("qod-runner")
+    val answer  = new Served(new VanishedNode(TestArrow.readerFor("SELECT 1 AS x"), reading, go))
+    val writer  = Some(new ManagerExportWriter(root))
+    var held    = 0
+    endsWithoutItsWriter(answer, writer, go, format = ExportFormat.Parquet)(stop =>
+      awaiting(reading, "the read") >> IO { held = root.toFile.list().length } >>
+        stop.complete(ExportOutcome.Cancelled).void
+    ) shouldBe ExportOutcome.Cancelled
+    held shouldBe 1
+    root.toFile.list().length shouldBe 0
   }
 
   it should "not run once more when the job ended meanwhile" in {
