@@ -183,7 +183,8 @@ object RoutedExecutor:
           )
         )
       else
-        IO.delay(sup.authorizeHandshakeDetailed(caller.authzRequest(poolKey))).map {
+        // A read of the control plane and, for a tenant on OPA, a call to its server.
+        IO.blocking(sup.authorizeHandshakeDetailed(caller.authzRequest(poolKey))).map {
           case Left(HandshakeDenial.Unavailable(reason)) =>
             Left(
               ai.starlake.quack.edge.RouterFailure
