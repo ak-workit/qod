@@ -60,8 +60,8 @@ final case class PatPrincipal(
   * too ([[TokenRestriction.dropsAdminOnApi]]), as no route of `/api` is a tool. [[sessionOf]],
   * [[scopeOf]] and [[isAdmin]] are the API's view; [[mcpSessionOf]] is the other one.
   *
-  * Every entry point resolves from scratch (one store hit each, restamping `last_used_at`, but for
-  * [[resolveUnstamped]], whose caller stamps with [[markUsed]] and admits the token only on its
+  * Every entry point resolves from scratch (one store read each, which records the use, but for
+  * [[resolveUnstamped]], whose caller records it with [[markUsed]] and admits the token only on its
   * true answer); a caller needing more than one facet should call [[resolve]] once and read the
   * principal.
   *
@@ -117,8 +117,8 @@ final class PatAuthenticator(
     principalOf(token, _.dropsAdmin, pats.lookup)
 
   /** Record a use of the token `patId` (its `last_used_at`), after [[resolveUnstamped]], and answer
-    * whether it did. False means the token is no longer live (revoked or expired since it was read,
-    * or revoked while the stamp waited on its row), and the caller must not admit it.
+    * whether it is still live. False means the token is no longer live (revoked or expired since it
+    * was read, or revoked while the stamp waited on its row), and the caller must not admit it.
     */
   def markUsed(patId: String): Boolean = pats.touch(patId)
 

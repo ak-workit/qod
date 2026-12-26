@@ -69,6 +69,29 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
   private def lastUsedAtIsNull(dbName: String, patId: String): Boolean =
     countWhere(dbName, s"id = '$patId' AND last_used_at IS NULL") == 1
 
+  /** The version of the token row `patId` (its `xmin`): any write of the row changes it. */
+  private def rowVersion(dbName: String, patId: String): String =
+    val c = DriverManager.getConnection(
+      TestPostgres.dbUrl(dbName),
+      TestPostgres.pgUser,
+      TestPostgres.pgPass
+    )
+    try
+      val rs = c
+        .createStatement()
+        .executeQuery(s"SELECT xmin::text FROM qodstate_pat WHERE id = '$patId'")
+      rs.next()
+      rs.getString(1)
+    finally c.close()
+
+  /** Set the last use of the token row `patId` to `seconds` ago. */
+  private def usedAgo(dbName: String, patId: String, seconds: Long): Unit =
+    exec(
+      dbName,
+      s"UPDATE qodstate_pat SET last_used_at = NOW() - INTERVAL '$seconds seconds' " +
+        s"WHERE id = '$patId'"
+    ) shouldBe 1
+
   /** How many sessions of the test db wait on a lock now. */
   private def lockWaits(dbName: String): Int =
     val c = DriverManager.getConnection(
@@ -105,7 +128,44 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
     pats.list(uid).head.lastUsedAt should not be empty
   }
 
-  "verify" should "reject an expired token" in withFreshDb { (users, pats) =>
+  "verify" should "write nothing for a token used within the last minute" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "t", TokenRestriction.Unrestricted, None, 0)
+      pats.verify(token).map(_.id) shouldBe Some(record.id)
+      val used = rowVersion(users.dbName, record.id)
+      pats.verify(token).map(_.id) shouldBe Some(record.id)
+      rowVersion(users.dbName, record.id) shouldBe used
+  }
+
+  it should "stamp again a token last used more than a minute ago, and answer the new use" in
+    withFreshDb { (users, pats) =>
+      val uid             = seedUser(users)
+      val (record, token) = pats.mint(uid, "t", TokenRestriction.Unrestricted, None, 0)
+      usedAgo(users.dbName, record.id, PatStore.StampEverySec + 5)
+      val before = pats.findById(uid, record.id).flatMap(_.lastUsedAt).get
+      val read   = pats.verify(token).flatMap(_.lastUsedAt).get
+      read.isAfter(before) shouldBe true
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe Some(read)
+    }
+
+  it should "refuse a token revoked, or past its expiry, right after a use" in withFreshDb {
+    (users, pats) =>
+      val uid             = seedUser(users)
+      val (revoked, tok1) = pats.mint(uid, "a", TokenRestriction.Unrestricted, None, 0)
+      val (expired, tok2) = pats.mint(uid, "b", TokenRestriction.Unrestricted, None, 0)
+      List(tok1, tok2).foreach(t => pats.verify(t) should not be empty)
+      pats.revoke(uid, revoked.id) shouldBe List(revoked.id)
+      exec(
+        users.dbName,
+        s"UPDATE qodstate_pat SET expires_at = NOW() - INTERVAL '1 second' " +
+          s"WHERE id = '${expired.id}'"
+      ) shouldBe 1
+      List(tok1, tok2).foreach(t => pats.verify(t) shouldBe None)
+      List(revoked, expired).foreach(r => pats.touch(r.id) shouldBe false)
+  }
+
+  it should "reject an expired token" in withFreshDb { (users, pats) =>
     val uid        = seedUser(users)
     val (_, token) = pats.mint(
       uid,
@@ -336,7 +396,21 @@ class PatStoreSpec extends AnyFlatSpec with Matchers:
       pats.findById(uid, record.id).flatMap(_.lastUsedAt) shouldBe None
   }
 
-  "touch" should "refuse, and stamp nothing on, a token that expired after its lookup" in
+  "touch" should "write nothing for a token used within the last minute, and stamp an older use" in
+    withFreshDb { (users, pats) =>
+      val uid         = seedUser(users)
+      val (record, _) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)
+      pats.touch(record.id) shouldBe true
+      val used = rowVersion(users.dbName, record.id)
+      pats.touch(record.id) shouldBe true
+      rowVersion(users.dbName, record.id) shouldBe used
+      usedAgo(users.dbName, record.id, PatStore.StampEverySec + 5)
+      val before = pats.findById(uid, record.id).flatMap(_.lastUsedAt).get
+      pats.touch(record.id) shouldBe true
+      pats.findById(uid, record.id).flatMap(_.lastUsedAt).get.isAfter(before) shouldBe true
+    }
+
+  it should "refuse, and stamp nothing on, a token that expired after its lookup" in
     withFreshDb { (users, pats) =>
       val uid             = seedUser(users)
       val (record, token) = pats.mint(uid, "mcp", TokenRestriction.Unrestricted, None, 0)

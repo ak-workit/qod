@@ -53,6 +53,30 @@ class TenantDbHandlersSpec extends AnyFlatSpec with Matchers:
     ): cats.effect.IO[Either[String, Unit]] =
       cats.effect.IO.pure(Left("tenant-db quota reached (2)"))
 
+  "TenantDbHandlers.listTenantDbs" should "resolve its caller as often for many databases as for one" in {
+    val (sup, h) = freshHandlersWithSupervisor()
+    // Each resolution of a token is a read of the control plane.
+    def resolutions(): Int =
+      val n   = new java.util.concurrent.atomic.AtomicInteger(0)
+      val out = h
+        .listTenantDbs("acme", Some("qod_pat_x")) { _ =>
+          n.incrementAndGet()
+          SessionScope.Superuser
+        }
+        .unsafeRunSync()
+      out.isRight shouldBe true
+      n.get
+    def add(name: String): Unit =
+      sup
+        .createTenantDb("acme", name, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+        .unsafeRunSync()
+        .isRight shouldBe true
+    add("one")
+    val forOne = resolutions()
+    List("two", "three", "four").foreach(add)
+    resolutions() shouldBe forOne
+  }
+
   "TenantDbHandlers.createTenantDb" should "compose `${tenant}_${name}` and return the persisted row" in:
     val h   = freshHandlers()
     val out = h
