@@ -12,6 +12,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.DurationInt
 
 class PoolSupervisorSuspendSpec extends AnyFlatSpec with Matchers:
 
@@ -80,6 +81,39 @@ class PoolSupervisorSuspendSpec extends AnyFlatSpec with Matchers:
     val bad         = PoolKey("acme", "acme_default", "nope")
     sup.resumePool(bad, "rest").unsafeRunSync().isLeft shouldBe true
     sup.suspendPool(bad, "rest").unsafeRunSync().isLeft shouldBe true
+  }
+
+  "wokenWithin" should "say a pool just woke while its wake runs and for a while after" in {
+    val (sup, _, _) = setup()
+    sup.wokenWithin(key, 1.minute) shouldBe false
+    sup.suspendPool(key, "rest").unsafeRunSync()
+    sup.wokenWithin(key, 1.minute) shouldBe false
+    sup.resumePool(key, "query").unsafeRunSync()
+    sup.wokenWithin(key, 1.minute) shouldBe true
+    Thread.sleep(20)
+    sup.wokenWithin(key, 10.millis) shouldBe false
+    // A resume of a pool that runs wakes nothing.
+    sup.resumePool(key, "rest").unsafeRunSync()
+    sup.wokenWithin(key, 10.millis) shouldBe false
+    sup.deletePool(key, force = true).unsafeRunSync()
+    sup.wokenWithin(key, 1.minute) shouldBe false
+  }
+
+  it should "say so on a replica that learns of a peer's wake, not on one that just started" in {
+    val (sup, store, _) = setup()
+    def replica()       =
+      val other =
+        new PoolSupervisor(new StubQuackBackend(), new NodeLoadTracker, store, events = _ => ())
+      other.restore()
+      other
+    sup.suspendPool(key, "rest").unsafeRunSync()
+    val peer = replica()
+    peer.wokenWithin(key, 1.minute) shouldBe false
+    sup.resumePool(key, "query").unsafeRunSync()
+    peer.restore()
+    peer.get(key).map(_.suspended) shouldBe Some(false)
+    peer.wokenWithin(key, 1.minute) shouldBe true
+    replica().wokenWithin(key, 1.minute) shouldBe false
   }
 
   "reconcile" should "skip suspended pools" in {

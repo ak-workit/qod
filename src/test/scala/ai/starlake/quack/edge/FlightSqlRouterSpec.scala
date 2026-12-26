@@ -3354,10 +3354,12 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
 
   /** Like setup() but exposes the supervisor and lets tests tune the wake-and-hold knobs. The
     * backend's start can be flipped to fail AFTER pool creation (`failResumeStarts`), so a resume
-    * clears the suspended flag but never produces a node - exercising the hold-timeout arm.
+    * clears the suspended flag but never produces a node - exercising the hold-timeout arm. Every
+    * start after pool creation runs `beforeResumeStart` first.
     */
   private def setupWithSupervisor(
       failResumeStarts: Boolean = false,
+      beforeResumeStart: IO[Unit] = IO.unit,
       resumeHoldTimeout: FiniteDuration = 60.seconds,
       resumePollInterval: FiniteDuration = 250.millis,
       refusedQueries: Int = 0,
@@ -3381,6 +3383,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     val refusals  = new java.util.concurrent.atomic.AtomicInteger(refusedQueries)
     val queries   = new java.util.concurrent.atomic.AtomicInteger(0)
     val failStart = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val created   = new java.util.concurrent.atomic.AtomicBoolean(false)
     // Asked each time: the row is made while local files are on, and outlives turning them off.
     val filesOff = new java.util.concurrent.atomic.AtomicBoolean(false)
     val backend  = new QuackBackend:
@@ -3390,7 +3393,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       def start(s: NodeSpec) =
         if failStart.get() then IO.raiseError(new RuntimeException("spawn refused (test)"))
         else
-          IO {
+          IO.whenA(created.get())(beforeResumeStart) *> IO {
             val r = RunningNode(
               s.nodeId,
               s.poolKey,
@@ -3426,6 +3429,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sup
       .createPool(poolKey, distribution, maxConcurrentPerNode = maxConcurrentPerNode)
       .unsafeRunSync()
+    created.set(true)
     if failResumeStarts then failStart.set(true)
     if localFilesOff then filesOff.set(true)
 
@@ -3607,6 +3611,51 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     // The node awaiting its check is full too: waiting for it would not help.
     waits(busy, waiting.copy(inFlight = 1)) shouldBe false
 
+  "awaitsWokenNode" should "wait only for a node still starting that could take the statement" in:
+    import ai.starlake.quack.route.{NodeLoad, NodeUnhealthy, PoolSnapshot}
+    import ai.starlake.quack.model.StatementKind
+    val failing = NodeLoad(
+      inFlight = 0,
+      ewmaMs = 0.0,
+      healthy = false,
+      unhealthy = Some(NodeUnhealthy("unreachable", "nothing answers there", 0L))
+    )
+    def waits(kind: StatementKind, wanted: RoleDistribution, nodes: (Role, NodeLoad)*) =
+      val listed = nodes.toList.zipWithIndex.map { case ((role, load), i) =>
+        RunningNode(s"n$i", poolKey, role, "127.0.0.1", i, "t", None, None, Instant.EPOCH) -> load
+      }
+      FlightSqlRouter.awaitsWokenNode(
+        PoolSnapshot(poolKey, listed.map(_._1), listed.map((n, l) => n.nodeId -> l).toMap),
+        wanted,
+        kind
+      )
+    val oneOfEach = RoleDistribution(1, 1, 0)
+    // No node listed yet: the wake is starting those the pool asks for.
+    waits(StatementKind.Select, oneOfEach) shouldBe true
+    waits(StatementKind.Select, RoleDistribution(1, 0, 0)) shouldBe false
+    waits(StatementKind.Select, RoleDistribution(0, 0, 0)) shouldBe false
+    // Listed, and not serving yet.
+    waits(StatementKind.Select, oneOfEach, Role.ReadOnly -> failing) shouldBe true
+    waits(StatementKind.Dml, oneOfEach, Role.ReadOnly -> failing) shouldBe false
+    // One that serves takes it, at capacity or not: the router answers.
+    waits(
+      StatementKind.Select,
+      RoleDistribution(0, 0, 2),
+      Role.Dual -> NodeLoad.empty,
+      Role.Dual -> failing
+    ) shouldBe false
+    // Kept out by an operator or a drain, not by its start.
+    waits(
+      StatementKind.Select,
+      oneOfEach,
+      Role.ReadOnly -> failing.copy(quarantined = true)
+    ) shouldBe false
+    waits(
+      StatementKind.Select,
+      oneOfEach,
+      Role.ReadOnly -> failing.copy(draining = true)
+    ) shouldBe false
+
   "execute on a suspended pool" should "wake the pool and run the statement" in:
     val (router, sup, _) = setupWithSupervisor()
     sup.suspendPool(poolKey, "rest").unsafeRunSync()
@@ -3617,6 +3666,86 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     r.isRight shouldBe true
     sup.get(poolKey).get.suspended shouldBe false
     sup.get(poolKey).get.nodes should not be empty
+
+  it should "hold a statement that comes while another one's wake starts the nodes" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val gate             = cats.effect.std.CountDownLatch[IO](1).unsafeRunSync()
+    val (router, sup, _) = setupWithSupervisor(
+      beforeResumeStart = IO(started.countDown()) *> gate.await,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    val waking = router.execute("wake-a", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    // The wake saved the pool as running and has no node to show yet.
+    sup.get(poolKey).map(st => (st.suspended, st.nodes)) shouldBe Some((false, Nil))
+    val meanwhile = router.execute("wake-b", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    Thread.sleep(200)
+    gate.release.unsafeRunSync()
+    val answers = List(waking, meanwhile)
+      .map(scala.concurrent.Await.result(_, 10.seconds))
+    answers.map(_.map(_ => "answered")) shouldBe List(Right("answered"), Right("answered"))
+
+  it should "hold a statement while the woken node fails its checks, as it does not listen yet" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    sup.resumePool(poolKey, "query").unsafeRunSync().isRight shouldBe true
+    val node  = sup.get(poolKey).get.nodes.head
+    val cause = ai.starlake.quack.route.NodeUnhealthy.unreachable(node.host, node.port)
+    probedLater(router.tracker, node, 0.millis, failure = Some(cause))
+    probedLater(router.tracker, node, 300.millis, failure = None)
+    val until = System.nanoTime() + 5_000_000_000L
+    while router.tracker.snapshot(node).awaitsCheck && System.nanoTime() < until do Thread.sleep(5)
+    val r = router.execute("wake-c", "alice", poolKey, "SELECT 1").unsafeRunSync()
+    r.map(_ => "answered") shouldBe Right("answered")
+
+  it should "answer a statement that waited out its hold on another one's wake as resuming" in:
+    val started          = new java.util.concurrent.CountDownLatch(1)
+    val gate             = cats.effect.std.CountDownLatch[IO](1).unsafeRunSync()
+    val (router, sup, _) = setupWithSupervisor(
+      beforeResumeStart = IO(started.countDown()) *> gate.await,
+      resumeHoldTimeout = 400.millis,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    val waking = router.execute("wake-d", "alice", poolKey, "SELECT 1").unsafeToFuture()
+    started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    router.execute("wake-e", "alice", poolKey, "SELECT 1").unsafeRunSync() shouldBe
+      Left(RouterFailure.Unavailable("pool is resuming, retry shortly"))
+    // Its own time limit first: timed out, as on the statement that woke the pool.
+    router
+      .execute("wake-f", "alice", poolKey, "SELECT 1", timeout = Some(100.millis))
+      .unsafeRunSync() shouldBe
+      Left(RouterFailure.TimedOut(FlightSqlRouter.timedOutReason(Some(100.millis))))
+    gate.release.unsafeRunSync()
+    scala.concurrent.Await.result(waking, 10.seconds).isRight shouldBe true
+
+  it should "stop holding statements for a woken node that never serves once the hold has passed" in:
+    val (router, sup, _) = setupWithSupervisor(
+      unchecked = NodeLoadTracker.Unchecked.OutOfRouting,
+      resumeHoldTimeout = 400.millis,
+      resumePollInterval = 20.millis
+    )
+    sup.suspendPool(poolKey, "rest").unsafeRunSync()
+    sup.resumePool(poolKey, "query").unsafeRunSync().isRight shouldBe true
+    val node  = sup.get(poolKey).get.nodes.head
+    val cause = ai.starlake.quack.route.NodeUnhealthy.unreachable(node.host, node.port)
+    router.tracker.probed(
+      node,
+      1L,
+      Some(cause),
+      listedAt = router.tracker.mark(),
+      enforcing = None
+    )
+    Thread.sleep(450)
+    val t0 = System.nanoTime()
+    router.execute("wake-g", "alice", poolKey, "SELECT 1").unsafeRunSync() match
+      case Left(RouterFailure.Unavailable(msg)) => msg should include("no node with role")
+      case other => fail(s"expected the router's own answer, got $other")
+    (System.nanoTime() - t0).nanos should be < 350.millis
 
   it should "hold the statement until the respawned node answers, not just until it is routable" in:
     val (router, sup, queries) =

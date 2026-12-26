@@ -225,6 +225,11 @@
   kept its thread. As many such clients as cores, and no other prepared query got a row. Answers
   are now sent from the edge's own threads (`PROXY_FLIGHT_THREADS`, 512), as those of statements
   sent without a prepare already were.
+- **A pool that wakes no longer refuses the queries that arrive meanwhile.** Only the queries that
+  found the pool still suspended waited for it. One that came a moment later was refused with `pool
+  is empty`, or with `no node with role ...` while the node was starting, so most of a dashboard's
+  first queries failed. They now all wait for the node, for at most `PROXY_RESUME_HOLD_TIMEOUT_SEC`
+  or their own time limit, on every door and on every replica.
 
 ### Upgrading
 

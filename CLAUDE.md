@@ -1273,7 +1273,13 @@ suspended pool. The FlightSQL edge wakes a suspended pool on the first
 statement: `resumePool(key, "query")` then a bounded poll
 (`resumeHoldTimeoutSec`, env `PROXY_RESUME_HOLD_TIMEOUT_SEC`, default 60s)
 until a routable node appears, else a retryable "pool is resuming"
-UNAVAILABLE. REST: `POST /api/pool/suspend`, `POST /api/pool/resume`,
+UNAVAILABLE. The wake saves the pool as running before any node exists, and a node
+is listed before it listens, so the statements that come meanwhile are held the same
+way: `PoolSupervisor.wokenWithin` says this replica saw the pool wake less than that
+hold ago (its own wake, still under way included, or a restore showing a peer's), and
+`FlightSqlRouter.awaitsWokenNode` that a node still starting could take the statement.
+Past that time a pool whose nodes never came up refuses at once, so a pool that is
+blocked or broken for good costs one hold per wake, never one per statement. REST: `POST /api/pool/suspend`, `POST /api/pool/resume`,
 `startSuspended` on create. SPI: `PoolSuspended` / `PoolResumed` events with
 reason `rest | query | module | idle`. See
 docs/superpowers/specs/2026-07-18-pool-suspend-resume-design.md.
