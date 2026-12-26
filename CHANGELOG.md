@@ -99,6 +99,9 @@
   front door, a request that carries both `Content-Length` and `Transfer-Encoding`, two different
   lengths, or one that cannot be read is now answered `400` and its connection closed. HTTP clients
   and proxies normally never send one: check only those that write their headers themselves.
+- **A long statement spends less time in the manager.** It compared every character of a statement
+  with a list of Unicode spaces, each time it read the text, and it reads the text many times. ASCII
+  characters now skip that list.
 - **Deleting a database drops less.** Its Postgres database is now kept when the database sets
   `metadataSchema` or its `dbName` is not its own name, when it holds another catalog or another
   database uses it, or when its schemas cannot be read. And with no `metadataSchema`, no catalog is

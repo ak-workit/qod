@@ -33,6 +33,13 @@ class SqlLexerSpec extends AnyFlatSpec with Matchers:
     v.charAt(v.indexOf("$q$") - 1) should not be ' '
     v.length shouldBe "SELECT\u00A01 /* ' */ AS a\u00A0$q$".length
 
+  it should "convert those unicode spaces and no other character" in:
+    val spaces = Set('\u00A0', '\u202F', '\u205F', '\u2060', '\u3000', '\uFEFF') ++
+      ('\u2000' to '\u200B')
+    val changed =
+      (0 to 0xffff).map(_.toChar).filter(c => SqlLexer.engineView(s"a${c}b") != s"a${c}b")
+    changed.toSet shouldBe spaces
+
   "keptSpacesRestored" should "give back the pre-pass output: kept spaces as themselves, converted ones as spaces" in:
     // what a literal's value is read from: the kept NBSP is in the value of `'a<NBSP>b'`, so
     // query() running that value pre-passes it again and sees a space
