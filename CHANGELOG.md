@@ -241,6 +241,12 @@
   is empty`, or with `no node with role ...` while the node was starting, so most of a dashboard's
   first queries failed. They now all wait for the node, for at most `PROXY_RESUME_HOLD_TIMEOUT_SEC`
   or their own time limit, on every door and on every replica.
+- **Kubernetes no longer restarts a manager that is still starting.** A single manager opens its port
+  once its DuckLake catalogs are initialized and its missing nodes started, and the Helm chart gave it
+  about 70 seconds. With hundreds of databases, a catalog server that does not answer or many nodes to
+  start, it was restarted before it was ready, each time again. The chart now has a startup probe that
+  allows 30 minutes (`probes.startup`). An upgrade with `--reuse-values` does not get it: set
+  `probes.startup.periodSeconds=5`, `timeoutSeconds=5` and `failureThreshold=360`.
 
 ### Upgrading
 
