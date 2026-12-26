@@ -4,6 +4,7 @@ import { useAuth } from '../auth/AuthContext';
 import TokenExpiryBanner from '../components/TokenExpiryBanner';
 import { NavIcon } from './NavIcons';
 import type { ResolvedNavItem } from './navModel';
+import PageBoundary from './PageBoundary';
 import { readCollapsed, writeCollapsed } from './sidebarPrefs';
 
 function NavTree({ items, depth }: { items: ResolvedNavItem[]; depth: number }) {
@@ -96,7 +97,7 @@ export default function SidebarLayout({ items, switcher, children }: {
           </div>
         </div>
       </aside>
-      <main><TokenExpiryBanner />{children}</main>
+      <main><TokenExpiryBanner /><PageBoundary path={location.pathname}>{children}</PageBoundary></main>
     </div>
   );
 }

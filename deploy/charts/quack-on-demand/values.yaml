@@ -133,6 +133,14 @@ ingress:
 
 # --- Probes ------------------------------------------------------------------
 probes:
+  # A single manager opens its port only once every DuckLake catalog is initialized and every missing
+  # node started, which takes minutes with hundreds of databases or an unreachable catalog server.
+  # Liveness and readiness wait for this probe, so a slow start is not taken for a hang: it allows
+  # periodSeconds x failureThreshold, 30 min. A manager that gives up exits, whatever this says.
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 360
   liveness:
     initialDelaySeconds: 30
     periodSeconds: 10

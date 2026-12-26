@@ -177,6 +177,15 @@ spec:
             preStop:
               exec:
                 command: ["/bin/sh", "-c", "sleep 5"]
+          {{- with .Values.probes.startup }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: rest-ui
+            periodSeconds:       {{ .periodSeconds }}
+            timeoutSeconds:      {{ .timeoutSeconds }}
+            failureThreshold:    {{ .failureThreshold }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /health

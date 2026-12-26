@@ -75,6 +75,15 @@ cd ui && npm install && npm run dev
 
 The UI is built into `src/main/resources/ui` by [project/UiBuild.scala](project/UiBuild.scala) as a resourceGenerator, so `sbt compile`/`sbt assembly` will run `npm ci` + `npm run build` automatically. `npm ci` runs when `ui/node_modules` holds no install or one older than `ui/package-lock.json` (npm's record of it, `node_modules/.package-lock.json`), so a pull or branch switch that changes the UI's dependencies installs them. There is no manual UI build step for a regular Scala compile.
 
+`ConsoleFiles` serves the build. Vite names each file under `assets/` after its content, so a browser
+keeps it for good, and `UiBuild` writes a `.gz` beside each, which goes to a browser that takes gzip;
+`index.html` is asked for again each time. Each page is a file of its own, loaded when it is first
+opened (`lazy` in `App.tsx`): import a new page that way, and a large library only from the pages that
+use it, as `ConsoleFilesSpec` holds a first visit under 100 KB. A console left open over an upgrade
+asks for files the new build does not have: `/ui/assets/` answers those `404`, never the page, and
+`PageBoundary` then loads the console again when the manager serves another build
+(`reloadOnUpgrade.ts`), else says why the page could not be shown.
+
 ## JVM forking (don't disable it)
 
 [build.sbt](build.sbt) sets `Compile / run / fork := true` and `Test / fork := true` and adds `--add-opens=java.base/java.nio=ALL-UNNAMED` + `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED`. Arrow Flight's `arrow-memory-unsafe` allocator reflects into `java.nio` internals; without forked JVM + the opens, Arrow crashes at class init under Java 17+. The assembly jar embeds an `Add-Opens` manifest attribute (JEP 261) so `java -jar` works without extra flags, and `Enable-Native-Access: ALL-UNNAMED` for the JNI loads JDK 25 would warn about. The manager needs JDK 25 or later (`MIN_JAVA_MAJOR` in the qod CLI). Both forks, the image, `run-jar.sh` / `run-jar.ps1` and the qod CLI's `build_jar_command` pass `--sun-misc-unsafe-memory-access=allow` (no manifest attribute covers it): Scala's lazy vals, Arrow and Netty use `sun.misc.Unsafe`, which JDK 25 warns about at every boot. The startup script also passes `-Darrow.allocation.manager.type=Unsafe` - without it Arrow auto-picks the netty allocator, which crashes with `NoSuchFieldError: chunkSize` because the assembly bundles a newer Netty than `arrow-memory-netty 14.0.1` reflects against. Both forks also pass `-Dio.netty.tryReflectionSetAccessible=true`, which `Main` sets itself before any Netty class loads (see "FlightSQL's memory" under "Limits on unauthenticated work"), so the suite runs the allocator production runs. The test fork also passes `-Dorg.apache.arrow.driver.jdbc.shaded.io.netty.noUnsafe=false`: the Flight SQL JDBC driver (tests only) shades Netty 4.2, which turns Unsafe off by default on Java 25+, and bundles only Arrow's Netty allocator, which needs it, so without the flag `FlightJdbcSpec` aborts in `BaseAllocator`'s static init.

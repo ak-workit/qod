@@ -10,7 +10,7 @@ import {
 import { api, ApiError, errorMessage } from '../api/client';
 import type { UsageDayEntry, StatementHistoryRowEntry } from '../api/types';
 import { StatementTable } from '../components/StatementTable';
-import { StatementDrawer } from '../components/StatementDrawer';
+import { StatementDrawer } from '../components/LazyStatementDrawer';
 import { PatSection } from '../components/PatSection';
 import ConnectedAppsCard from '../components/ConnectedAppsCard';
 import { S3CredentialsSection } from '../components/S3CredentialsSection';

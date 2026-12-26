@@ -30,6 +30,10 @@ object UiBuild {
       log.info("ui: running npm run build")
       val rc = Process(npm :: "run" :: "build" :: Nil, uiDir).!
       if (rc != 0) sys.error("npm run build failed")
+      // What the manager sends a browser that takes gzip (ConsoleFiles), so that it compresses
+      // nothing itself. The build empties the folder first, so none outlives its file.
+      val assets = (Compile / resourceDirectory).value / "ui" / "assets"
+      (assets * ("*.js" || "*.css")).get.foreach(f => IO.gzip(f, file(f.getPath + ".gz")))
     },
     Compile / resourceGenerators += Def.task {
       uiBuild.value
