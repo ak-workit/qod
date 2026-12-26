@@ -7,6 +7,7 @@ import ai.starlake.quack.ondemand.api.ExecCaller
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.state.RbacUser
 import ai.starlake.quack.ondemand.telemetry.AuditActions
+import ai.starlake.sql.TooDeep
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import org.slf4j.LoggerFactory
@@ -69,13 +70,15 @@ final case class ExportViewer(
 
 object ExportViewer:
   /** `tokenId` when `restriction` narrows what the token reads, so that it reaches only the exports
-    * it made; None for a token that reads what its owner reads. Written as what narrows nothing
-    * (the verb ceiling, `dropAdmin`, the statement timeout, the expiry), like
-    * [[TokenRestriction.dropsAdmin]], so an axis added later narrows until it is listed here.
+    * it made; None for a token that reads what its owner reads. Written as what narrows nothing (a
+    * verb ceiling that covers reads, `dropAdmin`, the statement timeout, the expiry), like
+    * [[TokenRestriction.dropsAdmin]], so an axis added later narrows until it is listed here, and
+    * so does a ceiling that covers no read: `DDL`, or a verb this release does not know.
     */
   def onlyTokenOf(restriction: TokenRestriction, tokenId: String): Option[String] =
     val narrows = restriction.copy(
-      verbCeiling = None,
+      verbCeiling =
+        restriction.verbCeiling.filterNot(v => TokenRestriction.covers(v).contains("Read")),
       dropAdmin = false,
       stmtTimeoutMs = None,
       expiresAt = None
@@ -187,8 +190,9 @@ final class ExportService(
         bad("sql_too_long", s"an export's statement holds at most $MaxSqlChars characters")
       )
       _ <- Either.cond(
-        // No SELECT holds a NUL, and Postgres would refuse the job's row for one.
-        req.sql.indexOf(0) < 0 && deps.isLoneRead(req.sql),
+        // No SELECT holds a NUL, and Postgres would refuse the job's row for one. The analysis
+        // recurses into the text, and an overflow that escaped would end the manager.
+        req.sql.indexOf(0) < 0 && TooDeep.orElse(false)(deps.isLoneRead(req.sql)),
         (),
         bad("select_required", "an export runs one SELECT: no write, no batch and no COPY")
       )
@@ -398,10 +402,10 @@ final class ExportService(
           (),
           conflict("links_off", "the destination gives no download links")
         )
-      yield
         // Read before the signature, whose own clock starts the link's life: never told too late.
-        val expiresAt = deps.now().plusSeconds(seconds.toLong)
-        Link(withStoreOf(d)(_.link(j.key, seconds)), expiresAt)
+        expiresAt = deps.now().plusSeconds(seconds.toLong)
+        url <- withStoreOf(d)(_.link(j.key, seconds))
+      yield Link(url, expiresAt)
     })
 
   def destinations(tenant: String): IO[Either[ExportError, List[ExportDestination]]] =
@@ -449,8 +453,9 @@ final class ExportService(
       yield d
     }
 
-  /** Changes a destination. The stored secret goes only where it was saved for: a change of the
-    * location, the endpoint, the region, the URL style or the key id sends it again.
+  /** Changes a destination. A change of its limits alone takes nothing else into account, so links
+    * can be turned off and a limit lowered whatever became of its place since. Any other is held to
+    * what a new destination is. One that another write changed meanwhile is left as it is.
     */
   def updateDestination(
       actor: ExportActor,
@@ -461,49 +466,75 @@ final class ExportService(
     written(actor, AuditActions.TenantExportDestinationUpdate, tenant, name) {
       for
         old <- named(tenant, name)
-        a   <- accepted(
-          ExportDestinationRules.Input(
-            name = old.name,
-            location = p.location.getOrElse(old.location),
-            accessKeyId = p.accessKeyId.getOrElse(old.accessKeyId),
-            secretAccessKey = p.secretAccessKey.getOrElse(old.secretAccessKey),
-            region = p.region.orElse(old.region),
-            endpoint = p.endpoint.orElse(old.endpoint),
-            urlStyle = p.urlStyle.orElse(old.urlStyle),
-            // A stored limit past the manager's own, lowered since, is no fault of this change.
-            maxBytes = p.maxBytes.fold(old.maxBytes.map(_.min(deps.limits.maxBytes)))(b =>
-              Option.when(b != 0)(b)
-            ),
-            linkSeconds = Some(p.linkSeconds.getOrElse(old.linkSeconds.min(deps.limits.maxLinkSec)))
-          )
+        in = ExportDestinationRules.Input(
+          name = old.name,
+          location = p.location.getOrElse(old.location),
+          accessKeyId = p.accessKeyId.getOrElse(old.accessKeyId),
+          secretAccessKey = p.secretAccessKey.getOrElse(old.secretAccessKey),
+          region = p.region.orElse(old.region),
+          endpoint = p.endpoint.orElse(old.endpoint),
+          urlStyle = p.urlStyle.orElse(old.urlStyle),
+          // A stored limit past the manager's own, lowered since, is no fault of this change.
+          maxBytes = p.maxBytes.fold(old.maxBytes.map(_.min(deps.limits.maxBytes)))(b =>
+            Option.when(b != 0)(b)
+          ),
+          linkSeconds = Some(p.linkSeconds.getOrElse(old.linkSeconds.min(deps.limits.maxLinkSec)))
         )
-        d = old.copy(
-          location = a.location,
-          endpoint = a.endpoint,
-          region = a.region,
-          urlStyle = a.urlStyle,
-          accessKeyId = a.accessKeyId,
-          secretAccessKey = a.secretAccessKey,
-          maxBytes = a.maxBytes,
-          linkSeconds = a.linkSeconds,
-          // Always moved: a running export publishes only to the destination it took.
-          updatedAt = math.max(deps.now().toEpochMilli, old.updatedAt + 1)
-        )
-        // Compared as stored, so a value sent back as an answer shows it moves nothing.
-        moves = d.location != old.location || d.endpoint != old.endpoint ||
-          d.region != old.region || d.urlStyle != old.urlStyle || d.accessKeyId != old.accessKeyId
-        _ <- Either.cond(
-          !moves || p.secretAccessKey.isDefined,
-          (),
-          bad(
-            "secret_required",
-            "a change of the location, endpoint, region, URL style or key id sends the secret again"
-          )
-        )
-        _     <- if moves || p.secretAccessKey.isDefined then probe(d) else Right(())
-        saved <- store.updateDestination(d).toRight(DestinationNotFound)
+        d <-
+          if p.secretAccessKey.isEmpty && ExportDestinationRules.keepsPlace(in, old) then
+            limited(old, in)
+          else moved(old, in, secretSent = p.secretAccessKey.isDefined)
+        // Always later than the one read: a running export publishes only to the destination it
+        // took, and the store writes over no other change.
+        next = d.copy(updatedAt = math.max(deps.now().toEpochMilli, old.updatedAt + 1))
+        saved <- store.updateDestination(next, old.updatedAt) match
+          case ExportStore.Update.Updated(row) => Right(row)
+          case ExportStore.Update.Changed      => Left(changedMeanwhile(old.name))
+          case ExportStore.Update.Missing      => Left(DestinationNotFound)
       yield saved
     }
+
+  /** `old` with `in`'s limits, its place and its keys as stored. */
+  private def limited(
+      old: ExportDestination,
+      in: ExportDestinationRules.Input
+  ): Either[ExportError, ExportDestination] =
+    ExportDestinationRules
+      .ownLimits(in, deps.limits)
+      .left
+      .map((code, message) => bad(code, message))
+      .map(own => old.copy(maxBytes = own.maxBytes, linkSeconds = own.linkSeconds))
+
+  /** `old` with all that `in` holds, its keys tried there. The stored secret goes only where it was
+    * saved for: another location, endpoint, region, URL style or key id takes it sent again.
+    */
+  private def moved(
+      old: ExportDestination,
+      in: ExportDestinationRules.Input,
+      secretSent: Boolean
+  ): Either[ExportError, ExportDestination] =
+    for
+      a <- accepted(in)
+      _ <- Either.cond(
+        secretSent,
+        (),
+        bad(
+          "secret_required",
+          "a change of the location, endpoint, region, URL style or key id sends the secret again"
+        )
+      )
+      d = old.copy(
+        location = a.location,
+        endpoint = a.endpoint,
+        region = a.region,
+        urlStyle = a.urlStyle,
+        accessKeyId = a.accessKeyId,
+        secretAccessKey = a.secretAccessKey,
+        maxBytes = a.maxBytes,
+        linkSeconds = a.linkSeconds
+      )
+      _ <- probe(d)
+    yield d
 
   def removeDestination(
       actor: ExportActor,
@@ -568,16 +599,29 @@ final class ExportService(
     * store is bounded by its client.
     */
   private def probe(d: ExportDestination): Either[ExportError, Unit] =
-    withStoreOf(d)(ExportObjectStore.probe(_, d.prefix)).left.map(f =>
-      bad("destination_unreachable", s"the keys could not write under the folder: ${f.text}")
+    withStoreOf(d)(ExportObjectStore.probe(_, d.prefix)).flatMap(
+      _.left.map(f =>
+        bad("destination_unreachable", s"the keys could not write under the folder: ${f.text}")
+      )
     )
 
-  private def withStoreOf[A](d: ExportDestination)(f: ExportObjectStore => A): A =
-    val os = deps.objectStore(d)
-    try f(os)
-    finally
-      Try(os.close())
-      ()
+  /** `f` on the client of the destination's store, closed after it. A client that cannot be built,
+    * or that throws, is no failure of the control plane. What it says can name the endpoint or a
+    * key, so the log has its class only.
+    */
+  private def withStoreOf[A](d: ExportDestination)(
+      f: ExportObjectStore => A
+  ): Either[ExportError, A] =
+    try
+      val os = deps.objectStore(d)
+      try Right(f(os))
+      finally
+        Try(os.close())
+        ()
+    catch
+      case NonFatal(t) =>
+        log.error(s"the client of an export's object store failed: ${t.getClass.getName}")
+        Left(StoreClientFailed)
 
   /** A write of a destination and its audit row, as one step no request's end cuts: a write that
     * landed is always recorded. A refused one is recorded `denied`, and one that could not be
@@ -682,6 +726,17 @@ object ExportService:
     "store_unavailable",
     "the control plane could not be read or written; try again"
   )
+
+  private val StoreClientFailed = ExportError.unavailable(
+    "store_failed",
+    "the client of the export's object store failed; check the destination's settings, or try again"
+  )
+
+  private def changedMeanwhile(name: String): ExportError =
+    ExportError.conflict(
+      "destination_changed",
+      s"$name changed meanwhile; read it again and retry"
+    )
 
   private def nameTaken(name: String): ExportError =
     ExportError.conflict("destination_exists", s"the tenant already has a destination named $name")

@@ -2,26 +2,38 @@ package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.ExportConfig
 import ai.starlake.quack.edge.adapter.TestArrow
-import ai.starlake.quack.edge.{QueryResult, RouterFailure, StoppableReader}
+import ai.starlake.quack.edge.{FlightSqlRouter, QueryResult, RouterFailure, StoppableReader}
 import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.api.ExecCaller
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
 import ai.starlake.quack.ondemand.state.RbacUser
+import ai.starlake.quack.route.StatementClassifier
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.{IORuntime, IORuntimeConfig, Scheduler}
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
 import java.sql.SQLException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-class ExportServiceSpec extends AnyFlatSpec with Matchers:
+class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
+
+  /** The writers' folder, one for the spec. */
+  private val temp = Files.createTempDirectory("qod-export-service")
+
+  override def afterAll(): Unit =
+    val files = Files.walk(temp)
+    try files.sorted(java.util.Comparator.reverseOrder[Path]()).forEach(p => Files.delete(p))
+    finally files.close()
 
   private val alice   = RbacUser("u-alice", Some("acme"), "alice", "user")
   private val bob     = RbacUser("u-bob", Some("acme"), "bob", "user")
@@ -58,7 +70,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
   private def rowsOf(sql: String): IO[Either[RouterFailure, QueryResult]] =
     IO(Right(QueryResult(new StoppableReader(TestArrow.readerFor(sql)), () => (), "n1", 1L)))
 
-  private def ended[A](io: IO[A], within: FiniteDuration = 60.seconds): A =
+  private def ended[A](io: IO[A], within: FiniteDuration = 60.seconds)(using IORuntime): A =
     io.unsafeRunTimed(within).getOrElse(fail(s"it did not end within $within"))
 
   private def await(latch: CountDownLatch, what: String): Unit =
@@ -73,11 +85,17 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
       held = cond
     held
 
+  /** The one endpoint a [[World]]'s manager allows beside AWS's own. */
+  private val Minio = "minio.internal:9000"
+
   private final class World(
       cfg: ExportConfig = ExportConfig(enabled = true),
       answer: String => IO[Either[RouterFailure, QueryResult]] = rowsOf,
-      folders: Either[String, List[String]] = Right(List("s3://lake/acme_sales/"))
+      folders: Either[String, List[String]] = Right(List("s3://lake/acme_sales/")),
+      isLoneRead: String => Boolean = _.trim.toUpperCase.startsWith("SELECT")
   ):
+    /** Runs as the service opens a destination's store. */
+    @volatile var opening: () => Unit   = () => ()
     val store                           = new InMemoryExportStore
     val faults                          = new FaultyStore(store)
     val objects                         = new FakeExportObjectStore
@@ -96,7 +114,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
       store,
       (_, _, sql) => answer(sql),
       _ => objects,
-      new ManagerExportWriter(Files.createTempDirectory("qod-service")),
+      new ManagerExportWriter(temp),
       new ExportRecheck(_ => true, _ => Some(true), _ => true, _ => true, store.destinationById),
       audit,
       (c, _) => admits(c),
@@ -110,7 +128,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
       ExportService.Deps(
         isLoneRead = sql => {
           parsed.incrementAndGet()
-          sql.trim.toUpperCase.startsWith("SELECT")
+          isLoneRead(sql)
         },
         pickPool = (t, db, p) =>
           if db == "sales" && p.forall(_ == "bi") then Right(PoolKey(t, db, "bi"))
@@ -118,15 +136,30 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
         poolAdmits = (c, _) => admits(c),
         limitFor = (_, _) => Some(60.seconds),
         dataFolders = () => folders,
-        objectStore = _ => objects,
-        limits =
-          ExportDestinationRules.Limits(Nil, cfg.maxBytes, cfg.maxLinkSec, Some("qod-managed")),
+        objectStore = _ => {
+          opening()
+          objects
+        },
+        limits = ExportDestinationRules
+          .Limits(List(Minio), cfg.maxBytes, cfg.maxLinkSec, Some("qod-managed")),
         audit = audit,
         now = () => Now
       )
     )
     def add(): ExportDestination =
       ended(service.addDestination(actor, "acme", input())).toOption.get
+    def update(
+        p: ExportDestinationPatch,
+        name: String = "finance"
+    ): Either[ExportError, ExportDestination] =
+      ended(service.updateDestination(actor, "acme", name, p))
+    def stored: ExportDestination = store.destination("acme", "finance").get
+
+    /** The calls `f` makes on the destination's store. */
+    def callsOf(f: => Any): List[String] =
+      objects.calls.clear()
+      f
+      objects.calls.toList
     def request(sql: String = "SELECT 1 AS x", destination: String = "finance") =
       ExportRequest("sales", None, sql, destination, "csv", spreadsheet = false)
     def submit(
@@ -208,6 +241,66 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
     w.parsed.get shouldBe 0
     val job = w.submitted(requester(alice), long.dropRight(1))
     w.awaitEnd(job.id).status shouldBe ExportStatus.Succeeded
+  }
+
+  /** `body` on a runtime of its own whose threads have 256 KiB of stack, so that deep recursion
+    * overflows on every machine, and so that an overflow the service let escape, which is fatal to
+    * its runtime, ends no other test.
+    */
+  private def onSmallStacks[A](body: IORuntime => A): A =
+    val threads = Executors.newCachedThreadPool { r =>
+      val t = new Thread(null, r, "small-stack", 256L << 10)
+      t.setDaemon(true)
+      t
+    }
+    val ec                         = ExecutionContext.fromExecutor(threads)
+    val (scheduler, stopScheduler) = Scheduler.createDefaultScheduler()
+    try body(IORuntime(ec, ec, scheduler, () => (), IORuntimeConfig()))
+    finally
+      stopScheduler()
+      threads.shutdownNow()
+
+  /** Submits `sql`, whose analysis by `isLoneRead` must overflow the stack, then an ordinary
+    * statement, on one runtime. The second export's statement is refused by its pool, as DuckDB
+    * must not run on such stacks.
+    */
+  private def refusedThenServing(sql: String, isLoneRead: String => Boolean): Unit =
+    onSmallStacks { small =>
+      val overflowed = new AtomicInteger(0)
+      val w          = new World(
+        answer = _ => IO(Left(RouterFailure.BadRequest("no such table"))),
+        isLoneRead = sql =>
+          try isLoneRead(sql)
+          catch
+            case e: StackOverflowError =>
+              overflowed.incrementAndGet()
+              throw e
+      )
+      w.add()
+      def submit(sql: String) =
+        ended(w.service.submit(requester(alice), w.request(sql)), 30.seconds)(using small)
+      code(submit(sql)) shouldBe Some("select_required")
+      overflowed.get shouldBe 1
+      w.store.listJobs(None, None, None, 10) shouldBe Nil
+      val next = submit("SELECT 1 AS x").fold(e => fail(e.toString), identity)
+      w.awaitEnd(next.id).errorCode shouldBe Some("failed")
+    }
+
+  // The overflow is fatal to cats-effect: no handler sees it.
+  it should "refuse a statement whose analysis overflows the stack, and go on serving" in {
+    def deep(n: Int): Int = 1 + deep(n + 1)
+    refusedThenServing("SELECT 'deep'", sql => !sql.contains("deep") || deep(0) > 0)
+  }
+
+  it should "refuse a deeply nested EXPLAIN ANALYZE, and go on serving" in {
+    val classifier                       = new StatementClassifier()
+    def isLoneRead(sql: String): Boolean =
+      FlightSqlRouter.repeatable(classifier.classify(sql), sql)
+    isLoneRead("EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1") shouldBe true
+    val explain = "EXPLAIN ANALYZE "
+    val sql     = explain * (ExportService.MaxSqlChars / explain.length - 1) + "SELECT 1"
+    sql.length should be <= ExportService.MaxSqlChars
+    refusedThenServing(sql, isLoneRead)
   }
 
   it should "run an export to its end and record it" in {
@@ -303,11 +396,15 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
     val w = new World(cfg = ExportConfig(enabled = true, maxBytes = 64))
     val d = w.add()
     // Saved while the manager allowed more.
-    w.store.updateDestination(d.copy(maxBytes = Some(1L << 30)))
+    val saved = d.copy(maxBytes = Some(1L << 30), updatedAt = d.updatedAt + 1)
+    w.store.updateDestination(saved, d.updatedAt)
     val sql  = "SELECT i FROM range(0, 100) t(i)"
     val over = w.awaitEnd(w.submitted(requester(alice), sql).id)
     (over.errorCode, over.error.exists(_.contains("64"))) shouldBe (Some("too_large"), true)
-    w.store.updateDestination(d.copy(maxBytes = Some(3)))
+    w.store.updateDestination(
+      saved.copy(maxBytes = Some(3), updatedAt = saved.updatedAt + 1),
+      saved.updatedAt
+    )
     w.awaitEnd(w.submitted(requester(alice)).id).error.exists(_.contains("3 bytes")) shouldBe true
   }
 
@@ -347,6 +444,30 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
     )
     job.map(j => (j.status, j.errorCode)) shouldBe
       Some((ExportStatus.Failed, Some("manager_stopped")))
+  }
+
+  it should "return within its bound when a run does not end" in {
+    val asked = new CountDownLatch(1)
+    val go    = new CountDownLatch(1)
+    // A node call no cancel interrupts.
+    val w = new World(answer =
+      sql =>
+        IO.blocking {
+          asked.countDown()
+          await(go, "the node's answer")
+        } >> rowsOf(sql)
+    )
+    w.add()
+    val job = w.submitted(requester(alice))
+    await(asked, "the statement")
+    try
+      val (_, lines) = LogCapture.logged(classOf[ExportService].getName)(
+        ended(w.service.stopAll(200.millis), 10.seconds)
+      )
+      lines.exists(_.getFormattedMessage.contains("still ran 200 milliseconds after")) shouldBe true
+      w.store.job(job.id).map(_.status) shouldBe Some(ExportStatus.Running)
+    finally go.countDown()
+    w.awaitEnd(job.id).errorCode shouldBe Some("manager_stopped")
   }
 
   "get and list" should "show a job to its owner, the tenant's admins and superusers only" in {
@@ -422,11 +543,16 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
       none.copy(pools = Some(Set("bi"))),
       none.copy(tools = Some(Set("export_query", "get_export"))),
       none.copy(maxRows = Some(10)),
-      none.copy(branchOnly = true)
+      none.copy(branchOnly = true),
+      // Neither covers a read.
+      none.copy(verbCeiling = Some("DDL")),
+      none.copy(verbCeiling = Some("OWNER"))
     ).foreach(r => withClue(r)(only(r) shouldBe Some("pat-1")))
     List(
       none,
       none.copy(verbCeiling = Some("RO")),
+      none.copy(verbCeiling = Some("RW")),
+      none.copy(verbCeiling = Some("ALL")),
       none.copy(dropAdmin = true),
       none.copy(stmtTimeoutMs = Some(1000)),
       none.copy(expiresAt = Some(Now))
@@ -498,6 +624,15 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
       )
     )
     code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("destination_changed")
+  }
+
+  it should "close the store's client, whether it signs or fails" in {
+    val w = new World()
+    w.add()
+    val job = w.published(requester(alice))
+    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe List("link", "close")
+    w.objects.failLink = Some(new IllegalStateException("no signer"))
+    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe List("link", "close")
   }
 
   it should "refuse an export that published nothing" in {
@@ -597,10 +732,9 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
   }
 
   "updateDestination" should "ask for the secret again when the keys would move" in {
-    val w                                                           = new World()
-    val d                                                           = w.add()
-    def update(p: ExportDestinationPatch, name: String = "finance") =
-      ended(w.service.updateDestination(actor, "acme", name, p))
+    val w = new World()
+    val d = w.add()
+    import w.update
     val move = ExportDestinationPatch(location = Some("s3://exports/other/"))
     List(
       move,
@@ -628,16 +762,140 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
     code(update(ExportDestinationPatch(), "no\u0000pe")) shouldBe Some("destination_not_found")
   }
 
-  it should "try the keys only when they or their place change" in {
+  // The endpoint is the host that gets what the secret signs.
+  it should "ask for the secret again when the endpoint is set, and when it is cleared" in {
     val w = new World()
     w.add()
+    val secret = Some("another-secret")
+    List(Some(Minio) -> Minio, None -> "").foreach { (endpoint, sent) =>
+      val before = w.stored
+      val p      = ExportDestinationPatch(endpoint = Some(sent))
+      code(w.update(p)) shouldBe Some("secret_required")
+      w.stored shouldBe before
+      w.update(p.copy(secretAccessKey = secret)).map(_.endpoint) shouldBe Right(endpoint)
+      // Sent back as the answer shows it, it moves nothing.
+      w.update(ExportDestinationPatch(endpoint = endpoint)).map(_.endpoint) shouldBe Right(endpoint)
+    }
+    // Another spelling of the stored one moves nothing either; one that is no endpoint is refused.
+    w.update(ExportDestinationPatch(endpoint = Some(Minio), secretAccessKey = secret))
+    w.update(ExportDestinationPatch(endpoint = Some(s" https://${Minio.toUpperCase}/ ")))
+      .map(_.endpoint) shouldBe Right(Some(Minio))
+    code(w.update(ExportDestinationPatch(endpoint = Some("minio internal")))) shouldBe
+      Some("invalid_endpoint")
+  }
+
+  it should "try the keys only when they or their place change, and close the store's client" in {
+    val w = new World()
+    w.add()
+    val rotate = ExportDestinationPatch(secretAccessKey = Some("n3w"))
+    w.callsOf(w.update(rotate)) shouldBe List("start", "part", "abort", "close")
     w.objects.failStart = Some(StoreFailure(Some(403), transient = false))
-    def update(p: ExportDestinationPatch) =
-      ended(w.service.updateDestination(actor, "acme", "finance", p))
-    update(ExportDestinationPatch(linkSeconds = Some(60))).map(_.linkSeconds) shouldBe Right(60)
-    code(update(ExportDestinationPatch(secretAccessKey = Some("n3w")))) shouldBe
-      Some("destination_unreachable")
-    w.store.destination("acme", "finance").map(_.secretAccessKey == "s3cr3t") shouldBe Some(true)
+    w.callsOf(w.update(ExportDestinationPatch(linkSeconds = Some(60)))) shouldBe Nil
+    w.stored.linkSeconds shouldBe 60
+    val refused = w.callsOf {
+      code(w.update(rotate.copy(secretAccessKey = Some("newer")))) shouldBe
+        Some("destination_unreachable")
+    }
+    refused shouldBe List("start", "close")
+    (w.stored.secretAccessKey == "n3w") shouldBe true
+  }
+
+  it should "change the limits of a destination whose place it could not take now" in {
+    // The manager allows its endpoint no more, and the data folders cannot be read.
+    val w = new World(folders = Left("down"))
+    val d = ExportDestination(
+      id = ExportDestination.newId(),
+      tenantId = "acme",
+      name = "finance",
+      location = "s3://exports/finance/",
+      endpoint = Some("gone.internal:9000"),
+      region = None,
+      urlStyle = Some("path"),
+      accessKeyId = "AKIAEXAMPLE",
+      secretAccessKey = "s3cr3t",
+      maxBytes = None,
+      linkSeconds = 900,
+      createdAt = 1L,
+      updatedAt = 1L,
+      createdBy = None
+    )
+    w.store.insertDestination(d) shouldBe ExportStore.Insert.Inserted
+    val limits = ExportDestinationPatch(maxBytes = Some(1024), linkSeconds = Some(0))
+    w.update(limits).map(n => (n.maxBytes, n.linkSeconds)) shouldBe Right((Some(1024L), 0))
+    // With the rest sent back as the answer shows it, or spelled another way.
+    val shown = ExportDestinationPatch(
+      location = Some(d.location),
+      accessKeyId = Some(d.accessKeyId),
+      region = Some(""),
+      endpoint = d.endpoint,
+      urlStyle = d.urlStyle,
+      linkSeconds = Some(60)
+    )
+    val spelled = shown.copy(
+      location = Some(" s3://exports/finance"),
+      endpoint = Some("https://gone.internal:9000"),
+      linkSeconds = Some(30)
+    )
+    List(shown, spelled).map(w.update(_).map(_.linkSeconds)) shouldBe List(Right(60), Right(30))
+    w.stored shouldBe d.copy(
+      maxBytes = Some(1024),
+      linkSeconds = 30,
+      updatedAt = w.stored.updatedAt
+    )
+    // The limits stay within the manager's.
+    val most = ExportConfig()
+    code(w.update(ExportDestinationPatch(maxBytes = Some(most.maxBytes + 1)))) shouldBe
+      Some("invalid_max_bytes")
+    code(w.update(ExportDestinationPatch(linkSeconds = Some(most.maxLinkSec + 1)))) shouldBe
+      Some("invalid_link_seconds")
+    // New keys are held to all of it.
+    code(w.update(shown.copy(secretAccessKey = Some("n3w")))) shouldBe Some("endpoint_not_allowed")
+    code(
+      w.update(ExportDestinationPatch(endpoint = Some(""), secretAccessKey = Some("n3w")))
+    ) shouldBe Some("deny_set_unavailable")
+    w.objects.calls.toList shouldBe Nil
+  }
+
+  it should "refuse to move a destination into a data folder" in {
+    val w = new World()
+    val d = w.add()
+    val p = ExportDestinationPatch(
+      location = Some("s3://lake/acme_sales/out/"),
+      secretAccessKey = Some("n3w")
+    )
+    w.callsOf(code(w.update(p)) shouldBe Some("data_path_taken")) shouldBe Nil
+    w.stored shouldBe d
+  }
+
+  it should "undo no change that lands while it tries the keys" in {
+    val w = new World()
+    w.add()
+    // Another admin's write, once, as the new keys are tried.
+    def meanwhile(write: => Any): Unit =
+      w.opening = () => {
+        w.opening = () => ()
+        write
+        ()
+      }
+    val rotate = ExportDestinationPatch(
+      accessKeyId = Some("AKIAROTATED"),
+      secretAccessKey = Some("n3w")
+    )
+    meanwhile(w.update(ExportDestinationPatch(linkSeconds = Some(0))))
+    w.update(rotate).left.toOption shouldBe Some(
+      ExportError.conflict(
+        "destination_changed",
+        "finance changed meanwhile; read it again and retry"
+      )
+    )
+    val other = w.stored
+    (other.linkSeconds, other.accessKeyId) shouldBe (0, "AKIAEXAMPLE")
+    w.denials shouldBe List(("denied", "destination_changed"))
+    val retried = w.update(rotate).toOption.get
+    (retried.linkSeconds, retried.accessKeyId) shouldBe (0, "AKIAROTATED")
+    retried.updatedAt should be > other.updatedAt
+    meanwhile(w.store.deleteDestination("acme", "finance"))
+    code(w.update(rotate)) shouldBe Some("destination_not_found")
   }
 
   "removeDestination" should "answer what it removed, once" in {
@@ -649,6 +907,39 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers:
     ended(w.service.destinations("acme")) shouldBe Right(Nil)
     w.events.map(e => (e.action, e.outcome)).drop(1) shouldBe
       List("ok", "denied").map(("tenant.export-destination.remove", _))
+  }
+
+  // Its text can name an endpoint or a key id, so neither the answer nor the log holds it.
+  "a store client that fails" should "not be answered as the control plane's failure" in {
+    val w = new World()
+    w.add()
+    val job    = w.published(requester(alice))
+    val broken = new IllegalArgumentException("no such region for AKIAEXAMPLE at exports.internal")
+    val s      = w.service
+    val rotate = ExportDestinationPatch(secretAccessKey = Some("n3w"))
+    def failed(io: IO[Either[ExportError, Any]]): ExportError =
+      ended(io).left.toOption.getOrElse(fail("it was not refused"))
+    val (errors, lines) = LogCapture.logged(classOf[ExportService].getName) {
+      w.opening = () => throw broken
+      val unbuilt = List(
+        failed(s.addDestination(actor, "acme", input(name = "two"))),
+        failed(s.updateDestination(actor, "acme", "finance", rotate)),
+        failed(s.link(viewer(alice), job.id))
+      )
+      w.opening = () => ()
+      w.objects.failLink = Some(broken)
+      unbuilt :+ failed(s.link(viewer(alice), job.id))
+    }
+    errors.map(e => (e.kind, e.code)).distinct shouldBe
+      List((ExportError.Kind.Unavailable, "store_failed"))
+    errors.map(_.message).distinct.size shouldBe 1
+    val texts = errors.map(_.message) ++ lines.map(_.getFormattedMessage)
+    all(texts) should (not include "AKIAEXAMPLE" and not include "exports.internal")
+    lines.size shouldBe 4
+    all(lines.map(_.getFormattedMessage)) should include("java.lang.IllegalArgumentException")
+    lines.exists(_.getThrowableProxy != null) shouldBe false
+    w.denials shouldBe List.fill(2)(("error", "store_failed"))
+    (w.stored.secretAccessKey == "s3cr3t") shouldBe true
   }
 
   "ExportService" should "answer a control plane that fails as unavailable, naming its class only" in {
@@ -696,8 +987,8 @@ private final class FaultyStore(inner: InMemoryExportStore) extends ExportStore:
 
   def insertDestination(d: ExportDestination): ExportStore.Insert =
     call("insertDestination")(inner.insertDestination(d))
-  def updateDestination(d: ExportDestination): Option[ExportDestination] =
-    call("updateDestination")(inner.updateDestination(d))
+  def updateDestination(d: ExportDestination, readAt: Long): ExportStore.Update =
+    call("updateDestination")(inner.updateDestination(d, readAt))
   def deleteDestination(tenantId: String, name: String): Option[ExportDestination] =
     call("deleteDestination")(inner.deleteDestination(tenantId, name))
   def listDestinations(tenantId: String): List[ExportDestination] =

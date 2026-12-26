@@ -6,6 +6,8 @@ import scala.collection.mutable
   * `fail*` makes the matching call answer that failure and record nothing but its name in `calls`,
   * which lists every call made, in order, failed ones and the store's own close included.
   *
+  * `failLink` is thrown by [[link]], which answers no failure of its own.
+  *
   * `loseComplete` makes a completion land and answer that failure. An abort is then taken for an
   * upload that is gone, as MinIO does; `failAbort` with a 404 is what other stores answer.
   */
@@ -16,6 +18,7 @@ final class FakeExportObjectStore extends ExportObjectStore:
   @volatile var loseComplete: Option[StoreFailure] = None
   @volatile var failAbort: Option[StoreFailure]    = None
   @volatile var failExists: Option[StoreFailure]   = None
+  @volatile var failLink: Option[RuntimeException] = None
 
   private var uploads = 0
   val parts           = mutable.Map.empty[String, mutable.ArrayBuffer[(Int, Array[Byte])]]
@@ -77,7 +80,11 @@ final class FakeExportObjectStore extends ExportObjectStore:
     failExists.toLeft(completed.contains(key))
   }
 
-  def link(key: String, seconds: Int): String = s"https://fake.invalid/$key?expires=$seconds"
+  def link(key: String, seconds: Int): String = synchronized {
+    calls += "link"
+    failLink.foreach(throw _)
+    s"https://fake.invalid/$key?expires=$seconds"
+  }
 
   def close(): Unit = synchronized { calls += "close"; () }
 

@@ -103,13 +103,15 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         else ExportStore.Insert.NameTaken
       finally ps.close()
 
-  def updateDestination(d: ExportDestination): Option[ExportDestination] = withoutRow(
+  def updateDestination(d: ExportDestination, readAt: Long): ExportStore.Update = withoutRow(
     withConn { c =>
+      // The column holds microseconds (its default writes them), and a destination read from it
+      // milliseconds, cut like this.
       val ps = c.prepareStatement(
         s"""UPDATE qodstate_export_destination SET location = ?, endpoint = ?, region = ?,
          |  url_style = ?, access_key_id = ?, secret_access_key = ?, max_bytes = ?,
          |  link_seconds = ?, updated_at = ?
-         |WHERE tenant_id = ? AND id = ?
+         |WHERE tenant_id = ? AND id = ? AND date_trunc('milliseconds', updated_at) = ?
          |RETURNING $DestinationColumns""".stripMargin
       )
       try
@@ -124,10 +126,26 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         ps.setTimestamp(9, new Timestamp(d.updatedAt))
         ps.setString(10, d.tenantId)
         ps.setString(11, d.id)
-        one(ps)(readDestination)
+        ps.setTimestamp(12, new Timestamp(readAt))
+        one(ps)(readDestination) match
+          case Some(row)          => ExportStore.Update.Updated(row)
+          case None if held(c, d) => ExportStore.Update.Changed
+          case None               => ExportStore.Update.Missing
       finally ps.close()
     }
   )
+
+  /** Whether `d`'s tenant has it, whatever its row reads. */
+  private def held(c: Connection, d: ExportDestination): Boolean =
+    val ps =
+      c.prepareStatement(
+        "SELECT id FROM qodstate_export_destination WHERE tenant_id = ? AND id = ?"
+      )
+    try
+      ps.setString(1, d.tenantId)
+      ps.setString(2, d.id)
+      one(ps)(_.getString(1)).isDefined
+    finally ps.close()
 
   def deleteDestination(tenantId: String, name: String): Option[ExportDestination] =
     withConn { c =>

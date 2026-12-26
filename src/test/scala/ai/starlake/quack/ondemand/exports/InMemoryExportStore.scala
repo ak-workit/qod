@@ -27,22 +27,24 @@ final class InMemoryExportStore(tenants: Set[String] = Set("acme", "globex")) ex
       ExportStore.Insert.Inserted
   }
 
-  def updateDestination(d: ExportDestination): Option[ExportDestination] = synchronized {
-    destinations.get(d.id).filter(_.tenantId == d.tenantId).map { old =>
-      val next = old.copy(
-        location = d.location,
-        endpoint = d.endpoint,
-        region = d.region,
-        urlStyle = d.urlStyle,
-        accessKeyId = d.accessKeyId,
-        secretAccessKey = d.secretAccessKey,
-        maxBytes = d.maxBytes,
-        linkSeconds = d.linkSeconds,
-        updatedAt = d.updatedAt
-      )
-      destinations.put(d.id, next)
-      next
-    }
+  def updateDestination(d: ExportDestination, readAt: Long): ExportStore.Update = synchronized {
+    destinations.get(d.id).filter(_.tenantId == d.tenantId) match
+      case None                                 => ExportStore.Update.Missing
+      case Some(old) if old.updatedAt != readAt => ExportStore.Update.Changed
+      case Some(old)                            =>
+        val next = old.copy(
+          location = d.location,
+          endpoint = d.endpoint,
+          region = d.region,
+          urlStyle = d.urlStyle,
+          accessKeyId = d.accessKeyId,
+          secretAccessKey = d.secretAccessKey,
+          maxBytes = d.maxBytes,
+          linkSeconds = d.linkSeconds,
+          updatedAt = d.updatedAt
+        )
+        destinations.put(d.id, next)
+        ExportStore.Update.Updated(next)
   }
 
   def deleteDestination(tenantId: String, name: String): Option[ExportDestination] = synchronized {

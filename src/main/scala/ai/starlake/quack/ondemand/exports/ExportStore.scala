@@ -13,12 +13,14 @@ trait ExportStore:
     */
   def insertDestination(d: ExportDestination): ExportStore.Insert
 
-  /** Replace destination `d.id` of tenant `d.tenantId`; None when that tenant has no such one. The
-    * name, the creation time and the creator stay as stored. A write the store refuses throws
+  /** Replace destination `d.id` of tenant `d.tenantId` while its row still reads the `updatedAt`
+    * the change was made from, `readAt`: one that another write moved since is left as it is.
+    * `d.updatedAt` must be later than `readAt`, else that other write could not tell. The name, the
+    * creation time and the creator stay as stored. A write the store refuses throws
     * [[ExportStore.WriteFailed]], whose message names the failure's class and SQLState only, never
     * the row, which holds the secret.
     */
-  def updateDestination(d: ExportDestination): Option[ExportDestination]
+  def updateDestination(d: ExportDestination, readAt: Long): ExportStore.Update
 
   /** Delete destination `name` of `tenantId` and return it. Jobs keep their record. */
   def deleteDestination(tenantId: String, name: String): Option[ExportDestination]
@@ -69,6 +71,16 @@ trait ExportStore:
 object ExportStore:
   enum Insert:
     case Inserted, NameTaken, TooMany, NoTenant
+
+  enum Update:
+    /** Written: the row as it reads now. */
+    case Updated(d: ExportDestination)
+
+    /** The row is there with another `updatedAt` than the one read. */
+    case Changed
+
+    /** The tenant has no such destination. */
+    case Missing
 
   enum Beat:
     case Running(cancelRequested: Boolean)

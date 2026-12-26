@@ -78,11 +78,26 @@ class PostgresExportStoreSpec extends ExportStoreContract:
       val secret = secretOfTest()
       // The NOT NULL of `location`.
       refusedWithoutRow(
-        s.updateDestination(d.copy(location = null, secretAccessKey = secret)),
+        s.updateDestination(d.copy(location = null, secretAccessKey = secret), d.updatedAt),
         secret,
         "23502"
       )
       s.destination("acme", "finance").map(_.secretAccessKey) shouldBe Some("s3cr3t")
+  }
+
+  it should "find the row it read, whose time holds microseconds" in withDatabase { (s, db) =>
+    val d = dest("finance")
+    s.insertDestination(d)
+    // As the column's own default writes it. The store reads milliseconds.
+    TestPostgres.psql(
+      db,
+      "UPDATE qodstate_export_destination SET updated_at = '2026-12-26 10:00:00.123456+00'"
+    )
+    val read = s.destinationById(d.id).get
+    val next = read.copy(linkSeconds = 60, updatedAt = read.updatedAt + 1)
+    s.updateDestination(next, read.updatedAt) shouldBe ExportStore.Update.Updated(next)
+    s.updateDestination(next.copy(updatedAt = next.updatedAt + 1), read.updatedAt) shouldBe
+      ExportStore.Update.Changed
   }
 
   "PostgresExportStore.listDestinations" should "sort by code point under any collation" in

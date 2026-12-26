@@ -3,6 +3,10 @@ package ai.starlake.quack.ondemand.exports
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, Future}
+
 /** What both stores must do alike: [[PostgresExportStoreSpec]] and [[InMemoryExportStoreSpec]] run
   * it, so the in-memory store the other specs use behaves as the real one.
   */
@@ -115,17 +119,46 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     val d = dest("finance")
     s.insertDestination(d)
     val moved = d.copy(location = "s3://exports/acme/other/", updatedAt = d.updatedAt + 1)
-    s.updateDestination(moved).map(_.location) shouldBe Some("s3://exports/acme/other/")
-    s.updateDestination(moved.copy(tenantId = "globex")) shouldBe None
-    s.destination("acme", "finance").map(_.updatedAt) shouldBe Some(d.updatedAt + 1)
+    s.updateDestination(moved, d.updatedAt) shouldBe ExportStore.Update.Updated(moved)
+    s.updateDestination(moved.copy(tenantId = "globex"), moved.updatedAt) shouldBe
+      ExportStore.Update.Missing
+    s.destination("acme", "finance") shouldBe Some(moved)
+  }
+
+  it should "write nothing over a change that was not read" in withStore { s =>
+    val d = dest("finance")
+    s.insertDestination(d)
+    val first = d.copy(linkSeconds = 0, updatedAt = d.updatedAt + 1)
+    val late  = d.copy(location = "s3://exports/acme/other/", updatedAt = d.updatedAt + 2)
+    s.updateDestination(first, d.updatedAt) shouldBe ExportStore.Update.Updated(first)
+    s.updateDestination(late, d.updatedAt) shouldBe ExportStore.Update.Changed
+    s.destinationById(d.id) shouldBe Some(first)
+    s.updateDestination(late, first.updatedAt) shouldBe ExportStore.Update.Updated(late)
+    s.deleteDestination("acme", "finance")
+    s.updateDestination(late, late.updatedAt) shouldBe ExportStore.Update.Missing
+  }
+
+  it should "let one of the writers that read the same row win" in withStore { s =>
+    val d = dest("finance")
+    s.insertDestination(d)
+    val writers = (1 to 8).toList.map(n =>
+      Future(
+        s.updateDestination(d.copy(linkSeconds = n, updatedAt = d.updatedAt + n), d.updatedAt)
+      )
+    )
+    val answers = Await.result(Future.sequence(writers), 60.seconds)
+    val won     = answers.collect { case ExportStore.Update.Updated(row) => row }
+    won.size shouldBe 1
+    answers.count(_ == ExportStore.Update.Changed) shouldBe 7
+    s.destinationById(d.id) shouldBe won.headOption
   }
 
   it should "keep the name, the creation time and the creator" in withStore { s =>
     val d = dest("finance")
     s.insertDestination(d)
     val other = d.copy(name = "renamed", createdAt = 1L, createdBy = None, linkSeconds = 60)
-    s.updateDestination(other).map(r => (r.name, r.createdAt, r.createdBy, r.linkSeconds)) shouldBe
-      Some(("finance", d.createdAt, d.createdBy, 60))
+    s.updateDestination(other.copy(updatedAt = d.updatedAt + 1), d.updatedAt) shouldBe
+      ExportStore.Update.Updated(d.copy(linkSeconds = 60, updatedAt = d.updatedAt + 1))
     s.destination("acme", "renamed") shouldBe None
   }
 

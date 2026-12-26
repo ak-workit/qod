@@ -106,6 +106,27 @@ object ExportDestinationRules:
         (),
         "managed_bucket" -> "a destination never lies in QoD's managed storage bucket"
       )
+      own <- ownLimits(in, limits)
+    yield Accepted(
+      name,
+      s3.scope,
+      s3.accessKeyId,
+      s3.secretAccessKey,
+      s3.region,
+      s3.endpoint,
+      s3.urlStyle,
+      own.maxBytes,
+      own.linkSeconds
+    )
+
+  /** A destination's own limits: its files' size (None: the manager's) and its links' life. */
+  final case class OwnLimits(maxBytes: Option[Long], linkSeconds: Int)
+
+  /** `in`'s own limits, within the manager's: the part of [[validate]] that a change of nothing
+    * else is held to.
+    */
+  def ownLimits(in: Input, limits: Limits): Either[(String, String), OwnLimits] =
+    for
       maxBytes <- in.maxBytes match
         case Some(b) if b < 1 || b > limits.maxBytes =>
           Left(
@@ -119,14 +140,20 @@ object ExportDestinationRules:
               "(QOD_EXPORT_MAX_LINK_SEC)")
           )
         case s => Right(s)
-    yield Accepted(
-      name,
-      s3.scope,
-      s3.accessKeyId,
-      s3.secretAccessKey,
-      s3.region,
-      s3.endpoint,
-      s3.urlStyle,
-      maxBytes,
-      link
-    )
+    yield OwnLimits(maxBytes, link)
+
+  /** Whether `in` names the place and the key id that `d` holds, as stored or in another spelling
+    * that [[validate]] stores alike. It checks no rule: what `d` holds may be refused by now.
+    */
+  def keepsPlace(in: Input, d: ExportDestination): Boolean =
+    def sent(v: Option[String]) = v.map(_.trim).filter(_.nonEmpty)
+    def sameLocation            = in.location == d.location ||
+      UserS3CredentialRules.normalizeScope(in.location).contains(d.location)
+    def sameEndpoint = sent(in.endpoint) match
+      case None    => d.endpoint.isEmpty
+      case Some(e) =>
+        d.endpoint.exists(held =>
+          e == held || UserS3CredentialRules.normalizeEndpoint(e).contains(held)
+        )
+    sameLocation && sameEndpoint && sent(in.region) == d.region &&
+    sent(in.urlStyle) == d.urlStyle && in.accessKeyId.trim == d.accessKeyId
