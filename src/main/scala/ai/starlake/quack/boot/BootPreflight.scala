@@ -597,6 +597,28 @@ object BootPreflight extends LazyLogging:
         "(no limit) or a number of seconds"
     )
 
+  /** Refuses export limits the export cannot honor: a size limit under 1 MiB or past what one
+    * multipart upload holds, a concurrency outside 1 to 64, a link lifetime outside 0 to 7 days.
+    */
+  def checkExport(c: ai.starlake.quack.ExportConfig): Either[String, Unit] =
+    val max = ai.starlake.quack.ExportConfig.MaxObjectBytes
+    if c.maxBytes < 1024L * 1024 || c.maxBytes > max then
+      Left(
+        s"QOD_EXPORT_MAX_BYTES (quack-on-demand.queryExport.maxBytes) is ${c.maxBytes}: it must " +
+          s"be 1048576 to $max"
+      )
+    else if c.maxConcurrent < 1 || c.maxConcurrent > 64 then
+      Left(
+        s"QOD_EXPORT_MAX_CONCURRENT (quack-on-demand.queryExport.maxConcurrent) is " +
+          s"${c.maxConcurrent}: it must be 1 to 64"
+      )
+    else if c.maxLinkSec < 0 || c.maxLinkSec > 604800 then
+      Left(
+        s"QOD_EXPORT_MAX_LINK_SEC (quack-on-demand.queryExport.maxLinkSec) is ${c.maxLinkSec}: " +
+          "it must be 0 (no links) to 604800 (7 days)"
+      )
+    else Right(())
+
   /** The statement time limit a pool that sets none gets, None for 0. */
   def statementTimeout(v: Int): Option[scala.concurrent.duration.FiniteDuration] =
     Option.when(v > 0)(scala.concurrent.duration.DurationInt(v).seconds)

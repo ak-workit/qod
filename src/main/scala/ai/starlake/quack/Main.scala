@@ -115,6 +115,7 @@ object Main extends IOApp with LazyLogging:
   given ProductHint[EngineConfig]              = ProductHint[EngineConfig](camelMapping)
   given ProductHint[TenantFilesConfig]         = ProductHint[TenantFilesConfig](camelMapping)
   given ProductHint[UserS3Config]              = ProductHint[UserS3Config](camelMapping)
+  given ProductHint[ExportConfig]              = ProductHint[ExportConfig](camelMapping)
   given ProductHint[BranchingConfig]           = ProductHint[BranchingConfig](camelMapping)
   given ProductHint[FleetConfig]               = ProductHint[FleetConfig](camelMapping)
   given ProductHint[ManagedObjectStoreConfig]  = ProductHint[ManagedObjectStoreConfig](camelMapping)
@@ -161,6 +162,7 @@ object Main extends IOApp with LazyLogging:
   given ConfigReader[EngineConfig]             = deriveReader[EngineConfig]
   given ConfigReader[TenantFilesConfig]        = deriveReader[TenantFilesConfig]
   given ConfigReader[UserS3Config]             = deriveReader[UserS3Config]
+  given ConfigReader[ExportConfig]             = deriveReader[ExportConfig]
   given ConfigReader[ManagedObjectStoreConfig] = deriveReader[ManagedObjectStoreConfig]
   given ConfigReader[EmbeddedPostgresConfig]   = deriveReader[EmbeddedPostgresConfig]
   given ConfigReader[SmtpConfig]               = deriveReader[SmtpConfig]
@@ -399,6 +401,7 @@ object Main extends IOApp with LazyLogging:
     // The global token-lifetime ceiling: 0 or at least one hour, named on stdout.
     BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
     BootPreflight.checkStatementTimeout(mgrCfg0.statementTimeoutSec).left.foreach(sys.error)
+    BootPreflight.checkExport(mgrCfg0.queryExport).left.foreach(sys.error)
     // OAuth sign-in on MCP: an https:// origin to be its issuer and well-formed client IDs.
     BootPreflight
       .checkMcpOAuth(mgrCfg0.mcp, mgrCfg0.auth.management.publicBaseUrl)

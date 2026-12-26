@@ -859,6 +859,7 @@ final case class ManagerConfig(
     pat: PatConfig = PatConfig(),
     tenantFiles: TenantFilesConfig = TenantFilesConfig(),
     userS3: UserS3Config = UserS3Config(),
+    queryExport: ExportConfig = ExportConfig(),
     restLimits: RestLimitsConfig = RestLimitsConfig(),
     nodeAuthz: NodeAuthzConfig = NodeAuthzConfig(),
     nodeExtensions: NodeExtensionsConfig = NodeExtensionsConfig(),
@@ -982,6 +983,45 @@ final case class UserS3Config(
     ai.starlake.quack.model.UserS3CredentialRules
       .parseAllowedEndpoints(allowedEndpoints)
       .getOrElse(Nil)
+
+/** Query exports (issue 495): a user runs one SELECT as themselves and the manager writes its
+  * result to a destination an admin of their tenant set up. Off by default.
+  */
+final case class ExportConfig(
+    @field @ConfigField(
+      envVar = "QOD_EXPORT_ENABLED",
+      description =
+        "Turns query exports on. A tenant exports once one of its admins adds a destination."
+    )
+    enabled: Boolean = false,
+    @field @ConfigField(
+      envVar = "QOD_EXPORT_MAX_BYTES",
+      description = "The largest file an export may write, in bytes (a destination may set a " +
+        "lower limit). Past it the export fails and nothing is published."
+    )
+    maxBytes: Long = 536870912L,
+    @field @ConfigField(
+      envVar = "QOD_EXPORT_MAX_CONCURRENT",
+      description = "Exports one manager replica runs at once; past it a new export is refused."
+    )
+    maxConcurrent: Int = 4,
+    @field @ConfigField(
+      envVar = "QOD_EXPORT_MAX_LINK_SEC",
+      description = "The longest life of a download link a destination may set, in seconds " +
+        "(0: no links anywhere)."
+    )
+    maxLinkSec: Int = 3600
+)
+
+object ExportConfig:
+  /** The size of every part of an export's multipart upload but the last. */
+  val PartBytes: Int = 8 * 1024 * 1024
+
+  /** S3's limit on the parts of one upload. */
+  val MaxParts: Int = 10000
+
+  /** The largest object an export can write: [[MaxParts]] parts of [[PartBytes]]. */
+  val MaxObjectBytes: Long = PartBytes.toLong * MaxParts
 
 /** In-engine authorization: node keys and the URL nodes reach this replica on. */
 final case class NodeAuthzConfig(
