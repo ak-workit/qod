@@ -127,7 +127,7 @@ std::vector<ReachedCall> ReachedCalls(duckdb::ClientContext &context, const std:
 //! Describe judges them for a non-superuser. Throws duckdb::PermissionException with the refusal, so it
 //! wins over the binder's error, which can quote the value of a call DuckDB folded while binding (a cast
 //! of current_setting(...) that fails). When the walk itself cannot resolve a name, returns: the binder's
-//! error stands.
+//! error stands. Throws duckdb::InterruptException when the statement was cancelled.
 void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &statement);
 
 //! The `statement` member of the description of a statement that did not bind, which the manager reads

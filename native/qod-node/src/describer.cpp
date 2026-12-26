@@ -696,6 +696,14 @@ void Definition::Table(const BaseTableRef &table, const std::set<std::string> &s
 	Unsupported("a secure view whose definition reads the plain view " + bound.ToString());
 }
 
+//! Throws the client's interrupt (a cancel) when it is set: the dropped-table walk checks it in every loop,
+//! the walks over a statement's names in every body they read.
+void CheckInterrupt(ClientContext &context) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+}
+
 //! CONTRACT Addendum 4 item 32 (B): the call names a statement reaches as written, resolved as DuckDB
 //! resolves them on the client's own context and transaction (its search path, the catalog snapshot its
 //! transaction holds). DuckDB folds a foldable argument to its value while binding
@@ -751,6 +759,7 @@ public:
 	//! before binding (items 9 and 30); what it cannot see is the entry a classified name resolves to on
 	//! the client's context, judged here, and the definitions of the views it reads, walked in full.
 	void Statement(SQLStatement &statement) {
+		CheckInterrupt(context_);
 		CatalogEntryRetriever session(context_);
 		std::vector<ReachedName> all;
 		if (calls_) {
@@ -968,6 +977,7 @@ private:
 				}
 			}
 		}
+		CheckInterrupt(context_);
 		if (path_.count(&entry) != 0) {
 			Unsupported("a macro that calls itself");
 		}
@@ -1038,12 +1048,18 @@ private:
 		if (path_.size() >= kMaxViewDepth) {
 			Unsupported("views and macros nested deeper than " + std::to_string(kMaxViewDepth));
 		}
+		auto secure = rules.secure || view.security_type == ViewSecurityType::SECURE_VIEW;
+		auto &judged = judged_[{entry.get(), secure}];
+		if (path_.size() < judged.views && query_depth_ < judged.queries) {
+			return;
+		}
 		path_.insert(entry.get());
 		CatalogEntryRetriever body(context_);
 		body.SetSearchPath(ViewPath(view.ParentSchema()));
-		Query(*view.GetQuery().node, body,
-		      Rules {rules.secure || view.security_type == ViewSecurityType::SECURE_VIEW, false});
+		Query(*view.GetQuery().node, body, Rules {secure, false});
 		path_.erase(entry.get());
+		judged.views = std::max<idx_t>(judged.views, path_.size() + 1);
+		judged.queries = std::max(judged.queries, query_depth_ + 1);
 	}
 
 	//! DuckDB's own views (the system catalog's information_schema, pg_catalog and main views, all listings
@@ -1147,6 +1163,7 @@ private:
 	// ---- a view's definition
 
 	void Query(const QueryNode &node, CatalogEntryRetriever &retriever, Rules rules) {
+		CheckInterrupt(context_);
 		for (auto &entry : node.cte_map.map) {
 			if (entry.second) {
 				if (entry.second->query_node) {
@@ -1461,6 +1478,17 @@ private:
 	std::set<const CatalogEntry *> path_;
 	//! How deep query() literals nest on the current path.
 	int query_depth_ = 0;
+	//! One past the deepest way a view's body was judged on, in views and macros and in query() literals; 0
+	//! before the first.
+	struct Judged {
+		idx_t views = 0;
+		int queries = 0;
+	};
+	//! The view bodies judged so far, by view and whether inside a secure view's boundary. What a body holds
+	//! resolves on the view's own path, so it reads the same on every way to it but for the two depth limits:
+	//! it is judged again only on a way deeper than any before. An entry lives until the transaction the walk
+	//! runs in ends.
+	std::map<std::pair<const CatalogEntry *, bool>, Judged> judged_;
 };
 
 //! The client statement's own statements: every statement of its text, and an EXECUTE's prepared one
@@ -1493,6 +1521,7 @@ public:
 	}
 
 	void Statement(SQLStatement &statement, CatalogEntryRetriever &retriever) {
+		CheckInterrupt(context_);
 		auto reached = AllReachedNames(context_, statement);
 		if (!reached) {
 			unsure = true;
@@ -1650,12 +1679,17 @@ private:
 			unsure = true;
 			return;
 		}
+		auto &listed = listed_[entry.get()];
+		if (path_.size() < listed) {
+			return;
+		}
 		path_.insert(entry.get());
 		CatalogEntryRetriever body(context_);
 		body.SetSearchPath(ViewPath(view.ParentSchema()));
 		auto query = view.GetQuery().Copy();
 		Statement(*query, body);
 		path_.erase(entry.get());
+		listed = std::max<idx_t>(listed, path_.size() + 1);
 	}
 
 	void Object(const std::string &kind, CatalogEntry &entry, const std::vector<std::string> &accesses) {
@@ -1681,6 +1715,8 @@ private:
 	ClientContext &context_;
 	//! The views on the walk's current path, for cycles.
 	std::set<const CatalogEntry *> path_;
+	//! The views listed so far, each with one past the deepest way it was listed on (as CallNames' judged_).
+	std::map<const CatalogEntry *, idx_t> listed_;
 };
 
 //! QualifyViewTables for one view of `schema`.
@@ -2316,13 +2352,6 @@ constexpr idx_t kMaxDuckLakeOidChecks = 32;
 	throw PermissionException("QoD: " + name +
 	                          " has too long a history to judge at that snapshot; only superusers "
 	                          "read it");
-}
-
-//! Throws the client's interrupt (a cancel) when it is set: the dropped-table walk checks it in every loop.
-void CheckInterrupt(ClientContext &context) {
-	if (context.IsInterrupted()) {
-		throw InterruptException();
-	}
 }
 
 //! One version of a DuckLake table (a `ducklake_table` row): live from `begin` (inclusive) to `end`
@@ -3869,6 +3898,9 @@ Described Describe(duckdb::ClientContext &context, duckdb::LogicalOperator &plan
 		catalogs.insert(written.begin(), written.end());
 	} catch (duckdb::PermissionException &) {
 		throw;
+	} catch (duckdb::InterruptException &) {
+		// A cancelled statement ends as DuckDB ends one: it is no refusal.
+		throw;
 	} catch (std::invalid_argument &) {
 		// CanonicalJson refuses a string that is not UTF-8 (Task 1). DuckDB validates query text and
 		// identifiers, so only a value read from elsewhere could carry one.
@@ -3896,6 +3928,9 @@ void JudgeFailedStatement(duckdb::ClientContext &context, duckdb::SQLStatement &
 			}
 		}
 	} catch (duckdb::PermissionException &) {
+		throw;
+	} catch (duckdb::InterruptException &) {
+		// Not judged to the end: the binder's error, which may quote a value, does not go out.
 		throw;
 	} catch (std::exception &) {
 		// The walk cannot resolve what the binder could not bind either (a missing catalog): the binder's
