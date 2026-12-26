@@ -21,12 +21,12 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.smallTableBytes shouldBe 1073741824L
     cfg.split.planTimeoutMs shouldBe 500
     cfg.split.gateTimeoutMs shouldBe 50
-    cfg.split.learn shouldBe true
+    cfg.split.learn shouldBe false
 
   it should "honor camelCase overlays" in:
     val cfg = ConfigSource
       .string(
-        """quack-on-demand { split { enabled = false, maxOverlap = 2.0, minSeconds = 2.5, gateTimeoutMs = 30000, learn = false } }"""
+        """quack-on-demand { split { enabled = false, maxOverlap = 2.0, minSeconds = 2.5, gateTimeoutMs = 30000, learn = true } }"""
       )
       .withFallback(ConfigSource.default)
       .at("quack-on-demand")
@@ -35,7 +35,7 @@ class SplitConfigSpec extends AnyFlatSpec with Matchers:
     cfg.split.maxOverlap shouldBe 2.0
     cfg.split.minSeconds shouldBe 2.5
     cfg.split.gateTimeoutMs shouldBe 30000
-    cfg.split.learn shouldBe false
+    cfg.split.learn shouldBe true
 
   it should "refuse values the planner cannot use" in:
     an[IllegalArgumentException] should be thrownBy SplitConfig(smallTableBytes = 0)

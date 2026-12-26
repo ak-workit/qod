@@ -148,8 +148,8 @@ engine-benchmark`. It is shown once.
 
 ## 6. Pass 1: learning off, decisions against the pins
 
-On both managers, add `QOD_SPLIT_LEARN=false` to `/etc/quack-on-demand.env` and `sudo systemctl
-restart quack-on-demand`: decisions then depend on the settings and the tables' sizes only, as
+Learning is off by default: check that `/etc/quack-on-demand.env` does not set `QOD_SPLIT_LEARN` on
+either manager (remove it and `sudo systemctl restart quack-on-demand` where it does). Decisions then depend on the settings and the tables' sizes only, as
 the pins in `src/test/resources/engine/tpch-sf1000/<schema>/outcomes.txt` were planned. Then on the
 runner, against manager 0 alone (`/metrics` is per manager):
 
@@ -189,7 +189,7 @@ a run. The run fails when:
 
 ## 7. Pass 2: learning on
 
-Remove the line from both managers' `/etc/quack-on-demand.env` and restart them. Then, per schema
+Add `QOD_SPLIT_LEARN=true` to both managers' `/etc/quack-on-demand.env` and restart them. Then, per schema
 as in pass 1 (set the default schema back to `by_key` first):
 
 ```bash

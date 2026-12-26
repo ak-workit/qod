@@ -1400,8 +1400,12 @@ the path the first answer comes up: an ORDER BY, a top-n, an aggregate, a DISTIN
 partitioned or ordered call, a set operation other than UNION ALL; under a LIMIT, a DISTINCT or a
 grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
 from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
-`QOD_SPLIT_LEARN=false` (`quack-on-demand.split.learn`, default true) learns neither rate, from runs or
-from history: every decision then reads the configured rate and 256 MiB/s. Sizes are learned
+Both rates are learned only with `QOD_SPLIT_LEARN=true` (`quack-on-demand.split.learn`, default
+false). By default neither is, from runs or from history: every decision reads the configured rate
+and 256 MiB/s. It is off because a producer task's duration covers its scan and joins, so the learned
+exchange rate reads low while the learned scan rate is right: exchanges look dear, and statements that
+split faster stay on one node, where nothing corrects the rate. Turn it back on by default only once
+the exchange rate is measured from exchange work alone. Sizes are learned
 whatever it says ("Learned sizes" below). Groups DuckDB
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a

@@ -440,7 +440,7 @@ object EngineBenchmark:
     List("shape_rate", "pool_rate", "default_rate", "gate", "cooling_down", "remembered")
 
   /** The bases only a learned rate gives: a pinned pass must see none of them, as the pins were
-    * planned at the default rate (`QOD_SPLIT_LEARN=false`).
+    * planned at the default rate (`QOD_SPLIT_LEARN` off, the default).
     */
   def learned(bases: Map[String, Double]): List[String] =
     List("shape_rate", "pool_rate").filter(bases.contains)

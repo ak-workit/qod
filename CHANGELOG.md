@@ -103,6 +103,14 @@
   `metadataSchema` or its `dbName` is not its own name, when it holds another catalog or another
   database uses it, or when its schemas cannot be read. And with no `metadataSchema`, no catalog is
   created in `public` while another schema of the same Postgres database holds one.
+- **Distributed queries no longer learn speeds from past runs by default.** On a pool with
+  distributed queries on, the manager measured how fast nodes read and exchange rows, and used that
+  to decide whether to split a query. The exchange speed also counted the time spent reading, so
+  exchanges looked slower than they are, and after a few runs large queries that several nodes run
+  faster stayed on one. Decisions now use the configured read speed
+  (`QOD_SPLIT_DEFAULT_SEC_PER_GIB`) and a fixed exchange speed. If your nodes read much faster than
+  that setting, a query may be split for little gain: lower it. `QOD_SPLIT_LEARN=true` brings the
+  previous behaviour back. The row counts that runs measure are still learned.
 
 ### Fixed
 
