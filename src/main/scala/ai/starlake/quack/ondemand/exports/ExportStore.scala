@@ -6,7 +6,7 @@ package ai.starlake.quack.ondemand.exports
   * so, whatever case the caller sends.
   */
 trait ExportStore:
-  /** Insert `d` unless its tenant holds a destination of that name or holds
+  /** Insert `d` unless its tenant does not exist, holds a destination of that name or holds
     * [[ExportDestination.MaxPerTenant]] already. A write the store refuses throws
     * [[ExportStore.WriteFailed]], whose message names the failure's class and SQLState only, never
     * the row, which holds the secret.
@@ -35,8 +35,15 @@ trait ExportStore:
 
   def job(id: String): Option[ExportJob]
 
-  /** Jobs, newest first, of a tenant and or a user (None: any). */
-  def listJobs(tenantId: Option[String], userId: Option[String], limit: Int): List[ExportJob]
+  /** At most `limit` jobs, newest first, of a tenant, a user and the token or grant that made them
+    * (None: any), each with only the start of its statement ([[ExportJob.listed]]).
+    */
+  def listJobs(
+      tenantId: Option[String],
+      userId: Option[String],
+      tokenId: Option[String],
+      limit: Int
+  ): List[ExportJob]
 
   /** Record the multipart upload a try started, so the sweep can abort it. */
   def startUpload(id: String, uploadId: String): Boolean
@@ -61,7 +68,7 @@ trait ExportStore:
 
 object ExportStore:
   enum Insert:
-    case Inserted, NameTaken, TooMany
+    case Inserted, NameTaken, TooMany, NoTenant
 
   enum Beat:
     case Running(cancelRequested: Boolean)

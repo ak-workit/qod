@@ -153,13 +153,25 @@ final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
       case Left(StoreFailure(Some(404), _)) => Right(false)
       case Left(f)                          => Left(f)
 
+  /** Signs the answer's `Content-Disposition` too, so a browser saves the file under its name
+    * instead of showing it. [[ExportNaming]] puts no character in a name that the quotes would need
+    * escaped.
+    */
   def link(key: String, seconds: Int): String =
+    val name = key.drop(key.lastIndexOf('/') + 1)
     presigner
       .presignGetObject(
         GetObjectPresignRequest
           .builder()
           .signatureDuration(Duration.ofSeconds(seconds.toLong))
-          .getObjectRequest(GetObjectRequest.builder().bucket(d.bucket).key(key).build())
+          .getObjectRequest(
+            GetObjectRequest
+              .builder()
+              .bucket(d.bucket)
+              .key(key)
+              .responseContentDisposition(s"attachment; filename=\"$name\"")
+              .build()
+          )
           .build()
       )
       .url()

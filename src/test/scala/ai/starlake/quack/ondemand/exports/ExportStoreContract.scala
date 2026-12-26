@@ -31,19 +31,28 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
       createdBy = Some("admin")
     )
 
-  def job(user: String = "u-alice", tenant: String = "acme", d: Option[ExportDestination] = None) =
+  /** The token of [[job]] unless a test names another. */
+  val Token: String = "pat-" + "a" * 32
+
+  def job(
+      user: String = "u-alice",
+      tenant: String = "acme",
+      d: Option[ExportDestination] = None,
+      token: Option[String] = Some(Token),
+      sql: String = "SELECT 1"
+  ) =
     val id = ExportJob.newId()
     ExportJob(
       id = id,
       tenantId = tenant,
       userId = user,
       username = user.stripPrefix("u-"),
-      patId = Some("pat-" + "a" * 32),
+      patId = token,
       destinationId = d.map(_.id),
       destinationName = d.fold("out")(_.name),
       tenantDb = "sales",
       pool = "bi",
-      sql = "SELECT 1",
+      sql = sql,
       format = ExportFormat.Csv,
       spreadsheet = false,
       status = ExportStatus.Running,
@@ -78,6 +87,11 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.insertDestination(dest("d17")) shouldBe ExportStore.Insert.TooMany
     s.insertDestination(dest("d01")) shouldBe ExportStore.Insert.TooMany
     s.insertDestination(dest("d17", tenant = "globex")) shouldBe ExportStore.Insert.Inserted
+  }
+
+  it should "say that a tenant does not exist, and write nothing" in withStore { s =>
+    s.insertDestination(dest("finance", tenant = "nowhere")) shouldBe ExportStore.Insert.NoTenant
+    s.listDestinations("nowhere") shouldBe Nil
   }
 
   it should "store a name lowercase and find it by name in any case" in withStore { s =>
@@ -138,7 +152,7 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
 
   it should "refuse a job naming a destination the store does not hold" in withStore { s =>
     an[Exception] should be thrownBy s.insertJob(job(d = Some(dest("gone"))))
-    s.listJobs(None, Some("u-alice"), 10) shouldBe Nil
+    s.listJobs(None, Some("u-alice"), None, 10) shouldBe Nil
     s.insertJob(job()) shouldBe true
   }
 
@@ -196,13 +210,47 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.insertJob(b)
     val c = job(user = "u-carol", tenant = "globex")
     s.insertJob(c)
-    s.listJobs(None, Some("u-alice"), 10).map(_.id) shouldBe List(a2.id, a1.id)
-    s.listJobs(Some("acme"), None, 10).map(_.id).toSet shouldBe Set(a1.id, a2.id, b.id)
-    val all = s.listJobs(Some("acme"), None, 10)
-    val top = s.listJobs(Some("acme"), None, 1)
+    s.listJobs(None, Some("u-alice"), None, 10).map(_.id) shouldBe List(a2.id, a1.id)
+    s.listJobs(Some("acme"), None, None, 10).map(_.id).toSet shouldBe Set(a1.id, a2.id, b.id)
+    val all = s.listJobs(Some("acme"), None, None, 10)
+    val top = s.listJobs(Some("acme"), None, None, 1)
     top.map(_.id) shouldBe all.take(1).map(_.id)
     top.map(_.createdAt) shouldBe List(all.map(_.createdAt).max)
-    s.listJobs(Some("globex"), Some("u-alice"), 10) shouldBe Nil
+    s.listJobs(Some("globex"), Some("u-alice"), None, 10) shouldBe Nil
+  }
+
+  it should "filter by the token a job was made with, before its limit" in withStore { s =>
+    val grant   = "oag-" + "b" * 32
+    val byToken = job()
+    s.insertJob(byToken)
+    s.finishJob(byToken.id, ExportOutcome.Cancelled)
+    // Later jobs of the same user, made by another token and by a session: a limit applied before
+    // the filter would answer one of these.
+    List(Some(grant), None).foreach { token =>
+      Thread.sleep(5)
+      val j = job(token = token)
+      s.insertJob(j) shouldBe true
+      s.finishJob(j.id, ExportOutcome.Cancelled)
+    }
+    s.listJobs(None, Some("u-alice"), Some(Token), 1).map(_.id) shouldBe List(byToken.id)
+    s.listJobs(None, Some("u-alice"), Some(grant), 10).map(_.patId) shouldBe List(Some(grant))
+    s.listJobs(None, Some("u-alice"), None, 10).size shouldBe 3
+    s.listJobs(None, Some("u-bob"), Some(Token), 10) shouldBe Nil
+    s.listJobs(None, None, Some("pat-other"), 10) shouldBe Nil
+  }
+
+  it should "answer the start of a long statement, and job the whole of it" in withStore { s =>
+    // The 500th character is one of two UTF-16 units, which a cut by units would halve.
+    val start = "SELECT '" + "x" * 491 + "\uD83D\uDE00"
+    val long  = job(sql = start + "tail' AS x")
+    s.insertJob(long)
+    val listed = s.listJobs(None, Some("u-alice"), None, 10)
+    listed.map(j => (j.sql, j.sqlCut)) shouldBe List((start, true))
+    s.job(long.id).map(j => (j.sql, j.sqlCut)) shouldBe Some((long.sql, false))
+    val whole = job(user = "u-bob", sql = start)
+    s.insertJob(whole)
+    s.listJobs(None, Some("u-bob"), None, 10).map(j => (j.sql, j.sqlCut)) shouldBe
+      List((start, false))
   }
 
   "reapSilent" should "fail silent running jobs and answer their uploads" in withStore { s =>

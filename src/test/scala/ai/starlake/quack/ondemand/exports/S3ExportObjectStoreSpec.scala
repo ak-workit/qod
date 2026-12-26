@@ -73,6 +73,9 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       got.statusCode() shouldBe 200
       got.body().length shouldBe 5 * 1024 * 1024 + 3
       got.body().takeRight(3).map(_.toChar).mkString shouldBe "bbb"
+      // A browser saves the file under its name instead of showing it.
+      got.headers().firstValue("Content-Disposition").orElse("") shouldBe
+        "attachment; filename=\"x.csv\""
     finally s.close()
   }
 

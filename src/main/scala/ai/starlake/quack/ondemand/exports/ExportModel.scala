@@ -69,7 +69,8 @@ object ExportStatus:
     values.find(_.wire == s).getOrElse(throw new IllegalStateException(s"export status $s"))
 
 /** One export (decision 1). `location` is the object's `s3://` URL, fixed when the job is created,
-  * so every try writes the same name and nothing is overwritten.
+  * so every try writes the same name and nothing is overwritten. `sqlCut` says that `sql` is only
+  * the start of the statement, as a listing carries it ([[ExportJob.listed]]).
   */
 final case class ExportJob(
     id: String,
@@ -95,17 +96,30 @@ final case class ExportJob(
     cancelRequested: Boolean,
     createdAt: Long,
     heartbeatAt: Long,
-    finishedAt: Option[Long]
+    finishedAt: Option[Long],
+    sqlCut: Boolean = false
 ):
   /** The object key of [[location]] in its bucket. */
   def key: String = location.stripPrefix("s3://").dropWhile(_ != '/').drop(1)
 
 object ExportJob:
+  /** How much of its statement a listed job carries, in characters (code points, which is what
+    * Postgres counts).
+    */
+  val ListedSqlChars: Int = 500
+
   private val IdRe = "^exp-[0-9a-f]{32}$".r
 
   def newId(): String = "exp-" + UUID.randomUUID().toString.replace("-", "")
 
   def isId(id: String): Boolean = IdRe.matches(id)
+
+  /** `j` as a listing carries it: the first [[ListedSqlChars]] characters of its statement, so that
+    * a page of jobs never holds a page of whole statements.
+    */
+  def listed(j: ExportJob): ExportJob =
+    if j.sql.codePointCount(0, j.sql.length) <= ListedSqlChars then j
+    else j.copy(sql = j.sql.take(j.sql.offsetByCodePoints(0, ListedSqlChars)), sqlCut = true)
 
 /** How a job ended, as its row records it. */
 final case class ExportOutcome(

@@ -66,6 +66,9 @@ object ExportDestinationRules:
     */
   def normalizeName(raw: String): String = ExportDestination.storedName(raw.trim)
 
+  /** [[normalizeName]] of `raw`, or None when no destination can hold that name. */
+  def nameOf(raw: String): Option[String] = Some(normalizeName(raw)).filter(NameRe.matches)
+
   def bucketOf(location: String): String = location.stripPrefix("s3://").takeWhile(_ != '/')
 
   def validate(in: Input, limits: Limits): Either[(String, String), Accepted] =

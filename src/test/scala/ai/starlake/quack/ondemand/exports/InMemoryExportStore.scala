@@ -2,8 +2,10 @@ package ai.starlake.quack.ondemand.exports
 
 import scala.collection.mutable
 
-/** [[ExportStore]] in memory for specs, held to [[ExportStoreContract]] like the Postgres one. */
-final class InMemoryExportStore extends ExportStore:
+/** [[ExportStore]] in memory for specs, held to [[ExportStoreContract]] like the Postgres one.
+  * `tenants`: the tenants the control plane holds.
+  */
+final class InMemoryExportStore(tenants: Set[String] = Set("acme", "globex")) extends ExportStore:
   private val destinations = mutable.LinkedHashMap.empty[String, ExportDestination]
   private val jobs         = mutable.LinkedHashMap.empty[String, ExportJob]
 
@@ -16,7 +18,8 @@ final class InMemoryExportStore extends ExportStore:
   def insertDestination(d: ExportDestination): ExportStore.Insert = synchronized {
     // The count first, as the Postgres store reads it before its insert.
     val held = destinations.values.count(_.tenantId == d.tenantId)
-    if held >= ExportDestination.MaxPerTenant then ExportStore.Insert.TooMany
+    if !tenants.contains(d.tenantId) then ExportStore.Insert.NoTenant
+    else if held >= ExportDestination.MaxPerTenant then ExportStore.Insert.TooMany
     else if named(d.tenantId, d.name).isDefined || destinations.contains(d.id) then
       ExportStore.Insert.NameTaken
     else
@@ -94,14 +97,23 @@ final class InMemoryExportStore extends ExportStore:
 
   def job(id: String): Option[ExportJob] = synchronized(jobs.get(id))
 
-  def listJobs(tenantId: Option[String], userId: Option[String], limit: Int): List[ExportJob] =
+  def listJobs(
+      tenantId: Option[String],
+      userId: Option[String],
+      tokenId: Option[String],
+      limit: Int
+  ): List[ExportJob] =
     synchronized {
       jobs.values
-        .filter(j => tenantId.forall(_ == j.tenantId) && userId.forall(_ == j.userId))
+        .filter(j =>
+          tenantId.forall(_ == j.tenantId) && userId.forall(_ == j.userId) &&
+            tokenId.forall(j.patId.contains)
+        )
         .toList
         // As Postgres orders them: created, newest first, then id.
         .sortBy(j => (-j.createdAt, j.id))
         .take(limit)
+        .map(ExportJob.listed)
     }
 
   private def update(id: String)(f: ExportJob => ExportJob): Boolean = synchronized {

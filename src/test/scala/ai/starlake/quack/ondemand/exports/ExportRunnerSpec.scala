@@ -1289,6 +1289,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       ("data-export", "export.finish", "ok", Some(grant)),
       ("data-export", "export.fail", "error", Some("pat-1"))
     )
+    // Only tenant users export.
+    telemetry.events.map(_.actorRealm).toSet shouldBe Set("tenant")
     val finished = telemetry.events(1)
     (finished.actor, finished.tenant, finished.target) shouldBe
       ("alice", Some("acme"), Some(w.job.id))
@@ -1307,13 +1309,17 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     (cancelled("status"), cancelled("reason")) shouldBe ("cancelled", "cancelled")
   }
 
-  it should "record a destination's change as every other tenant setting" in {
+  it should "record a destination's change as every other tenant setting, in its actor's realm" in {
     val telemetry = new RecordingTelemetryStore
-    ExportAudit
-      .over(new AuditRecorder(telemetry, _ => None))
-      .destination("root", None, "tenant.export-destination.add", "ok", "acme", "finance")
+    val audit     = ExportAudit.over(new AuditRecorder(telemetry, _ => None))
+    val pat       = Some("pat-1")
+    List(ExportActor("root", "system", None), ExportActor("carol", "tenant", pat)).foreach(
+      audit.destination(_, "tenant.export-destination.add", "ok", "acme", "finance")
+    )
     telemetry.events.map(e => (e.family, e.action, e.target)).toList shouldBe
-      List(("control-plane", "tenant.export-destination.add", Some("finance")))
+      List.fill(2)(("control-plane", "tenant.export-destination.add", Some("finance")))
+    telemetry.events.map(e => (e.actor, e.actorRealm, e.patId)).toList shouldBe
+      List(("root", "system", None), ("carol", "tenant", pat))
   }
 
 /** Reads the answer to its end, then uploads `parts` full parts, as the Parquet writer copies its

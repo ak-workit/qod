@@ -1,0 +1,687 @@
+package ai.starlake.quack.ondemand.exports
+
+import ai.starlake.quack.ExportConfig
+import ai.starlake.quack.edge.authz.location.DataFolders
+import ai.starlake.quack.model.{FederatedSecret, PoolKey}
+import ai.starlake.quack.ondemand.api.ExecCaller
+import ai.starlake.quack.ondemand.auth.TokenRestriction
+import ai.starlake.quack.ondemand.state.RbacUser
+import ai.starlake.quack.ondemand.telemetry.AuditActions
+import cats.effect.{Deferred, IO}
+import cats.syntax.all.*
+import org.slf4j.LoggerFactory
+
+import java.time.Instant
+import java.util.concurrent.{ConcurrentHashMap, Semaphore}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+import scala.util.control.NonFatal
+
+/** Why a call of [[ExportService]] did nothing: `kind` picks the HTTP status, `code` is stable, and
+  * `message` names no key, no secret and nothing a store said but its HTTP status.
+  */
+final case class ExportError(kind: ExportError.Kind, code: String, message: String)
+
+object ExportError:
+  enum Kind:
+    case BadRequest, Forbidden, NotFound, Conflict, Busy, Unavailable
+
+  def bad(code: String, message: String): ExportError = ExportError(Kind.BadRequest, code, message)
+  def forbidden(code: String, message: String): ExportError =
+    ExportError(Kind.Forbidden, code, message)
+  def notFound(code: String, message: String): ExportError =
+    ExportError(Kind.NotFound, code, message)
+  def conflict(code: String, message: String): ExportError =
+    ExportError(Kind.Conflict, code, message)
+  def unavailable(code: String, message: String): ExportError =
+    ExportError(Kind.Unavailable, code, message)
+
+/** Who asks for an export: their live row, the credential to check again before the file is
+  * published, the token's restriction (a session has none), and the token id that history and audit
+  * record (a PAT's or an OAuth grant's).
+  */
+final case class ExportRequester(
+    user: RbacUser,
+    credential: ExportCredential,
+    restriction: TokenRestriction,
+    tokenId: Option[String]
+)
+
+/** Who reads jobs (decision 26): their own, the record of every job of a tenant they manage, or,
+  * for a superuser, of all. `onlyToken`, from [[ExportViewer.onlyTokenOf]] for a token and None for
+  * a session, narrows "their own" to the jobs that token made: a file holds what its credential
+  * could read, so a token limited to one database must not reach what its owner's session exported
+  * of another. `manages` and `superuser` show a job's record whatever `onlyToken` says, never a
+  * link.
+  */
+final case class ExportViewer(
+    userId: Option[String],
+    superuser: Boolean,
+    manages: String => Boolean,
+    onlyToken: Option[String]
+):
+  /** Whether `j` is the viewer's own. */
+  def owns(j: ExportJob): Boolean =
+    userId.contains(j.userId) && onlyToken.forall(j.patId.contains)
+
+  def sees(j: ExportJob): Boolean = superuser || owns(j) || manages(j.tenantId)
+
+object ExportViewer:
+  /** `tokenId` when `restriction` narrows what the token reads, so that it reaches only the exports
+    * it made; None for a token that reads what its owner reads. Written as what narrows nothing
+    * (the verb ceiling, `dropAdmin`, the statement timeout, the expiry), like
+    * [[TokenRestriction.dropsAdmin]], so an axis added later narrows until it is listed here.
+    */
+  def onlyTokenOf(restriction: TokenRestriction, tokenId: String): Option[String] =
+    val narrows = restriction.copy(
+      verbCeiling = None,
+      dropAdmin = false,
+      stmtTimeoutMs = None,
+      expiresAt = None
+    ) != TokenRestriction.Unrestricted
+    Option.when(narrows)(tokenId)
+
+/** Who writes a destination, for its audit row: the name and the realm `AuditRecorder.actorOf`
+  * answers, and the token they acted with.
+  */
+final case class ExportActor(username: String, realm: String, patId: Option[String])
+
+final case class ExportRequest(
+    database: String,
+    pool: Option[String],
+    sql: String,
+    destination: String,
+    format: String,
+    spreadsheet: Boolean
+)
+
+/** A destination's change: every field left None stays as stored. An empty endpoint, region or URL
+  * style clears it, and so does a `maxBytes` of 0.
+  */
+final case class ExportDestinationPatch(
+    location: Option[String] = None,
+    accessKeyId: Option[String] = None,
+    secretAccessKey: Option[String] = None,
+    region: Option[String] = None,
+    endpoint: Option[String] = None,
+    urlStyle: Option[String] = None,
+    maxBytes: Option[Long] = None,
+    linkSeconds: Option[Int] = None
+):
+  override def toString: String =
+    s"ExportDestinationPatch(location=$location,accessKeyId=$accessKeyId," +
+      s"secretAccessKey=${secretAccessKey.map(_ => FederatedSecret.RedactedMarker)}," +
+      s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
+      s"linkSeconds=$linkSeconds)"
+
+/** Query exports (issue 495): what REST, the CLI, the console and MCP call. A job runs on the
+  * replica that took it, as a fiber of its own that no request's end reaches; this replica's slots
+  * bound how many run here.
+  *
+  * Callers resolve and check a tenant before they name it: every `tenant` here is a stored tenant
+  * id, read as is. A control plane that fails a read or a write is `503 store_unavailable` on every
+  * method, logged by its class only.
+  */
+final class ExportService(
+    cfg: ExportConfig,
+    store: ExportStore,
+    runner: ExportRunner,
+    deps: ExportService.Deps
+):
+  import ExportError.*
+  import ExportService.*
+
+  private val log   = LoggerFactory.getLogger(classOf[ExportService])
+  private val slots = new Semaphore(cfg.maxConcurrent)
+
+  /** The stop signal of each job that runs here. */
+  private val stops = new ConcurrentHashMap[String, Deferred[IO, ExportOutcome]]()
+
+  /** Set by [[stopAll]], before anything else it does. */
+  @volatile private var stopping = false
+
+  def enabled: Boolean = cfg.enabled
+
+  /** Starts an export and answers its job, running. Refusals are checked in the order of
+    * [[prepare]], then a slot, then the user's one running export.
+    */
+  def submit(r: ExportRequester, req: ExportRequest): IO[Either[ExportError, ExportJob]] =
+    guarded("submit") {
+      IO.blocking(prepare(r, req)).flatMap {
+        case Left(e)     => IO.pure(Left(e))
+        case Right(task) =>
+          launch(task).flatMap {
+            case Left(e)   => IO.pure(Left(e))
+            case Right(()) => rowOr(task.job).map(Right(_))
+          }
+      }
+    }
+
+  private def prepare(r: ExportRequester, req: ExportRequest): Either[ExportError, ExportTask] =
+    val id = ExportJob.newId()
+    for
+      _ <- Either.cond(
+        cfg.enabled,
+        (),
+        bad("export_disabled", "query exports are off (QOD_EXPORT_ENABLED)")
+      )
+      _      <- Either.cond(!stopping, (), ManagerStopping)
+      tenant <- r.user.tenant.toRight(
+        forbidden(
+          "tenant_user_required",
+          "an export runs as a tenant user and goes to a destination of that tenant"
+        )
+      )
+      format <- ExportFormat
+        .parse(req.format)
+        .toRight(
+          bad(
+            "invalid_format",
+            s"format is one of ${ExportFormat.values.map(_.wire).mkString(", ")}"
+          )
+        )
+      _ <- Either.cond(
+        req.sql.length <= MaxSqlChars,
+        (),
+        bad("sql_too_long", s"an export's statement holds at most $MaxSqlChars characters")
+      )
+      _ <- Either.cond(
+        // No SELECT holds a NUL, and Postgres would refuse the job's row for one.
+        req.sql.indexOf(0) < 0 && deps.isLoneRead(req.sql),
+        (),
+        bad("select_required", "an export runs one SELECT: no write, no batch and no COPY")
+      )
+      _ <- Either.cond(
+        r.restriction.allowsDatabase(req.database) &&
+          req.pool.forall(r.restriction.allowsPool) && r.restriction.allowsTool(ToolName),
+        (),
+        NotPermitted
+      )
+      d    <- named(tenant, req.destination)
+      pool <- deps.pickPool(tenant, req.database, req.pool)
+      _    <- Either.cond(r.restriction.allowsPool(pool.pool), (), NotPermitted)
+      // No `arrivedAt`: each try of the export has a statement limit of its own.
+      caller = ExecCaller(
+        connectionId = s"export-$id",
+        identity = r.user.username,
+        restriction = r.restriction,
+        superuserAdmissible = false,
+        patId = r.tokenId,
+        source = "export",
+        edge = "export"
+      )
+      _ <- admitted(caller, pool)
+    yield
+      val now = deps.now()
+      val job = ExportJob(
+        id = id,
+        tenantId = tenant,
+        userId = r.user.id,
+        username = r.user.username,
+        patId = r.tokenId,
+        destinationId = Some(d.id),
+        destinationName = d.name,
+        tenantDb = pool.tenantDb,
+        pool = pool.pool,
+        sql = req.sql,
+        format = format,
+        spreadsheet = req.spreadsheet,
+        status = ExportStatus.Running,
+        tries = 1,
+        location = ExportNaming.location(d, r.user.username, now, id, format),
+        uploadId = None,
+        rowCount = None,
+        byteCount = None,
+        errorCode = None,
+        error = None,
+        cancelRequested = false,
+        createdAt = now.toEpochMilli,
+        heartbeatAt = now.toEpochMilli,
+        finishedAt = None
+      )
+      // The one limit of the file: the writer's own, and what the runner gives the upload.
+      val maxBytes = d.maxBytes.fold(deps.limits.maxBytes)(math.min(_, deps.limits.maxBytes))
+      ExportTask(
+        job,
+        d,
+        caller,
+        pool,
+        r.credential,
+        ExportWriter.Plan(format, req.spreadsheet, maxBytes, r.restriction.maxRows.map(_.toLong)),
+        deps.limitFor(caller, pool)
+      )
+
+  /** Whether `pool` admits `caller`. A decision that is unavailable throws, and is not a refusal.
+    */
+  private def admitted(caller: ExecCaller, pool: PoolKey): Either[ExportError, Unit] =
+    val decided =
+      try Right(deps.poolAdmits(caller, pool))
+      catch
+        case NonFatal(t) =>
+          log.error(s"export submit: the pool's decision failed: ${t.getClass.getName}")
+          Left(AuthzUnavailable)
+    decided.flatMap(admits =>
+      Either.cond(
+        admits,
+        (),
+        forbidden("no_pool_access", "the account may not use this database's pool")
+      )
+    )
+
+  /** Runs `task` on a fiber of its own. From the slot to the started fiber nothing cancels it: a
+    * request that went away in between would leave the slot taken and a row running that no fiber
+    * runs.
+    *
+    * The flag of [[stopAll]] is read once the slot is taken, so a job that passes it is one
+    * `stopAll` waits for, and again once the stop signal is registered, so one it did not find ends
+    * all the same.
+    */
+  private def launch(task: ExportTask): IO[Either[ExportError, Unit]] =
+    val id = task.job.id
+    IO.uncancelable { _ =>
+      IO.blocking(taken(task)).flatMap {
+        case Left(e)   => IO.pure(Left(e))
+        case Right(()) =>
+          for
+            stop <- Deferred[IO, ExportOutcome]
+            _    <- IO(stops.put(id, stop))
+            _    <- IO.defer(IO.whenA(stopping)(stop.complete(ExportOutcome.ManagerStopped).void))
+            _    <- (audit(deps.audit.started(task.job)) >> runner.run(task, stop.get))
+              .guarantee(IO {
+                stops.remove(id)
+                slots.release()
+              })
+              .start
+          yield Right(())
+      }
+    }
+
+  /** Takes a slot and writes the job's row, or gives the slot back. */
+  private def taken(task: ExportTask): Either[ExportError, Unit] =
+    if !slots.tryAcquire() then Left(TooMany)
+    else
+      val inserted =
+        try
+          if stopping then Left(ManagerStopping)
+          else Either.cond(store.insertJob(task.job), (), AlreadyRunning)
+        catch
+          case t: Throwable =>
+            slots.release()
+            throw t
+      if inserted.isLeft then slots.release()
+      inserted
+
+  /** `j` as its row reads now, or `j` when it cannot be read: what it says has happened. */
+  private def rowOr(j: ExportJob): IO[ExportJob] =
+    IO.blocking(store.job(j.id)).attempt.flatMap {
+      case Right(row) => IO.pure(row.getOrElse(j))
+      case Left(t)    =>
+        IO(log.warn(s"export ${j.id}: its row was not read back: ${t.getClass.getName}")).as(j)
+    }
+
+  def get(v: ExportViewer, id: String): IO[Either[ExportError, ExportJob]] =
+    guarded("get")(IO.blocking(visible(v, id)))
+
+  private def visible(v: ExportViewer, id: String): Either[ExportError, ExportJob] =
+    if !ExportJob.isId(id) then Left(JobNotFound)
+    else store.job(id).filter(v.sees).toRight(JobNotFound)
+
+  /** The viewer's own jobs, or, naming a tenant, every job of it for one who manages it: newest
+    * first, at most [[MaxList]], each with the start of its statement ([[ExportJob.listed]]).
+    */
+  def list(
+      v: ExportViewer,
+      tenant: Option[String],
+      limit: Int
+  ): IO[Either[ExportError, List[ExportJob]]] = guarded("list")(IO.blocking {
+    val n = limit.max(1).min(MaxList)
+    tenant match
+      case None => Right(v.userId.fold(Nil)(u => store.listJobs(None, Some(u), v.onlyToken, n)))
+      case Some(t) if v.superuser || v.manages(t) =>
+        Right(store.listJobs(Some(t), None, None, n))
+      case Some(_) =>
+        Left(
+          forbidden("tenant_forbidden", "only the tenant's admins list every export of a tenant")
+        )
+  })
+
+  /** Asks for the end of a running job. The row's flag reaches the replica that runs it within a
+    * heartbeat; the signal ends it at once when that is this one.
+    */
+  def cancel(v: ExportViewer, id: String): IO[Either[ExportError, ExportJob]] = guarded("cancel") {
+    IO.blocking(visible(v, id).flatMap(ownedBy(v))).flatMap {
+      case Left(e)                                      => IO.pure(Left(e))
+      case Right(j) if j.status != ExportStatus.Running => IO.pure(Left(Finished))
+      case Right(j)                                     =>
+        IO.blocking(store.requestCancel(id)).flatMap {
+          case false => IO.pure(Left(Finished))
+          case true  =>
+            Option(stops.get(id)).traverse_(_.complete(ExportOutcome.Cancelled)) >>
+              rowOr(j.copy(cancelRequested = true)).map(Right(_))
+        }
+    }
+  }
+
+  private def ownedBy(v: ExportViewer)(j: ExportJob): Either[ExportError, ExportJob] =
+    Either.cond(
+      v.owns(j),
+      j,
+      forbidden("owner_only", "only the user who ran an export may do this")
+    )
+
+  /** A download link to a published export, for its owner alone. The keys that sign it are the
+    * destination's as they are now, so a rotated key keeps links working, and a destination that
+    * was removed, or that no longer holds the file's folder, signs none.
+    */
+  def link(v: ExportViewer, id: String): IO[Either[ExportError, Link]] =
+    guarded("link")(IO.blocking {
+      for
+        j <- visible(v, id).flatMap(ownedBy(v))
+        _ <- Either.cond(
+          j.status == ExportStatus.Succeeded,
+          (),
+          conflict("export_not_published", "only an export that succeeded has a file")
+        )
+        d <- j.destinationId
+          .flatMap(store.destinationById)
+          .filter(d => j.location.startsWith(d.location))
+          .toRight(
+            conflict(
+              "destination_changed",
+              "the export's destination was removed or moved, so its file cannot be linked"
+            )
+          )
+        seconds = math.min(d.linkSeconds, deps.limits.maxLinkSec)
+        _ <- Either.cond(
+          seconds > 0,
+          (),
+          conflict("links_off", "the destination gives no download links")
+        )
+      yield
+        // Read before the signature, whose own clock starts the link's life: never told too late.
+        val expiresAt = deps.now().plusSeconds(seconds.toLong)
+        Link(withStoreOf(d)(_.link(j.key, seconds)), expiresAt)
+    })
+
+  def destinations(tenant: String): IO[Either[ExportError, List[ExportDestination]]] =
+    guarded("destinations")(IO.blocking(Right(store.listDestinations(tenant))))
+
+  def addDestination(
+      actor: ExportActor,
+      tenant: String,
+      in: ExportDestinationRules.Input
+  ): IO[Either[ExportError, ExportDestination]] =
+    written(actor, AuditActions.TenantExportDestinationAdd, tenant, in.name) {
+      for
+        a <- accepted(in)
+        now = deps.now().toEpochMilli
+        d   = ExportDestination(
+          id = ExportDestination.newId(),
+          tenantId = tenant,
+          name = a.name,
+          location = a.location,
+          endpoint = a.endpoint,
+          region = a.region,
+          urlStyle = a.urlStyle,
+          accessKeyId = a.accessKeyId,
+          secretAccessKey = a.secretAccessKey,
+          maxBytes = a.maxBytes,
+          linkSeconds = a.linkSeconds,
+          createdAt = now,
+          updatedAt = now,
+          createdBy = Some(actor.username)
+        )
+        _ <- Either.cond(store.destination(tenant, a.name).isEmpty, (), nameTaken(a.name))
+        _ <- probe(d)
+        _ <- store.insertDestination(d) match
+          case ExportStore.Insert.Inserted  => Right(())
+          case ExportStore.Insert.NameTaken => Left(nameTaken(a.name))
+          case ExportStore.Insert.NoTenant  =>
+            Left(notFound("tenant_not_found", s"tenant '$tenant' is not registered"))
+          case ExportStore.Insert.TooMany =>
+            Left(
+              conflict(
+                "too_many_destinations",
+                s"a tenant holds at most ${ExportDestination.MaxPerTenant} export destinations"
+              )
+            )
+      yield d
+    }
+
+  /** Changes a destination. The stored secret goes only where it was saved for: a change of the
+    * location, the endpoint, the region, the URL style or the key id sends it again.
+    */
+  def updateDestination(
+      actor: ExportActor,
+      tenant: String,
+      name: String,
+      p: ExportDestinationPatch
+  ): IO[Either[ExportError, ExportDestination]] =
+    written(actor, AuditActions.TenantExportDestinationUpdate, tenant, name) {
+      for
+        old <- named(tenant, name)
+        a   <- accepted(
+          ExportDestinationRules.Input(
+            name = old.name,
+            location = p.location.getOrElse(old.location),
+            accessKeyId = p.accessKeyId.getOrElse(old.accessKeyId),
+            secretAccessKey = p.secretAccessKey.getOrElse(old.secretAccessKey),
+            region = p.region.orElse(old.region),
+            endpoint = p.endpoint.orElse(old.endpoint),
+            urlStyle = p.urlStyle.orElse(old.urlStyle),
+            // A stored limit past the manager's own, lowered since, is no fault of this change.
+            maxBytes = p.maxBytes.fold(old.maxBytes.map(_.min(deps.limits.maxBytes)))(b =>
+              Option.when(b != 0)(b)
+            ),
+            linkSeconds = Some(p.linkSeconds.getOrElse(old.linkSeconds.min(deps.limits.maxLinkSec)))
+          )
+        )
+        d = old.copy(
+          location = a.location,
+          endpoint = a.endpoint,
+          region = a.region,
+          urlStyle = a.urlStyle,
+          accessKeyId = a.accessKeyId,
+          secretAccessKey = a.secretAccessKey,
+          maxBytes = a.maxBytes,
+          linkSeconds = a.linkSeconds,
+          // Always moved: a running export publishes only to the destination it took.
+          updatedAt = math.max(deps.now().toEpochMilli, old.updatedAt + 1)
+        )
+        // Compared as stored, so a value sent back as an answer shows it moves nothing.
+        moves = d.location != old.location || d.endpoint != old.endpoint ||
+          d.region != old.region || d.urlStyle != old.urlStyle || d.accessKeyId != old.accessKeyId
+        _ <- Either.cond(
+          !moves || p.secretAccessKey.isDefined,
+          (),
+          bad(
+            "secret_required",
+            "a change of the location, endpoint, region, URL style or key id sends the secret again"
+          )
+        )
+        _     <- if moves || p.secretAccessKey.isDefined then probe(d) else Right(())
+        saved <- store.updateDestination(d).toRight(DestinationNotFound)
+      yield saved
+    }
+
+  def removeDestination(
+      actor: ExportActor,
+      tenant: String,
+      name: String
+  ): IO[Either[ExportError, ExportDestination]] =
+    written(actor, AuditActions.TenantExportDestinationRemove, tenant, name) {
+      ExportDestinationRules
+        .nameOf(name)
+        .flatMap(store.deleteDestination(tenant, _))
+        .toRight(DestinationNotFound)
+    }
+
+  /** Refuses every new export, ends those running here as `manager_stopped`, and waits for them, at
+    * most `within`: a run whose node or store does not answer can take minutes.
+    */
+  def stopAll(within: FiniteDuration): IO[Unit] =
+    def idle: IO[Boolean] = IO(slots.availablePermits() >= cfg.maxConcurrent).flatMap {
+      case true  => IO.pure(true)
+      case false => IO.sleep(100.millis) >> idle
+    }
+    IO { stopping = true } >>
+      IO(stops.values.asScala.toList)
+        .flatMap(_.traverse_(_.complete(ExportOutcome.ManagerStopped))) >>
+      idle.timeoutTo(within, IO.pure(false)).flatMap { done =>
+        IO.unlessA(done)(
+          IO(log.error(s"exports still ran $within after they were stopped; the sweep ends them"))
+        )
+      }
+
+  /** The tenant's destination of that name. A name no destination can hold is not looked up. */
+  private def named(tenant: String, name: String): Either[ExportError, ExportDestination] =
+    ExportDestinationRules
+      .nameOf(name)
+      .flatMap(store.destination(tenant, _))
+      .toRight(DestinationNotFound)
+
+  /** `in` as stored, or why it may not be a destination. */
+  private def accepted(
+      in: ExportDestinationRules.Input
+  ): Either[ExportError, ExportDestinationRules.Accepted] =
+    ExportDestinationRules
+      .validate(in, deps.limits)
+      .left
+      .map((code, message) => bad(code, message))
+      .flatMap(a => outsideDataFolders(a.location).as(a))
+
+  private def outsideDataFolders(location: String): Either[ExportError, Unit] =
+    deps.dataFolders() match
+      case Left(_) =>
+        Left(unavailable("deny_set_unavailable", "the data folders could not be read; try again"))
+      case Right(folders) if folders.exists(DataFolders.overlap(_, location)) =>
+        Left(
+          conflict(
+            "data_path_taken",
+            "a destination never lies at, under or above a database's data folder"
+          )
+        )
+      case Right(_) => Right(())
+
+  /** Whether the destination's keys may write under its folder. Never cancelled: each call on the
+    * store is bounded by its client.
+    */
+  private def probe(d: ExportDestination): Either[ExportError, Unit] =
+    withStoreOf(d)(ExportObjectStore.probe(_, d.prefix)).left.map(f =>
+      bad("destination_unreachable", s"the keys could not write under the folder: ${f.text}")
+    )
+
+  private def withStoreOf[A](d: ExportDestination)(f: ExportObjectStore => A): A =
+    val os = deps.objectStore(d)
+    try f(os)
+    finally
+      Try(os.close())
+      ()
+
+  /** A write of a destination and its audit row, as one step no request's end cuts: a write that
+    * landed is always recorded. A refused one is recorded `denied`, and one that could not be
+    * decided or written `error`, with the refusal's code.
+    */
+  private def written(actor: ExportActor, action: String, tenant: String, name: String)(
+      write: => Either[ExportError, ExportDestination]
+  ): IO[Either[ExportError, ExportDestination]] =
+    IO.uncancelable { _ =>
+      guarded(action)(IO.blocking(write)).flatTap { r =>
+        val (outcome, detail) = r match
+          case Right(_)                              => ("ok", Map.empty[String, String])
+          case Left(e) if e.kind == Kind.Unavailable => ("error", Map("reason" -> e.code))
+          case Left(e)                               => ("denied", Map("reason" -> e.code))
+        val target = ExportDestinationRules.normalizeName(name)
+        audit(deps.audit.destination(actor, action, outcome, tenant, target, detail))
+      }
+    }
+
+  private def audit(record: => Unit): IO[Unit] =
+    IO.blocking(record)
+      .handleErrorWith(t => IO(log.error(s"an export was not audited: ${t.getClass.getName}")))
+
+  /** `io`, a failure of the control plane answered as [[StoreDown]]. Its text can name the server
+    * or quote a row, so the log has its class only.
+    */
+  private def guarded[A](what: String)(
+      io: IO[Either[ExportError, A]]
+  ): IO[Either[ExportError, A]] =
+    io.handleErrorWith(t =>
+      IO(log.error(s"export $what failed: ${t.getClass.getName}")).as(Left(StoreDown))
+    )
+
+object ExportService:
+  /** The MCP tool a token restricted on its `tools` axis must list to export, on REST too. */
+  val ToolName: String = "export_query"
+
+  /** The most jobs one listing answers. */
+  val MaxList: Int = 200
+
+  /** The longest statement an export takes, in characters: its job's row keeps the text, and a
+    * request body may hold 16 MiB of it.
+    */
+  val MaxSqlChars: Int = 100000
+
+  final case class Deps(
+      /** Whether a statement is one SELECT, by the router's own rule. */
+      isLoneRead: String => Boolean,
+      /** The pool an export of a tenant's database runs on: the one named, or the read-preferring
+        * pick. A miss is the error to answer.
+        */
+      pickPool: (String, String, Option[String]) => Either[ExportError, PoolKey],
+      /** Whether the pool admits the caller, by its handshake decision. It must THROW when the
+        * decision is unavailable, never answer false, as [[ExportRunner]]'s must.
+        */
+      poolAdmits: (ExecCaller, PoolKey) => Boolean,
+      /** The statement limit each try of the export runs under; None: none. */
+      limitFor: (ExecCaller, PoolKey) => Option[FiniteDuration],
+      /** Every folder that holds, or may still hold, a database's data; Left when unreadable. */
+      dataFolders: () => Either[String, List[String]],
+      objectStore: ExportDestination => ExportObjectStore,
+      /** The manager's limits, the only ones an export and a link are held to: `maxBytes` and
+        * `maxLinkSec` are read here and nowhere else.
+        */
+      limits: ExportDestinationRules.Limits,
+      audit: ExportAudit,
+      now: () => Instant = () => Instant.now()
+  )
+
+  /** A download link: a bearer until `expiresAt`, so its `toString` never prints it. */
+  final case class Link(url: String, expiresAt: Instant):
+    override def toString: String = s"Link(<url>, expiresAt=$expiresAt)"
+
+  private val ManagerStopping = ExportError.unavailable(
+    "manager_stopping",
+    "the manager is stopping; try again shortly"
+  )
+  private val NotPermitted = ExportError.forbidden(
+    "not_permitted",
+    "the token that asked does not reach this database or pool, or may not export"
+  )
+  private val AuthzUnavailable = ExportError.unavailable(
+    "authz_unavailable",
+    "whether the account may use this pool could not be decided; try again"
+  )
+  private val TooMany = ExportError(
+    ExportError.Kind.Busy,
+    "too_many_exports",
+    "this manager runs as many exports as it may (QOD_EXPORT_MAX_CONCURRENT); try again shortly"
+  )
+  private val AlreadyRunning = ExportError.conflict(
+    "export_running",
+    "you already run an export: wait for its end or cancel it"
+  )
+  private val Finished    = ExportError.conflict("export_finished", "the export has already ended")
+  private val JobNotFound = ExportError.notFound("export_not_found", "no such export")
+  private val DestinationNotFound = ExportError.notFound(
+    "destination_not_found",
+    "the tenant has no export destination of that name"
+  )
+  private val StoreDown = ExportError.unavailable(
+    "store_unavailable",
+    "the control plane could not be read or written; try again"
+  )
+
+  private def nameTaken(name: String): ExportError =
+    ExportError.conflict("destination_exists", s"the tenant already has a destination named $name")

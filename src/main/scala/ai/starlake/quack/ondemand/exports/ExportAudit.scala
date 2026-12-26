@@ -46,6 +46,7 @@ final class ExportAudit(emit: ExportAudit.Event => Unit):
       Event(
         "data-export",
         j.username,
+        ExportAudit.TenantRealm,
         j.patId,
         action,
         outcome,
@@ -55,25 +56,42 @@ final class ExportAudit(emit: ExportAudit.Event => Unit):
       )
     )
 
-  /** A write of the tenant's destination `name`, in the family of every other tenant setting. */
+  /** A write of the tenant's destination `name`, in the family of every other tenant setting and in
+    * the realm of whoever made it.
+    */
   def destination(
-      actor: String,
-      patId: Option[String],
+      actor: ExportActor,
       action: String,
       outcome: String,
       tenant: String,
       name: String,
       detail: Map[String, String] = Map.empty
   ): Unit =
-    emit(Event("control-plane", actor, patId, action, outcome, tenant, name, detail))
+    emit(
+      Event(
+        "control-plane",
+        actor.username,
+        actor.realm,
+        actor.patId,
+        action,
+        outcome,
+        tenant,
+        name,
+        detail
+      )
+    )
 
 object ExportAudit:
-  /** `patId`: the token the action was made with, or the MCP OAuth grant, whose id stands there as
-    * it does for a grant's statements.
+  /** The realm of a job's own events: only tenant users export. */
+  private val TenantRealm = "tenant"
+
+  /** `realm`: the actor's, as `AuditRecorder.actorOf` answers it. `patId`: the token the action was
+    * made with, or the MCP OAuth grant, whose id stands there as it does for a grant's statements.
     */
   final case class Event(
       family: String,
       actor: String,
+      realm: String,
       patId: Option[String],
       action: String,
       outcome: String,
@@ -86,7 +104,7 @@ object ExportAudit:
     new ExportAudit(e =>
       r.restAs(
         e.actor,
-        "tenant",
+        e.realm,
         e.family,
         e.action,
         e.outcome,

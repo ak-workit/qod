@@ -69,11 +69,17 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
   def insertDestination(d: ExportDestination): ExportStore.Insert = withoutRow(inTransaction { c =>
     // The tenant row's lock orders two inserts of one tenant, so neither reads a count the other
     // is about to raise. NO KEY UPDATE leaves the row's foreign key checks free.
-    val lock = c.prepareStatement("SELECT id FROM qodstate_tenant WHERE id = ? FOR NO KEY UPDATE")
-    try
-      lock.setString(1, d.tenantId)
-      lock.executeQuery().close()
-    finally lock.close()
+    val lock   = c.prepareStatement("SELECT id FROM qodstate_tenant WHERE id = ? FOR NO KEY UPDATE")
+    val locked =
+      try
+        lock.setString(1, d.tenantId)
+        one(lock)(_.getString(1))
+      finally lock.close()
+    if locked.isEmpty then ExportStore.Insert.NoTenant else insertUnderLock(c, d)
+  })
+
+  /** [[insertDestination]] once `d`'s tenant row is locked in `c`'s transaction. */
+  private def insertUnderLock(c: Connection, d: ExportDestination): ExportStore.Insert =
     val count =
       c.prepareStatement("SELECT count(*) FROM qodstate_export_destination WHERE tenant_id = ?")
     val held =
@@ -96,7 +102,6 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         if ps.executeUpdate() == 1 then ExportStore.Insert.Inserted
         else ExportStore.Insert.NameTaken
       finally ps.close()
-  })
 
   def updateDestination(d: ExportDestination): Option[ExportDestination] = withoutRow(
     withConn { c =>
@@ -206,11 +211,17 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     finally ps.close()
   }
 
-  def listJobs(tenantId: Option[String], userId: Option[String], limit: Int): List[ExportJob] =
+  def listJobs(
+      tenantId: Option[String],
+      userId: Option[String],
+      tokenId: Option[String],
+      limit: Int
+  ): List[ExportJob] =
     withConn { c =>
       val ps = c.prepareStatement(
-        s"""SELECT $JobColumns FROM qodstate_export_job
+        s"""SELECT $ListedJobColumns FROM qodstate_export_job
            |WHERE (?::text IS NULL OR tenant_id = ?) AND (?::text IS NULL OR user_id = ?)
+           |  AND (?::text IS NULL OR pat_id = ?)
            |ORDER BY created_at DESC, id LIMIT ?""".stripMargin
       )
       try
@@ -218,8 +229,10 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
         nullable(ps, 2, tenantId)
         nullable(ps, 3, userId)
         nullable(ps, 4, userId)
-        ps.setInt(5, limit)
-        all(ps)(readJob)
+        nullable(ps, 5, tokenId)
+        nullable(ps, 6, tokenId)
+        ps.setInt(7, limit)
+        all(ps)(rs => ExportJob.listed(readJob(rs)))
       finally ps.close()
     }
 
@@ -326,9 +339,16 @@ object PostgresExportStore:
     "id, tenant_id, name, location, endpoint, region, url_style, access_key_id, " +
       "secret_access_key, max_bytes, link_seconds, created_at, updated_at, created_by"
 
-  private val JobColumns =
+  private val JobColumns = jobColumns("sql")
+
+  /** [[JobColumns]] with the start of the statement alone, one character past what a listing
+    * carries, which tells a cut one: the rest never leaves Postgres.
+    */
+  private val ListedJobColumns = jobColumns(s"left(sql, ${ExportJob.ListedSqlChars + 1}) AS sql")
+
+  private def jobColumns(sql: String): String =
     "id, tenant_id, user_id, username, pat_id, destination_id, destination_name, tenant_db, " +
-      "pool, sql, format, spreadsheet, status, tries, location, upload_id, row_count, " +
+      s"pool, $sql, format, spreadsheet, status, tries, location, upload_id, row_count, " +
       "byte_count, error_code, error, cancel_requested, created_at, heartbeat_at, finished_at"
 
   private def bindDestination(ps: PreparedStatement, d: ExportDestination): Unit =
