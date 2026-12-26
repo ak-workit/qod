@@ -4,13 +4,15 @@ import ai.starlake.quack.edge.StoppableReader
 import ai.starlake.quack.edge.adapter.TestArrow
 import ai.starlake.quack.ondemand.InProcessDuckDb
 import org.apache.arrow.c.{ArrowArrayStream, Data}
+import org.apache.arrow.vector.ipc.ArrowReader
 import org.duckdb.DuckDBConnection
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager, SQLException}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.Comparator
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.util.Try
 
 /** Spike for decision 12 of the export spec: an in-process DuckDB 2.0.1 reads a routed answer's
@@ -51,97 +53,136 @@ class ParquetFromArrowSpikeSpec extends AnyFlatSpec with Matchers:
         .toList
     finally st.close()
 
+  /** Each column of `query`'s result, as `List(name, type)`, in order. */
+  private def types(c: Connection, query: String): List[List[String]] =
+    rows(c, s"SELECT column_name, column_type FROM (DESCRIBE $query)")
+
   private def quoted(p: Path): String = "'" + p.toString.replace("'", "''") + "'"
 
   /** `p` as a folder literal: DuckDB matches allowed directories as prefixes ending in `/`. */
   private def folder(p: Path): String = "'" + (p.toString + "/").replace("'", "''") + "'"
+
+  /** Runs `f` on a fresh temporary folder (its real path), removed with everything in it after. */
+  private def inTempDir[A](prefix: String)(f: Path => A): A =
+    val dir = Files.createTempDirectory(prefix).toRealPath()
+    try f(dir)
+    finally
+      val walk = Files.walk(dir)
+      try walk.sorted(Comparator.reverseOrder[Path]()).forEach(p => Files.deleteIfExists(p))
+      finally walk.close()
 
   /** COPYs `reader` to `out` through `registerArrowStream`, external access off.
     *
     * The export allocator is a child of the reader's own root: `Data.exportVectorSchemaRoot` loads
     * each batch's buffers into a struct vector under it, and Arrow refuses to associate a buffer
     * with an allocator of another root ("A buffer can only be associated between two allocators
-    * that share the same root").
+    * that share the same root"). Once the connection (which releases the stream it took) and the
+    * stream are closed, the allocator must hold nothing: a leak fails the test, ahead of the COPY's
+    * own outcome.
     */
-  private def copy(reader: org.apache.arrow.vector.ipc.ArrowReader, dir: Path, out: Path)(
+  private def copy(reader: ArrowReader, dir: Path, out: Path)(
       during: java.sql.Statement => Unit = _ => ()
   ): Unit =
-    val alloc  = TestArrow.sharedAllocator.newChildAllocator("qod-export-spike", 0, Long.MaxValue)
-    val stream = ArrowArrayStream.allocateNew(alloc)
-    val conn   = connect()
-    try
-      Data.exportArrayStream(alloc, reader, stream)
-      val st = conn.createStatement()
+    val alloc   = TestArrow.sharedAllocator.newChildAllocator("qod-export-spike", 0, Long.MaxValue)
+    val outcome = Try {
+      val stream = ArrowArrayStream.allocateNew(alloc)
+      val conn   = connect()
       try
-        st.execute(s"SET allowed_directories = [${folder(dir)}]")
-        st.execute("SET enable_external_access = false")
-        conn.registerArrowStream("qod_export_src", stream)
-        during(st)
-        st.execute(s"COPY (SELECT * FROM qod_export_src) TO ${quoted(out)} (FORMAT parquet)")
-      finally st.close()
-    finally
-      conn.close()
-      stream.close()
-      Try(alloc.close())
-
-  "registerArrowStream" should "write a routed answer to a Parquet file that reads back unchanged" in {
-    val dir = Files.createTempDirectory("qod-export-spike").toRealPath()
-    val out = dir.resolve("out.parquet")
-    copy(new StoppableReader(TestArrow.readerFor(Source)), dir, out)()
-    val check = connect()
-    try
-      val written = rows(check, s"SELECT $Columns FROM read_parquet(${quoted(out)}) ORDER BY id")
-      written should have size 5000
-      written shouldBe rows(check, s"SELECT $Columns FROM ($Source) ORDER BY id")
-      info(
-        "parquet columns: " + rows(
-          check,
-          s"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet(${quoted(out)}))"
-        ).map(_.mkString(" ")).mkString(", ")
-      )
-    finally check.close()
-  }
-
-  it should "refuse a path outside the allowed folder" in {
-    val dir   = Files.createTempDirectory("qod-export-spike").toRealPath()
-    val other = Files.createTempDirectory("qod-export-elsewhere").toRealPath()
-    val err   = intercept[SQLException] {
-      copy(TestArrow.readerFor("SELECT 1 AS x"), dir, other.resolve("x.parquet"))()
+        Data.exportArrayStream(alloc, reader, stream)
+        val st = conn.createStatement()
+        try
+          st.execute(s"SET allowed_directories = [${folder(dir)}]")
+          st.execute("SET enable_external_access = false")
+          conn.registerArrowStream("qod_export_src", stream)
+          during(st)
+          st.execute(s"COPY (SELECT * FROM qod_export_src) TO ${quoted(out)} (FORMAT parquet)")
+        finally st.close()
+      finally
+        conn.close()
+        stream.close()
     }
-    info(s"refusal: ${err.getMessage}")
-    err.getMessage should include("Permission")
-    Files.exists(other.resolve("x.parquet")) shouldBe false
-  }
+    withClue(s"export allocator after close: ${alloc.toVerboseString}") {
+      alloc.getAllocatedMemory shouldBe 0L
+    }
+    alloc.close()
+    outcome.get
 
-  it should "stop when the statement is cancelled from another thread" in {
-    val dir       = Files.createTempDirectory("qod-export-spike").toRealPath()
-    val out       = dir.resolve("big.parquet")
-    val failure   = new AtomicReference[Throwable](null)
-    val big       = TestArrow.readerFor("SELECT i, 'x' || i AS s FROM range(0, 200000000) t(i)")
-    val started   = System.nanoTime()
-    val canceller = new AtomicReference[Thread](null)
-    val cancelled = new AtomicReference[java.lang.Long](null)
-    try
-      copy(big, dir, out) { st =>
-        val t = new Thread(() => {
-          while !Files.exists(out) || Files.size(out) < (1L << 20) do Thread.sleep(50)
-          cancelled.set(System.nanoTime())
-          st.cancel()
-        })
-        t.setDaemon(true)
-        t.start()
-        canceller.set(t)
+  "registerArrowStream" should "write a routed answer to Parquet that reads back unchanged" in
+    inTempDir("qod-export-spike") { dir =>
+      val out = dir.resolve("out.parquet")
+      copy(new StoppableReader(TestArrow.readerFor(Source)), dir, out)()
+      val check = connect()
+      try
+        val written = rows(check, s"SELECT $Columns FROM read_parquet(${quoted(out)}) ORDER BY id")
+        written should have size 5000
+        written shouldBe rows(check, s"SELECT $Columns FROM ($Source) ORDER BY id")
+
+        val sourceTypes  = types(check, Source)
+        val writtenTypes = types(check, s"SELECT * FROM read_parquet(${quoted(out)})")
+        info("parquet columns: " + writtenTypes.map(_.mkString(" ")).mkString(", "))
+        // DuckDB's Arrow scan reads the dictionary-encoded ENUM as its values: a known change.
+        sourceTypes.find(_.head == "kind") shouldBe Some(List("kind", "ENUM('e0', 'e1')"))
+        writtenTypes shouldBe sourceTypes.map {
+          case List("kind", _) => List("kind", "VARCHAR")
+          case other           => other
+        }
+      finally check.close()
+    }
+
+  it should "refuse a path outside the allowed folder" in
+    inTempDir("qod-export-spike") { dir =>
+      inTempDir("qod-export-elsewhere") { other =>
+        val target = other.resolve("x.parquet")
+        val err    = intercept[SQLException] {
+          copy(TestArrow.readerFor("SELECT 1 AS x"), dir, target)()
+        }
+        info(s"refusal: ${err.getMessage}")
+        err.getMessage should include("Permission")
+        // The COPY's own target is refused, not some earlier statement.
+        err.getMessage should include(target.toString)
+        Files.exists(target) shouldBe false
       }
-    catch case e: Throwable => failure.set(e)
-    val ended = System.nanoTime()
-    info(
-      s"failure: ${Option(failure.get()).map(_.getMessage)}, " +
-        s"cancelled after ${Option(cancelled.get()).map(c => (c - started) / 1000000)} ms, " +
-        s"ended after ${(ended - started) / 1000000} ms"
-    )
-    failure.get() should not be null
-    // The COPY ended because of the cancel, not before it for another reason.
-    cancelled.get() should not be null
-    failure.get().getMessage should include("Interrupted")
-    (ended - started) should be < 60L * 1000 * 1000 * 1000
-  }
+    }
+
+  it should "stop when the statement is cancelled from another thread" in
+    inTempDir("qod-export-spike") { dir =>
+      val out     = dir.resolve("big.parquet")
+      val failure = new AtomicReference[Throwable](null)
+      val big     = new StoppableReader(
+        TestArrow.readerFor("SELECT i, 'x' || i AS s FROM range(0, 200000000) t(i)")
+      )
+      val started   = System.nanoTime()
+      val canceller = new AtomicReference[Thread](null)
+      val cancelled = new AtomicReference[java.lang.Long](null)
+      val done      = new AtomicBoolean(false)
+      def bigEnough = Files.exists(out) && Files.size(out) >= (1L << 20)
+      try
+        copy(big, dir, out) { st =>
+          val t = new Thread(() => {
+            while !done.get() && !bigEnough do Thread.sleep(50)
+            if !done.get() then
+              cancelled.set(System.nanoTime())
+              Try(st.cancel())
+            ()
+          })
+          t.setDaemon(true)
+          t.start()
+          canceller.set(t)
+        }
+      catch case e: Throwable => failure.set(e)
+      val ended = System.nanoTime()
+      done.set(true)
+      Option(canceller.get()).foreach(_.join(5000))
+      info(
+        s"failure: ${Option(failure.get()).map(_.getMessage)}, " +
+          s"cancelled after ${Option(cancelled.get()).map(c => (c - started) / 1000000)} ms, " +
+          s"ended after ${(ended - started) / 1000000} ms"
+      )
+      Option(canceller.get()).map(_.isAlive) shouldBe Some(false)
+      failure.get() should not be null
+      // The COPY ended because of the cancel, not before it for another reason.
+      cancelled.get() should not be null
+      failure.get().getMessage should include("Interrupted")
+      (ended - cancelled.get()) should be < 5L * 1000 * 1000 * 1000
+      (ended - started) should be < 60L * 1000 * 1000 * 1000
+    }
