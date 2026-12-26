@@ -126,7 +126,7 @@ object RestResultEncoder:
     }
     Encoded(out.toBodyBytes, page.rows, page.more, page.cut, page.overdue)
 
-  private def fieldNames(reader: ArrowReader): Vector[String] =
+  private[quack] def fieldNames(reader: ArrowReader): Vector[String] =
     reader.getVectorSchemaRoot.getSchema.getFields.asScala.toVector.map(_.getName)
 
   /** The one buffer a page is encoded into. Its backing array is handed on as the body without a
@@ -222,7 +222,7 @@ object RestResultEncoder:
     * Rewriting the value would change the data (a negative number, an e-mail handle), and this
     * contract keeps the data exact; a consumer that opens CSV in a spreadsheet must guard itself.
     */
-  private[rest] def csvField(s: String): String =
+  private[quack] def csvField(s: String): String =
     if s.exists(c => c == ',' || c == '"' || c == '\n' || c == '\r') then
       "\"" + s.replace("\"", "\"\"") + "\""
     else s
@@ -230,7 +230,7 @@ object RestResultEncoder:
   /** NULL is an empty field and an empty string a quoted empty field, so the two stay distinct;
     * scalars are their JSON text unquoted, nested values their compact JSON.
     */
-  private[rest] def csvCell(j: Json): String =
+  private[quack] def csvCell(j: Json): String =
     if j.isNull then ""
     else
       j.asString match
@@ -327,6 +327,13 @@ object RestResultEncoder:
       acc += cell(j.toInt)
       j += 1
     acc
+
+  /** The cell encoders of `reader`'s current batch, one per column in order: what the page encoders
+    * apply to each row, shared with the export's streaming CSV (`exports.CsvExportEncoder`). Built
+    * again for every batch, as a batch can bring new vectors.
+    */
+  private[quack] def batchCells(reader: ArrowReader): Vector[Int => Json] =
+    reader.getVectorSchemaRoot.getFieldVectors.asScala.toVector.map(v => encoderFor(v, reader))
 
   /** Per-batch compiled cell reader for one vector; NULL is checked before any typed access. */
   private def encoderFor(v: ValueVector, dicts: DictionaryProvider): Int => Json =
