@@ -121,6 +121,8 @@
   read_csvv(...)` answered `table function read_csvv is not available to non-superusers`. It now
   answers `function read_csvv is not classified`, as a misspelled function does anywhere else in a
   statement. Nothing else is allowed or refused.
+- **Views built on other views are checked once each.** A node read a view's definition again for each
+  place that named it. The answers and the limits are the same.
 - **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
   only its `ok` row, written when the node answers, as if every row had been taken. It now gets a
   second row, `cancelled`, with the time from its start, as a kill part way adds `killed`. This holds
@@ -256,6 +258,10 @@
   the charts and the SQL formatter. A page that cannot be loaded or fails now says so and leaves the
   sidebar working, where the whole console went blank, and a console left open over an upgrade loads
   itself again.
+- **A personal access token no longer costs database writes on every request.** Each request wrote the
+  token's last use two to four times or more, once per database in a database list, and the requests
+  of one token waited for each other. It is now written at most once a minute, so "last used" is
+  true to the minute. A revoked or expired token is refused on the next request, as before.
 
 ### Upgrading
 

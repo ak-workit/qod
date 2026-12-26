@@ -87,9 +87,10 @@ trait PatWarningSource:
   * agents (MCP) and scripts that authenticate as a `qodstate_user` row without a password.
   *
   * Mint returns the raw token exactly once; only its SHA-256 hash is stored (`token_hash`, unique).
-  * `verify` looks the hash up, rejects a revoked or expired row, and stamps `last_used_at` on a
-  * live hit so operators can see which tokens are actually in use. `revoke` is scoped to the owning
-  * user: a caller can never revoke another user's token, mirroring `UserStore`'s per-row semantics.
+  * `verify` looks the hash up, rejects a revoked or expired row, and keeps `last_used_at` true to
+  * the minute on a live hit so operators can see which tokens are actually in use. `revoke` is
+  * scoped to the owning user: a caller can never revoke another user's token, mirroring
+  * `UserStore`'s per-row semantics.
   */
 final class PatStore(
     jdbcUrl: String,
@@ -311,75 +312,87 @@ final class PatStore(
       case Some(start) => (record.copy(chainCreatedAt = start), raw)
 
   /** Live-token lookup: `None` on an unrecognized hash, a revoked row, a row past its effective
-    * expiry, or a value that doesn't even carry [[PatStore.TokenPrefix]]. On a live hit, stamps
-    * `last_used_at` in the same statement.
+    * expiry, or a value that doesn't even carry [[PatStore.TokenPrefix]]. A live hit is a use of
+    * the token: `last_used_at` is written when it is older than [[PatStore.StampEverySec]], and the
+    * token is then admitted only when that write finds it still live ([[stamp]]). Otherwise this
+    * writes nothing.
     */
   def verify(token: String): Option[PatRecord] =
-    if !token.startsWith(PatStore.TokenPrefix) then None
-    else
-      withConn { c =>
-        val ps = c.prepareStatement(
-          s"""WITH live AS (
-             |  SELECT pe.id, pe.chain_created_at, pe.effective_expires_at, pe.limited_by
-             |  FROM ($Effective) pe WHERE pe.token_hash = ? AND ${PatStore.LivePe})
-             |UPDATE qodstate_pat p SET last_used_at = NOW() FROM live
-             |WHERE p.id = live.id AND p.revoked_at IS NULL
-             |RETURNING ${PatStore.colsOf("p")}, live.chain_created_at, live.effective_expires_at,
-             |  live.limited_by""".stripMargin
-        )
-        try
-          ps.setString(1, PatStore.sha256Hex(token))
-          val rs = ps.executeQuery()
-          try if rs.next() then Some(rowOf(rs)) else None
-          finally rs.close()
-        finally ps.close()
-      }
+    withLive(token) { (c, record, due) =>
+      if due then stamp(c, record.id).map(at => record.copy(lastUsedAt = Some(at)))
+      else Some(record)
+    }
 
-  /** [[verify]] without the stamp: the live token behind `token`, its `last_used_at` left as it is.
-    * For a caller that may still refuse it (`PatAuthenticator.resolveUnstamped`, read by
+  /** [[verify]] without recording a use: the live token behind `token`, its `last_used_at` left as
+    * it is. For a caller that may still refuse it (`PatAuthenticator.resolveUnstamped`, read by
     * `McpRoutes`, whose tenant URL admits only that tenant's tokens), which records the use with
     * [[touch]] once it would admit it, and admits it only when that touch answers true: a refused
     * request is no use of the token, and a token revoked or expired since this read is no longer
     * admitted.
     */
-  def lookup(token: String): Option[PatRecord] =
+  def lookup(token: String): Option[PatRecord] = withLive(token)((_, record, _) => Some(record))
+
+  /** `f` on the live token behind `token` and whether its `last_used_at` is due for a write. */
+  private def withLive(
+      token: String
+  )(f: (Connection, PatRecord, Boolean) => Option[PatRecord]): Option[PatRecord] =
     if !token.startsWith(PatStore.TokenPrefix) then None
     else
       withConn { c =>
         val ps = c.prepareStatement(
-          s"SELECT ${PatStore.ReadCols} FROM ($Effective) pe " +
-            s"WHERE pe.token_hash = ? AND ${PatStore.LivePe}"
+          s"SELECT ${PatStore.ReadCols}, ${PatStore.StampDuePe} AS stamp_due " +
+            s"FROM ($Effective) pe WHERE pe.token_hash = ? AND ${PatStore.LivePe}"
         )
-        try
-          ps.setString(1, PatStore.sha256Hex(token))
-          val rs = ps.executeQuery()
-          try if rs.next() then Some(rowOf(rs)) else None
-          finally rs.close()
-        finally ps.close()
+        val hit =
+          try
+            ps.setString(1, PatStore.sha256Hex(token))
+            val rs = ps.executeQuery()
+            try if rs.next() then Some((rowOf(rs), rs.getBoolean("stamp_due"))) else None
+            finally rs.close()
+          finally ps.close()
+        hit.flatMap((record, due) => f(c, record, due))
       }
 
-  /** Stamp `last_used_at` on the token `patId` when it is still live, as [[verify]] judges it (not
-    * revoked and before its effective expiry), and answer whether it did. False means the token is
-    * no longer live: a revocation or an expiry since its [[lookup]], or a revocation that committed
-    * while this statement waited on the row's lock (PostgreSQL then judges `revoked_at` again on
-    * the row as committed). A caller must then not admit the token.
+  /** Record a use of the token `patId` when it is still live, as [[verify]] judges it (not revoked
+    * and before its effective expiry), and answer whether it is. False means the token is no longer
+    * live: a revocation or an expiry since its [[lookup]], or a revocation that committed while the
+    * write waited on the row's lock. A caller must then not admit the token. Like [[verify]], it
+    * writes only when the last write is older than [[PatStore.StampEverySec]].
     */
   def touch(patId: String): Boolean =
     withConn { c =>
       val ps = c.prepareStatement(
-        s"""WITH live AS (
-           |  SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND ${PatStore.LivePe})
-           |UPDATE qodstate_pat p SET last_used_at = NOW() FROM live
-           |WHERE p.id = live.id AND p.revoked_at IS NULL
-           |RETURNING p.id""".stripMargin
+        s"SELECT ${PatStore.StampDuePe} FROM ($Effective) pe WHERE pe.id = ? AND ${PatStore.LivePe}"
       )
-      try
-        ps.setString(1, patId)
-        val rs = ps.executeQuery()
-        try rs.next()
-        finally rs.close()
-      finally ps.close()
+      val due =
+        try
+          ps.setString(1, patId)
+          val rs = ps.executeQuery()
+          try if rs.next() then Some(rs.getBoolean(1)) else None
+          finally rs.close()
+        finally ps.close()
+      due.exists(d => !d || stamp(c, patId).isDefined)
     }
+
+  /** Write `last_used_at` on the token `patId` when it is still live, and answer the time written.
+    * `None` when it is not: it may have been revoked or expired since it was read, or revoked while
+    * this statement waited on the row's lock (PostgreSQL then judges `revoked_at` again on the row
+    * as committed).
+    */
+  private def stamp(c: Connection, patId: String): Option[Instant] =
+    val ps = c.prepareStatement(
+      s"""WITH live AS (
+         |  SELECT pe.id FROM ($Effective) pe WHERE pe.id = ? AND ${PatStore.LivePe})
+         |UPDATE qodstate_pat p SET last_used_at = NOW() FROM live
+         |WHERE p.id = live.id AND p.revoked_at IS NULL
+         |RETURNING p.last_used_at""".stripMargin
+    )
+    try
+      ps.setString(1, patId)
+      val rs = ps.executeQuery()
+      try if rs.next() then Some(rs.getTimestamp(1).toInstant) else None
+      finally rs.close()
+    finally ps.close()
 
   /** All PATs (live and revoked/expired) owned by `userId`, newest first. */
   def list(userId: String): List[PatRecord] =
@@ -746,6 +759,12 @@ object PatStore:
   val UserLockSql: String = "SELECT pg_advisory_xact_lock(?, hashtext(?))"
   val TokenPrefix         = "qod_pat_"
 
+  /** How old a token's `last_used_at` may be before a use writes it again: what reads it (the
+    * console, the expiry email and its banner) needs no more, and a write per request costs a
+    * commit and makes the requests of one token wait for each other.
+    */
+  val StampEverySec: Long = 60L
+
   /** No global ceiling: for stores built in tests, and the default `QOD_PAT_MAX_TTL_SEC`. */
   val NoCeiling: Long = 0L
 
@@ -782,6 +801,11 @@ object PatStore:
   /** `pe` is live: not revoked, and before its effective expiry. */
   private[state] val LivePe: String =
     "pe.revoked_at IS NULL AND (pe.effective_expires_at IS NULL OR pe.effective_expires_at > NOW())"
+
+  /** Whether `pe`'s `last_used_at` is due for a write ([[StampEverySec]]), on the database's clock.
+    */
+  private val StampDuePe: String =
+    s"(pe.last_used_at IS NULL OR pe.last_used_at < NOW() - INTERVAL '$StampEverySec seconds')"
 
   /** The owner's maximum M for the user row `u` (with its tenant row `t` LEFT JOINed): two LATERAL
     * joins yielding `m.max_sec` (NULL: none) and `m.max_source` (`user`, `tenant` or `global`).
