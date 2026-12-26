@@ -369,10 +369,9 @@ final class TenantDbHandlers(
       case Some(err) => IO.pure(Left(err))
       case None      =>
         IO.blocking {
+          val viewer = scopeOf(apiKey)
           Right(
-            TenantDbListResponse(
-              sup.listTenantDbsByTenant(tid).map(td => toResponse(tid, td, scopeOf(apiKey)))
-            )
+            TenantDbListResponse(sup.listTenantDbsByTenant(tid).map(toResponse(tid, _, viewer)))
           )
         }
 

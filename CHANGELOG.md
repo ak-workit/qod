@@ -252,6 +252,10 @@
   the charts and the SQL formatter. A page that cannot be loaded or fails now says so and leaves the
   sidebar working, where the whole console went blank, and a console left open over an upgrade loads
   itself again.
+- **A personal access token no longer costs database writes on every request.** Each request wrote the
+  token's last use two to four times or more, once per database in a database list, and the requests
+  of one token waited for each other. It is now written at most once a minute, so "last used" is
+  true to the minute. A revoked or expired token is refused on the next request, as before.
 
 ### Upgrading
 
