@@ -83,6 +83,7 @@ class ExportObjectStoreSpec extends AnyFlatSpec with Matchers:
         inner.complete(key, uploadId, parts)
       def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
         if Thread.currentThread().isInterrupted then Left(stopped) else inner.abort(key, uploadId)
+      def exists(key: String)             = inner.exists(key)
       def link(key: String, seconds: Int) = inner.link(key, seconds)
       def close()                         = inner.close()
     try

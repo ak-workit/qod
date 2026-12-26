@@ -18,8 +18,9 @@ enum TryOutcome:
   * Texts are the router's, without any statement excerpt, or fixed ones: never a store's, nor what
   * the writer threw, which can name a local path.
   *
-  * Every failure classed here came before the upload was asked to complete, so "nothing was
-  * published" is true of it. What follows that is the runner's own [[PublishUnknown]].
+  * Every failure classed here came before the upload was asked to complete, or is a completion's
+  * that the store then showed to have made no object, so "nothing was published" is true of it. An
+  * end the store does not settle is the runner's own [[PublishUnknown]].
   */
 object ExportFailures:
 
@@ -28,8 +29,8 @@ object ExportFailures:
     "the export passed its statement time limit; nothing was published"
   )
 
-  /** The store neither confirmed the upload's completion nor its abort: the file may be there or
-    * not, so the text says neither, and the export is not run again.
+  /** The store confirmed neither the upload's completion nor that no object came of it: the file
+    * may be there or not, so the text says neither, and the export is not run again.
     */
   val PublishUnknown: ExportOutcome = ExportOutcome.failed(
     "publish_unknown",
@@ -41,6 +42,19 @@ object ExportFailures:
     */
   val Unexplained: TryOutcome =
     TryOutcome.Ended(ExportOutcome.failed("failed", "the export failed while reading the result"))
+
+  /** The node's own error after the first rows. Its text can hold a value of the data, so it is
+    * neither answered nor logged here: the router recorded it on the statement's row
+    * (`Routed.failed`), under the rules of that row.
+    */
+  val NodeFailed: TryOutcome =
+    TryOutcome.Ended(
+      ExportOutcome.failed(
+        "failed",
+        "the query failed on its node while its rows were read; the statement's row in history " +
+          "has the reason"
+      )
+    )
 
   /** How the router's text starts when the tenant's OPA could not decide. It is not a node's
     * failure, so it is not retried.
@@ -72,9 +86,11 @@ object ExportFailures:
       StatementStopped.in(t) match
         case Some(s) => ofRouter(s.failure)
         case None    =>
-          if causes(t).exists(_.isInstanceOf[QuackWireError.Transient]) then
-            TryOutcome.Retry("the node's answer was cut short")
-          else Unexplained
+          causes(t).collectFirst { case e: QuackWireError => e } match
+            case Some(_: QuackWireError.Transient) =>
+              TryOutcome.Retry("the node's answer was cut short")
+            case Some(_) => NodeFailed
+            case None    => Unexplained
 
   /** The router's text as the job's row keeps it. It can quote a value of the statement's own, and
     * Postgres stores no NUL: a text holding one would keep the job's end from being recorded.

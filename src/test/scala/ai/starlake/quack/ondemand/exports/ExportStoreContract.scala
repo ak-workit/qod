@@ -214,6 +214,11 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
     s.reapSilent(1).map(r => (r.id, r.uploadId)) shouldBe List((j.id, Some("up-1")))
     val reaped = s.job(j.id).get
     (reaped.status, reaped.errorCode) shouldBe (ExportStatus.Failed, Some(ExportStore.ReplicaLost))
+    // The replica may have died after the upload's completion: the text claims neither.
+    reaped.error shouldBe Some(
+      "the manager replica running the export stopped answering before it recorded the export's " +
+        "end; the file may be at its destination"
+    )
     s.reapSilent(1) shouldBe Nil
   }
 

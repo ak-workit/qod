@@ -59,6 +59,9 @@ final class StoppableReader(underlying: ArrowReader)
 
   @volatile private var lastRead = System.nanoTime()
 
+  /** The first stop [[fence]] let through once the answer was read to its end. */
+  @volatile private var lateStop: Option[RouterFailure] = None
+
   /** The node's answer broke on its own: no stop came first. */
   @volatile private var broke = false
 
@@ -87,14 +90,28 @@ final class StoppableReader(underlying: ArrowReader)
     case State.Stopped(f) => Some(f)
     case _                => None
 
+  /** The failure of a kill or a time limit that [[fence]] let through after the whole answer was
+    * read, which leaves that end as it is: the statement reads as killed (or timed out) in history
+    * all the same, so whoever still works on the rows ends with it. Final once the answer's close
+    * ended the statement's registration. None for a write whose COMMIT was taken.
+    */
+  def stoppedAfterEnd: Option[RouterFailure] = lateStop
+
   /** Whether the answer was left or stopped before its end, and the node had not failed. */
   def cutShort: Boolean = !broke && state.get() != State.Finished
 
   /** The local half of a stop, which never blocks: marks the answer stopped with `failure` and
     * disarms a stamped write's COMMIT. False when that COMMIT was already taken: the write may
-    * land, so the statement must not be reported as stopped.
+    * land, so the statement must not be reported as stopped. An answer already read to its end
+    * keeps that end, and `failure` as [[stoppedAfterEnd]].
     */
-  def fence(failure: RouterFailure): Boolean = markStopped(failure) || tryDisarm()
+  def fence(failure: RouterFailure): Boolean = ending.synchronized {
+    markStopped(failure) || {
+      val admitted = tryDisarm()
+      if admitted && state.get() == State.Finished && lateStop.isEmpty then lateStop = Some(failure)
+      admitted
+    }
+  }
 
   /** True when this call stopped the answer: still being read, with no COMMIT taken. */
   private def markStopped(failure: RouterFailure): Boolean = ending.synchronized {

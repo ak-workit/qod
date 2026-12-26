@@ -48,6 +48,20 @@ class PostgresExportStoreSpec extends ExportStoreContract:
 
   private def secretOfTest(): String = "s3cr3t-" + java.util.UUID.randomUUID().toString
 
+  "PostgresExportStore" should "bound each connect and each answer of the control plane" in {
+    TestPostgres.ensureReachable()
+    // Hikari opens the pool's first connection at once, so it needs a database that answers.
+    val url      = TestPostgres.dbUrl("postgres")
+    val store    = new PostgresExportStore(url, TestPostgres.pgUser, TestPostgres.pgPass)
+    val connects =
+      try store.connectsTo
+      finally store.close()
+    val timeouts = connects.stripPrefix(url).stripPrefix("?").split('&').toSet
+    withClue("the pool's URL lacks its connect or its socket timeout: ")(
+      Set("connectTimeout=10", "socketTimeout=30").subsetOf(timeouts) shouldBe true
+    )
+  }
+
   "PostgresExportStore.insertDestination" should "refuse a row without quoting it" in withStore {
     s =>
       val secret = secretOfTest()

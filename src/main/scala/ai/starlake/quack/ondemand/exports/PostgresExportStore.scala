@@ -1,7 +1,7 @@
 package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.edge.authz.FailureText
-import ai.starlake.quack.ondemand.state.ReadCommitted
+import ai.starlake.quack.ondemand.state.{FederatedSourceStore, ReadCommitted}
 import ai.starlake.quack.ondemand.{PgJdbcUrl, PgTls}
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
@@ -12,6 +12,10 @@ import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Timesta
   * two replicas could race is decided in one statement or under a row lock, at READ COMMITTED: a
   * destination's count under its tenant's row, a user's one running job by the partial unique
   * index, and every job write by `status = 'running'` in its WHERE clause.
+  *
+  * Every connect and every answer is bounded (10 s and 30 s, unless `jdbcUrl` sets its own): a run
+  * records its end where nothing can cancel it, so a Postgres that takes a connection and never
+  * answers would otherwise hold the job, its slot and the manager's shutdown.
   */
 final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     extends ExportStore
@@ -22,7 +26,7 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
 
   private val ds: HikariDataSource =
     val hc = new HikariConfig()
-    hc.setJdbcUrl(jdbcUrl)
+    hc.setJdbcUrl(FederatedSourceStore.withTimeouts(jdbcUrl))
     hc.setUsername(user)
     hc.setPassword(password)
     hc.setMaximumPoolSize(PoolSize)
@@ -30,6 +34,9 @@ final class PostgresExportStore(jdbcUrl: String, user: String, password: String)
     hc.setConnectionTimeout(5000)
     hc.setPoolName("qod-export-store")
     new HikariDataSource(ReadCommitted.pin(hc))
+
+  /** The URL this store's pool connects with, for the spec that reads its timeouts. */
+  private[exports] def connectsTo: String = ds.getJdbcUrl
 
   def close(): Unit = ds.close()
 

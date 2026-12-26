@@ -13,7 +13,8 @@ final case class StoreFailure(status: Option[Int], transient: Boolean):
 final case class UploadedPart(number: Int, etag: String)
 
 /** The calls an export makes on its destination's store: one multipart upload completed last, its
-  * abort, and a presigned GET. Keys are object keys in the destination's bucket.
+  * abort, a look at whether the object is there, and a presigned GET. Keys are object keys in the
+  * destination's bucket.
   */
 trait ExportObjectStore extends AutoCloseable:
   def start(key: String): Either[StoreFailure, String]
@@ -28,7 +29,16 @@ trait ExportObjectStore extends AutoCloseable:
 
   def complete(key: String, uploadId: String, parts: List[UploadedPart]): Either[StoreFailure, Unit]
 
+  /** Ends `uploadId`. A success does not prove that the upload was still open: some stores (MinIO)
+    * answer one for an upload that is gone, completed or not; others answer HTTP 404.
+    */
   def abort(key: String, uploadId: String): Either[StoreFailure, Unit]
+
+  /** Whether the object is there. Left when the store does not say: keys that may only write read
+    * HTTP 403, and so do, on AWS and for an object that is absent, keys that may not list the
+    * bucket.
+    */
+  def exists(key: String): Either[StoreFailure, Boolean]
 
   /** A GET of `key` signed for `seconds` seconds. */
   def link(key: String, seconds: Int): String

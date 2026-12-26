@@ -4,13 +4,18 @@ import scala.collection.mutable
 
 /** An [[ExportObjectStore]] in memory: what was started, uploaded, completed and aborted. Each
   * `fail*` makes the matching call answer that failure and record nothing but its name in `calls`,
-  * which lists every call made, in order, failed ones included.
+  * which lists every call made, in order, failed ones and the store's own close included.
+  *
+  * `loseComplete` makes a completion land and answer that failure. An abort is then taken for an
+  * upload that is gone, as MinIO does; `failAbort` with a 404 is what other stores answer.
   */
 final class FakeExportObjectStore extends ExportObjectStore:
   @volatile var failStart: Option[StoreFailure]    = None
   @volatile var failPart: Option[StoreFailure]     = None
   @volatile var failComplete: Option[StoreFailure] = None
+  @volatile var loseComplete: Option[StoreFailure] = None
   @volatile var failAbort: Option[StoreFailure]    = None
+  @volatile var failExists: Option[StoreFailure]   = None
 
   private var uploads = 0
   val parts           = mutable.Map.empty[String, mutable.ArrayBuffer[(Int, Array[Byte])]]
@@ -51,10 +56,12 @@ final class FakeExportObjectStore extends ExportObjectStore:
   ): Either[StoreFailure, Unit] =
     synchronized {
       calls += "complete"
-      failComplete.toLeft {
-        val byNumber = parts(uploadId).toMap
-        completed(key) = done.sortBy(_.number).flatMap(p => byNumber(p.number)).toArray
-      }
+      failComplete
+        .toLeft {
+          val byNumber = parts(uploadId).toMap
+          completed(key) = done.sortBy(_.number).flatMap(p => byNumber(p.number)).toArray
+        }
+        .flatMap(_ => loseComplete.toLeft(()))
     }
 
   def abort(key: String, uploadId: String): Either[StoreFailure, Unit] = synchronized {
@@ -65,9 +72,14 @@ final class FakeExportObjectStore extends ExportObjectStore:
     }
   }
 
+  def exists(key: String): Either[StoreFailure, Boolean] = synchronized {
+    calls += "exists"
+    failExists.toLeft(completed.contains(key))
+  }
+
   def link(key: String, seconds: Int): String = s"https://fake.invalid/$key?expires=$seconds"
 
-  def close(): Unit = ()
+  def close(): Unit = synchronized { calls += "close"; () }
 
   def text(key: String): String =
     new String(completed(key), java.nio.charset.StandardCharsets.UTF_8)

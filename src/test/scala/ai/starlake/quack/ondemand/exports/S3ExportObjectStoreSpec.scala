@@ -76,6 +76,27 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     finally s.close()
   }
 
+  it should "tell whether an object is there" taggedAs Weed in {
+    val s   = new S3ExportObjectStore(weed.destination("exports", "f/"))
+    val bad = new S3ExportObjectStore(weed.destination("exports", "f/", secret = "wrong-secret"))
+    try
+      val key = "f/x.csv"
+      s.exists(key) shouldBe Right(false)
+      val id = s.start(key).toOption.get
+      val p  = s.part(key, id, 1, bytes(10, 'a'), 10).toOption.get
+      // An upload that is not completed is no object.
+      s.exists(key) shouldBe Right(false)
+      s.complete(key, id, List(p)) shouldBe Right(())
+      s.exists(key) shouldBe Right(true)
+      s.exists("f/x") shouldBe Right(false)
+      // Keys the store refuses learn nothing of either.
+      bad.exists(key) shouldBe Left(StoreFailure(Some(403), transient = false))
+      bad.exists("f/x") shouldBe Left(StoreFailure(Some(403), transient = false))
+    finally
+      s.close()
+      bad.close()
+  }
+
   it should "leave no upload after an abort" taggedAs Weed in {
     val s = new S3ExportObjectStore(weed.destination("exports", "b/"))
     try
@@ -107,8 +128,9 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
         seen(key, uploadId)
         s.abort(key, uploadId)
-      def link(key: String, seconds: Int): String = s.link(key, seconds)
-      def close(): Unit                           = s.close()
+      def exists(key: String): Either[StoreFailure, Boolean] = s.exists(key)
+      def link(key: String, seconds: Int): String            = s.link(key, seconds)
+      def close(): Unit                                      = s.close()
 
   it should "prove good keys, leaving nothing, and answer a refusal with its status only" taggedAs Weed in {
     val good = new S3ExportObjectStore(weed.destination("exports", "c/"))

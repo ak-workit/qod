@@ -1,6 +1,12 @@
 package ai.starlake.quack.ondemand.exports
 
-import ai.starlake.quack.edge.{QueryResult, RouterFailure, StatementStopped, StoppableReader}
+import ai.starlake.quack.edge.{
+  FlightSqlRouter,
+  QueryResult,
+  RouterFailure,
+  StatementStopped,
+  StoppableReader
+}
 import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.api.{BoundedWait, ExecCaller}
 import cats.effect.{Deferred, IO, Ref}
@@ -31,18 +37,24 @@ final case class ExportTask(
   *     job's end is recorded, as a stop can wait minutes for a part in flight.
   *   - A try runs the statement, then starts a multipart upload, then writes the answer into it on
   *     a fiber of its own. A cancel or the time limit stops the answer and the upload's sink, and
-  *     waits for that fiber. Nothing is ever interrupted: an interrupted store call reads as a
-  *     refusal.
-  *   - The answer is closed as soon as the writer ended, on every path, before the last checks, so
-  *     its node's slot and its statement's registration do not wait for the store.
+  *     waits for that fiber, `stopBound` at most. Nothing is ever interrupted: an interrupted store
+  *     call reads as a refusal.
+  *   - The writer's fiber closes the answer as soon as the writer ended, on every path, before the
+  *     last checks, so its node's slot and its statement's registration do not wait for the store.
+  *     A writer that outlives its stop keeps the answer and the store's client until it ends, and
+  *     the run ends without it.
+  *   - A kill of the statement, or its deadline, ends the export as such whenever it comes before
+  *     that close, also once the whole answer was read: nothing is published then, or run again.
   *   - The last checks and the upload's completion are one step nothing cancels, and what they
   *     ended as stands over a cancel that came meanwhile (`settled`). Any other end of a started
   *     upload aborts it, once.
+  *   - A completion the store did not confirm is settled by an abort, then a look at the object
+  *     (`publish`).
   *   - A failure that may not repeat runs the whole export once more; nothing else is retried.
   *   - The job's end is recorded once, then audited by whoever recorded it.
   *
   * A run's outcome says that nothing was published only where the store was never asked to complete
-  * the upload, or let it be aborted afterwards.
+  * the upload, or showed afterwards that no object came of it and none can.
   */
 final class ExportRunner(
     store: ExportStore,
@@ -60,7 +72,8 @@ final class ExportRunner(
     poolAdmits: (ExecCaller, PoolKey) => Boolean,
     heartbeat: FiniteDuration = 10.seconds,
     retryPause: FiniteDuration = 1.second,
-    checkBound: FiniteDuration = ExportRunner.CheckBound
+    checkBound: FiniteDuration = ExportRunner.CheckBound,
+    stopBound: FiniteDuration = ExportRunner.StopBound
 ):
   import ExportRunner.*
 
@@ -106,12 +119,19 @@ final class ExportRunner(
     }
 
   /** Records the job's end, over a short outage of the control plane ([[EndTries]]), then audits
-    * it, unless the row had already ended: the sweep that ended it audited it.
+    * it, unless the row had already ended: the sweep that ended it audited it. A write that failed
+    * may have landed all the same, its answer lost, and the next then finds the row ended: the row
+    * is read back, and one that holds this very end is this run's.
     */
   private def record(task: ExportTask, o: ExportOutcome): IO[ExportOutcome] =
-    val id                                                   = task.job.id
+    val id = task.job.id
+    // The sweep wrote, and audited, an end that reads as the outcome of a run it reaped.
+    def landed(): Boolean = o != ReplicaLost && store.job(id).exists { j =>
+      (j.status, j.errorCode, j.rowCount, j.byteCount) ==
+        (o.status, o.errorCode, o.rowCount, o.byteCount)
+    }
     def recorded(tries: Int): IO[Either[Throwable, Boolean]] =
-      IO.blocking(store.finishJob(id, o)).attempt.flatMap {
+      IO.blocking(store.finishJob(id, o) || (tries < EndTries && landed())).attempt.flatMap {
         case Left(_) if tries > 1 => IO.sleep(retryPause) >> recorded(tries - 1)
         case r                    => IO.pure(r)
       }
@@ -133,7 +153,7 @@ final class ExportRunner(
           )
         case Left(t) =>
           val was = mayBeThere.fold(s"ended ${o.errorCode.getOrElse(o.status.wire)}")(identity)
-          IO(log.error(s"export $id $was, but its end was not recorded: ${t.getClass.getName}"))
+          IO(log.error(s"export $id $was, but recording its end failed: ${t.getClass.getName}"))
       }
       .as(o)
 
@@ -160,6 +180,7 @@ final class ExportRunner(
     *
     * The answer is taken in the masked region and registered in the same step that hands it over: a
     * cancel that takes effect right there drops the value, and `onCancel` still finds the answer.
+    * An answer no writer got is closed here, any other by its writer's fiber.
     */
   private def attempt(
       task: ExportTask,
@@ -169,7 +190,7 @@ final class ExportRunner(
       val deadline = task.limit.map(startedAt + _)
       IO.uncancelable { poll =>
         val taken = new AtomicReference[Option[Answer]](None)
-        val drop  = IO.defer(taken.get.fold(IO.unit)(_.release))
+        val drop  = IO.defer(taken.get.fold(IO.unit)(a => a.unread(a.release)))
         poll(IO.defer(execute(task.caller, task.pool, task.job.sql)).map {
           _.map { qr =>
             val answer = new Answer(task.job.id, qr)
@@ -184,7 +205,8 @@ final class ExportRunner(
     }
 
   /** The upload of `answer`, aborted on every end that settled nothing. Its start is masked: a
-    * cancel then waits for the store's answer, which names the upload to abort.
+    * cancel then waits for the store's answer, which names the upload to abort. The store's client
+    * is closed after its last call, a writer's that outlived its stop included.
     */
   private def upload(
       task: ExportTask,
@@ -205,7 +227,7 @@ final class ExportRunner(
               }).guarantee(settled.get.flatMap(s => IO.whenA(s.isEmpty)(upload.abortOnce)))
           }
         }
-      }(os => IO.blocking(os.close()).attempt.void)
+      }(os => answer.unread(IO.blocking(os.close()).attempt.void))
 
   private def remaining(deadline: Option[FiniteDuration]): IO[Option[FiniteDuration]] =
     deadline.fold(IO.none)(d => IO.monotonic.map(now => Some((d - now).max(Duration.Zero))))
@@ -220,26 +242,43 @@ final class ExportRunner(
     // The same limit as the writer's own (`plan.maxBytes`), so neither lets through what the other
     // refuses.
     val sink = new MultipartSink(upload.store, task.job.key, upload.id, task.plan.maxBytes)
-    remaining(deadline).flatMap(left => writeAll(task, answer, sink, left)).flatMap {
-      case None          => IO.pure(TryOutcome.Ended(ExportFailures.TimedOut))
-      case Some(Left(t)) =>
-        val end = ExportFailures.ofThrown(t)
-        IO.whenA(end == ExportFailures.Unexplained)(
-          IO(log.error(s"export ${task.job.id}: its writer failed", t))
-        ).as(end)
-      case Some(Right(result)) =>
-        remaining(deadline).flatMap {
-          case Some(left) if left <= Duration.Zero =>
-            IO.pure(TryOutcome.Ended(ExportFailures.TimedOut))
-          case _ => publish(task, upload, result, settled)
-        }
+    remaining(deadline).flatMap(left => writeAll(task, answer, sink, left)).flatMap { written =>
+      // Read once the answer is closed: a later kill finds no statement, and says so. First of all:
+      // what the writer came to does not matter for a statement that history calls killed.
+      (answer.stoppedByRouter, written) match
+        case (Some(f), _)          => IO.pure(ExportFailures.ofRouter(f))
+        case (_, None)             => IO.pure(TryOutcome.Ended(ExportFailures.TimedOut))
+        case (_, Some(Left(t)))    => failed(task, t)
+        case (_, Some(Right(end))) =>
+          remaining(deadline).flatMap {
+            case Some(left) if left <= Duration.Zero =>
+              IO.pure(TryOutcome.Ended(ExportFailures.TimedOut))
+            case _ => publish(task, upload, end, settled)
+          }
     }
 
-  /** The writer on a fiber of its own, and the answer closed once it ended. A cancel or the time
-    * limit stops the sink and the answer, so that the writer's next read, write or part throws,
-    * then waits for the writer. The sink comes first: its stop never waits, while the answer's asks
-    * the node to interrupt the statement, and does nothing once the answer was read to its end.
-    * None: the time limit came first.
+  /** The try a writer's failure ends. What the caller is not told is logged: whole for a failure of
+    * the writer's own, and by its class only for the node's, whose text can hold a value of the
+    * data.
+    */
+  private def failed(task: ExportTask, t: Throwable): IO[TryOutcome] =
+    val end = ExportFailures.ofThrown(t)
+    IO {
+      if end == ExportFailures.Unexplained then
+        log.error(s"export ${task.job.id}: its writer failed", t)
+      else if end == ExportFailures.NodeFailed then
+        log.warn(s"export ${task.job.id}: its query failed on its node: ${t.getClass.getName}")
+    }.as(end)
+
+  /** The writer on a fiber of its own, which closes the answer once the writer ended. A cancel or
+    * the time limit stops the sink and the answer, so that the writer's next read, write or part
+    * throws, then waits for that fiber. The sink comes first: its stop never waits, while the
+    * answer's asks the node to interrupt the statement, and does nothing once the answer was read
+    * to its end. None: the time limit came first.
+    *
+    * That wait is bounded as a whole (`stopBound`), the interrupt included: a node whose host
+    * vanished answers neither it nor the read in flight. Past it the writer goes on alone, able to
+    * upload nothing more, and its fiber still closes the answer whenever it ends.
     */
   private def writeAll(
       task: ExportTask,
@@ -248,25 +287,42 @@ final class ExportRunner(
       within: Option[FiniteDuration]
   ): IO[Option[Either[Throwable, ExportWriter.Written]]] =
     IO.uncancelable { poll =>
-      IO.blocking(writer.write(task.plan, answer.rows, sink))
-        .attempt
-        .start
-        .flatMap { writing =>
-          val stopped = IO(sink.stop(StatementStopped(Stopped))) >>
-            IO.blocking(answer.stop()).attempt >> writing.join.void
-          val written = writing.joinWithNever.map(Option(_))
-          poll(within.fold(written)(d => written.timeoutTo(d, stopped.as(None))))
+      Deferred[IO, Either[Throwable, ExportWriter.Written]].flatMap { end =>
+        val writing = IO
+          .blocking(writer.write(task.plan, answer.rows, sink))
+          .attempt
+          .flatMap(r => answer.release >> end.complete(r))
+        val stopped = IO(sink.stop(StatementStopped(Stopped))) >>
+          (IO.blocking(answer.stop()).attempt >> end.get).start.flatMap(
+            _.join.void.timeoutTo(stopBound, outlived(task))
+          )
+        val written = end.get.map(Option(_))
+        answer.readUntil(end.get.void, end.tryGet.map(_.isDefined)) >> writing.start >>
+          poll(within.fold(written)(d => written.timeoutTo(d, IO.none)))
             .onCancel(stopped)
-        }
-        .guarantee(answer.release)
+            .flatTap(w => IO.whenA(w.isEmpty)(stopped))
+      }
     }
+
+  private def outlived(task: ExportTask): IO[Unit] = IO(
+    log.error(
+      s"export ${task.job.id}: its writer did not end within $stopBound of its stop; the export " +
+        "ends without it, and its statement's answer stays open until it does"
+    )
+  )
 
   /** The last checks and the upload's completion, as one step nothing cancels: once the store was
     * asked to complete, what that came to is the job's end, whatever came meanwhile.
     *
     * A completion that failed proves nothing by itself: the store may have made the object and its
-    * answer been lost. An abort the store then takes proves that the upload was still open, so
-    * nothing was published; any other leaves the end unknown, which is never retried.
+    * answer been lost. Nor does an abort the store takes: some answer one for an upload that is
+    * gone. So the upload is aborted, once, then the object looked for, in this order: a completion
+    * still under way in the store cannot land once the upload is gone.
+    *   - The object is there: published, as the writer counted it.
+    *   - It is not, and the upload is gone (the abort was taken, or answered HTTP 404): nothing was
+    *     published, and the completion's failure says whether to run again.
+    *   - Anything else (an abort that failed, a look the store refused, as it does for keys that
+    *     may only write): unknown, which is never retried.
     */
   private def publish(
       task: ExportTask,
@@ -274,31 +330,36 @@ final class ExportRunner(
       result: ExportWriter.Written,
       settled: Ref[IO, Option[ExportOutcome]]
   ): IO[TryOutcome] =
-    def settle(o: ExportOutcome) = settled.set(Some(o))
+    def settle(o: ExportOutcome)  = settled.set(Some(o))
+    def published: IO[TryOutcome] =
+      settle(ExportOutcome.published(result.rows, result.bytes))
+        .as(TryOutcome.Published(result.rows, result.bytes))
     IO.uncancelable { _ =>
       lastChecks(task).flatMap {
         case Left(o)   => IO.pure(TryOutcome.Ended(o))
         case Right(()) =>
           upload.complete(result.parts).flatMap {
-            case Right(()) =>
-              settle(ExportOutcome.published(result.rows, result.bytes))
-                .as(TryOutcome.Published(result.rows, result.bytes))
-            case Left(f) =>
-              upload.abort.flatMap {
-                case true  => IO.pure(ExportFailures.ofStore(f))
-                case false =>
-                  settle(ExportFailures.PublishUnknown)
-                    .as(TryOutcome.Ended(ExportFailures.PublishUnknown))
-              }
+            case Right(()) => published
+            case Left(f)   =>
+              for
+                gone  <- upload.abort
+                there <- upload.exists
+                end   <- there match
+                  case Right(true)          => published
+                  case Right(false) if gone => IO.pure(ExportFailures.ofStore(f))
+                  case _                    =>
+                    settle(ExportFailures.PublishUnknown)
+                      .as(TryOutcome.Ended(ExportFailures.PublishUnknown))
+              yield end
           }
       }
     }
 
   /** Whether the job may publish: it still runs and nobody asked for its cancel since the last
-    * heartbeat, then [[ExportRecheck]]. Bounded as a whole by `checkBound`, as neither the export
-    * store nor what the checks read bounds a call to a Postgres that takes a connection and never
-    * answers, and this step cannot be cancelled. Past the bound, and on anything thrown, the answer
-    * is [[ExportRecheck.Unavailable]]; one that comes later is dropped.
+    * heartbeat, then [[ExportRecheck]]. Bounded as a whole by `checkBound`: the export store bounds
+    * its own calls, but the other stores the checks read do not, and this step cannot be cancelled.
+    * Past the bound, and on anything thrown, the answer is [[ExportRecheck.Unavailable]]; one that
+    * comes later is dropped.
     */
   private def lastChecks(task: ExportTask): IO[Either[ExportOutcome, Unit]] =
     val checked = IO
@@ -331,7 +392,30 @@ final class ExportRunner(
   private final class Answer(job: String, qr: QueryResult):
     private val released = new AtomicBoolean(false)
 
+    /** The end of the writer that got the answer, to wait for and to look at; None before. */
+    private val reader = new AtomicReference[Option[(IO[Unit], IO[Boolean])]](None)
+
     def rows: ArrowReader = qr.rows
+
+    /** A writer gets the answer, and its fiber closes it. */
+    def readUntil(end: IO[Unit], ended: IO[Boolean]): IO[Unit] = IO(reader.set(Some((end, ended))))
+
+    /** `io` once no writer reads the answer: now, or, apart, whenever one that outlived its stop
+      * ends.
+      */
+    def unread(io: IO[Unit]): IO[Unit] = IO.defer {
+      reader.get.fold(io) { (end, ended) =>
+        ended.ifM(io, (end >> io).start.void)
+      }
+    }
+
+    /** What a kill of the statement or its deadline ended it with, also when that came after its
+      * last row. Never the runner's own stop, nor the Parquet writer's for its size limit.
+      */
+    def stoppedByRouter: Option[RouterFailure] = qr.rows match
+      case s: StoppableReader =>
+        s.stoppedAfterEnd.orElse(s.stoppedWith).filter(FlightSqlRouter.stoppedFailure)
+      case _ => None
 
     /** Makes the writer's next read throw, and has the node interrupt the statement, which can wait
       * for the node. Nothing for an answer already read to its end.
@@ -368,12 +452,20 @@ final class ExportRunner(
     def complete(parts: List[UploadedPart]): IO[Either[StoreFailure, Unit]] =
       storeCall(store.complete(job.key, id, parts))
 
-    /** True when the store took the abort. */
+    /** True when the upload is gone: the store took the abort, or knows no such upload. */
     def abort: IO[Boolean] =
       IO(aborted.set(true)) >> storeCall(store.abort(job.key, id)).flatMap {
-        case Right(()) => IO.pure(true)
-        case Left(f)   =>
+        case Right(()) | Left(StoreFailure(Some(404), _)) => IO.pure(true)
+        case Left(f)                                      =>
           IO(log.warn(s"export ${job.id}: its upload was not aborted: ${f.text}")).as(false)
+      }
+
+    /** Whether the export's object is there. */
+    def exists: IO[Either[StoreFailure, Boolean]] =
+      storeCall(store.exists(job.key)).flatTap {
+        case Left(f) =>
+          IO(log.warn(s"export ${job.id}: the store does not say whether it is there: ${f.text}"))
+        case Right(_) => IO.unit
       }
 
     /** [[abort]], unless it was already asked for. */
@@ -395,6 +487,12 @@ object ExportRunner:
 
   /** The longest the last checks may take, the heartbeat before them included. */
   val CheckBound: FiniteDuration = 30.seconds
+
+  /** The longest a run waits for its writer once it is stopped: longer than the 5 minutes one call
+    * on the object store may take ([[S3ExportObjectStore]]), so that a part in flight is waited
+    * for.
+    */
+  val StopBound: FiniteDuration = 6.minutes
 
   /** How many times a job's end is written while the control plane fails the write. */
   private val EndTries = 3

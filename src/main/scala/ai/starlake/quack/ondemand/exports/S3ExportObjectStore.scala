@@ -147,6 +147,12 @@ final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
     ()
   }
 
+  def exists(key: String): Either[StoreFailure, Boolean] =
+    call(client.headObject(HeadObjectRequest.builder().bucket(d.bucket).key(key).build())) match
+      case Right(_)                         => Right(true)
+      case Left(StoreFailure(Some(404), _)) => Right(false)
+      case Left(f)                          => Left(f)
+
   def link(key: String, seconds: Int): String =
     presigner
       .presignGetObject(

@@ -185,6 +185,36 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
     closed.fence(killed) shouldBe false
     closeCommits.get shouldBe 1
 
+  "stoppedAfterEnd" should "keep the first stop let through once the answer was read" in:
+    val node   = new Scripted(batches = 1)
+    val reader = new StoppableReader(node)
+    stopOf(reader) shouldBe None
+    reader.stoppedAfterEnd shouldBe None
+    reader.fence(killed) shouldBe true
+    reader.fence(tooLong) shouldBe true
+    reader.stoppedAfterEnd shouldBe Some(killed)
+    // The end the reading thread saw stands.
+    reader.stoppedWith shouldBe None
+    reader.cutShort shouldBe false
+    reader.loadNextBatch() shouldBe false
+    reader.stop(killed) shouldBe false
+    node.interrupts.get shouldBe 0
+
+  it should "hold nothing for an answer stopped before its end" in:
+    val reader = new StoppableReader(new Scripted(batches = 1))
+    reader.fence(killed) shouldBe true
+    stopOf(reader) shouldBe Some(killed)
+    reader.fence(tooLong) shouldBe true
+    reader.stoppedAfterEnd shouldBe None
+    reader.stoppedWith shouldBe Some(killed)
+
+  it should "hold nothing for a write whose COMMIT was taken" in:
+    val (reader, commits) = stamped()
+    stopOf(reader) shouldBe None
+    reader.fence(killed) shouldBe false
+    reader.stoppedAfterEnd shouldBe None
+    commits.get shouldBe 1
+
   "closeIfIdle" should "close a stopped answer nobody reads" in:
     val node   = new Scripted(batches = 3)
     val reader = new StoppableReader(node)

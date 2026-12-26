@@ -76,6 +76,11 @@ object ExportStore:
     */
   final class WriteFailed(message: String) extends RuntimeException(message)
 
-  val ReplicaLost: String     = "replica_lost"
+  val ReplicaLost: String = "replica_lost"
+
+  /** Written by the sweep for a replica that may have died after the upload's completion, so it
+    * does not say that nothing was published.
+    */
   val ReplicaLostText: String =
-    "the manager replica running the export stopped answering; nothing was published"
+    "the manager replica running the export stopped answering before it recorded the export's " +
+      "end; the file may be at its destination"
