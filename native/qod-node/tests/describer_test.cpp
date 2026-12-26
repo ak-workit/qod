@@ -19,8 +19,12 @@
 #include "sql_script.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -734,6 +738,147 @@ void CheckCallNames() {
 	read("INSERT INTO main.t VALUES (3)", "");
 }
 
+//! Runs `step` and ends the test when it takes longer than a minute.
+void Within(const std::string &what, const std::function<void()> &step) {
+	auto done = std::async(std::launch::async, step);
+	if (done.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+		std::cerr << "FAIL: " << what << " did not end within a minute" << std::endl;
+		std::_Exit(1);
+	}
+	done.get();
+}
+
+//! Views that many others read: each is judged once, whatever the number of ways to it, under the limits
+//! and the rules of each way.
+void CheckSharedViews() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto run = [&](const std::string &sql) {
+		qod::RunStrict(con, sql, "shared views");
+	};
+	auto parsed = [&](const std::string &sql) {
+		duckdb::Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		return std::move(parser.statements[0]);
+	};
+	//! The refusal of the call-name walk alone, "" for none, "interrupted" when it stopped on a cancel.
+	auto judged = [&](const std::string &sql) -> std::string {
+		auto statement = parsed(sql);
+		std::string refused;
+		con.BeginTransaction();
+		try {
+			qod::JudgeFailedStatement(*con.context, *statement);
+		} catch (duckdb::PermissionException &error) {
+			refused = duckdb::ErrorData(error).RawMessage();
+		} catch (duckdb::InterruptException &) {
+			refused = "interrupted";
+		}
+		con.Rollback();
+		return refused;
+	};
+	auto expect = [&](const std::string &sql, const std::string &want) {
+		auto got = judged(sql);
+		if (want.empty() ? !got.empty() : got.find(want) == std::string::npos) {
+			Fail(sql + ": expected \"" + want + "\", got \"" + got + "\"");
+		}
+	};
+	// Fifteen levels, each naming the one below ten times, where DuckDB binds none of the ten (a CTE nothing
+	// reads is not bound).
+	run("CREATE TABLE secret (a INTEGER)");
+	run("CREATE VIEW w0 AS SELECT a, upper('b') AS b FROM main.secret");
+	run("CREATE VIEW x0 AS SELECT current_setting('TimeZone') AS a");
+	for (int i = 1; i <= 15; i++) {
+		for (std::string family : {"w", "x"}) {
+			std::string ctes;
+			for (int c = 0; c < 10; c++) {
+				ctes += (c == 0 ? "" : ", ") + std::string("c") + std::to_string(c) + " AS (SELECT * FROM main." + family +
+				        std::to_string(i - 1) + ")";
+			}
+			run("CREATE VIEW " + family + std::to_string(i) + " AS WITH " + ctes + " SELECT 1 AS a");
+		}
+	}
+	Within("judging fifteen levels of views", [&] { expect("SELECT * FROM main.w15", ""); });
+	expect("SELECT * FROM main.x15", "QoD: function current_setting is superuser-only");
+	Within("listing the tables of fifteen levels of views", [&] {
+		auto statement = parsed("SELECT nope FROM main.w15");
+		con.BeginTransaction();
+		auto unbound = qod::DescribeUnbound(*con.context, *statement);
+		con.Rollback();
+		if (unbound.unsure || !unbound.described ||
+		    unbound.described->canonical.find("\"name\":\"secret\"") == std::string::npos) {
+			Fail("the tables of fifteen levels of views: " + (unbound.described ? unbound.described->canonical : "none"));
+		}
+	});
+	Within("collecting the calls of fifteen levels of views", [&] {
+		con.BeginTransaction();
+		auto calls = qod::ReachedCalls(*con.context, "SELECT * FROM main.w15");
+		con.Rollback();
+		if (std::none_of(calls.begin(), calls.end(), [](auto &call) { return call.name == "upper"; })) {
+			Fail("the calls of fifteen levels of views do not hold upper");
+		}
+	});
+
+	// A view judged on a short way is judged again on a longer one: the depth limit holds on each.
+	run("CREATE VIEW d0 AS SELECT 1 AS a");
+	for (int i = 1; i <= 10; i++) {
+		run("CREATE VIEW d" + std::to_string(i) + " AS SELECT * FROM main.d" + std::to_string(i - 1));
+	}
+	run("CREATE VIEW e1 AS SELECT * FROM main.d10");
+	for (int i = 2; i <= 6; i++) {
+		run("CREATE VIEW e" + std::to_string(i) + " AS SELECT * FROM main.e" + std::to_string(i - 1));
+	}
+	expect("SELECT * FROM main.d10, main.e5", "");
+	expect("SELECT * FROM main.d10, main.e6", "QoD: statement uses views and macros nested deeper than 16");
+	auto too_deep = parsed("SELECT * FROM main.d10, main.e6");
+	con.BeginTransaction();
+	if (!qod::DescribeUnbound(*con.context, *too_deep).unsure) {
+		Fail("a view past the depth limit on its second way: the list of its tables reads as whole");
+	}
+	con.Rollback();
+
+	// The nesting limit of query() too.
+	run("CREATE VIEW q0 AS SELECT 1 AS a");
+	for (int i = 1; i <= 5; i++) {
+		run("CREATE VIEW q" + std::to_string(i) + " AS SELECT * FROM query('SELECT * FROM main.q" +
+		    std::to_string(i - 1) + "')");
+	}
+	run("CREATE VIEW r0 AS SELECT * FROM main.q5");
+	for (int i = 1; i <= 4; i++) {
+		run("CREATE VIEW r" + std::to_string(i) + " AS SELECT * FROM query('SELECT * FROM main.r" +
+		    std::to_string(i - 1) + "')");
+	}
+	expect("SELECT * FROM main.q5, main.r3", "");
+	expect("SELECT * FROM main.q5, main.r4", "QoD: statement uses query() nested deeper than 8");
+
+	// A plain view read inside a secure view's boundary runs with the owner's rights, and with the reader's
+	// outside it: admitted there, it is still refused here.
+	run("CREATE VIEW listing AS SELECT count(*) AS a FROM duckdb_secrets()");
+	run("CREATE MACRO of_listing() AS TABLE SELECT * FROM main.listing");
+	run("CREATE SECURE VIEW owned AS SELECT * FROM main.of_listing()");
+	expect("SELECT * FROM main.owned", "");
+	expect("SELECT * FROM main.owned, main.listing", "QoD: function duckdb_secrets is superuser-only");
+
+	// A cancel ends each walk as a cancel.
+	auto statement = parsed("SELECT * FROM main.x0");
+	con.BeginTransaction();
+	con.context->Interrupt();
+	std::string ended = "nothing";
+	try {
+		qod::JudgeFailedStatement(*con.context, *statement);
+	} catch (duckdb::InterruptException &) {
+		ended = "interrupted";
+	} catch (std::exception &error) {
+		ended = error.what();
+	}
+	if (ended != "interrupted") {
+		Fail("the call-name walk of a cancelled statement ended with " + ended);
+	}
+	if (!qod::DescribeUnbound(*con.context, *statement).unsure) {
+		Fail("the tables of a cancelled statement read as a whole list");
+	}
+	con.Rollback();
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		std::cerr << "usage: describer_test <golden descriptions dir>" << std::endl;
@@ -746,6 +891,7 @@ int main(int argc, char **argv) {
 	CheckDescribeFailure();
 	CheckAmbiguousName();
 	CheckCallNames();
+	CheckSharedViews();
 	RunGoldens(argv[1]);
 	if (failures == 0) {
 		std::cout << "describer_test: all passed" << std::endl;

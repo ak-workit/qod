@@ -117,6 +117,8 @@
 
 ### Fixed
 
+- **Views built on other views are checked once each.** A node read a view's definition again for each
+  place that named it. The answers and the limits are the same.
 - **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
   only its `ok` row, written when the node answers, as if every row had been taken. It now gets a
   second row, `cancelled`, with the time from its start, as a kill part way adds `killed`. This holds
