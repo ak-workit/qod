@@ -3,6 +3,7 @@ package ai.starlake.quack.ondemand.exports
 import ai.starlake.quack.ExportConfig
 
 import java.util.Objects
+import java.util.concurrent.atomic.AtomicReference
 import scala.util.control.NonFatal
 
 /** Where an export's encoder writes its bytes. */
@@ -38,7 +39,7 @@ final class ExportStoreFailed(val failure: StoreFailure)
   * buffering anything of that write, and a part the store refuses throws [[ExportStoreFailed]].
   * Either ends the sink: every later write and [[finish]] throws the same failure and uploads
   * nothing more, so nothing short of the whole result reaches [[finish]]. One encoder writes it, on
-  * one thread.
+  * one thread; [[stop]] alone may be called from another.
   */
 final class MultipartSink(
     store: ExportObjectStore,
@@ -58,12 +59,29 @@ final class MultipartSink(
   private var failed: Option[Throwable]            = None
   private var finished: Option[List[UploadedPart]] = None
 
+  /** What [[stop]] was called with, null until it is. */
+  private val stopping = new AtomicReference[Throwable](null)
+
+  /** Ends the sink from any thread (a cancel, the export's time limit): its next [[write]], part or
+    * [[finish]] throws `failure`, so at most the part in flight goes on, which this neither waits
+    * for nor interrupts. An answer's own stop does nothing once the answer was read to its end, and
+    * a Parquet file is uploaded only then. A failure that ended the sink before stays, and so does
+    * the first of two stops.
+    */
+  def stop(failure: Throwable): Unit =
+    stopping.compareAndSet(null, failure)
+    ()
+
+  /** The failure the sink was stopped with, if it was. */
+  def stoppedWith: Option[Throwable] = Option(stopping.get)
+
   /** The bytes written so far, every one of them buffered or uploaded. */
   def bytes: Long = written
 
   def write(bytes: Array[Byte], offset: Int, length: Int): Unit =
     Objects.checkFromIndexSize(offset, length, bytes.length)
     failed.foreach(e => throw e)
+    ending(checkStopped())
     if finished.isDefined then throw IllegalStateException("the export's file is finished")
     ending {
       if written + length > maxBytes then throw ExportLimitExceeded.tooLarge(maxBytes)
@@ -85,14 +103,22 @@ final class MultipartSink(
     */
   def finish(): List[UploadedPart] =
     failed.foreach(e => throw e)
+    ending(checkStopped())
     finished.getOrElse {
-      ending(if filled > 0 || next == 1 then flush())
+      ending {
+        if filled > 0 || next == 1 then flush()
+        // A stop that came during the last part.
+        checkStopped()
+      }
       val parts = uploaded.reverse
       finished = Some(parts)
       parts
     }
 
+  private def checkStopped(): Unit = stoppedWith.foreach(e => throw e)
+
   private def flush(): Unit =
+    checkStopped()
     store.part(key, uploadId, next, buffer, filled) match
       case Right(p) =>
         uploaded = p :: uploaded

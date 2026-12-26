@@ -1,0 +1,98 @@
+package ai.starlake.quack.ondemand.exports
+
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
+
+/** Audit rows of exports (decision 27): `export.start`, `export.finish` and `export.fail` carry the
+  * destination's name, the object's location, the rows and the bytes, never a link; destination
+  * writes are `tenant.export-destination.*`. No detail key may hold a word the recorder refuses
+  * (`TelemetryStore`: password, secret, token, ...).
+  *
+  * The outcome is one of the audit log's own words: `ok` for a start and a published export,
+  * `error` for any other end, whose job status and code are in the detail (`status`, `reason`).
+  */
+final class ExportAudit(emit: ExportAudit.Event => Unit):
+  import ExportAudit.Event
+
+  private def jobDetail(j: ExportJob): Map[String, String] = Map(
+    "export"      -> j.id,
+    "destination" -> j.destinationName,
+    "location"    -> j.location,
+    "format"      -> j.format.wire,
+    "database"    -> j.tenantDb,
+    "pool"        -> j.pool
+  )
+
+  def started(j: ExportJob): Unit =
+    job(j, AuditActions.ExportStart, "ok", Map.empty)
+
+  /** The end of `j`, written by whoever recorded it on the job's row: the runner, or the sweep. */
+  def finished(j: ExportJob, o: ExportOutcome): Unit =
+    val published = o.status == ExportStatus.Succeeded
+    job(
+      j,
+      if published then AuditActions.ExportFinish else AuditActions.ExportFail,
+      if published then "ok" else "error",
+      Map("status" -> o.status.wire) ++ o.rowCount.map("rows" -> _.toString) ++
+        o.byteCount.map("bytes" -> _.toString) ++ o.errorCode.map("reason" -> _)
+    )
+
+  private def job(
+      j: ExportJob,
+      action: String,
+      outcome: String,
+      extra: Map[String, String]
+  ): Unit =
+    emit(
+      Event(
+        "data-export",
+        j.username,
+        j.patId,
+        action,
+        outcome,
+        j.tenantId,
+        j.id,
+        jobDetail(j) ++ extra
+      )
+    )
+
+  /** A write of the tenant's destination `name`, in the family of every other tenant setting. */
+  def destination(
+      actor: String,
+      patId: Option[String],
+      action: String,
+      outcome: String,
+      tenant: String,
+      name: String,
+      detail: Map[String, String] = Map.empty
+  ): Unit =
+    emit(Event("control-plane", actor, patId, action, outcome, tenant, name, detail))
+
+object ExportAudit:
+  /** `patId`: the token the action was made with, or the MCP OAuth grant, whose id stands there as
+    * it does for a grant's statements.
+    */
+  final case class Event(
+      family: String,
+      actor: String,
+      patId: Option[String],
+      action: String,
+      outcome: String,
+      tenant: String,
+      target: String,
+      detail: Map[String, String]
+  )
+
+  def over(r: AuditRecorder): ExportAudit =
+    new ExportAudit(e =>
+      r.restAs(
+        e.actor,
+        "tenant",
+        e.family,
+        e.action,
+        e.outcome,
+        tenant = Some(e.tenant),
+        target = Some(e.target),
+        detail = e.detail,
+        patId = e.patId
+      )
+    )

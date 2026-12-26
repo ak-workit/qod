@@ -141,6 +141,91 @@ class MultipartSinkSpec extends AnyFlatSpec with Matchers:
       new MultipartSink(store, "k", id, maxBytes = -1, partBytes = 4)
   }
 
+  /** A store whose every part calls `during` with its number before it answers. */
+  private final class PartsObserved(inner: FakeExportObjectStore, during: Int => Unit)
+      extends ExportObjectStore:
+    export inner.{part as _, *}
+    def part(
+        key: String,
+        uploadId: String,
+        number: Int,
+        bytes: Array[Byte],
+        length: Int
+    ): Either[StoreFailure, UploadedPart] =
+      during(number)
+      inner.part(key, uploadId, number, bytes, length)
+
+  private object Stop extends RuntimeException("stopped", null, false, false)
+
+  it should "throw a stop's failure from its next write, uploading nothing more" in {
+    val store = new FakeExportObjectStore
+    val id    = store.start("k").toOption.get
+    val sink  = new MultipartSink(store, "k", id, maxBytes = 100, partBytes = 4)
+    sink.write(bytes("abc"))
+    sink.stoppedWith shouldBe None
+    sink.stop(Stop)
+    sink.stoppedWith shouldBe Some(Stop)
+    intercept[Stop.type](sink.write(bytes("d")))
+    intercept[Stop.type](sink.finish())
+    store.parts(id) shouldBe empty
+  }
+
+  it should "throw a stop's failure from finish, uploading no last part" in {
+    val store = new FakeExportObjectStore
+    val id    = store.start("k").toOption.get
+    val sink  = new MultipartSink(store, "k", id, maxBytes = 100, partBytes = 4)
+    sink.write(bytes("abc"))
+    sink.stop(Stop)
+    intercept[Stop.type](sink.finish())
+    store.parts(id) shouldBe empty
+  }
+
+  it should "let only the part in flight go on when it is stopped during one" in {
+    val store            = new FakeExportObjectStore
+    val id               = store.start("k").toOption.get
+    var stop: () => Unit = () => ()
+    val observed         = new PartsObserved(store, n => if n == 2 then stop())
+    val sink             = new MultipartSink(observed, "k", id, maxBytes = 100, partBytes = 4)
+    // From another thread, as the runner stops it.
+    stop = () =>
+      val t = new Thread(() => sink.stop(Stop))
+      t.start()
+      t.join(10000)
+    intercept[Stop.type](sink.write(bytes("abcdefghijklmnop")))
+    store.parts(id).map(_._1).toList shouldBe List(1, 2)
+    intercept[Stop.type](sink.finish())
+    store.parts(id).map(_._1).toList shouldBe List(1, 2)
+  }
+
+  it should "answer no parts when it is stopped during the last one" in {
+    val store            = new FakeExportObjectStore
+    val id               = store.start("k").toOption.get
+    var stop: () => Unit = () => ()
+    val sink             = new MultipartSink(
+      new PartsObserved(store, _ => stop()),
+      "k",
+      id,
+      maxBytes = 100,
+      partBytes = 4
+    )
+    sink.write(bytes("ab"))
+    stop = () => sink.stop(Stop)
+    intercept[Stop.type](sink.finish())
+  }
+
+  it should "keep the failure that ended it, and the first of two stops" in {
+    val store = new FakeExportObjectStore
+    val id    = store.start("k").toOption.get
+    val over  = new MultipartSink(store, "k", id, maxBytes = 2, partBytes = 4)
+    intercept[ExportLimitExceeded](over.write(bytes("abc")))
+    over.stop(Stop)
+    intercept[ExportLimitExceeded](over.finish())
+    val twice = new MultipartSink(store, "k", id, maxBytes = 2, partBytes = 4)
+    twice.stop(Stop)
+    twice.stop(new IllegalStateException("second"))
+    intercept[Stop.type](twice.finish())
+  }
+
   "ExportLimitExceeded" should "name its limit and its code" in {
     val large = ExportLimitExceeded.tooLarge(512)
     large.code shouldBe "too_large"

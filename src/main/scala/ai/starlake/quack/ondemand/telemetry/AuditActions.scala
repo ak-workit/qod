@@ -59,9 +59,13 @@ object AuditActions:
   val TenantWorkloadMappingCreate = "tenant.workload.mapping.create"
   val TenantWorkloadMappingDelete = "tenant.workload.mapping.delete"
   val TenantWorkloadCheck         = "tenant.workload.check"
-  val DatabaseCreate              = "database.create"
-  val DatabaseDelete              = "database.delete"
-  val DatabaseUpdate              = "database.update"
+  // A tenant's query export destinations (issue #495): the name is audited, never a key.
+  val TenantExportDestinationAdd    = "tenant.export-destination.add"
+  val TenantExportDestinationUpdate = "tenant.export-destination.update"
+  val TenantExportDestinationRemove = "tenant.export-destination.remove"
+  val DatabaseCreate                = "database.create"
+  val DatabaseDelete                = "database.delete"
+  val DatabaseUpdate                = "database.update"
   // pool
   val PoolCreate           = "pool.create"
   val PoolScale            = "pool.scale"
@@ -154,6 +158,10 @@ object AuditActions:
   val MaintenancePolicyUpsert = "maintenance.policy.upsert"
   val MaintenancePolicyDelete = "maintenance.policy.delete"
   val MaintenanceRunManual    = "maintenance.run.manual"
+  // query exports (issue #495): the start, and the end once the job's row holds it
+  val ExportStart  = "export.start"
+  val ExportFinish = "export.finish"
+  val ExportFail   = "export.fail"
   // a manager module's own statement run as the system caller (ManagerContext.systemSql)
   val ModuleSql = "module.sql"
   // data plane (FlightSQL)
@@ -205,6 +213,9 @@ object AuditActions:
     TenantWorkloadMappingCreate,
     TenantWorkloadMappingDelete,
     TenantWorkloadCheck,
+    TenantExportDestinationAdd,
+    TenantExportDestinationUpdate,
+    TenantExportDestinationRemove,
     DatabaseCreate,
     DatabaseDelete,
     DatabaseUpdate,
@@ -288,6 +299,9 @@ object AuditActions:
     MaintenancePolicyUpsert,
     MaintenancePolicyDelete,
     MaintenanceRunManual,
+    ExportStart,
+    ExportFinish,
+    ExportFail,
     ModuleSql
   ).sorted
 
