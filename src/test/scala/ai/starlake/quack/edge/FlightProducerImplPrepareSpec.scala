@@ -124,6 +124,7 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     val producer = new FlightProducerImpl(
       router,
       preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global,
       maxPutDrains = maxPutDrains,
       maxPutDrainBytes = maxPutDrainBytes,
       putDrainTimeoutMs = putDrainTimeoutMs

@@ -135,9 +135,13 @@ final class FlightEdgeServer(
   @volatile private var namingPort: Int = cfg.port
 
   def start(): Unit =
+    val pool =
+      FlightEdgeServer.boundedExecutor(cfg.flightThreads, () => s"flight-edge-$namingPort")
+    executor = pool
     val producer = new FlightProducerImpl(
       router,
       preparedIdleTtlSec = cfg.sessionTtlSec,
+      answerThreads = scala.concurrent.ExecutionContext.fromExecutor(pool),
       maxPutDrains = cfg.flightThreads / 4,
       putDrainTimeoutMs = cfg.putDrainTimeoutMs
     )
@@ -160,9 +164,6 @@ final class FlightEdgeServer(
     // and only binds this address.
     val location = Location.forGrpcInsecure(cfg.host, cfg.port)
 
-    val pool =
-      FlightEdgeServer.boundedExecutor(cfg.flightThreads, () => s"flight-edge-$namingPort")
-    executor = pool
     val grpcPool = FlightEdgeServer.grpcExecutor(() => s"flight-edge-$namingPort")
     grpcExecutor = grpcPool
     val probation = new ConnectionProbation(

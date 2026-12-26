@@ -68,7 +68,11 @@ class StreamArrowCancelSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+    new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global
+    )
 
   /** Counts putNext calls and total rows; flips to cancelled after `cancelAfter` batches. */
   private final class CountingListener(cancelAfter: Int = Int.MaxValue)

@@ -219,6 +219,12 @@
   result failed after its first rows, a client that fetches from several threads could show
   `Result has been closed` instead of the reason, such as an overflow or a refused statement. Every
   thread now reads that error.
+- **Clients that stop reading no longer hold up everyone's prepared statements.** On 0.19.0 the
+  answer of a prepared FlightSQL statement, which is how JDBC sends its queries, was sent from a
+  pool with one thread per core of the manager, and a client that stayed connected without reading
+  kept its thread. As many such clients as cores, and no other prepared query got a row. Answers
+  are now sent from the edge's own threads (`PROXY_FLIGHT_THREADS`, 512), as those of statements
+  sent without a prepare already were.
 
 ### Upgrading
 

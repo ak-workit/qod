@@ -106,7 +106,11 @@ class FlightProducerImplSuccessCoercionSpec extends AnyFlatSpec with Matchers:
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
-    val producer = new FlightProducerImpl(router, preparedIdleTtlSec = 3600L)
+    val producer = new FlightProducerImpl(
+      router,
+      preparedIdleTtlSec = 3600L,
+      answerThreads = scala.concurrent.ExecutionContext.global
+    )
 
     val peer = s"peer-${java.util.UUID.randomUUID()}"
     ConnectionContext.bind(

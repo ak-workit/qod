@@ -32,10 +32,18 @@ import scala.jdk.CollectionConverters.*
   * passes a quarter of its threads). `maxPutDrainBytes`: how much parameter data one DoPut may
   * send, all of it ignored. `putDrainTimeoutMs`: how long one DoPut may wait for its first message
   * and its data.
+  *
+  * `answerThreads`: where the answer of an executed prepared statement is sent from, once the node
+  * answered. Sending holds a thread until the client has read the answer, for as long as a client
+  * that stopped reading stays connected ([[awaitReady]]), so these are the edge's handler threads
+  * (`PROXY_FLIGHT_THREADS`), as for a literal statement's, never a small pool shared with anything
+  * else: a few such clients would then hold every other client's answer. No default for that
+  * reason.
   */
 final class FlightProducerImpl(
     router: FlightSqlRouter,
     preparedIdleTtlSec: Long,
+    answerThreads: scala.concurrent.ExecutionContext,
     maxPutDrains: Int = FlightProducerImpl.DefaultMaxPutDrains,
     maxPutDrainBytes: Long = FlightProducerImpl.DefaultMaxPutDrainBytes,
     putDrainTimeoutMs: Long = FlightProducerImpl.DefaultPutDrainTimeoutMs,
@@ -595,9 +603,10 @@ final class FlightProducerImpl(
     * failure, `failed` what the execution threw; the answer is closed once `stream` returns, and
     * the watch before it on every end. `run`: the session and the statement that a cancel action
     * finds this call by, from here to its end; none for a metadata call. `later`: the execution
-    * runs on its own and the outcome is handed over when it ends, the calling thread returning at
-    * once; else it is waited for on this thread. `clientLeft`: whether the stream was cancelled,
-    * which the thread sending it may see before the watch does.
+    * runs on its own, holding no thread, and the outcome is handed over to one of `answerThreads`
+    * when it ends, the calling thread returning at once; else it is waited for on this thread.
+    * `clientLeft`: whether the stream was cancelled, which the thread sending it may see before the
+    * watch does.
     */
   private def serveWatched(
       sql: String,
@@ -643,8 +652,7 @@ final class FlightProducerImpl(
           ended(None)
           failed(t)
     val watched = watch.cancelling(execution, Left(watch.failure))
-    if later then
-      watched.unsafeToFuture().onComplete(answer)(using scala.concurrent.ExecutionContext.global)
+    if later then watched.unsafeToFuture().onComplete(answer)(using answerThreads)
     else answer(scala.util.Try(watched.unsafeRunSync()))
 
   /** How a schema request may obtain `sql`'s result schema ([[PrepareStrategy]]). Pure. */
