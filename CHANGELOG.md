@@ -291,6 +291,13 @@
 
 ### Security
 
+- **A crafted Flight SQL update can no longer end the manager** (GHSA-vv24-h74r-f527). The edge
+  trusted the sizes that the data sent with an update gives of itself. A user with a login, and no
+  right on any table, could make it ask for far more memory than the message held. The published
+  image then stopped, for every tenant (images 0.14.2 to 0.19.0). Started another way, or on an
+  earlier release, the manager survived that message, but others could still take memory and never
+  give it back. The edge now checks each size against the message, and no longer loads that data, as
+  it never used it. Since 0.12.0 a client without a login is refused before its message is read.
 - **A tenant's identity provider must be on a public address, unless you list its host**
   (GHSA-3r9m-mg32-7pj6). A tenant admin picks `issuerUrl` (and, for keycloak, `baseUrl`), and the
   manager fetched it, and the URLs its discovery document names, from any address, its own network
