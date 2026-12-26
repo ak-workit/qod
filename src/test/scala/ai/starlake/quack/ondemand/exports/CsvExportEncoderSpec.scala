@@ -102,6 +102,19 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     csv(sql, spreadsheet = true)._2.text.drop(1) shouldBe "'=x,\"'=a,b\",ok\r\n1,2,3\r\n"
   }
 
+  it should "with spreadsheet, defuse a leading tab or carriage return, quoting a CR's field" in {
+    // OWASP lists both: a spreadsheet can drop a leading tab or CR and read a formula after it.
+    val sql =
+      "SELECT chr(9) || '=1+1' AS \"\tt\", chr(13) || '=2' AS \"\rr\", " +
+        "chr(9) || 'a,b' AS c, 'x' || chr(9) AS mid"
+    csv(sql)._2.text shouldBe
+      "\tt,\"\rr\",c,mid\r\n" +
+      "\t=1+1,\"\r=2\",\"\ta,b\",x\t\r\n"
+    csv(sql, spreadsheet = true)._2.text.drop(1) shouldBe
+      "'\tt,\"'\rr\",c,mid\r\n" +
+      "'\t=1+1,\"'\r=2\",\"'\ta,b\",x\t\r\n"
+  }
+
   it should "refuse a result past the row limit" in {
     intercept[ExportLimitExceeded](
       csv("SELECT i FROM range(0, 10) t(i)", maxRows = Some(9))

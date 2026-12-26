@@ -3,7 +3,8 @@ package ai.starlake.quack.ondemand.exports
 import scala.collection.mutable
 
 /** An [[ExportObjectStore]] in memory: what was started, uploaded, completed and aborted. Each
-  * `fail*` makes the matching call answer that failure and record nothing.
+  * `fail*` makes the matching call answer that failure and record nothing but its name in `calls`,
+  * which lists every call made, in order, failed ones included.
   */
 final class FakeExportObjectStore extends ExportObjectStore:
   @volatile var failStart: Option[StoreFailure]    = None
@@ -16,8 +17,10 @@ final class FakeExportObjectStore extends ExportObjectStore:
   val completed       = mutable.Map.empty[String, Array[Byte]]
   val aborted         = mutable.ArrayBuffer.empty[(String, String)]
   val started         = mutable.ArrayBuffer.empty[String]
+  val calls           = mutable.ArrayBuffer.empty[String]
 
   def start(key: String): Either[StoreFailure, String] = synchronized {
+    calls += "start"
     failStart.toLeft {
       uploads += 1
       val id = s"up-$uploads"
@@ -34,6 +37,7 @@ final class FakeExportObjectStore extends ExportObjectStore:
       bytes: Array[Byte],
       length: Int
   ): Either[StoreFailure, UploadedPart] = synchronized {
+    calls += "part"
     failPart.toLeft {
       parts(uploadId) += ((number, java.util.Arrays.copyOf(bytes, length)))
       UploadedPart(number, s"etag-$number")
@@ -46,6 +50,7 @@ final class FakeExportObjectStore extends ExportObjectStore:
       done: List[UploadedPart]
   ): Either[StoreFailure, Unit] =
     synchronized {
+      calls += "complete"
       failComplete.toLeft {
         val byNumber = parts(uploadId).toMap
         completed(key) = done.sortBy(_.number).flatMap(p => byNumber(p.number)).toArray
@@ -53,6 +58,7 @@ final class FakeExportObjectStore extends ExportObjectStore:
     }
 
   def abort(key: String, uploadId: String): Either[StoreFailure, Unit] = synchronized {
+    calls += "abort"
     failAbort.toLeft {
       aborted += ((key, uploadId))
       ()

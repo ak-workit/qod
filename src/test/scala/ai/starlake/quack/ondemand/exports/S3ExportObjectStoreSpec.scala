@@ -88,11 +88,45 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     finally s.close()
   }
 
+  /** `s`, reading the store through `seen` with an upload's key and id right before its abort. */
+  private def beforeAbort(s: ExportObjectStore)(seen: (String, String) => Unit) =
+    new ExportObjectStore:
+      def start(key: String): Either[StoreFailure, String] = s.start(key)
+      def part(
+          key: String,
+          uploadId: String,
+          number: Int,
+          bytes: Array[Byte],
+          length: Int
+      ): Either[StoreFailure, UploadedPart] = s.part(key, uploadId, number, bytes, length)
+      def complete(
+          key: String,
+          uploadId: String,
+          parts: List[UploadedPart]
+      ): Either[StoreFailure, Unit] = s.complete(key, uploadId, parts)
+      def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
+        seen(key, uploadId)
+        s.abort(key, uploadId)
+      def link(key: String, seconds: Int): String = s.link(key, seconds)
+      def close(): Unit                           = s.close()
+
   it should "prove good keys, leaving nothing, and answer a refusal with its status only" taggedAs Weed in {
     val good = new S3ExportObjectStore(weed.destination("exports", "c/"))
     val bad  = new S3ExportObjectStore(weed.destination("exports", "c/", secret = "wrong-secret"))
     try
-      ExportObjectStore.probe(good, "c/") shouldBe Right(())
+      var before = Option.empty[(String, String, List[String], List[(Int, Long)])]
+      val probed = ExportObjectStore.probe(
+        beforeAbort(good) { (key, id) =>
+          before = Some((key, id, weed.uploads("exports", "c/"), weed.parts("exports", key, id)))
+        },
+        "c/"
+      )
+      probed shouldBe Right(())
+      val (key, id, open, parts) = before.getOrElse(fail("the probe sent no abort"))
+      key should startWith("c/.qod-probe-")
+      // Before the abort the upload is open and holds the one part of one byte.
+      open shouldBe List(id)
+      parts shouldBe List((1, 1L))
       weed.uploads("exports", "c/") shouldBe Nil
       weed.keys("exports", "c/") shouldBe Nil
       val refused = ExportObjectStore.probe(bad, "c/")

@@ -38,8 +38,22 @@ trait ExportObjectStore extends AutoCloseable:
 object ExportObjectStore:
 
   /** Proves the keys may write under `prefix` and leaves no object (decision 7): starts a multipart
-    * upload of a probe key and aborts it.
+    * upload of a probe key, uploads one part holding one byte through the store's own part call,
+    * then aborts the upload, which is never completed, so no object is ever made. A store that
+    * takes the start and refuses the part therefore refuses the probe, as it would every export.
+    *
+    * The abort runs whatever the part answered, so no upload is left open when the part fails. An
+    * interrupted part leaves the thread's interrupt flag set, and the SDK would then fail the abort
+    * at once: the flag is cleared for the abort and set again after it, so the interrupt is not
+    * lost. The answer is the first failure: the start's, else the part's, else the abort's.
     */
   def probe(store: ExportObjectStore, prefix: String): Either[StoreFailure, Unit] =
     val key = s"$prefix.qod-probe-${UUID.randomUUID().toString.take(8)}"
-    store.start(key).flatMap(id => store.abort(key, id))
+    store.start(key).flatMap { id =>
+      val uploaded    = store.part(key, id, 1, Array[Byte](0), 1)
+      val interrupted = Thread.interrupted()
+      val aborted     =
+        try store.abort(key, id)
+        finally if interrupted then Thread.currentThread().interrupt()
+      uploaded.flatMap(_ => aborted)
+    }

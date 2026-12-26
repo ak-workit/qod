@@ -6,7 +6,8 @@ import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.{
   CreateBucketRequest,
   ListMultipartUploadsRequest,
-  ListObjectsV2Request
+  ListObjectsV2Request,
+  ListPartsRequest
 }
 
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
@@ -107,6 +108,18 @@ object WeedStore:
         ).uploads()
           .asScala
           .map(_.uploadId())
+          .toList
+      finally c.close()
+
+    /** The parts an unfinished upload holds: each one's number and size. */
+    def parts(bucket: String, key: String, uploadId: String): List[(Int, Long)] =
+      val c = client()
+      try
+        c.listParts(
+          ListPartsRequest.builder().bucket(bucket).key(key).uploadId(uploadId).build()
+        ).parts()
+          .asScala
+          .map(p => (p.partNumber().intValue, p.size().longValue))
           .toList
       finally c.close()
 
