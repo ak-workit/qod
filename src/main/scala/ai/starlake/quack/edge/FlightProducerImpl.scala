@@ -1339,16 +1339,14 @@ final class FlightProducerImpl(
       finally putDrainSlots.release()
 
   /** Drain and discard the DoPut request stream: half-closing without reading the client's
-    * parameter batches breaks its in-flight write ("UNAVAILABLE: io exception").
+    * parameter batches breaks its in-flight write ("UNAVAILABLE: io exception"). Each message comes
+    * as its size alone ([[PutMessages]]), so no value is ever loaded.
     */
   @scala.annotation.tailrec
   private def drainPutStream(flightStream: FlightStream, seen: Long): Either[Throwable, Unit] =
     if !flightStream.next() then Right(())
     else
-      val batch =
-        if flightStream.hasRoot then
-          flightStream.getRoot.getFieldVectors.asScala.map(_.getBufferSize.toLong).sum
-        else 0L
+      val batch = PutMessages.sizeIn(flightStream.getLatestMetadata)
       val total = seen + math.max(batch, FlightProducerImpl.MinBatchBytes)
       if total > maxPutDrainBytes then
         Left(

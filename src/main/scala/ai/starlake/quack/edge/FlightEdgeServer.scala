@@ -206,6 +206,9 @@ final class FlightEdgeServer(
         // own executor is apart from it, so a client that leaves is seen while every handler
         // thread is busy (FlightEdgeServer.edgeExecutors).
         FlightEdgeServer.edgeExecutors(nettyBuilder, pool, grpcPool)
+        // In place of the service Arrow registered just before this hint, by its name: the same one,
+        // but that a client's uploads never reach Arrow's parser whole (PutMessages).
+        nettyBuilder.addService(FlightEdgeServer.flightService(allocator, producer, pool))
     // Arrow leaves both limits at Integer.MAX_VALUE. gRPC refuses a message over its limit with
     // RESOURCE_EXHAUSTED as soon as the length prefix arrives, before it holds any of it, and a
     // header list over its limit before any authentication runs.
@@ -505,6 +508,26 @@ object FlightEdgeServer:
   ): Unit =
     nettyBuilder.executor(grpc)
     nettyBuilder.callExecutor(clientAddressExecutor(pool))
+
+  /** Arrow's Flight service as `FlightServer.Builder.build` makes it, with what a client uploads
+    * read by [[PutMessages]] first. Arrow has no hook for that, so the edge registers this one over
+    * Arrow's own: gRPC keeps one service per name, the last added.
+    */
+  private def flightService(
+      allocator: org.apache.arrow.memory.BufferAllocator,
+      producer: FlightProducer,
+      pool: java.util.concurrent.ExecutorService
+  ): io.grpc.ServerServiceDefinition =
+    val auth = org.apache.arrow.flight.auth.ServerAuthHandler.NO_OP
+    io.grpc.ServerInterceptors.intercept(
+      PutMessages.withoutValues(
+        FlightGrpcUtils.createFlightService(allocator, producer, auth, pool).bindService()
+      ),
+      new org.apache.arrow.flight.grpc.ServerBackpressureThresholdInterceptor(
+        FlightServer.DEFAULT_BACKPRESSURE_THRESHOLD
+      ),
+      new org.apache.arrow.flight.auth.ServerAuthInterceptor(auth)
+    )
 
   /** gRPC's per-call executor: the call's tasks run on `pool` as before (the tasks gRPC queued
     * before it picked this one did too), each with the call's client host set for its duration.

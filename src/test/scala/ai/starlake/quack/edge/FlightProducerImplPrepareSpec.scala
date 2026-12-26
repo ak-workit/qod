@@ -571,11 +571,6 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
     def onError(t: Throwable): Unit = onErrorRef.set(t)
     def onCompleted(): Unit         = completed = true
 
-  private val emptyRoot = org.apache.arrow.vector.VectorSchemaRoot.create(
-    new org.apache.arrow.vector.types.pojo.Schema(java.util.List.of()),
-    TestArrow.sharedAllocator
-  )
-
   private val updateDescriptor = FlightDescriptor.command(
     com.google.protobuf.Any
       .pack(
@@ -609,8 +604,6 @@ class FlightProducerImplPrepareSpec extends AnyFlatSpec with Matchers:
       entered.countDown()
       holdNext.foreach(interruptibly)
       reads.incrementAndGet() <= batches
-    override def hasRoot(): Boolean                                  = true
-    override def getRoot(): org.apache.arrow.vector.VectorSchemaRoot = emptyRoot
 
   // What FlightStream.getDescriptor does on an interrupt: sets the flag again and fails.
   private def interruptibly(latch: java.util.concurrent.CountDownLatch): Unit =
