@@ -336,7 +336,7 @@ class StatementTextFunctionsNodeSpec extends AnyFlatSpec with Matchers with Befo
 
   "a superuser-made macro" should "be refused as unclassified to every non-superuser" in {
     refusedByNode("SELECT mq()", "function mq is not classified")
-    refusedByNode("SELECT q FROM tmq()", "table function tmq is not available to non-superusers")
+    refusedByNode("SELECT q FROM tmq()", "function tmq is not classified")
   }
 
   "a generated column" should "be described with the function its expression calls" in

@@ -117,6 +117,10 @@
 
 ### Fixed
 
+- **A misspelled table function no longer reads as one reserved to superusers.** `SELECT * FROM
+  read_csvv(...)` answered `table function read_csvv is not available to non-superusers`. It now
+  answers `function read_csvv is not classified`, as a misspelled function does anywhere else in a
+  statement. Nothing else is allowed or refused.
 - **Views built on other views are checked once each.** A node read a view's definition again for each
   place that named it. The answers and the limits are the same.
 - **The recent statements list says when a client left a FlightSQL read part way.** Such a read had
