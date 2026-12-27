@@ -38,6 +38,9 @@ final class TestExports(
   /** The pool's handshake decision; one that throws is a decision that is unavailable. */
   @volatile var admits: ExecCaller => Boolean = _ => true
 
+  /** Whether an OAuth grant is still live when it is read again before a file is published. */
+  @volatile var grantLive: String => Boolean = _ => true
+
   private val rechecked = new ConcurrentLinkedQueue[String]()
 
   /** The session tokens read again before a file was published. */
@@ -54,7 +57,7 @@ final class TestExports(
       new ExportRecheck(
         t => rechecked.add(t),
         _ => Some(true),
-        _ => true,
+        id => grantLive(id),
         _ => true,
         served.destinationById
       ),

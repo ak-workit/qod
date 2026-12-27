@@ -25,7 +25,8 @@ class McpToolCatalogSpec extends AnyFlatSpec with Matchers:
       new McpIdentityTools(null, null, null, null, null, scope, null).tools ++
       new McpAccessTools(null, null, null, null, scope).tools ++
       new McpPlatformTools(null, null, None, null, null, null, null, null, scope).tools ++
-      new McpProfileTools(null).tools
+      new McpProfileTools(null).tools ++
+      new McpExportTools(null, scope).tools
 
   "McpToolCatalog" should "name exactly the MCP tools the tool classes register" in {
     val registeredNames = registered.map(_.name).toSet
@@ -51,6 +52,8 @@ class McpToolCatalogSpec extends AnyFlatSpec with Matchers:
     new McpBranchTools(null, scope).tools.map(_.name) shouldBe
       McpToolCatalog.branchTier.map(_.name)
     new McpProfileTools(null).tools.map(_.name) shouldBe McpToolCatalog.profileTier.map(_.name)
+    new McpExportTools(null, scope).tools.map(_.name) shouldBe
+      McpToolCatalog.exportTier.map(_.name)
   }
 
   it should "name each tool once" in {

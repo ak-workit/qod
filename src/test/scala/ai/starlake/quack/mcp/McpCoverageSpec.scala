@@ -430,9 +430,10 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
       // enumerate the registered names.
       val branchTools             = new McpBranchTools(null, superuserScope)
       val profileTools            = new McpProfileTools(null)
+      val exportTools             = new McpExportTools(null, superuserScope)
       val registered: Set[String] =
         (identityTools.tools ++ accessTools.tools ++ adminTools.tools ++ platformTools.tools ++
-          branchTools.tools ++ profileTools.tools)
+          branchTools.tools ++ profileTools.tools ++ exportTools.tools)
           .map(_.name)
           .toSet
       val referenced = covered.map(_._2).toSet

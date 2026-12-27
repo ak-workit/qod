@@ -114,12 +114,17 @@ object ExportJob:
 
   def isId(id: String): Boolean = IdRe.matches(id)
 
-  /** `j` as a listing carries it: the first [[ListedSqlChars]] characters of its statement, so that
-    * a page of jobs never holds a page of whole statements.
+  /** The first [[ListedSqlChars]] characters of `sql`, or None when it holds no more than that. */
+  def cutSql(sql: String): Option[String] =
+    Option.when(sql.codePointCount(0, sql.length) > ListedSqlChars)(
+      sql.take(sql.offsetByCodePoints(0, ListedSqlChars))
+    )
+
+  /** `j` as a listing carries it: the start of its statement ([[cutSql]]), so that a page of jobs
+    * never holds a page of whole statements.
     */
   def listed(j: ExportJob): ExportJob =
-    if j.sql.codePointCount(0, j.sql.length) <= ListedSqlChars then j
-    else j.copy(sql = j.sql.take(j.sql.offsetByCodePoints(0, ListedSqlChars)), sqlCut = true)
+    cutSql(j.sql).fold(j)(s => j.copy(sql = s, sqlCut = true))
 
 /** How a job ended, as its row records it. */
 final case class ExportOutcome(

@@ -74,6 +74,15 @@ object McpToolCatalog:
     user("remove_my_s3_credential", "Remove one of your own S3 credentials.")
   )
 
+  /** [[McpExportTools]]. */
+  val exportTier: List[Tool] = List(
+    user("export_query", "Run one SELECT as you and write its result to a tenant destination."),
+    user("get_export", "An export's state, location, size, and your download link."),
+    user("list_exports", "Your exports, or a tenant's for its admins."),
+    user("cancel_export", "Cancel your own running export."),
+    user("list_export_destinations", "The export destinations of your tenant, by name.")
+  )
+
   /** [[McpPlatformTools]]. */
   val platformTier: List[Tool] = List(
     admin("restore_snapshot", "Restore a table to an earlier snapshot or tag."),
@@ -189,7 +198,7 @@ object McpToolCatalog:
   /** Every MCP tool, in the order `Main` concatenates the tiers. */
   val mcpTools: List[Tool] =
     dataTier ++ branchTier ++ adminTier ++ identityTier ++ accessTier ++ platformTier ++
-      profileTier
+      profileTier ++ exportTier
 
   /** The reserved names, one per surface other than MCP. A reserved name added to
     * `TokenRestriction.ReservedToolNames` without an entry here fails `McpToolCatalogSpec`.

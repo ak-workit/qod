@@ -18,11 +18,22 @@ private[mcp] object McpToolArgs:
     * "omitted", where leaving it out changes what the call does.
     */
   def optInt(args: JsonObject, name: String): Either[String, Option[Int]] =
-    args(name) match
-      case None                => Right(None)
-      case Some(j) if j.isNull => Right(None)
-      case Some(j)             =>
-        j.asNumber.flatMap(_.toInt).map(Some(_)).toRight(s"the '$name' argument must be an integer")
+    optional(args, name, "an integer")(_.asNumber.flatMap(_.toInt))
+
+  /** [[optInt]] for a boolean: the string `"true"` is an error, not false. */
+  def optBool(args: JsonObject, name: String): Either[String, Option[Boolean]] =
+    optional(args, name, "true or false")(_.asBoolean)
+
+  /** [[optInt]] for a string, trimmed as [[str]] does; a blank one is left out. */
+  def optStr(args: JsonObject, name: String): Either[String, Option[String]] =
+    optional(args, name, "a string")(_.asString).map(_.map(_.trim).filter(_.nonEmpty))
+
+  private def optional[A](args: JsonObject, name: String, what: String)(
+      read: Json => Option[A]
+  ): Either[String, Option[A]] =
+    args(name).filterNot(_.isNull) match
+      case None    => Right(None)
+      case Some(j) => read(j).map(Some(_)).toRight(s"the '$name' argument must be $what")
 
   def long(args: JsonObject, name: String): Option[Long] =
     args(name).flatMap(_.asNumber).flatMap(_.toLong)

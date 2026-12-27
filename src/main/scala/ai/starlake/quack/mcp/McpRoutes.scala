@@ -344,6 +344,12 @@ object McpRoutes:
     "my_usage",
     "list_recoverable",
     "list_my_s3_credentials",
+    // Exports: one runs a SELECT as its owner, as run_sql does, and writes nothing in a database.
+    "export_query",
+    "get_export",
+    "list_exports",
+    "cancel_export",
+    "list_export_destinations",
     // Branches
     "list_branches",
     "branch_changes",
