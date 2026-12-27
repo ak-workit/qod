@@ -35,13 +35,11 @@ import scala.jdk.CollectionConverters.*
   * are text, so `-Infinity` is. Past `maxRows` rows it throws [[ExportLimitExceeded]] (decision 15)
   * before writing the batch that passes them.
   *
-  * A row is text on the heap, several times over, before the sink counts it, and a nested value is
-  * a JSON value for each value it holds before it is text. So two measures of it are judged first,
-  * before any cell is decoded: how many nested values it holds, against [[MaxNestedValues]], then
-  * the bytes it takes at least, against the file's size limit and against [[MaxRowMiB]], whatever
-  * that limit. Those are what its text and binary values take (`RestResultEncoder.floorOf`) and
-  * what it repeats: a struct's member names, a map's `key` and `value`, an ENUM's labels. What
-  * escaping and punctuation add is not counted.
+  * Two measures of a row are judged before any of its cells is decoded: how many nested values it
+  * holds, against [[MaxNestedValues]], then the bytes it takes at least, against the file's size
+  * limit and against [[MaxRowMiB]], whatever that limit. Those are what its text and binary values
+  * take (`RestResultEncoder.floorOf`) and what it repeats: a struct's member names, a map's `key`
+  * and `value`, an ENUM's labels. What escaping and punctuation add is not counted.
   */
 final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
   import CsvExportEncoder.*
