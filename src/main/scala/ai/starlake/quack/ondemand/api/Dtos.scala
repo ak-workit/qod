@@ -939,7 +939,8 @@ final case class ExportLinkResponse(url: String, expiresAt: java.time.Instant):
   * secret: `secretSet` is always true (one without a secret is never stored). `endpoint` as stored
   * (`host[:port]` TLS, `http://host[:port]` plain), None for AWS's own. `maxBytes`: the largest
   * file, None for the manager's own limit. `linkSeconds`: how long a download link lives, 0 for a
-  * destination that gives none.
+  * destination that gives none. Both as stored for the tenant's admins, and as they apply now, the
+  * manager's limits counted, for its users.
   */
 final case class ExportDestinationDto(
     tenant: String,

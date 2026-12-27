@@ -136,6 +136,15 @@ object ExportDestinationRules:
         "the destination lies in QoD's managed storage bucket"
       )
 
+  /** The largest file an export may write to `d` now: its own limit, or the manager's when lower.
+    */
+  def maxBytesNow(d: ExportDestination, limits: Limits): Long =
+    d.maxBytes.fold(limits.maxBytes)(math.min(_, limits.maxBytes))
+
+  /** How long a link to a file of `d` lives now, 0 for none: likewise. */
+  def linkSecondsNow(d: ExportDestination, limits: Limits): Int =
+    math.min(d.linkSeconds, limits.maxLinkSec)
+
   /** A destination's own limits: its files' size (None: the manager's) and its links' life. */
   final case class OwnLimits(maxBytes: Option[Long], linkSeconds: Int)
 

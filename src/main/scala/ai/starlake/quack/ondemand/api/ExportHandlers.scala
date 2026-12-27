@@ -93,8 +93,8 @@ final class ExportHandlers(
       service.link(v, req.id).map(answered(_)(l => ExportLinkResponse(l.url, l.expiresAt)))
     }
 
-  /** The destinations of the caller's own tenant, without what only its admins see
-    * ([[ExportHandlers.destinationDto]]). A user of no tenant has none.
+  /** The destinations of the caller's own tenant, with their limits as they apply now and without
+    * what only its admins see ([[ExportHandlers.destinationDto]]). A user of no tenant has none.
     */
   def destinations(
       req: ExportDestinationsRequest,
@@ -104,7 +104,7 @@ final class ExportHandlers(
       user.tenant match
         case None         => IO.pure(Right(ExportDestinationListResponse(Nil)))
         case Some(tenant) =>
-          service.destinations(tenant).map(answered(_)(listOf(_, admin = false)))
+          service.destinationsNow(tenant).map(answered(_)(listOf(_, admin = false)))
     }
 
   // ---------------------------------------------------------------- the tenant's destinations

@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.ExportConfig
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.Tenant
@@ -269,6 +270,31 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       "finance",
       secretAccessKey = Some(Secret)
     ).toString should not include Secret
+  }
+
+  it should "tell a user the limits as they apply, and an admin the stored ones" in {
+    val w        = world()
+    val (mb, hr) = (1L << 20, 3600)
+    // Stored while the manager's own limits were higher.
+    List(("high", Some(1L << 50), 7 * 24 * hr), ("low", Some(mb), 60), ("none", None, 0)).foreach {
+      (name, maxBytes, linkSeconds) =>
+        val added = ok(w.add("carol-tok", name = name))
+        val row   = w.exports.store.destination("acme", added.name).get
+        w.exports.store.updateDestination(
+          row.copy(maxBytes = maxBytes, linkSeconds = linkSeconds, updatedAt = row.updatedAt + 1),
+          row.updatedAt
+        ) shouldBe a[ExportStore.Update.Updated]
+    }
+    def limits(r: ExportDestinationListResponse) =
+      r.destinations.map(d => d.name -> (d.maxBytes, d.linkSeconds)).toMap
+    val manager = ExportConfig(enabled = true)
+    limits(ok(run(w.h.destinations(ExportDestinationsRequest(), Some("alice-tok"))))) shouldBe Map(
+      "high" -> (Some(manager.maxBytes), manager.maxLinkSec),
+      "low"  -> (Some(mb), 60),
+      "none" -> (Some(manager.maxBytes), 0)
+    )
+    limits(ok(w.destinationsOf("carol-tok"))) shouldBe
+      Map("high" -> (Some(1L << 50), 7 * 24 * hr), "low" -> (Some(mb), 60), "none" -> (None, 0))
   }
 
   it should "refuse a caller without an admin grant on the tenant, and store nothing" in {

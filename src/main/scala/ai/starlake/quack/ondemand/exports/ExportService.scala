@@ -248,7 +248,7 @@ final class ExportService(
         finishedAt = None
       )
       // The one limit of the file: the writer's own, and what the runner gives the upload.
-      val maxBytes = d.maxBytes.fold(deps.limits.maxBytes)(math.min(_, deps.limits.maxBytes))
+      val maxBytes = ExportDestinationRules.maxBytesNow(d, deps.limits)
       ExportTask(
         job,
         d,
@@ -404,7 +404,7 @@ final class ExportService(
             )
           )
         _ <- allowedNow(d)
-        seconds = math.min(d.linkSeconds, deps.limits.maxLinkSec)
+        seconds = ExportDestinationRules.linkSecondsNow(d, deps.limits)
         _ <- Either.cond(
           seconds > 0,
           (),
@@ -442,8 +442,24 @@ final class ExportService(
           )
         )
 
+  /** The tenant's destinations as stored. */
   def destinations(tenant: String): IO[Either[ExportError, List[ExportDestination]]] =
     guarded("destinations")(IO.blocking(Right(store.listDestinations(tenant))))
+
+  /** The tenant's destinations for who exports to them: each with its limits as they apply now, the
+    * manager's where they are lower.
+    */
+  def destinationsNow(tenant: String): IO[Either[ExportError, List[ExportDestination]]] =
+    destinations(tenant).map(
+      _.map(
+        _.map(d =>
+          d.copy(
+            maxBytes = Some(ExportDestinationRules.maxBytesNow(d, deps.limits)),
+            linkSeconds = ExportDestinationRules.linkSecondsNow(d, deps.limits)
+          )
+        )
+      )
+    )
 
   def addDestination(
       actor: ExportActor,
