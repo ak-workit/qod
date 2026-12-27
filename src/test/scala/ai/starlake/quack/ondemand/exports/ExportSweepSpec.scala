@@ -159,6 +159,9 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       rows.age(j.id, 120000)
       j
 
+    /** Why a destination may not be used now. */
+    @volatile var heldBack: ExportDestination => Option[String] = _ => None
+
     private val objectStore = (d: ExportDestination) =>
       onOpen(d.name)
       clients(d.name).opened.incrementAndGet()
@@ -177,6 +180,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       ExportSweep.once(
         store,
         objectStore,
+        heldBack(_),
         audit,
         abortBound = abortBound,
         batchBound = batchBound
@@ -205,7 +209,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       val fiber = ExportSweep
         .loop(
           leads,
-          ExportSweep.once(store, objectStore, audit, auditBound),
+          ExportSweep.once(store, objectStore, heldBack(_), audit, auditBound),
           every = 1.milli,
           clock = IO(clock.get.millis)
         )
@@ -367,6 +371,19 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     warned(lines, w.jobs("moved")) should include("its destination names another folder now")
     lines should have size 2
     sayNothingOfTheStore(lines)
+  }
+
+  it should "leave an upload whose destination the operator would refuse by now" in {
+    val w = new World("ann", "delisted")
+    w.heldBack = d => Option.when(d.name == "delisted")("its endpoint is not allowed")
+    val (_, lines) = logged(ended(w.once()))
+    w.audited shouldBe w.jobs.keySet
+    w.aborted shouldBe Set("ann")
+    w.clients("delisted").opened.get shouldBe 0
+    lines should have size 1
+    warned(lines, w.jobs("delisted")) should endWith(
+      "its upload was not aborted: its endpoint is not allowed"
+    )
   }
 
   it should "say what a store answered that refused an abort, by its status only" in {

@@ -428,6 +428,16 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       List(s"export-${alice.id}", s"export-${alice.id}", s"export-${bob.id}")
   }
 
+  it should "refuse a destination the operator would refuse by now" in {
+    for (d, why) <- heldBack do
+      val w = new World()
+      w.store.insertDestination(d) shouldBe ExportStore.Insert.Inserted
+      w.callsOf(refusedAs(w.submit(alice), why)) shouldBe Nil
+      w.store.listJobs(Some("acme"), None, None, 10) shouldBe Nil
+      // Listed again, or no longer the managed bucket, it works as it is.
+      w.store.destination("acme", "finance") shouldBe Some(d)
+  }
+
   "stopAll" should "let no export start once it began" in {
     val w = new World()
     w.add()
@@ -489,6 +499,39 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     finally go.countDown()
     w.awaitEnd(job.id).errorCode shouldBe Some("manager_stopped")
   }
+
+  /** A stored destination whose endpoint the manager allows no more. */
+  private def delisted: ExportDestination = ExportDestination(
+    id = ExportDestination.newId(),
+    tenantId = "acme",
+    name = "finance",
+    location = "s3://exports/finance/",
+    endpoint = Some("gone.internal:9000"),
+    region = None,
+    urlStyle = Some("path"),
+    accessKeyId = "AKIAEXAMPLE",
+    secretAccessKey = "s3cr3t",
+    maxBytes = None,
+    linkSeconds = 900,
+    createdAt = 1L,
+    updatedAt = 1L,
+    createdBy = None
+  )
+
+  /** [[delisted]], and one whose bucket is the managed one now, with what a refusal says. */
+  private def heldBack: List[(ExportDestination, String)] = List(
+    delisted -> "QOD_USER_S3_ALLOWED_ENDPOINTS",
+    delisted.copy(location = "s3://qod-managed/x/", endpoint = None) -> "managed storage bucket"
+  )
+
+  private def refusedAs(answer: Either[ExportError, Any], why: String): Unit =
+    val e = answer.left.getOrElse(fail("it was not refused"))
+    withClue(s"$e: ") {
+      (e.kind, e.code) shouldBe ((ExportError.Kind.Conflict, "destination_not_allowed"))
+      e.message should include(why)
+      e.message should not include "qod-managed"
+    }
+    ()
 
   /** Runs `body` on one thread that takes the newest task first, with a timer that fires a sleep of
     * 0 at once: a race against such a sleep, started last, is lost every time.
@@ -656,6 +699,27 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("links_off")
     ended(w.service.removeDestination(actor, "acme", "finance")).isRight shouldBe true
     code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("destination_changed")
+  }
+
+  it should "not be made at a destination the operator would refuse by now" in {
+    for (d, why) <- heldBack do
+      val w = new World()
+      w.add()
+      val held = d.copy(name = "held")
+      w.store.insertDestination(held) shouldBe ExportStore.Insert.Inserted
+      // Published there before the manager started with other settings.
+      val job = w
+        .published(requester(alice))
+        .copy(
+          id = ExportJob.newId(),
+          destinationId = Some(held.id),
+          location = s"${held.location}alice/x.csv"
+        )
+      w.store.insertJob(job) shouldBe true
+      w.store.finishJob(job.id, ExportOutcome.published(1, 1)) shouldBe true
+      var answer = Option.empty[Either[ExportError, ExportService.Link]]
+      w.callsOf { answer = Some(ended(w.service.link(viewer(alice), job.id))) } shouldBe Nil
+      refusedAs(answer.get, why)
   }
 
   it should "outlive a rotated key and not a moved destination" in {
@@ -923,22 +987,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   it should "change the limits of a destination whose place it could not take now" in {
     // The manager allows its endpoint no more, and the data folders cannot be read.
     val w = new World(folders = Left("down"))
-    val d = ExportDestination(
-      id = ExportDestination.newId(),
-      tenantId = "acme",
-      name = "finance",
-      location = "s3://exports/finance/",
-      endpoint = Some("gone.internal:9000"),
-      region = None,
-      urlStyle = Some("path"),
-      accessKeyId = "AKIAEXAMPLE",
-      secretAccessKey = "s3cr3t",
-      maxBytes = None,
-      linkSeconds = 900,
-      createdAt = 1L,
-      updatedAt = 1L,
-      createdBy = None
-    )
+    val d = delisted
     w.store.insertDestination(d) shouldBe ExportStore.Insert.Inserted
     val limits = ExportDestinationPatch(maxBytes = Some(1024), linkSeconds = Some(0))
     w.update(limits).map(n => (n.maxBytes, n.linkSeconds)) shouldBe Right((Some(1024L), 0))

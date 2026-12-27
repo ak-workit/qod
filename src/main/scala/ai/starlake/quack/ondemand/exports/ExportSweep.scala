@@ -65,11 +65,14 @@ object ExportSweep:
   )
 
   /** One pass. It ends the silent jobs only when `reap` says so, and then hands `apart` the aborts
-    * of the uploads they left open. It fails when a call on the export tables did.
+    * of the uploads they left open. It fails when a call on the export tables did. `notAllowed`
+    * says why a destination may not be used now ([[ExportDestinationRules.notAllowed]]): no request
+    * goes to such a store.
     */
   def once(
       store: ExportStore,
       objectStore: ExportDestination => ExportObjectStore,
+      notAllowed: ExportDestination => Option[String],
       audit: ExportAudit,
       auditBound: FiniteDuration = AuditBound,
       abortBound: FiniteDuration = AbortBound,
@@ -79,7 +82,9 @@ object ExportSweep:
     if !reap then purge
     else
       endSilent(store, audit, auditBound).flatMap(uploads =>
-        purge.guarantee(apart(aborts(store, objectStore, uploads, abortBound, batchBound)))
+        purge.guarantee(
+          apart(aborts(abort(store, objectStore, notAllowed, _), uploads, abortBound, batchBound))
+        )
       )
 
   /** Ends and audits every silent job, and answers the uploads they left open. The audits run in
@@ -122,8 +127,7 @@ object ExportSweep:
     * ([[S3ExportObjectStore]]).
     */
   private def aborts(
-      store: ExportStore,
-      objectStore: ExportDestination => ExportObjectStore,
+      abort: OpenUpload => Option[String],
       uploads: List[OpenUpload],
       abortBound: FiniteDuration,
       batchBound: FiniteDuration
@@ -132,7 +136,7 @@ object ExportSweep:
       IO.parTraverseN_(AbortsAtOnce)(uploads) { u =>
         for
           now  <- IO.monotonic
-          kept <- within((began + batchBound - now).min(abortBound))(abort(store, objectStore, u))
+          kept <- within((began + batchBound - now).min(abortBound))(abort(u))
           _    <- IO(
             kept.foreach(why => log.warn(s"export ${u.exportId}: its upload was not aborted: $why"))
           )
@@ -147,6 +151,7 @@ object ExportSweep:
   private def abort(
       store: ExportStore,
       objectStore: ExportDestination => ExportObjectStore,
+      notAllowed: ExportDestination => Option[String],
       u: OpenUpload
   ): Option[String] =
     // A step that ran on this thread before can have left its interrupt flag set, and the store's
@@ -157,15 +162,17 @@ object ExportSweep:
       case Some(d) if !u.location.startsWith(d.location) =>
         Some("its destination names another folder now")
       case Some(d) =>
-        val os = objectStore(d)
-        try
-          os.abort(u.key, u.uploadId) match
-            // 404: the upload is gone already.
-            case Right(()) | Left(StoreFailure(Some(404), _)) => None
-            case Left(f)                                      => Some(f.text)
-        finally
-          try os.close()
-          catch case NonFatal(_) => ()
+        notAllowed(d).orElse {
+          val os = objectStore(d)
+          try
+            os.abort(u.key, u.uploadId) match
+              // 404: the upload is gone already.
+              case Right(()) | Left(StoreFailure(Some(404), _)) => None
+              case Left(f)                                      => Some(f.text)
+          finally
+            try os.close()
+            catch case NonFatal(_) => ()
+        }
 
   /** What `abort` answers, waited for `bound` at most. Past it, or when the sweep itself is
     * cancelled, the call is interrupted and left to end alone, closing its client then: a read on a

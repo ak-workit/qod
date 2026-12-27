@@ -21,6 +21,23 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
       linkSeconds: Option[Int] = None
   ) = Input(name, location, "AKIAEXAMPLE", "s3cr3t", None, endpoint, None, maxBytes, linkSeconds)
 
+  private def destinationOf(a: Accepted) = ExportDestination(
+    id = ExportDestination.newId(),
+    tenantId = "acme",
+    name = a.name,
+    location = a.location,
+    endpoint = a.endpoint,
+    region = a.region,
+    urlStyle = a.urlStyle,
+    accessKeyId = a.accessKeyId,
+    secretAccessKey = a.secretAccessKey,
+    maxBytes = a.maxBytes,
+    linkSeconds = a.linkSeconds,
+    createdAt = 1L,
+    updatedAt = 1L,
+    createdBy = None
+  )
+
   "validate" should "normalize the name and the folder, with 900 s links by default" in {
     val a = validate(in(), limits).toOption.get
     (a.name, a.location, a.linkSeconds, a.maxBytes) shouldBe
@@ -51,7 +68,20 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
     validate(in(endpoint = Some("http://127.0.0.1:9000")), limits).isRight shouldBe true
   }
 
-  it should "refuse a bad name" in
+  "notAllowed" should "hold back a destination the operator would refuse by now" in {
+    val a = validate(in(endpoint = Some("http://127.0.0.1:9000")), limits).toOption.get
+    val d = destinationOf(a)
+    notAllowed(d, limits) shouldBe None
+    // AWS's own endpoint needs no listing.
+    notAllowed(d.copy(endpoint = None), limits.copy(allowedEndpoints = Nil)) shouldBe None
+    notAllowed(d, limits.copy(allowedEndpoints = List("minio.internal:9000"))).getOrElse("") should
+      include("QOD_USER_S3_ALLOWED_ENDPOINTS")
+    val managed = notAllowed(d, limits.copy(managedBucket = Some("exports")))
+    managed.getOrElse("") should include("managed storage bucket")
+    managed.getOrElse("") should not include "exports"
+  }
+
+  "validate" should "refuse a bad name" in
     List("", "-x", "a b", "a/b", "x" * 64).foreach { n =>
       validate(in(name = n), limits).left.map(_._1) shouldBe Left("invalid_name")
     }

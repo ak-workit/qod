@@ -102,7 +102,7 @@ object ExportDestinationRules:
           "s3://<bucket>/<folder>/")
       )
       _ <- Either.cond(
-        !limits.managedBucket.contains(bucketOf(s3.scope)),
+        !inManagedBucket(s3.scope, limits),
         (),
         "managed_bucket" -> "a destination never lies in QoD's managed storage bucket"
       )
@@ -118,6 +118,23 @@ object ExportDestinationRules:
       own.maxBytes,
       own.linkSeconds
     )
+
+  private def inManagedBucket(location: String, limits: Limits): Boolean =
+    limits.managedBucket.contains(bucketOf(location))
+
+  /** Why `d`, accepted once, is not used now: the operator allows its endpoint no more, or its
+    * bucket is QoD's managed one by now. Both settings are read at boot, so this holds until the
+    * manager restarts. `d` stays stored, and works again under settings that allow it.
+    */
+  def notAllowed(d: ExportDestination, limits: Limits): Option[String] =
+    if d.endpoint.exists(!limits.allowedEndpoints.contains(_)) then
+      Some(
+        "the operator no longer allows the destination's endpoint (QOD_USER_S3_ALLOWED_ENDPOINTS)"
+      )
+    else
+      Option.when(inManagedBucket(d.location, limits))(
+        "the destination lies in QoD's managed storage bucket"
+      )
 
   /** A destination's own limits: its files' size (None: the manager's) and its links' life. */
   final case class OwnLimits(maxBytes: Option[Long], linkSeconds: Int)

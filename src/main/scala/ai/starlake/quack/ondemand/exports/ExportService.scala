@@ -203,6 +203,7 @@ final class ExportService(
         NotPermitted
       )
       d    <- named(tenant, req.destination)
+      _    <- allowedNow(d)
       pool <- deps.pickPool(tenant, req.database, req.pool)
       _    <- Either.cond(r.restriction.allowsPool(pool.pool), (), NotPermitted)
       // No `arrivedAt`: each try of the export has a statement limit of its own.
@@ -402,6 +403,7 @@ final class ExportService(
               "the export's destination was removed or moved, so its file cannot be linked"
             )
           )
+        _ <- allowedNow(d)
         seconds = math.min(d.linkSeconds, deps.limits.maxLinkSec)
         _ <- Either.cond(
           seconds > 0,
@@ -605,6 +607,13 @@ final class ExportService(
       .nameOf(name)
       .flatMap(store.destination(tenant, _))
       .toRight(DestinationNotFound)
+
+  /** No request goes to the store of a destination held back: not a start's, not a link's. */
+  private def allowedNow(d: ExportDestination): Either[ExportError, Unit] =
+    ExportDestinationRules
+      .notAllowed(d, deps.limits)
+      .map(conflict("destination_not_allowed", _))
+      .toLeft(())
 
   /** `in` as stored, or why it may not be a destination. */
   private def accepted(

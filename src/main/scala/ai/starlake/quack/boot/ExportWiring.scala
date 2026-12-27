@@ -105,7 +105,13 @@ final class ExportWiring(
     * what an earlier boot left running still has to end.
     */
   def sweepFiber(isLeader: () => Boolean): IO[FiberIO[Nothing]] =
-    ExportSweep.loop(isLeader, ExportSweep.once(store, objects, exportAudit)).start
+    ExportSweep
+      .loop(
+        isLeader,
+        ExportSweep
+          .once(store, objects, ExportDestinationRules.notAllowed(_, limits), exportAudit)
+      )
+      .start
 
 object ExportWiring:
 
