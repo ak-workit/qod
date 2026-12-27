@@ -326,6 +326,16 @@ CASES = [
         {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "split": False},
     ),
     (
+        ["pool", "set-exports", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--enabled"],
+        "POST", "/api/pool/setExports", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "enabled": True},
+    ),
+    (
+        ["pool", "set-exports", "--tenant", "acme", "--db", "tpch1", "--pool", "bi", "--disabled"],
+        "POST", "/api/pool/setExports", {},
+        {"tenant": "acme", "tenantDb": "tpch1", "pool": "bi", "enabled": False},
+    ),
+    (
         ["pool", "permission", "list", "--tenant", "acme"],
         "GET", "/api/pool/permission/list", {"tenant": "acme"}, None,
     ),

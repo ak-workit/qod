@@ -99,7 +99,8 @@ def start(
         "no formula.",
     ),
     pool: str = typer.Option(
-        None, "--pool", help="One of the database's pools; without it the manager picks one."
+        None, "--pool", help="One of the database's pools; without it the manager picks one. Refused when "
+        "the exports of the database run on another pool."
     ),
     wait: bool = typer.Option(
         False,

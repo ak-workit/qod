@@ -1,0 +1,21 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0075-pool-exports
+      author: qod
+      # No rollback block: a written drop reads as one way to the release check. An earlier release
+      # reads neither the column nor the index.
+      changes:
+        # Whether every query export of the pool's database runs on this pool (issue 495). At most
+        # one pool of a database has it: setPoolExports moves it, under a lock of the database's
+        # row, and the index holds whatever else writes the column. Not attached to
+        # qod_bump_policy_version(): where an export runs changes no node verdict.
+        - addColumn:
+            tableName: qodstate_pool
+            columns:
+              - column:
+                  name: exports
+                  type: BOOLEAN
+                  defaultValueBoolean: false
+                  constraints: { nullable: false }
+        - sql:
+            sql: "CREATE UNIQUE INDEX qodstate_pool_one_exports ON qodstate_pool (tenant_db_id) WHERE exports"

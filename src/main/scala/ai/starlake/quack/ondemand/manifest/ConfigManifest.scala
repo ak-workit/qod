@@ -155,6 +155,9 @@ final case class ManifestPool(
     // superuser's, except that a pool whose limit the manifest leaves unchanged keeps its stored
     // flag (ManifestImporter.statementTimeoutBySuperuser).
     statementTimeoutBySuperuser: Option[Boolean] = None,
+    // Pool.exports: every query export of the pool's database runs on it. Absent is false; true on
+    // two pools of one database is refused.
+    exports: Boolean = false,
     // Round-tripped from the row's trust flag (who wrote the SQL: a superuser or the manager, or a
     // tenant admin). Absent in a hand-written manifest, a superuser's own text: imported trusted,
     // except that a row whose SQL the manifest leaves unchanged keeps its stored flag

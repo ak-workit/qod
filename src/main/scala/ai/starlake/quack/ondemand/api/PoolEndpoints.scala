@@ -181,6 +181,25 @@ object PoolEndpoints:
       .in(authToken)
       .out(jsonBody[PoolResponse])
 
+  val setPoolExports: PublicEndpoint[
+    (SetPoolExportsRequest, Option[String]),
+    (sttp.model.StatusCode, ErrorResponse),
+    PoolResponse,
+    Any
+  ] =
+    base.post
+      .in("pool" / "setExports")
+      .description(
+        "Run every query export of the pool's database on this pool, or, with `enabled` false, no " +
+          "longer. At most one pool of a database has it: turning it on turns it off for the " +
+          "other. The users who export need access to this pool, and an export that names " +
+          "another one is refused (exports_pool_only). It applies to the exports started next. " +
+          "400 branch_pool: a branch's pool cannot have it."
+      )
+      .in(jsonBody[SetPoolExportsRequest])
+      .in(authToken)
+      .out(jsonBody[PoolResponse])
+
   val setPoolStatementTimeout: PublicEndpoint[
     (SetPoolStatementTimeoutRequest, Option[String]),
     (sttp.model.StatusCode, ErrorResponse),

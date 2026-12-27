@@ -270,6 +270,34 @@ def set_split(
     call(ctx, "POST", "/api/pool/setSplit", body=body)
 
 
+@app.command("set-exports")
+@covers(
+    "POST",
+    "/api/pool/setExports",
+    {
+        "tenant": "--tenant",
+        "tenantDb": "--db",
+        "pool": "--pool",
+        "enabled": "--enabled/--disabled",
+    },
+)
+def set_exports(
+    ctx: typer.Context,
+    tenant: str = TENANT,
+    db: str = DB,
+    pool: str = POOL,
+    enabled: bool = typer.Option(
+        ..., "--enabled/--disabled",
+        help="Run every query export of the database on this pool, or let them run on any pool again.",
+    ),
+):
+    """Use a pool for every query export of its database, or stop. Turning it on takes it from the
+    database's other pool that had it. The users who export need access to this pool."""
+    body = _key(tenant, db, pool)
+    body["enabled"] = enabled
+    call(ctx, "POST", "/api/pool/setExports", body=body)
+
+
 @app.command("set-statement-timeout")
 @covers(
     "POST",

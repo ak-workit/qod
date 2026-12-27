@@ -19,6 +19,7 @@ import ai.starlake.quack.ondemand.api.{
   SetMaxConcurrentRequest,
   SetPoolAutoscaleRequest,
   SetPoolDisabledRequest,
+  SetPoolExportsRequest,
   SetPoolInitSqlRequest,
   SetPoolResourcesRequest,
   SetPoolSplitRequest,
@@ -92,6 +93,7 @@ final class McpAdminTools(
     setPoolPodTemplateTool,
     setPoolAutoscaleTool,
     setPoolSplitTool,
+    setPoolExportsTool,
     setPoolStatementTimeoutTool,
     setNodeMaxConcurrentTool,
     createDatabaseTool,
@@ -865,6 +867,35 @@ final class McpAdminTools(
           pools
             .setPoolSplit(
               SetPoolSplitRequest(tenant, database, pool, split),
+              keyOf(principal)
+            )(scopeOf)
+            .map(res => bridge(res).map(_.asJson))
+  )
+
+  private val setPoolExportsTool = McpToolDef(
+    name = "set_pool_exports",
+    description = "Use a pool for every query export of its database, or stop doing so.",
+    inputSchema = objectSchema(
+      required = List("database", "pool", "enabled"),
+      props = "database" -> strProp("Database (tenant-db) name."),
+      "pool"    -> strProp("Pool name."),
+      "enabled" -> boolProp(
+        "true runs every query export of the database on this pool, whose users then need access " +
+          "to it, and takes that from the pool that had it; false lets them run on any pool again."
+      ),
+      tenantProp
+    ),
+    adminOnly = true,
+    run = (principal, args) =>
+      (for
+        target  <- poolTarget(principal, args)
+        enabled <- bool(args, "enabled").toRight("the 'enabled' argument is required")
+      yield (target, enabled)) match
+        case Left(err)                                  => IO.pure(Left(err))
+        case Right(((tenant, database, pool), enabled)) =>
+          pools
+            .setPoolExports(
+              SetPoolExportsRequest(tenant, database, pool, enabled),
               keyOf(principal)
             )(scopeOf)
             .map(res => bridge(res).map(_.asJson))

@@ -665,7 +665,7 @@ final class PostgresControlPlaneStore(
 
   // The split columns are written only at INSERT and by `setPoolSplit`, and the statement time
   // limit only at INSERT and by `setPoolStatementTimeout`, so a setter writing back a cached row
-  // cannot revert a peer's change.
+  // cannot revert a peer's change. `exports` is written by `setPoolExports` alone.
   def upsertPool(p: Pool): Unit = withConn { c =>
     val ps = c.prepareStatement(
       """INSERT INTO qodstate_pool
@@ -751,6 +751,42 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
+  // The database's row is locked first: two pools of one database turned on at once take turns, and
+  // each UPDATE, run after the wait, sees what the other committed. NO KEY UPDATE lets a pool of the
+  // database be created meanwhile.
+  def setPoolExports(poolId: String, enabled: Boolean): Boolean = atomically {
+    withConn { c =>
+      val lock = c.prepareStatement(
+        """SELECT d.id FROM qodstate_tenant_db d JOIN qodstate_pool p ON p.tenant_db_id = d.id
+          |WHERE p.id = ? FOR NO KEY UPDATE OF d""".stripMargin
+      )
+      val dbId =
+        try
+          lock.setString(1, poolId)
+          val rs = lock.executeQuery()
+          try Option.when(rs.next())(rs.getString(1))
+          finally rs.close()
+        finally lock.close()
+      dbId.exists { db =>
+        if enabled then
+          val others = c.prepareStatement(
+            "UPDATE qodstate_pool SET exports = FALSE WHERE tenant_db_id = ? AND id <> ? AND exports"
+          )
+          try
+            others.setString(1, db)
+            others.setString(2, poolId)
+            others.executeUpdate()
+          finally others.close()
+        val ps = c.prepareStatement("UPDATE qodstate_pool SET exports = ? WHERE id = ?")
+        try
+          ps.setBoolean(1, enabled)
+          ps.setString(2, poolId)
+          ps.executeUpdate() > 0
+        finally ps.close()
+      }
+    }
+  }
+
   def setPoolSplit(poolId: String, split: SplitSettings): Boolean = withConn { c =>
     val ps = c.prepareStatement(
       "UPDATE qodstate_pool SET split = ? WHERE id = ?"
@@ -768,7 +804,8 @@ final class PostgresControlPlaneStore(
         |       dist_writeonly, dist_readonly, dist_dual,
         |       max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql,
         |       cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes,
-        |       init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser
+        |       init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser,
+        |       exports
         |FROM qodstate_pool WHERE tenant_db_id = ? ORDER BY name""".stripMargin
     )
     try
@@ -812,7 +849,8 @@ final class PostgresControlPlaneStore(
       // Column added in changeset 0070; NULL takes the manager's limit.
       statementTimeoutSec =
         Option(rs.getObject("statement_timeout_sec")).map(_.asInstanceOf[Number].intValue),
-      statementTimeoutBySuperuser = rs.getBoolean("statement_timeout_by_superuser")
+      statementTimeoutBySuperuser = rs.getBoolean("statement_timeout_by_superuser"),
+      exports = rs.getBoolean("exports")
     )
 
   // ---------------- Pool load (autoscale demand buckets) ----------------
@@ -2340,7 +2378,7 @@ final class PostgresControlPlaneStore(
       ),
       pools = selectAll(
         c,
-        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser FROM qodstate_pool ORDER BY name",
+        "SELECT id, tenant_id, tenant_db_id, name, size, dist_writeonly, dist_readonly, dist_dual, max_concurrent_per_node, idle_timeout_sec, disabled, cohorts, init_sql, cpu, memory, pod_template_yaml, suspended, min_nodes, max_nodes, init_sql_trusted, split, statement_timeout_sec, statement_timeout_by_superuser, exports FROM qodstate_pool ORDER BY name",
         readPool
       ),
       nodes = selectAll(

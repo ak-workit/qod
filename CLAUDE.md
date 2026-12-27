@@ -1150,6 +1150,18 @@ labels. A Parquet file is written by an in-process DuckDB in a folder of its own
 `QOD_EXPORT_TEMP_DIR` (`ExportWorkspace`: a lock file held by the live manager tells its folders
 from a dead one's, which boot removes).
 
+**A pool for exports.** `qodstate_pool.exports` (Liquibase `0075`, `POST /api/pool/setExports`), on
+at most one pool of a database, makes every export of that database run there. One decision point:
+`ExportWiring.pickPool` answers it whatever pool the caller named, and `ExportService.prepare` refuses
+another name (`400 exports_pool_only`) last, after the token's `pools` axis and the pool's own
+admission, so only a caller who may use the pool reads its name. A disabled, blocked or empty one is
+still the one: the export fails there and never falls back. `ControlPlaneStore.setPoolExports` is the
+column's only writer, an INSERT included: it moves the switch in one transaction under the database
+row's lock. In memory it is `PoolSupervisor.exportsPools`, one entry per database, never the cached
+pool rows' `exports`, which the other setters write back. A running export keeps the pool of its own
+row, for its last checks too. A branch's pool never has it. (Design:
+docs/superpowers/specs/2026-12-27-exports-pool-design.md.)
+
 **What ends an export** (`ExportRunner`). Nothing it runs is ever interrupted, as an interrupted
 store call reads as a refusal: a stop makes the writer's next read or part throw, then waits.
 - Everyone who may read a job reads its row's error as it is. So a new text there is a fixed one, or

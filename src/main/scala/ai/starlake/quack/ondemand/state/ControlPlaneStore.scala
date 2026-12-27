@@ -119,6 +119,13 @@ trait ControlPlaneStore:
     * `statementTimeoutBySuperuser`; false whenever `seconds` is None). True when a row was updated.
     */
   def setPoolStatementTimeout(poolId: String, seconds: Option[Int], bySuperuser: Boolean): Boolean
+
+  /** The only writer of a pool's `exports` switch: [[upsertPool]] leaves it alone, and inserts a
+    * pool without it. Turning it on turns it off for the database's other pools, in one transaction
+    * that takes the database's row first, so of two calls at once, on any replicas, the later one
+    * wins and neither fails. True when the pool exists.
+    */
+  def setPoolExports(poolId: String, enabled: Boolean): Boolean
   def listPools(tenantDbId: String): List[Pool]
   def deletePool(id: String): Unit
 

@@ -808,6 +808,88 @@ class PoolSupervisorSpec extends AnyFlatSpec with Matchers:
     writer.setPoolSplit(key, _.copy(enabled = true)).unsafeRunSync().isRight shouldBe true
     peer.splitSettings(key).map(_.enabled) shouldBe Some(true)
 
+  // ---- exportsPool / setPoolExports: the pool every export of a database runs on ----
+
+  private val spare = PoolKey(key.tenant, key.tenantDb, "exports")
+
+  "PoolSupervisor.setPoolExports" should "keep one pool for exports per database, and move it" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    List(key, spare).foreach(k => sup.createPool(k, RoleDistribution(0, 1, 0)).unsafeRunSync())
+    def on                           = storedPools(st).filter(_.exports).map(_.name)
+    def set(k: PoolKey, on: Boolean) = sup.setPoolExports(k, on).unsafeRunSync()
+    def pool                         = sup.exportsPool(key.tenant, key.tenantDb)
+    def flags                        = (sup.isExportsPool(key), sup.isExportsPool(spare))
+    pool shouldBe None
+    set(key, true) shouldBe Right(())
+    (pool, flags, on) shouldBe ((Some(key), (true, false), List(key.pool)))
+    set(spare, true) shouldBe Right(())
+    (pool, flags, on) shouldBe ((Some(spare), (false, true), List(spare.pool)))
+    // Off on a pool that does not have it.
+    set(key, false) shouldBe Right(())
+    (pool, flags, on) shouldBe ((Some(spare), (false, true), List(spare.pool)))
+    sup.exportsPool(key.tenant, "acme_other") shouldBe None
+    set(spare, false) shouldBe Right(())
+    (pool, flags, on) shouldBe ((None, (false, false), Nil))
+
+  it should "stay moved when another setter writes back the other pool's cached row" in:
+    val (sup, _, st) = freshSupervisorWithStore()
+    List(key, spare).foreach(k => sup.createPool(k, RoleDistribution(0, 1, 0)).unsafeRunSync())
+    List(key, spare).foreach(k =>
+      sup.setPoolExports(k, true).unsafeRunSync() shouldBe Right(())
+      sup.setPoolAutoscale(key, Some((1, 3))).unsafeRunSync().isRight shouldBe true
+      sup.exportsPool(key.tenant, key.tenantDb) shouldBe Some(k)
+    )
+    storedPools(st).filter(_.exports).map(_.name) shouldBe List(spare.pool)
+
+  it should "leave the database with no pool for exports once that pool is deleted" in:
+    val sup = freshSupervisor()
+    List(key, spare).foreach(k => sup.createPool(k, RoleDistribution(0, 1, 0)).unsafeRunSync())
+    sup.setPoolExports(spare, true).unsafeRunSync() shouldBe Right(())
+    sup.deletePool(spare, force = true).unsafeRunSync()
+    sup.exportsPool(key.tenant, key.tenantDb) shouldBe None
+    // A pool of the same name later does not inherit it.
+    sup.createPool(spare, RoleDistribution(0, 1, 0)).unsafeRunSync()
+    sup.exportsPool(key.tenant, key.tenantDb) shouldBe None
+
+  it should "refuse a branch's pool and an unknown one" in:
+    val sup    = freshSupervisor()
+    val branch = PoolKey(key.tenant, key.tenantDb, "__br_0123abcd")
+    sup.createPool(branch, RoleDistribution(0, 0, 1), internalName = true).unsafeRunSync()
+    sup.setPoolExports(branch, true).unsafeRunSync() should matchPattern {
+      case Left(_: SupervisorError.InvalidArgument) =>
+    }
+    sup.exportsPool(key.tenant, key.tenantDb) shouldBe None
+    sup.setPoolExports(PoolKey("no", "such", "pool"), true).unsafeRunSync() should matchPattern {
+      case Left(_: SupervisorError.NotFound) =>
+    }
+
+  it should "reach a peer replica, for both pools, through the topology notice it publishes" in:
+    val st     = new InMemoryControlPlaneStore()
+    val peer   = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st)
+    val notify = new ai.starlake.quack.ondemand.ha.StateChangePublisher:
+      def topologyChanged(): Unit = peer.restore()
+      def rbacChanged(): Unit     = ()
+    val writer = new PoolSupervisor(fakeBackend(), new NodeLoadTracker, st, publish = notify)
+    writer.createTenant(Tenant("acme")).unsafeRunSync()
+    writer
+      .createTenantDb(
+        "acme",
+        "default",
+        TenantDbKind.InMemory,
+        Map.empty,
+        dataPath = "",
+        writerTrusted = true
+      )
+      .unsafeRunSync()
+    List(key, spare).foreach(k => writer.createPool(k, RoleDistribution(0, 1, 0)).unsafeRunSync())
+    List(key, spare).foreach { k =>
+      writer.setPoolExports(k, true).unsafeRunSync() shouldBe Right(())
+      peer.exportsPool(key.tenant, key.tenantDb) shouldBe Some(k)
+      List(key, spare).filter(peer.isExportsPool) shouldBe List(k)
+    }
+    writer.setPoolExports(spare, false).unsafeRunSync() shouldBe Right(())
+    peer.exportsPool(key.tenant, key.tenantDb) shouldBe None
+
   // ---- initSql: free-form per-pool SQL, on its own beside the federation blob ----
   //
   // Operators set things like `SET memory_limit='8GB';` or `INSTALL httpfs;`

@@ -78,7 +78,9 @@
   keys the admin gave. Start one with `qod export start`, from an AI agent (`export_query`) or over
   REST. The console lists exports under Profile > Exports, with a download link, and the tenant's
   folders under Tenant > Export destinations. Off by default: set `QOD_EXPORT_ENABLED=true`, then
-  add a folder with `qod tenant export-destination add`.
+  add a folder with `qod tenant export-destination add`. To run every export of a database on one
+  pool, turn on "Use this pool for exports" on the pool's page (`qod pool set-exports`) and give the
+  users who export access to that pool.
   - A file holds at most `QOD_EXPORT_MAX_BYTES` (512 MiB), and a destination can set less. A user
     runs one export at a time, a manager `QOD_EXPORT_MAX_CONCURRENT` (4). The statement time limit
     covers the export up to the end of the upload. A Parquet file is written to

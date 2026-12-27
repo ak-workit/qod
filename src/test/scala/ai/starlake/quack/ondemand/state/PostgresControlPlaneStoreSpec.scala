@@ -269,6 +269,60 @@ class PostgresControlPlaneStoreSpec extends AnyFlatSpec with Matchers:
       store.setPoolStatementTimeout("no-such-pool", Some(5), bySuperuser = true) shouldBe false
     }
 
+  it should "keep the exports switch on one pool of a database, written only by its setter" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      val elsewhere = tenantDb.copy(id = "tdb-2", name = "acme_other")
+      store.upsertTenantDb(elsewhere)
+      val spare = pool.copy(id = "pool-2", name = "exports")
+      val other = pool.copy(id = "pool-3", name = "other", tenantDbId = elsewhere.id)
+      List(pool, spare, other).foreach(store.upsertPool)
+      def on = store.snapshot().pools.filter(_.exports).map(_.id).toSet
+      on shouldBe Set.empty
+      store.setPoolExports(other.id, enabled = true) shouldBe true
+      store.setPoolExports(pool.id, enabled = true) shouldBe true
+      on shouldBe Set(pool.id, other.id)
+      store.listPools(pool.tenantDbId).filter(_.exports).map(_.id) shouldBe List(pool.id)
+      // It moves, within its database.
+      store.setPoolExports(spare.id, enabled = true) shouldBe true
+      on shouldBe Set(spare.id, other.id)
+      // Off on a pool that does not have it leaves the one that does.
+      store.setPoolExports(pool.id, enabled = false) shouldBe true
+      on shouldBe Set(spare.id, other.id)
+      // An upsert writes it neither on a stored pool nor on a new one.
+      store.upsertPool(pool.copy(exports = true, size = 3))
+      store.upsertPool(spare.copy(exports = false))
+      store.upsertPool(pool.copy(id = "pool-4", name = "new", exports = true))
+      on shouldBe Set(spare.id, other.id)
+      store.setPoolExports(spare.id, enabled = false) shouldBe true
+      on shouldBe Set(other.id)
+      store.setPoolExports("no-such-pool", enabled = true) shouldBe false
+    }
+
+  it should "let two replicas turn the exports switch on at once, and keep one of them" in
+    withStore { store =>
+      store.upsertTenant(tenant)
+      store.upsertTenantDb(tenantDb)
+      val ids = List("pool-1", "pool-2", "pool-3")
+      ids.foreach(id => store.upsertPool(pool.copy(id = id, name = id)))
+      (1 to 20).foreach { _ =>
+        val start = new java.util.concurrent.CountDownLatch(1)
+        val tasks = ids.map { id =>
+          val task = new FutureTask[Boolean](() => {
+            start.await()
+            store.setPoolExports(id, enabled = true)
+          })
+          new Thread(task).start()
+          task
+        }
+        start.countDown()
+        // Neither call fails on the unique index: each waits for the other's end.
+        tasks.map(_.get(30, TimeUnit.SECONDS)) shouldBe ids.map(_ => true)
+        store.listPools(tenantDb.id).count(_.exports) shouldBe 1
+      }
+    }
+
   it should "upsert-add pool load buckets so concurrent replicas sum" in withStore { store =>
     store.upsertTenant(tenant)
     store.upsertTenantDb(tenantDb)

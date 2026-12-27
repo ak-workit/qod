@@ -91,6 +91,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/pool/scale"                   -> "scale_pool",
     "POST /api/pool/setAutoscale"            -> "set_pool_autoscale",
     "POST /api/pool/setSplit"                -> "set_pool_split",
+    "POST /api/pool/setExports"              -> "set_pool_exports",
     "POST /api/pool/setStatementTimeout"     -> "set_pool_statement_timeout",
     "POST /api/pool/setDisabled"             -> "set_pool_disabled",
     "POST /api/pool/setPodTemplate"          -> "set_pool_pod_template",

@@ -1141,6 +1141,9 @@ qod export list
 qod export cancel exp-...
 ```
 
+- To run every export of a database on one pool, an admin runs `qod pool set-exports --tenant acme
+  --db acme_tpch --pool exports --enabled` (`--disabled` ends it), and the users who export need a
+  grant on that pool; one that names another pool gets `400 exports_pool_only`: leave `--pool` out.
 - The database goes by its full name, `<tenant>_<name>`. The file is
   `<folder><user name>/<UTC time>-<start of the export's id>.<csv or parquet>`, and `qod export get`
   gives its `location`, `rows` and `bytes`.
@@ -1207,7 +1210,7 @@ exported, until the export leaves the list or the file is deleted.
 | `400 select_required`, `400 sql_too_long`, `400 invalid_format` | Send one `SELECT` (no write, batch or `COPY`), within 100,000 characters, as `csv` or `parquet` |
 | `404 destination_not_found`, `404 pool_not_found` | Take a name from `qod export destinations`; give the database's full name, and a pool of that database |
 | `409 destination_not_allowed` | The operator no longer allows the destination: its endpoint left `QOD_USER_S3_ALLOWED_ENDPOINTS`, or its bucket is now the managed storage bucket. Use another one. It works again once its endpoint is listed again |
-| `403 no_pool_access`, `403 not_permitted` | The user needs a grant on the pool; the token must reach the database and the pool, and list `export_query` if it lists tools |
+| `403 no_pool_access`, `403 not_permitted` | The user needs a grant on the pool the export runs on (the one with "Use this pool for exports" on, when the database has one), and that pool must not be disabled; the token must reach the database and the pool, and list `export_query` if it lists tools |
 | `403 tenant_user_required`, `400 export_disabled` | Sign in as a tenant user; turn exports on |
 
 **When an export did not succeed**, `qod export get` shows its `errorCode` and the reason:

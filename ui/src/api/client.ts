@@ -13,6 +13,7 @@ import type {
   SetPoolDisabledRequest,
   SetPoolResourcesRequest,
   SetPoolInitSqlRequest,
+  SetPoolExportsRequest,
   SetPoolSplitRequest,
   SetPoolStatementTimeoutRequest,
   SetTenantAuthRequest,
@@ -347,6 +348,7 @@ export const api = {
   setPoolResources:  (req: SetPoolResourcesRequest) => post<PoolResponse>('/pool/setResources', req),
   setPoolInitSql:    (req: SetPoolInitSqlRequest)   => post<PoolResponse>('/pool/setInitSql', req),
   setPoolSplit:      (req: SetPoolSplitRequest)     => post<PoolResponse>('/pool/setSplit', req),
+  setPoolExports:    (req: SetPoolExportsRequest)   => post<PoolResponse>('/pool/setExports', req),
   setPoolStatementTimeout: (req: SetPoolStatementTimeoutRequest) =>
     post<PoolResponse>('/pool/setStatementTimeout', req),
 

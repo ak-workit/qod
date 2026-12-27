@@ -50,7 +50,10 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         "CSV only, for a file a person opens in a spreadsheet: it starts with a UTF-8 byte " +
           "order mark, and a text cell that would start a formula gets a leading ' (default false)."
       ),
-      "pool" -> strProp("Pool to run on; left out, one of the database's is picked.")
+      "pool" -> strProp(
+        "Pool to run on; best left out: the database's pool for exports is taken when it has one " +
+          "(any other is refused, exports_pool_only), else one of its pools."
+      )
     ),
     adminOnly = false,
     run = (principal, args) =>

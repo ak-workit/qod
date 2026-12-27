@@ -228,6 +228,16 @@ final class ExportService(
         edge = "export"
       )
       _ <- admitted(caller, pool)
+      // Last, so that only a caller who may use the pool reads its name.
+      _ <- Either.cond(
+        req.pool.forall(_ == pool.pool),
+        (),
+        bad(
+          "exports_pool_only",
+          s"exports of database '${req.database}' run on pool '${pool.pool}': " +
+            "leave the pool out, or name that one"
+        )
+      )
     yield
       val now = deps.now()
       val job = ExportJob(
@@ -281,7 +291,11 @@ final class ExportService(
       Either.cond(
         admits,
         (),
-        forbidden("no_pool_access", "the account may not use this database's pool")
+        // One text for a missing grant and a disabled pool: the caller learns no pool's name.
+        forbidden(
+          "no_pool_access",
+          "you may not use the pool this export runs on, or that pool is disabled: ask a tenant admin"
+        )
       )
     )
 
@@ -746,8 +760,8 @@ object ExportService:
   final case class Deps(
       /** Whether a statement is one SELECT, by the router's own rule. */
       isLoneRead: String => Boolean,
-      /** The pool an export of a tenant's database runs on: the one named, or the read-preferring
-        * pick. A miss is the error to answer.
+      /** The pool an export of a tenant's database runs on: the database's pool for exports, else
+        * the one named, else the read-preferring pick. A miss is the error to answer.
         */
       pickPool: (String, String, Option[String]) => Either[ExportError, PoolKey],
       /** Whether the pool admits the caller, by its handshake decision. It must THROW when the

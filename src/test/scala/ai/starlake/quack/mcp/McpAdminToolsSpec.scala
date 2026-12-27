@@ -173,6 +173,26 @@ class McpAdminToolsSpec extends AnyFlatSpec with Matchers:
     f.sup.splitSettings(Key) shouldBe Some(SplitSettings(enabled = false))
   }
 
+  "set_pool_exports" should "set and end a database's pool for exports, and require enabled" in {
+    val f                             = new Fixture
+    def set(enabled: Option[Boolean]) =
+      f.call(
+        "set_pool_exports",
+        McpSuperuserPat.principal,
+        (List(
+          "tenant"   -> Json.fromString(Tenant0),
+          "database" -> Json.fromString(TenantDb),
+          "pool"     -> Json.fromString(Pool)
+        ) ++ enabled.map(b => "enabled" -> Json.fromBoolean(b)))*
+      )
+    set(Some(true)).isRight shouldBe true
+    f.sup.isExportsPool(Key) shouldBe true
+    set(None).swap.toOption.get should include("'enabled' argument is required")
+    f.sup.isExportsPool(Key) shouldBe true
+    set(Some(false)).isRight shouldBe true
+    f.sup.isExportsPool(Key) shouldBe false
+  }
+
   // GHSA-5px6-7m8w-p99q: a value that is not an integer never reads as left out, which would
   // clear the pool's limit.
   "set_pool_statement_timeout" should "set the pool's limit and refuse a value that is not an integer" in {

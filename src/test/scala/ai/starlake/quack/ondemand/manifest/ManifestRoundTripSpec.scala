@@ -777,6 +777,67 @@ class ManifestRoundTripSpec extends AnyFlatSpec with Matchers:
     dst.listPools(db2.id).find(_.name == "sales").get.split shouldBe SplitSettings(enabled = true)
   }
 
+  it should "carry a database's pool for exports, and refuse two of them before it writes" in {
+    // `pools`: name, database and whether the pool says `exports: true`.
+    def manifest(pools: (String, String, Boolean)*) = parser
+      .parse(
+        s"""apiVersion: quack-on-demand/v1
+           |kind: ConfigManifest
+           |exportedAt: '2026-06-05T12:00:00Z'
+           |exportedFrom: { managerVersion: x, hostname: y }
+           |tenants:
+           |  - name: tpch
+           |    tenantDbs:
+           |      - name: tpch_tpch1
+           |      - name: tpch_tpch2
+           |    pools:
+           |${pools
+            .map((name, db, exports) =>
+              s"      - { name: $name, tenantDb: $db, " +
+                "roleDistribution: { writeonly: 0, readonly: 0, dual: 1 }" +
+                (if exports then ", exports: true }" else " }")
+            )
+            .mkString("\n")}""".stripMargin
+      )
+      .flatMap(_.as[ConfigManifest])
+      .fold(throw _, identity)
+    val db1 = "tpch_tpch1"
+    val db2 = "tpch_tpch2"
+
+    def imported(m: ConfigManifest, dst: InMemoryControlPlaneStore) =
+      ManifestImporter.apply(m, dst, requireEncryption = false)
+    def on(st: InMemoryControlPlaneStore) =
+      st.snapshot().pools.filter(_.exports).map(_.name).toSet
+    val dst = new InMemoryControlPlaneStore()
+    imported(manifest(("bi", db1, true), ("etl", db1, false), ("hr", db2, true)), dst) shouldBe
+      Right(())
+    on(dst) shouldBe Set("bi", "hr")
+
+    // The round trip, into an empty store.
+    val exported = exportOk(ManifestExporter.build(dst, ExportedAt, AdminVersion, Hostname))
+    exported.tenants.flatMap(_.pools).filter(_.exports).map(_.name).toSet shouldBe Set("bi", "hr")
+    val again = new InMemoryControlPlaneStore()
+    imported(exported, again) shouldBe Right(())
+    on(again) shouldBe Set("bi", "hr")
+
+    // Two of one database, or a branch's pool: refused, and nothing written.
+    def refused(m: ConfigManifest) = imported(m, dst).left.toOption.getOrElse(Nil).mkString("\n")
+    refused(manifest(("bi", db1, true), ("etl", db1, true), ("new", db2, false))) should include(
+      "tenant-db 'tpch_tpch1': exports is true on 'bi', 'etl'"
+    )
+    refused(manifest(("__br_0123abcd", db1, true))) should include("a branch's pool")
+    on(dst) shouldBe Set("bi", "hr")
+    dst.snapshot().pools.map(_.name).toSet shouldBe Set("bi", "etl", "hr")
+
+    // It moves to a pool the import creates, whichever the manifest lists first; absent is off.
+    imported(manifest(("new", db1, true), ("bi", db1, false), ("hr", db2, false)), dst) shouldBe
+      Right(())
+    on(dst) shouldBe Set("new")
+    imported(manifest(("bi", db1, true), ("new", db1, false), ("hr", db2, false)), dst) shouldBe
+      Right(())
+    on(dst) shouldBe Set("bi")
+  }
+
   it should "carry a pool's statement time limit, to a new pool and one that already exists" in {
     def manifest(extra: String) = parser
       .parse(
