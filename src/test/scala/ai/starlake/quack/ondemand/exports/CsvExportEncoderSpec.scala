@@ -124,6 +124,34 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       "'\t=1+1,\"'\r=2\",\"'\ta,b\",x\t\r\n"
   }
 
+  it should "with spreadsheet, defuse a leading line feed, quoting its field" in {
+    val sql = "SELECT chr(10) || '=1+1' AS \"\nn\", 'x' || chr(10) || '=2' AS mid"
+    csv(sql)._2.text shouldBe "\"\nn\",mid\r\n\"\n=1+1\",\"x\n=2\"\r\n"
+    csv(sql, spreadsheet = true)._2.text.drop(1) shouldBe
+      "\"'\nn\",mid\r\n\"'\n=1+1\",\"x\n=2\"\r\n"
+  }
+
+  it should "with spreadsheet, defuse the full-width forms of = + - @" in {
+    for c <- List('\uff1d', '\uff0b', '\uff0d', '\uff20') do
+      val sql =
+        s"SELECT '${c}1' AS \"${c}h\", '${c}a,b' AS q, '$c' AS one, " +
+          s"'${c}x'::ENUM('${c}x') AS en, 'x${c}1' AS mid"
+      withClue(f"U+${c.toInt}%04X: ") {
+        csv(sql)._2.text shouldBe
+          s"${c}h,q,one,en,mid\r\n${c}1,\"${c}a,b\",$c,${c}x,x${c}1\r\n"
+        csv(sql, spreadsheet = true)._2.text.drop(1) shouldBe
+          s"'${c}h,q,one,en,mid\r\n'${c}1,\"'${c}a,b\",'$c,'${c}x,x${c}1\r\n"
+      }
+  }
+
+  it should "with spreadsheet, leave empty, NULL and ordinary cells as they are" in {
+    csv(
+      "SELECT '' AS e, NULL::VARCHAR AS n, ' =1' AS sp, 'a' AS a, '\u00e9' AS u, " +
+        "'\uff11' AS wide, -5 AS i",
+      spreadsheet = true
+    )._2.text.drop(1) shouldBe "e,n,sp,a,u,wide,i\r\n\"\",, =1,a,\u00e9,\uff11,-5\r\n"
+  }
+
   it should "refuse a result past the row limit" in {
     intercept[ExportLimitExceeded](
       csv("SELECT i FROM range(0, 10) t(i)", maxRows = Some(9))
