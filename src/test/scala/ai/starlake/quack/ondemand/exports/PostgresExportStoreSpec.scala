@@ -4,6 +4,7 @@ import ai.starlake.quack.model.Tenant
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PostgresControlPlaneStore}
 
+import java.sql.{DriverManager, SQLException}
 import scala.util.Try
 
 /** [[PostgresExportStore]] held to [[ExportStoreContract]], each case on a fresh database. */
@@ -100,10 +101,38 @@ class PostgresExportStoreSpec extends ExportStoreContract:
       ExportStore.Update.Changed
   }
 
+  "The destinations' table" should "hold no name that is not lowercase" in withDatabase { (s, db) =>
+    s.insertDestination(dest("finance")) shouldBe ExportStore.Insert.Inserted
+    val c = DriverManager.getConnection(
+      TestPostgres.dbUrl(db),
+      TestPostgres.pgUser,
+      TestPostgres.pgPass
+    )
+    val refused =
+      try
+        Try(
+          c.createStatement()
+            .executeUpdate("UPDATE qodstate_export_destination SET name = 'Finance'")
+        )
+      finally c.close()
+    refused.failed.toOption.collect { case e: SQLException => e.getSQLState } shouldBe Some("23514")
+  }
+
+  "A user's removal" should "take their running export's row, which its run then finds gone" in
+    withDatabase { (s, db) =>
+      val j = job(d = None)
+      s.insertJob(j) shouldBe true
+      TestPostgres.psql(db, s"DELETE FROM qodstate_user WHERE id = '${j.userId}'")
+      s.job(j.id) shouldBe None
+      s.heartbeat(j.id) shouldBe ExportStore.Beat.Gone
+      s.finishJob(j.id, ExportOutcome.published(1, 1)) shouldBe false
+    }
+
   "PostgresExportStore.listDestinations" should "sort by code point under any collation" in
     withDatabase { (s, db) =>
-      // The test database's collation is C, which orders like the in-memory store. ICU's root
-      // collation, which the postgres images carry, orders these three otherwise: a_1, a-2, a1.
+      // A test database has the server's own collation, C on some machines, en_US on others, so
+      // the column gets one of its own: ICU's root collation, whatever the server, orders these
+      // three otherwise than their code points do: a_1, a-2, a1.
       TestPostgres.psql(
         db,
         "ALTER TABLE qodstate_export_destination ALTER COLUMN name TYPE text COLLATE \"und-x-icu\""

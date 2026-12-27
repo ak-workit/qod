@@ -44,7 +44,7 @@ object ExportDestination:
 
   def newId(): String = UUID.randomUUID().toString.replace("-", "")
 
-  /** A destination's name as stored. Names are stored lowercase, which the table does not enforce,
+  /** A destination's name as stored. Names are stored lowercase, and the table refuses any other,
     * so every store lowercases a name before each insert and each lookup by name.
     */
   def storedName(name: String): String = name.toLowerCase(Locale.ROOT)

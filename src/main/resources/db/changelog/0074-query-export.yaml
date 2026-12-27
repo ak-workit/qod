@@ -2,8 +2,8 @@ databaseChangeLog:
   - changeSet:
       id: 0074-query-export
       author: qod
-      # No rollback block: Liquibase inverts createTable, createIndex, addUniqueConstraint and
-      # addForeignKeyConstraint itself, and a written drop reads as one way to the release check.
+      # No rollback block, so Liquibase cannot roll this back: it inverts no `sql` change, and a
+      # written drop reads as one way to the release check. An earlier release reads neither table.
       changes:
         # A tenant's export destinations (issue 495): the object-store folders its users' query
         # exports go to. The keys are write-only (responses say only whether one is set) and stored
@@ -29,6 +29,8 @@ databaseChangeLog:
               - column: { name: created_by,        type: TEXT }
         - sql:
             sql: "ALTER TABLE qodstate_export_destination ADD CONSTRAINT qodstate_export_destination_id_check CHECK (id ~ '^[0-9a-f]{32}$')"
+        - sql:
+            sql: "ALTER TABLE qodstate_export_destination ADD CONSTRAINT qodstate_export_destination_name_check CHECK (name = lower(name))"
         - addUniqueConstraint:
             tableName:      qodstate_export_destination
             columnNames:    tenant_id, name
@@ -83,6 +85,12 @@ databaseChangeLog:
             indexName: ix_qodstate_export_job_tenant
             columns:
               - column: { name: tenant_id }
+              - column: { name: created_at }
+        - createIndex:
+            tableName: qodstate_export_job
+            indexName: ix_qodstate_export_job_user
+            columns:
+              - column: { name: user_id }
               - column: { name: created_at }
         - sql:
             sql: "CREATE INDEX ix_qodstate_export_job_finished ON qodstate_export_job (finished_at) WHERE finished_at IS NOT NULL"
