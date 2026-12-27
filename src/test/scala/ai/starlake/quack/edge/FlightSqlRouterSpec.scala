@@ -696,6 +696,16 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     sessions.get("tx-3").exists(_.txOpen) shouldBe false
     sessions.get("tx-3").flatMap(_.pinnedNodeId) shouldBe None
 
+  it should "answer a statement of nested EXPLAINs, on both router entries" in:
+    // DuckDB has no EXPLAIN of an EXPLAIN: what the node says of one does not matter here.
+    val (router, _, _) = setup()
+    val nested         = "EXPLAIN ANALYZE " * 20000 + "SELECT 1"
+    val direct         =
+      router.execute("deep-1", "alice", poolKey, nested, recordAs = None).unsafeRunSync()
+    direct.foreach(_.close())
+    direct shouldBe a[Right[?, ?]]
+    viaLink(router, "deep-2", poolKey, nested) shouldBe a[Right[?, ?]]
+
   /** Text no node takes: a NUL, or half a surrogate pair (U+DC00 is also one of the lexer's
     * stand-ins). JSON can spell any of them, so REST and MCP can send one.
     */
