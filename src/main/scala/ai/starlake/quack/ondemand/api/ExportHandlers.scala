@@ -70,7 +70,7 @@ final class ExportHandlers(
   def list(req: ExportListRequest, token: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[ExportListResponse] =
-    val asked = viewer(token, scopeOf).flatMap { (v, scope) =>
+    def asked = viewer(token, scopeOf).flatMap { (v, scope) =>
       req.tenant match
         case None      => Right((v, None))
         case Some(raw) => administered(scope, raw).map(id => (v, Some(id)))
@@ -93,7 +93,8 @@ final class ExportHandlers(
       service.link(v, req.id).map(answered(_)(l => ExportLinkResponse(l.url, l.expiresAt)))
     }
 
-  /** The destinations of the caller's own tenant, without a key id. A user of no tenant has none.
+  /** The destinations of the caller's own tenant, without what only its admins see
+    * ([[ExportHandlers.destinationDto]]). A user of no tenant has none.
     */
   def destinations(
       req: ExportDestinationsRequest,
@@ -176,7 +177,8 @@ final class ExportHandlers(
   // ---------------------------------------------------------------- who is asking
 
   /** `run` on what `asked` found, or `asked`'s refusal. `asked` reads the credential, the user's
-    * row and the tenant, so all of it is one blocking step.
+    * row and the tenant, so all of it is one blocking step: hand it over unevaluated, never as a
+    * `val`, which would read it all on the compute thread that builds the call.
     */
   private def after[A, B](asked: => Either[Refused, A])(run: A => Out[B]): Out[B] =
     IO.blocking(asked).flatMap(_.fold(e => IO.pure(Left(e)), run))
@@ -318,7 +320,9 @@ object ExportHandlers:
 
   private def jobResponse(j: ExportJob): ExportJobResponse = ExportJobResponse(dto(j))
 
-  /** A destination as an answer carries it: never the secret, and the key id only for `admin`. */
+  /** A destination as an answer carries it: never the secret, and only for `admin` the key id and
+    * who created it, an admin's login name.
+    */
   def destinationDto(d: ExportDestination, admin: Boolean): ExportDestinationDto =
     ExportDestinationDto(
       tenant = d.tenantId,
@@ -333,7 +337,7 @@ object ExportHandlers:
       secretSet = true,
       createdAt = at(d.createdAt),
       updatedAt = at(d.updatedAt),
-      createdBy = d.createdBy
+      createdBy = d.createdBy.filter(_ => admin)
     )
 
   private def listOf(ds: List[ExportDestination], admin: Boolean): ExportDestinationListResponse =

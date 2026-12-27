@@ -8,7 +8,7 @@ import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.exports.*
 import ai.starlake.quack.ondemand.runtime.testkit.StubQuackBackend
-import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
+import ai.starlake.quack.ondemand.state.{ControlPlaneStore, InMemoryControlPlaneStore, RbacUser}
 import ai.starlake.quack.ondemand.storage.ManagedBucketMask
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditEvent, AuditRecorder}
@@ -20,8 +20,10 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import sttp.model.StatusCode
 
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Proxy}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
+import scala.reflect.ClassTag
 import scala.concurrent.duration.*
 
 class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEach:
@@ -44,8 +46,25 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     * personal access token.
     */
   private final class World:
+    /** Every reading of a credential, of its scope, of the control plane and of the exports. */
+    val reads = new AtomicInteger(0)
+
+    /** `inner`, each call counted in [[reads]]. */
+    private def counted[A <: AnyRef](inner: A)(using shape: ClassTag[A]): A =
+      val call: InvocationHandler = (_, method, args) =>
+        reads.incrementAndGet()
+        try method.invoke(inner, args*)
+        catch case e: InvocationTargetException => throw e.getCause
+      Proxy
+        .newProxyInstance(getClass.getClassLoader, Array(shape.runtimeClass), call)
+        .asInstanceOf[A]
+
     val store = new InMemoryControlPlaneStore()
-    val sup   = new PoolSupervisor(StubQuackBackend.noop(), new NodeLoadTracker, store)
+    val sup   = new PoolSupervisor(
+      StubQuackBackend.noop(),
+      new NodeLoadTracker,
+      counted[ControlPlaneStore](store)
+    )
     sup.restore()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup.createTenant(Tenant("globex", displayName = "Finance")).unsafeRunSync()
@@ -105,6 +124,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val scoped   = new AtomicInteger(0)
 
     val scopeOf: SessionScope.Resolver = t =>
+      reads.incrementAndGet()
       scoped.incrementAndGet()
       t.flatMap(sessions.get)
         .map(_.scope)
@@ -118,18 +138,22 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     private val audit = new AuditRecorder(
       rows,
       t =>
+        reads.incrementAndGet()
         sessions
           .get(t)
-          .orElse(pats.get(t).map(p => session(p.user.username, p.user.tenant, p.scope))),
+          .orElse(pats.get(t).map(p => session(p.user.username, p.user.tenant, p.scope)))
+      ,
       patIdOf = t => pats.get(t).map(_.patId)
     )
     def events(action: String): List[AuditEvent] = rows.events.toList.filter(_.action == action)
 
-    val exports = new TestExports(ExportAudit.over(audit))
-    val h       = new ExportHandlers(
+    val exports =
+      new TestExports(ExportAudit.over(audit), seenAs = s => counted[ExportStore](s))
+    val h = new ExportHandlers(
       exports.service,
       RestCaller(
         sessionOf = t => {
+          reads.incrementAndGet()
           resolved.incrementAndGet()
           sessions.get(t)
         },
@@ -227,13 +251,14 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val mine    = ok(run(w.h.destinations(ExportDestinationsRequest(), Some("alice-tok"))))
     val removed = ok(w.remove("carol-tok"))
     listed.destinations.map(_.accessKeyId) shouldBe List(Some("AKIAEXAMPLE"))
-    mine.destinations.map(d => (d.name, d.secretSet, d.accessKeyId)) shouldBe
-      List(("finance", true, None))
+    listed.destinations.map(_.createdBy) shouldBe List(Some("carol"))
+    mine.destinations.map(d => (d.name, d.secretSet, d.accessKeyId, d.createdBy)) shouldBe
+      List(("finance", true, None, None))
     List(added.asJson, updated.asJson, listed.asJson, mine.asJson, removed.asJson).foreach { j =>
       j.noSpaces should not include Secret
       j.noSpaces should include("\"secretSet\":true")
     }
-    mine.asJson.noSpaces should not include "AKIAEXAMPLE"
+    mine.asJson.noSpaces should (not include "AKIAEXAMPLE" and not include "carol")
     destination().toString should not include Secret
     TenantExportDestinationUpdateRequest(
       "acme",
@@ -390,7 +415,42 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     counted(w.link("alice-tok", id)) shouldBe ((1, 1))
   }
 
-  it should "start as the session's canonical token, or as the token's own id" in {
+  "every route" should "read nothing until it runs, so never on the caller's thread (R5)" in {
+    val w     = world()
+    val token = Some(w.token("carol", "pat-carol", TokenRestriction.Unrestricted))
+    val byId  = ExportIdRequest(ExportJob.newId())
+    def calls(token: Option[String]): List[(String, () => IO[Any])] = List(
+      "start" -> (() => w.h.start(ExportStartRequest("sales", None, "SELECT 1", "finance"), token)),
+      "get"   -> (() => w.h.get(byId, token)(w.scopeOf)),
+      "list"  -> (() => w.h.list(ExportListRequest(), token)(w.scopeOf)),
+      "list tenant"  -> (() => w.h.list(ExportListRequest(Some("acme")), token)(w.scopeOf)),
+      "cancel"       -> (() => w.h.cancel(byId, token)(w.scopeOf)),
+      "link"         -> (() => w.h.link(byId, token)(w.scopeOf)),
+      "destinations" -> (() => w.h.destinations(ExportDestinationsRequest(), token)),
+      "tenant list"  -> (() =>
+        w.h.tenantList(TenantExportDestinationListRequest("acme"), token)(w.scopeOf)
+      ),
+      "tenant add"    -> (() => w.h.tenantAdd(destination(), token)(w.scopeOf)),
+      "tenant update" -> (() =>
+        w.h.tenantUpdate(TenantExportDestinationUpdateRequest("acme", "finance"), token)(w.scopeOf)
+      ),
+      "tenant remove" -> (() =>
+        w.h.tenantRemove(TenantExportDestinationRemoveRequest("acme", "finance"), token)(w.scopeOf)
+      )
+    )
+    for
+      who          <- List(token, Some("carol-tok"))
+      (name, call) <- calls(who)
+    do
+      w.reads.set(0)
+      val built = call()
+      withClue(s"$name, built: ")(w.reads.get shouldBe 0)
+      // The readings are counted at all: the same call, run.
+      run(built)
+      withClue(s"$name, run: ")(w.reads.get should be > 0)
+  }
+
+  "the export routes" should "start as the session's canonical token, or as the token's own id" in {
     val w = world()
     ok(w.add("carol-tok"))
     w.published("alice-tok")
@@ -428,6 +488,27 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       ok(w.link(viewer, bySession)).url should include(w.exports.store.job(bySession).get.key)
     ok(w.cancel(whole, held))
     w.exports.awaitEnd(held).status shouldBe ExportStatus.Cancelled
+  }
+
+  it should "let an RO token start and read as its owner, and hold a DDL one to its own (decision 10)" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val bySession = w.published("alice-tok")
+    val ro        =
+      w.token("alice", "pat-ro", TokenRestriction.Unrestricted.copy(verbCeiling = Some("RO")))
+    val ddl =
+      w.token("alice", "pat-ddl", TokenRestriction.Unrestricted.copy(verbCeiling = Some("DDL")))
+    val byRo  = w.published(ro)
+    val byDdl = w.published(ddl)
+    w.ids(ro).toSet shouldBe Set(bySession, byRo, byDdl)
+    ok(w.get(ro, bySession)).job.id shouldBe bySession
+    ok(w.link(ro, bySession)).url should include(w.exports.store.job(bySession).get.key)
+    // A ceiling that covers no read reads nothing its owner made without it.
+    w.ids(ddl) shouldBe List(byDdl)
+    ok(w.get(ddl, byDdl)).job.id shouldBe byDdl
+    for id <- List(bySession, byRo) do
+      code(w.get(ddl, id)) shouldBe ((404, "export_not_found"))
+      code(w.link(ddl, id)) shouldBe ((404, "export_not_found"))
   }
 
   it should "cut a long statement in a listing only, and say so (R10)" in {

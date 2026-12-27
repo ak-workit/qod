@@ -16,11 +16,18 @@ import scala.jdk.CollectionConverters.*
   * answers from an in-process DuckDB, one pool `bi` on every database. A statement that says
   * [[TestExports.Held]] answers only once its export ends. `close` removes the writers' folder.
   */
-final class TestExports(audit: ExportAudit, cfg: ExportConfig = ExportConfig(enabled = true)):
+final class TestExports(
+    audit: ExportAudit,
+    cfg: ExportConfig = ExportConfig(enabled = true),
+    /** The store the service and the runner are given, over `store`: one that counts its calls. */
+    seenAs: ExportStore => ExportStore = identity
+):
   private val temp = Files.createTempDirectory("qod-test-exports")
 
   val store   = new InMemoryExportStore
   val objects = new FakeExportObjectStore
+
+  private val served = seenAs(store)
 
   /** Runs as a pool is picked: one that throws is the control plane failing the read. */
   @volatile var picking: () => Unit = () => ()
@@ -38,9 +45,9 @@ final class TestExports(audit: ExportAudit, cfg: ExportConfig = ExportConfig(ena
 
   val service = new ExportService(
     cfg,
-    store,
+    served,
     new ExportRunner(
-      store,
+      served,
       (_, _, sql) => if sql.contains(TestExports.Held) then IO.never else TestExports.rowsOf(sql),
       _ => objects,
       new ManagerExportWriter(temp),
@@ -49,7 +56,7 @@ final class TestExports(audit: ExportAudit, cfg: ExportConfig = ExportConfig(ena
         _ => Some(true),
         _ => true,
         _ => true,
-        store.destinationById
+        served.destinationById
       ),
       audit,
       (c, _) => admits(c),

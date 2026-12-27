@@ -71,11 +71,11 @@ object ExportEndpoints:
       .in("export" / "list")
       .description(
         "Your own exports, newest first; with `tenant` (its id), every export of a tenant you " +
-          "administer. `limit` is 1 to 200, 50 by default. A long statement is cut to its start " +
-          "and marked with `sqlTruncated`: /api/export/get answers it whole. A token limited to " +
-          "some data lists only the exports it started itself. `enabled` says whether exports " +
-          "are on. 403 tenant_forbidden: you do not administer that tenant. 404 " +
-          "tenant_not_found. 503 store_unavailable: try again."
+          "administer. `limit` is 50 by default, and one outside 1 to 200 is read as the nearest " +
+          "bound. A long statement is cut to its start and marked with `sqlTruncated`: " +
+          "/api/export/get answers it whole. A token limited to some data lists only the exports " +
+          "it started itself. `enabled` says whether exports are on. 403 tenant_forbidden: you do " +
+          "not administer that tenant. 404 tenant_not_found. 503 store_unavailable: try again."
       )
       .in(jsonBody[ExportListRequest])
       .in(authToken)
@@ -120,8 +120,9 @@ object ExportEndpoints:
     base.post
       .in("export" / "destinations")
       .description(
-        "The export destinations of your own tenant, by name. No key is shown: `accessKeyId` is " +
-          "left empty. 503 store_unavailable: try again."
+        "The export destinations of your own tenant, by name. `accessKeyId` and `createdBy` are " +
+          "always left empty here: they are for the tenant's administrators, on " +
+          "/api/tenant/export-destination/list. 503 store_unavailable: try again."
       )
       .in(jsonBody[ExportDestinationsRequest])
       .in(authToken)
@@ -181,7 +182,8 @@ object ExportEndpoints:
           "is. An empty `region`, `endpoint` or `urlStyle` clears it, and so does a `maxBytes` " +
           "of 0. 400 secret_required: a change of the location, endpoint, region, URL style or " +
           "key id sends the secret again. 400 destination_unreachable: the keys could not write " +
-          "under the folder. 403 tenant_forbidden: you do not administer that tenant. 404 " +
+          "under the folder. 400 managed_bucket: the folder lies in the server's own storage. " +
+          "403 tenant_forbidden: you do not administer that tenant. 404 " +
           "tenant_not_found. 404 destination_not_found. 409 destination_changed: someone else " +
           "changed it meanwhile, read it again and retry. 409 data_path_taken: the folder lies " +
           "at, under or above a database's data folder. 503 deny_set_unavailable, store_failed " +

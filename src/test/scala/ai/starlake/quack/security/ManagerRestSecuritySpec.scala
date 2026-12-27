@@ -1,6 +1,7 @@
 // src/test/scala/ai/starlake/quack/security/ManagerRestSecuritySpec.scala
 package ai.starlake.quack.security
 
+import ai.starlake.quack.ManagedObjectStoreConfig
 import ai.starlake.quack.RestLimitsConfig
 import ai.starlake.quack.edge.{BoundedBody, ConnectionBudget}
 import ai.starlake.quack.model.{Pool, RoleDistribution, TenantDb, TenantDbKind}
@@ -14,7 +15,7 @@ import ai.starlake.quack.ondemand.branch.{
   ZeroRowsMergeExecutor
 }
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
-import ai.starlake.quack.ondemand.exports.{ExportAudit, TestExports}
+import ai.starlake.quack.ondemand.exports.{ExportAudit, ExportJob, TestExports}
 import ai.starlake.quack.ondemand.state.PoolPermission
 import ai.starlake.quack.ondemand.telemetry.AuditRecorder
 import cats.effect.IO
@@ -412,6 +413,7 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
         .downArray
       offered.get[String]("name") shouldBe Right("finance")
       offered.get[Option[String]]("accessKeyId") shouldBe Right(None)
+      offered.get[Option[String]]("createdBy") shouldBe Right(None)
       val id = answered(
         "/api/export/start",
         """{"database":"acme_main","sql":"SELECT 1 AS x","destination":"finance"}""",
@@ -440,6 +442,60 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
           contain("admin_required")
       val (last, body) = managed.last
       answered(last, body, admin)
+    finally
+      h.shutdown()
+      exports.close()
+  }
+
+  it should "answer a download link whole where it masks the managed bucket (R7)" in {
+    val fix     = SecurityFixtures.freshStore()
+    val exports = new TestExports(ExportAudit.over(AuditRecorder.noop))
+    val h       = ManagerServerHarness.boot(
+      fix.store,
+      // The operator's bucket on the very endpoint of the tenant's destination.
+      managedStore = Some(
+        ManagedObjectStoreConfig(
+          enabled = true,
+          endpoint = "https://fake.invalid",
+          bucket = "qod-managed",
+          accessKeyId = "AKOPERATOR",
+          secretAccessKey = "SKOPERATOR"
+        )
+      ),
+      exportsOf = Some((sup, callers, audit) =>
+        new ExportHandlers(exports.service, callers, sup, identity, audit)
+      )
+    )
+    val tenant = Some(SecurityFixtures.TenantId)
+    def answered(path: String, body: String, session: String): io.circe.ACursor =
+      val r = post(h.httpClient, s"${h.baseUrl}$path", body, apiKey = Some(session))
+      withClue(s"$path body: ${r.body()}")(r.statusCode() shouldBe 200)
+      parse(r.body()).toOption.get.hcursor
+    try
+      val bob =
+        h.mintToken(SecurityFixtures.BobUsername, SecurityFixtures.BobPassword, tenant = tenant)
+      answered(
+        "/api/tenant/export-destination/add",
+        s"""{"tenant":"${SecurityFixtures.TenantId}","name":"finance",""" +
+          """"location":"s3://exports/finance/","accessKeyId":"AKIAEXP",""" +
+          """"secretAccessKey":"exp-sekr3t"}""",
+        h.mintToken(SecurityFixtures.AliceUsername, SecurityFixtures.AlicePassword, tenant = tenant)
+      )
+      val id = answered(
+        "/api/export/start",
+        """{"database":"acme_main","sql":"SELECT 1 AS x","destination":"finance"}""",
+        bob
+      ).downField("job").get[String]("id").toOption.get
+      val job = exports.awaitEnd(id)
+      answered("/api/export/link", s"""{"id":"$id"}""", bob).get[String]("url") shouldBe
+        Right(s"https://fake.invalid/${job.key}?expires=900")
+      // The masking is on for these very answers: a location in the operator's bucket is rewritten.
+      val inside =
+        job.copy(id = ExportJob.newId(), location = "s3://qod-managed/acme_main-0123abcd/x.csv")
+      exports.store.insertJob(inside) shouldBe true
+      answered("/api/export/get", s"""{"id":"${inside.id}"}""", bob)
+        .downField("job")
+        .get[String]("location") shouldBe Right("s3://managed-storage/acme_main-0123abcd/x.csv")
     finally
       h.shutdown()
       exports.close()

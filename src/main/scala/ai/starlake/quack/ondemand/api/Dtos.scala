@@ -889,7 +889,7 @@ final case class ExportStartRequest(
 final case class ExportIdRequest(id: String)
 
 /** `POST /api/export/list`: the caller's own exports, or with `tenant` (its id) every export of a
-  * tenant they administer. `limit` is read within 1 to 200.
+  * tenant they administer. A `limit` outside 1 to 200 is read as the nearest bound.
   */
 final case class ExportListRequest(tenant: Option[String] = None, limit: Int = 50)
 
@@ -954,6 +954,7 @@ final case class ExportDestinationDto(
     secretSet: Boolean,
     createdAt: java.time.Instant,
     updatedAt: java.time.Instant,
+    /** An admin's login name, shown where `accessKeyId` is: never to a tenant user. */
     createdBy: Option[String]
 )
 
