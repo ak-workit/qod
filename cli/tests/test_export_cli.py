@@ -336,6 +336,17 @@ def test_wait_reads_again_after_a_lost_connection_and_a_503(runner, clock):
     assert result.stderr.count("trying again") == 2
 
 
+@respx.mock
+def test_waits_warning_moves_nothing_on_the_terminal(runner, clock):
+    _route("/api/export/start", _ok(_job()))
+    hostile = "\x1b]0;title\x07\r\x9b2J"
+    _route("/api/export/get", _refused(503, "busy", f"no {hostile}"), _ok(_job("succeeded")))
+    result = runner.invoke(app, [*START, "--wait"])
+    assert result.exit_code == 0, result.output
+    assert not any(c in result.stderr for c in "\x1b\x07\r\x9b")
+    assert r"(503 busy: no \x1b]0;title\x07\x0d\x9b2J); trying again" in result.stderr
+
+
 @pytest.mark.parametrize("status,code", [(401, "unauthorized"), (403, "tenant_forbidden")])
 @respx.mock
 def test_wait_ends_when_the_export_can_no_longer_be_read(runner, clock, status, code):

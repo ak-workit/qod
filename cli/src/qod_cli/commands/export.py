@@ -8,7 +8,7 @@ from pathlib import Path
 
 import typer
 
-from ..output import print_fields, print_rows, show
+from ..output import print_fields, print_rows, show, visible_lines
 from ..registry import covers
 from ..rest import ApiError, RestClient
 from ._run import call, call_once, print_error
@@ -170,7 +170,9 @@ def _wait(ctx: typer.Context, answer: dict, seconds: int) -> None:
                     why = f"no longer waiting; export {export_id} may still be running: {look}"
                     break
                 if failed is None:
-                    typer.echo(f"warning: cannot read the export now ({exc}); trying again", err=True)
+                    warning = f"warning: cannot read the export now ({exc}); trying again"
+                    for line in visible_lines(warning):
+                        typer.echo(line, err=True)
                 failed = exc
         else:
             code = 0 if _job(answer)["status"] == "succeeded" else 1
