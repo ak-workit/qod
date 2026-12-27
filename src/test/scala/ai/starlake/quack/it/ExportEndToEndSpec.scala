@@ -22,8 +22,8 @@ import scala.util.{Try, Using}
 /** Query exports (issue 495) against a real manager booted in-process ([[AuthzStack]]), a live node
   * and a SeaweedFS store: a user under a mask and a row policy exports through a read-only token,
   * and through their session, and downloads exactly what their own SELECT shows, as CSV and as
-  * Parquet. A token's row limit, a write, a cancel, a revoked token and a manager that stops
-  * publish nothing. Nothing on the way is a test double.
+  * Parquet. A token's row limit, a write, a cancel, a revoked token, a disabled user and a manager
+  * that stops publish nothing. Nothing on the way is a test double.
   *
   * Every test CANCELS (never fails) on Windows, without the test Postgres, without a qod-node build
   * (`QOD_NODE_BIN`) or without `weed` (`QOD_DEMO_WEED_BIN` or PATH). A setup step that fails for
@@ -151,17 +151,37 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       )
     field(created, "name")
 
-  private def mint(name: String, axes: (String, Json)*): Token =
+  private def mint(name: String, axes: (String, Json)*): Token = mintAs(session, name, axes*)
+
+  private def mintAs(owner: String, name: String, axes: (String, Json)*): Token =
     val made = stack.post(
       "/api/auth/pat/create",
       obj((Seq("name" -> s(s"$name-$run"), "verbCeiling" -> s("RO")) ++ axes)*),
-      token = session
+      token = owner
     )
     Token(field(made, "id"), field(made, "token"))
 
+  /** A user of acme's who reads `orders` and connects to every pool, by id. */
+  private def user(name: String): String =
+    val made = stack.post(
+      "/api/user/create",
+      obj(
+        "tenant"   -> s(Acme),
+        "username" -> s(name),
+        "password" -> s(Pw),
+        "roles"    -> Json.arr(s("reader")),
+        "groups"   -> Json.arr(s("qod_all_pools"))
+      )
+    )
+    field(made, "id")
+
   /** A destination of acme's, the folder `folder` of the bucket. */
   private def destination(name: String, folder: String): Unit =
-    stack.post(
+    val (status, body) = addDestination(name, folder)
+    withClue(s"$body: ")(status shouldBe 200)
+
+  private def addDestination(name: String, folder: String): (Int, String) =
+    stack.postStatus(
       "/api/tenant/export-destination/add",
       obj(
         "tenant"          -> s(Acme),
@@ -229,16 +249,7 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       "/api/role/row-policy/create",
       obj((table ++ Seq("name" -> s("own_rows"), "predicateSql" -> s("o_owner = 'alice'")))*)
     )
-    stack.post(
-      "/api/user/create",
-      obj(
-        "tenant"   -> s(Acme),
-        "username" -> s("alice"),
-        "password" -> s(Pw),
-        "roles"    -> Json.arr(s("reader")),
-        "groups"   -> Json.arr(s("qod_all_pools"))
-      )
-    )
+    user("alice")
     destination("out", Acme)
     session = stack.login(Some(Acme), "alice", Pw)
     token = mint("export-ro")
@@ -274,10 +285,10 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     withClue(s"$body: ")(status shouldBe 200)
     field(body, "job", "id")
 
-  /** Runs `act` while export `id` runs, which it still does after. */
-  private def whileRunning(id: String)(act: => Unit): Unit =
+  /** Runs `act` while export `id` runs, which it still does after, as credential `as` reads it. */
+  private def whileRunning(id: String, as: String = session)(act: => Unit): Unit =
     def status =
-      field(stack.post("/api/export/get", obj("id" -> s(id)), token = session), "job", "status")
+      field(stack.post("/api/export/get", obj("id" -> s(id)), token = as), "job", "status")
     status shouldBe "running"
     act
     status shouldBe "running"
@@ -450,6 +461,21 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     nothingSince(before)
   }
 
+  it should "publish nothing once its user was disabled while it ran" in {
+    val carol = user("carol")
+    // A token: a session would end with its account, and be what the last checks name.
+    val own  = mintAs(stack.login(Some(Acme), "carol", Pw), "export-carol")
+    val root = stack.login(None, "admin", "admin")
+    val id   = started(Outlasting, as = own.value)
+    whileRunning(id, as = root) {
+      stack.post("/api/user/update", obj("id" -> s(carol), "enabled" -> Json.False))
+    }
+    val job = awaitEnd(id, as = root)
+    (field(job, "status"), field(job, "errorCode")) shouldBe (("failed", "account_disabled"))
+    weed.keys(Bucket, s"$Acme/carol/") shouldBe Nil
+    weed.uploads(Bucket, s"$Acme/carol/") shouldBe Nil
+  }
+
   it should "publish nothing once its destination was moved while it ran" in {
     val (from, to) = (s"$Acme-from", s"$Acme-to")
     destination("moving", from)
@@ -475,7 +501,32 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     }
   }
 
-  it should "give no link to a file that was deleted from its bucket" in {
+  "a destination" should "never lie at, under or above a database's data folder" in {
+    val held = s"$Acme-held"
+    stack.catalogDatabases += database(
+      "held",
+      "kind"        -> s("ducklake"),
+      "dataPath"    -> s(s"s3://$Bucket/$held/data/"),
+      "objectStore" -> Json.obj(
+        "s3_access_key_id"     -> s(WeedStore.Key),
+        "s3_secret_access_key" -> s(WeedStore.Secret),
+        "s3_endpoint"          -> s(weed.endpoint),
+        "s3_region"            -> s("us-east-1"),
+        "s3_url_style"         -> s("path")
+      )
+    )
+    List(s"$held/data", s"$held/data/exports", held).foreach { folder =>
+      val (status, body) = addDestination("in-the-way", folder)
+      withClue(s"$folder: ") {
+        (status, parse(body).toOption.map(field(_, "error"))) shouldBe
+          ((409, Some("data_path_taken")))
+      }
+    }
+    // Beside it is no overlap, whatever the names share.
+    destination("beside", s"$held/data-exports")
+  }
+
+  "an export" should "give no link to a file that was deleted from its bucket" in {
     val job  = exported(Orders)
     val byId = obj("id" -> s(field(job, "id")))
     csv(job) shouldBe Visible
