@@ -2579,7 +2579,9 @@ object Main extends IOApp with LazyLogging:
           managedBucket =
             Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket)
         ),
-        audit = auditRecorder
+        audit = auditRecorder,
+        // Wired like `poolActivity.sink`, for the same reason.
+        touch = if mgrCfg.hibernation.enabled then poolActivity.touch else _ => ()
       )
       // restCaller reads a session JWT only, so a token is always the PAT or the grant it is, with
       // its restriction and id.

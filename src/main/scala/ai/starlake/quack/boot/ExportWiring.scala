@@ -43,7 +43,11 @@ final class ExportWiring(
     grant: String => Option[OAuthGrantStore.Grant],
     dataFolders: () => Either[String, List[String]],
     limits: ExportDestinationRules.Limits,
-    audit: AuditRecorder
+    audit: AuditRecorder,
+    /** Notes that a pool is in use, for the hibernation sweep (`PoolActivity.touch`). Must keep
+      * nothing while that sweep is off, as it alone empties what it keeps.
+      */
+    touch: PoolKey => Unit
 ):
   private val exportAudit = ExportAudit.over(audit)
 
@@ -74,7 +78,8 @@ final class ExportWiring(
         destinationNow = store.destinationById
       ),
       exportAudit,
-      poolAdmits
+      poolAdmits,
+      touch
     ),
     ExportService.Deps(
       isLoneRead = isLoneRead,

@@ -116,7 +116,8 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
       grant = _ => None,
       dataFolders = () => Right(Nil),
       limits = ExportDestinationRules.Limits(Nil, 1L << 20, 0, None),
-      audit = AuditRecorder.noop
+      audit = AuditRecorder.noop,
+      touch = _ => ()
     )
     val asked = wiring.service
       .submit(
@@ -154,4 +155,6 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
     includes("new ai.starlake.quack.mcp.McpExportTools(exportHandlers, credentialScopes.mcpScopeOf")
     includes("stopExports = exportWiring.service.stopAll,")
     includes("oaFiber.traverse_(_.cancel) *> ExportWiring.stopSweep(exFiber) *>")
+    // Only the hibernation sweep empties what a touch keeps.
+    includes("touch = if mgrCfg.hibernation.enabled then poolActivity.touch else _ => ()")
   }

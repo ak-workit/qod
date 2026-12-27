@@ -112,6 +112,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       writer: Option[ExportWriter] = None,
       retryPause: FiniteDuration = 10.millis,
       stopBound: FiniteDuration = 50.seconds,
+      endBound: FiniteDuration = 50.seconds,
+      touch: PoolKey => Unit = _ => (),
       opened: ExportObjectStore => ExportObjectStore = identity
   ):
     val store         = new InMemoryExportStore
@@ -162,6 +164,7 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       recheck = recheck,
       audit = new ExportAudit(e => events.synchronized { events += e; () }),
       poolAdmits = (_, _) => admits(),
+      touch = touch,
       heartbeat = heartbeat,
       retryPause = retryPause,
       checkBound = checkBound,

@@ -63,6 +63,7 @@ final class TestExports(
       ),
       audit,
       (c, _) => admits(c),
+      _ => (),
       heartbeat = 50.millis,
       retryPause = 10.millis
     ),

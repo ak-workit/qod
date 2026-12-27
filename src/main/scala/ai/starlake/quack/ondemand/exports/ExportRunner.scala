@@ -70,6 +70,10 @@ final class ExportRunner(
       * ([[ExportRecheck.Unavailable]]).
       */
     poolAdmits: (ExecCaller, PoolKey) => Boolean,
+    /** Notes that the pool is in use, on every heartbeat of a run: an answer may be read for longer
+      * than the pool's idle window, whose sweep sees a statement only as it starts.
+      */
+    touch: PoolKey => Unit,
     heartbeat: FiniteDuration = 10.seconds,
     retryPause: FiniteDuration = 1.second,
     checkBound: FiniteDuration = ExportRunner.CheckBound,
@@ -89,7 +93,7 @@ final class ExportRunner(
       settled <- Ref.of[IO, Option[ExportOutcome]](None)
       ended   <- Deferred[IO, ExportOutcome]
       outcome <- IO.uncancelable { poll =>
-        beats(id, ended).start.flatMap { beating =>
+        beats(task, ended).start.flatMap { beating =>
           val work = IO
             .race(attempts(task, settled), IO.race(ended.get, stop).map(_.merge))
             .map(_.merge)
@@ -106,17 +110,20 @@ final class ExportRunner(
 
   /** The heartbeat, until it is cancelled or the job no longer runs. A cancel another replica asked
     * for, or a job the sweep reaped, completes `ended`. A beat that cannot be written is logged and
-    * the job goes on; the sweep decides.
+    * the job goes on; the sweep decides. Each also keeps the pool in use (`touch`), whatever the
+    * control plane then answers.
     */
-  private def beats(id: String, ended: Deferred[IO, ExportOutcome]): IO[Unit] =
-    IO.sleep(heartbeat) >> IO.blocking(store.heartbeat(id)).attempt.flatMap {
-      case Right(ExportStore.Beat.Running(cancel)) =>
-        IO.whenA(cancel)(ended.complete(ExportOutcome.Cancelled).void) >> beats(id, ended)
-      case Right(ExportStore.Beat.Gone) => ended.complete(ExportOutcome.ReplicaLost).void
-      case Left(t)                      =>
-        IO(log.warn(s"export $id: heartbeat not written: ${t.getClass.getName}")) >>
-          beats(id, ended)
-    }
+  private def beats(task: ExportTask, ended: Deferred[IO, ExportOutcome]): IO[Unit] =
+    val id = task.job.id
+    IO.sleep(heartbeat) >> IO(touch(task.pool)).attempt >>
+      IO.blocking(store.heartbeat(id)).attempt.flatMap {
+        case Right(ExportStore.Beat.Running(cancel)) =>
+          IO.whenA(cancel)(ended.complete(ExportOutcome.Cancelled).void) >> beats(task, ended)
+        case Right(ExportStore.Beat.Gone) => ended.complete(ExportOutcome.ReplicaLost).void
+        case Left(t)                      =>
+          IO(log.warn(s"export $id: heartbeat not written: ${t.getClass.getName}")) >>
+            beats(task, ended)
+      }
 
   /** Records the job's end, over a short outage of the control plane ([[EndTries]]), then audits
     * it, unless the row had already ended: the sweep that ended it audited it. A write that failed

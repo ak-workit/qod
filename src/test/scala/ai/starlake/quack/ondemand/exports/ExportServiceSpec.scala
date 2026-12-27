@@ -128,6 +128,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       new ExportRecheck(_ => true, _ => Some(true), _ => true, _ => true, store.destinationById),
       audit,
       (c, _) => admits(c),
+      _ => (),
       heartbeat = 50.millis,
       retryPause = 10.millis
     )
