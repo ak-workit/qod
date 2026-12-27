@@ -52,10 +52,11 @@ function withMore(e: unknown, more: string): ApiError {
 }
 
 /** Whether a write that failed as `e` may have reached the manager and been done. The manager's own
-  * 503 names a code and says that nothing was done; a proxy's names none. */
+  * 503 names a code and says that nothing was done, but for the one of a control plane that did not
+  * answer: the write's commit may have landed. A proxy's names none. */
 function mayBeDone(e: unknown): boolean {
   if (!(e instanceof ApiError)) return true;
-  return e.status >= 500 && (e.status !== 503 || e.code === undefined);
+  return e.status >= 500 && (e.status !== 503 || e.code === undefined || e.code === 'store_unavailable');
 }
 
 /** The error to show for a write that failed as `e`: with `unknown` after it when the write may be
@@ -83,7 +84,7 @@ export async function exportAgain(id: string, calls: {
 }
 
 /** The refusals of a link that leave the file at its location, where the user's own tools may read it. */
-const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'file_unreadable'];
+const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'destination_not_allowed', 'file_unreadable'];
 
 /** Downloads the file of `j` through a link made for this one click. `go` navigates in place, which
   * no popup blocker sees. The page stays because the manager looked at the file before it made the

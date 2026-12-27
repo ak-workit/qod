@@ -98,8 +98,10 @@ describe('exportAgain', () => {
     const may = /The manager did not say whether the export started: look at this list before you run it again\.$/;
     await expect(refused(new TypeError('Failed to fetch'))).rejects.toThrow(may);
     await expect(refused(new ApiError(502, 'Bad Gateway'))).rejects.toThrow(may);
-    // A proxy's 503 names no code; the manager's own does, and says why nothing started.
+    // A proxy's 503 names no code; the manager's own does, and says why nothing started, but for the
+    // one of a control plane that did not answer.
     await expect(refused(new ApiError(503, 'Service Unavailable'))).rejects.toThrow(may);
+    await expect(refused(new ApiError(503, 'the control plane is down', 'store_unavailable'))).rejects.toThrow(may);
   });
 });
 
@@ -119,7 +121,7 @@ describe('downloadExport', () => {
   it('says where the file is when no link to it can be made', async () => {
     expect(await refused(new ApiError(409, 'the destination gives no download links', 'links_off')))
       .toContain('the destination gives no download links. The file is at s3://b/f/alice/x.csv.');
-    for (const code of ['destination_changed', 'file_unreadable']) {
+    for (const code of ['destination_changed', 'destination_not_allowed', 'file_unreadable']) {
       expect(await refused(new ApiError(409, 'no link', code))).toContain('no link. The file is at s3://b/f/alice/x.csv.');
     }
   });
