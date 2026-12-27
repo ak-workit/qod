@@ -268,7 +268,7 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
       )
       val e = intercept[RuntimeException](upload(root, plan(ExportFormat.Parquet), reader))
       e shouldBe theSameInstanceAs(lost)
-      // The removal failed (for any user but root, who removes it all), and said nothing.
+      // The removal failed (for any user but root, who removes it all), which is only a warning.
       if refuses then entries(root).size shouldBe 1
   }
 
