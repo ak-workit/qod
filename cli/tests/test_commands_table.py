@@ -797,6 +797,32 @@ CASES = [
         {},
         {"tenant": "acme", "pool": "bi", "user": "alice", "sql": "SELECT * FROM orders"},
     ),
+    (["export", "get", "exp-" + "a" * 32], "POST", "/api/export/get", {}, {"id": "exp-" + "a" * 32}),
+    (["export", "list"], "POST", "/api/export/list", {}, {"limit": 50}),
+    (
+        ["export", "list", "--tenant", "acme", "--limit", "5"],
+        "POST",
+        "/api/export/list",
+        {},
+        {"tenant": "acme", "limit": 5},
+    ),
+    (["export", "cancel", "exp-" + "a" * 32], "POST", "/api/export/cancel", {}, {"id": "exp-" + "a" * 32}),
+    (["export", "link", "exp-" + "a" * 32], "POST", "/api/export/link", {}, {"id": "exp-" + "a" * 32}),
+    (["export", "destinations"], "POST", "/api/export/destinations", {}, {}),
+    (
+        ["tenant", "export-destination", "list", "acme"],
+        "POST",
+        "/api/tenant/export-destination/list",
+        {},
+        {"tenant": "acme"},
+    ),
+    (
+        ["tenant", "export-destination", "remove", "acme", "finance"],
+        "POST",
+        "/api/tenant/export-destination/remove",
+        {},
+        {"tenant": "acme", "name": "finance"},
+    ),
 ]
 
 

@@ -116,6 +116,10 @@ app.add_typer(tenant.app, name="tenant")
 app.add_typer(database.app, name="database")
 app.add_typer(profile.app, name="profile")
 
+from .commands import export  # noqa: E402
+
+app.add_typer(export.app, name="export")
+
 from .commands import node, pool  # noqa: E402
 
 app.add_typer(pool.app, name="pool")

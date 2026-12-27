@@ -9,6 +9,13 @@ from ..output import render
 from ..rest import ApiError, RestClient
 
 
+def print_error(exc: ApiError) -> None:
+    """The error and the manager's suggested fixes, on stderr."""
+    typer.echo(f"error: {exc}", err=True)
+    for line in action_lines(exc.actions, (exc.details or {}).get("server")):
+        typer.echo(line, err=True)
+
+
 def call(
     ctx: typer.Context,
     method: str,
@@ -26,9 +33,7 @@ def call(
             method, path, params=params, body=body, text=text, **extra
         )
     except ApiError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        for line in action_lines(exc.actions, (exc.details or {}).get("server")):
-            typer.echo(line, err=True)
+        print_error(exc)
         raise typer.Exit(1)
     if not quiet:
         render(data, ctx.obj.json_output)
