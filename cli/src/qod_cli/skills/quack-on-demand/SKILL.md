@@ -1042,10 +1042,12 @@ With exports on, the temporary folder must be an absolute path to an existing fo
 write in, on a file system that has file locks. The manager refuses to boot otherwise, or with a
 number out of range.
 
-Only Parquet uses the temporary folder: a CSV goes up from memory, 8 MiB at a time. Size the folder
-at `QOD_EXPORT_MAX_CONCURRENT` x `QOD_EXPORT_MAX_BYTES`, plus what DuckDB spills while it writes,
-and put it on a disk: where `/tmp` is a tmpfs, the files take memory. Each running Parquet export
-also takes up to 256 MB of memory outside the JVM's heap. In Docker, a volume the image's user can
+Only Parquet uses the temporary folder. Size the folder at `QOD_EXPORT_MAX_CONCURRENT` x
+`QOD_EXPORT_MAX_BYTES`, plus what DuckDB spills while it writes, and put it on a disk: where `/tmp`
+is a tmpfs, the files take memory. Each running Parquet export also takes up to 256 MB of memory
+outside the JVM's heap. A CSV is written in the heap: a row near a CSV's limits (16 MiB, or 500,000
+values inside lists, structs and maps) can take up to about 450 MiB of it while it is written, so
+size the heap for `QOD_EXPORT_MAX_CONCURRENT` of them. In Docker, a volume the image's user can
 write in:
 
 ```bash
