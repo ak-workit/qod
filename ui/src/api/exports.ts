@@ -87,9 +87,10 @@ export async function exportAgain(id: string, calls: {
 const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'destination_not_allowed', 'file_unreadable'];
 
 /** Downloads the file of `j` through a link made for this one click. `go` navigates in place, which
-  * no popup blocker sees. The page stays because the manager looked at the file before it made the
-  * link: the store then answers an attachment, never an error page in the console's place. Whoever
-  * holds a link can use it, so it goes nowhere else. */
+  * no popup blocker sees. The page stays, as the store answers an attachment: the manager looked at
+  * the file before it made the link. An error page can still take the console's place, the browser's
+  * own when it cannot reach the endpoint the manager reached, or the store's when the file or the
+  * keys' right to read it went meanwhile. Whoever holds a link can use it, so it goes nowhere else. */
 export async function downloadExport(j: ExportJob, calls: {
   exportLink: (id: string) => Promise<ExportLinkResponse>;
 }, go: (url: string) => void): Promise<void> {

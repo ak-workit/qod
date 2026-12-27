@@ -165,6 +165,7 @@ export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClo
             <span className="subtle">
               {!before && "By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC). "}
               0 for no links. Anyone holding a link downloads the file until it expires.
+              Set 0 when your users' browsers cannot reach the endpoint.
             </span>
           </label>
         </div>
@@ -282,8 +283,9 @@ export function ExportDestinationsSection({ tenant }: { tenant: string }) {
       </div>
       <p className="subtle">
         The object-store folders this tenant's query exports go to, each with keys that may write there, and read
-        there for download links. A folder never lies in, under or above a database's data folder. Published files are
-        never deleted: set a lifecycle rule on the bucket, for incomplete multipart uploads too.
+        there for download links. A folder at, under or above a database's data folder is refused. Never place a
+        database there later. Published files are never deleted: set a lifecycle rule on the bucket, for incomplete
+        multipart uploads too.
       </p>
       {notice && <div className="subtle" role="status">{notice}</div>}
       <DestinationsBody

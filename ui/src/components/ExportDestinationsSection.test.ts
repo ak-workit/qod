@@ -127,6 +127,10 @@ describe('DestinationEditor', () => {
     // The life of an edit's links is the one it shows, whatever the default.
     expect(seen(editor(dest, destinationForm(dest)))).not.toContain('By default 900');
     expect(seen(editor(dest, destinationForm(dest)))).toContain('0 for no links.');
+    for (const before of [null, dest]) {
+      expect(seen(editor(before, EMPTY_DESTINATION_FORM)))
+        .toContain("until it expires. Set 0 when your users' browsers cannot reach the endpoint.");
+    }
     expect(seen(editor(null, { ...EMPTY_DESTINATION_FORM, maxBytes: '3145728' }))).toContain('3.0 MiB');
   });
   it('is off while a save runs, and shows its error', () => {
