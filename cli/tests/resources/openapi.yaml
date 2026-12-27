@@ -8509,7 +8509,9 @@ paths:
     post:
       description: 'Change an export destination of a tenant you administer; a field
         left out stays as it is. An empty `region`, `endpoint` or `urlStyle` clears
-        it, and so does a `maxBytes` of 0. 400 secret_required: a change of the location,
+        it, and so does a `maxBytes` of 0. After any change, one that leaves every
+        field as it was included, an export still running there publishes nothing,
+        unless it was already completing. 400 secret_required: a change of the location,
         endpoint, region, URL style or key id sends the secret again. 400 destination_unreachable:
         the keys could not write under the folder. 400 managed_bucket: the folder
         lies in the server''s own storage. 403 tenant_forbidden: you do not administer
