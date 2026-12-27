@@ -6,7 +6,7 @@ import httpx
 import typer
 
 from ..fix_actions import action_lines
-from ..output import render
+from ..output import render, visible_lines
 from ..rest import ApiError, RestClient
 
 # Nothing was sent: no connection, or an address no request can go to.
@@ -14,9 +14,9 @@ _NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx
 
 
 def print_error(exc: ApiError) -> None:
-    """The error and the manager's suggested fixes, on stderr."""
-    typer.echo(f"error: {exc}", err=True)
-    for line in action_lines(exc.actions, (exc.details or {}).get("server")):
+    """The error and the manager's suggested fixes, on stderr. Either can quote another user's text."""
+    fixes = action_lines(exc.actions, (exc.details or {}).get("server"))
+    for line in visible_lines("\n".join([f"error: {exc}", *fixes])):
         typer.echo(line, err=True)
 
 

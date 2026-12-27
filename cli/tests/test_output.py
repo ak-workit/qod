@@ -58,9 +58,10 @@ def test_brackets_in_a_plain_list_print_unchanged(capsys):
 
 
 # ESC (a colour, a title), BEL, a lone CR (it writes over the line) and CSI, a C1 character that
-# some terminals read as ESC [.
-HOSTILE = "a\x1b[31mb\x07c\rd\x9b2Je"
-HOSTILE_SHOWN = "a\\x1b[31mb\\x07c\\x0dd\\x9b2Je"
+# some terminals read as ESC [; then two that make a terminal show the letters after them in another
+# order than they are.
+HOSTILE = "a\x1b[31mb\x07c\rd\x9b2Je\u202ef\u2066g"
+HOSTILE_SHOWN = "a\\x1b[31mb\\x07c\\x0dd\\x9b2Je\\u202ef\\u2066g"
 
 
 def test_print_fields_shows_control_characters_as_escapes(capsys):
@@ -75,9 +76,15 @@ def test_print_fields_shows_control_characters_as_escapes(capsys):
 
 
 def test_print_rows_shows_control_characters_as_escapes_and_keeps_one_line_a_row(capsys):
-    print_rows([{"user": HOSTILE + "\nf", "id": 1}], ["user", "id"])
+    # A tab would move the row's other cells out of their columns.
+    print_rows([{"user": HOSTILE + "\nh\ti", "id": 1}], ["user", "id"])
     head, row = capsys.readouterr().out.splitlines()
-    assert row.split() == [HOSTILE_SHOWN + "\\x0af", "1"]
+    assert row.split() == [HOSTILE_SHOWN + "\\x0ah\\x09i", "1"]
+
+
+def test_letters_of_a_right_to_left_language_stay_as_they_are(capsys):
+    print_fields({"name": "\u05e9\u05dc\u05d5\u05dd \u200f\u0645\u0631\u062d\u0628\u0627"})
+    assert capsys.readouterr().out == "name  \u05e9\u05dc\u05d5\u05dd \u200f\u0645\u0631\u062d\u0628\u0627\n"
 
 
 @pytest.mark.parametrize("as_json", [True, False])

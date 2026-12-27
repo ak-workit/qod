@@ -475,6 +475,26 @@ def test_another_users_text_moves_nothing_on_an_admins_terminal(runner):
 
 
 @respx.mock
+def test_a_refusal_that_quotes_another_users_text_moves_nothing_on_the_terminal(runner):
+    hostile = "\x1b]0;title\x07\r\x9b2J\u202e"
+    fix = {"where": "manager", "command": "do" + hostile}
+    refused = httpx.Response(
+        409, json={"error": "refused", "message": f"no {hostile}\nand why", "actions": [fix]}
+    )
+    _route("/api/export/get", refused)
+    result = runner.invoke(app, ["export", "get", ID])
+    assert result.exit_code == 1
+    shown = r"\x1b]0;title\x07\x0d\x9b2J\u202e"
+    # A message of several lines keeps them.
+    assert _said(result) == [
+        f"error: 409 refused: no {shown}",
+        "and why",
+        "to fix:",
+        f"  on the manager:  do{shown}",
+    ]
+
+
+@respx.mock
 def test_cancel_shows_the_export_as_it_stands(runner):
     route = _route("/api/export/cancel", _ok(_job()))
     result = runner.invoke(app, ["export", "cancel", ID])
