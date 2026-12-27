@@ -3,7 +3,7 @@ package ai.starlake.quack.ondemand.api
 import ai.starlake.quack.ExportConfig
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
-import ai.starlake.quack.model.Tenant
+import ai.starlake.quack.model.{Tenant, TenantDb}
 import ai.starlake.quack.ondemand.{ManagerServer, PoolSupervisor}
 import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
@@ -68,7 +68,8 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val sup   = new PoolSupervisor(
       StubQuackBackend.noop(),
       new NodeLoadTracker,
-      counted[ControlPlaneStore](store)
+      counted[ControlPlaneStore](store),
+      defaultMetastore = Map("pgHost" -> "pg.qod.internal", "pgPort" -> "5432")
     )
     sup.restore()
     sup.createTenant(Tenant("acme")).unsafeRunSync()
@@ -716,6 +717,23 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
   }
 
   // ---------------------------------------------------------------- codes
+
+  it should "name QoD's Postgres server to a superuser only" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val said = """connection to server at "pg.qod.internal", port 5432 failed"""
+    val id   = w.exports.failedLike(w.published("alice-tok"), "SELECT 1", "failed", said)
+    def got(token: String)    = ok(w.get(token, id)).job.error
+    def listed(token: String) =
+      ok(w.list(token, Some("acme"))).exports.find(_.id == id).flatMap(_.error)
+    (got("root-tok"), listed("root-tok")) shouldBe ((Some(said), Some(said)))
+    List(got("alice-tok"), got("carol-tok"), listed("carol-tok"))
+      .foreach(_ shouldBe Some(TenantDb.ServerTextWithheld))
+    w.exports.store.job(id).flatMap(_.error) shouldBe Some(said)
+    // The export's own reasons stay as they are.
+    val own = w.exports.failedLike(id, "SELECT 1", "manager_stopped", "the manager stopped")
+    ok(w.get("alice-tok", own)).job.error shouldBe Some("the manager stopped")
+  }
 
   "a refusal" should "keep the service's code, under its status (R12)" in {
     val w = world()
