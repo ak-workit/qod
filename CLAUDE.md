@@ -1121,6 +1121,82 @@ A DuckLake database can be created with `managedStorage: true` (REST `database/c
 
 Every managed create writes a tombstone row in `qodstate_managed_prefix` (Liquibase `0027`); `database/delete` stamps `deleted_at` + `purge_eligible_at` (`+retainDays`, or now with `purgeManagedData: true` / `--purge-managed-data`). `ManagedStoreWiring` (in `boot/`) sweeps due rows every `purgeSweepSec` (60s floor), HA-leader-gated inside `IO.defer`, listing and batch-deleting objects in bounded batches per prefix per tick and stamping `purged_at` when a listing comes back empty; the retained window doubles as the undrop window. The root bucket is created if missing by a boot probe that only ever WARNs. **The managed bucket must have versioning OFF**: on a versioned bucket deletes write delete markers, listings go empty, and the worker stamps a prefix purged while non-current versions keep billing.
 
+### Query exports (issue 495)
+
+A tenant user runs one lone SELECT as themselves, in the background, and the manager writes its
+whole result as one CSV or Parquet file to an object-store folder an admin of their tenant set up
+(`ondemand/exports/`; design: docs/superpowers/specs/2026-12-26-query-export-design.md). Off by
+default: `quack-on-demand.queryExport`, `QOD_EXPORT_*`, checked by `BootPreflight.checkExport`.
+`ExportWiring` (`boot/`) is built whatever the switch says: off refuses new exports only, while past
+jobs stay readable, destinations manageable, and the sweep runs. Surfaces: REST `/api/export/*`
+(`ExportHandlers`; on the profile allowlist, and open to a token with an `RO` ceiling, an export
+being one SELECT) and `/api/tenant/export-destination/*` (`TenantScopeCheck`), MCP `export_query`,
+`get_export` (which carries the link), `list_exports`, `cancel_export`, `list_export_destinations`,
+the CLI's `qod export` and `qod tenant export-destination`, the console's Profile > Exports and
+Tenant > Export destinations. No MCP tool writes a destination, so its keys never pass through an
+agent (`McpCoverageSpec` exclusion).
+
+**One statement, run as its caller.** `ExportService.submit` runs the statement through the routed
+executor `run_sql` uses, with `source` and `edge` `export` and `superuserAdmissible = false`, so the
+grants, masks and row policies are the node's as for any statement, and a superuser cannot export. A
+token's `tools` axis must list `export_query` on every surface, REST and the CLI included. The
+caller carries no `arrivedAt`: each try has a statement limit of its own, which also covers the
+writing and the upload. One running job per user is a partial unique index of `qodstate_export_job`,
+so it holds across replicas; `QOD_EXPORT_MAX_CONCURRENT` is per replica. A CSV streams through
+memory, one 8 MiB part at a time. A Parquet file is written by an in-process DuckDB in a folder of
+its own under `QOD_EXPORT_TEMP_DIR` (`ExportWorkspace`: a lock file held by the live manager tells
+its folders from a dead one's, which boot removes).
+
+**What ends an export** (`ExportRunner`). Nothing it runs is ever interrupted, as an interrupted
+store call reads as a refusal: a stop makes the writer's next read or part throw, then waits.
+- The last checks (`ExportRecheck`: the credential, the account, the pool, the destination, none of
+  them guessed: a reader throws when it cannot read, and never answers "no" for it) and the upload's
+  completion are one uncancelable step, and what it settled stands over a cancel that came
+  meanwhile.
+- A kill or the deadline is read only after the answer was released and before what the writer came
+  to. So a kill that lands after the last row still ends the export `killed`, as history says of its
+  statement, and a kill after the release finds no statement and says so. Keep that order.
+- A completion the store did not confirm is settled by one abort, then a look at the object: there,
+  it is published; absent with the upload gone, nothing was; anything else is `publish_unknown`,
+  never retried. Any other end aborts the upload once. Only `publish_unknown` and `replica_lost` may
+  leave a file at the job's `location`, and their texts say so. Every other end means that nothing
+  was published: a new one must keep that true.
+- A node or store failure that may pass reruns the whole export once. The end is recorded once and
+  audited only by whoever recorded it.
+
+**Heartbeat and sweep.** The runner's heartbeat (10 s) also brings it a cancel asked on another
+replica. The leader's `ExportSweep` (every 30 s) ends a job silent for 60 s as `replica_lost`, but
+only once it has itself led and reached the store without a gap for as long, since after an outage
+every live job reads as silent. It cannot know whether the dead replica completed the upload, so
+its text says that the file may be there, and it aborts that upload once, with one WARN when it
+cannot. A pass also deletes the jobs that ended more than 30 days ago. QoD never deletes a published
+file, and an upload nobody could abort stays until the bucket's lifecycle rule. On shutdown
+(`ShutdownCoordinator`) exports are stopped beside the drain, while the nodes still run
+(`manager_stopped`).
+
+**Who sees what** (`ExportViewer`). A user sees their own jobs; an admin the record of every job of
+the tenants they manage, never a link, which with the cancel is the owner's alone. A token that
+narrows what its owner reads sees, cancels and links only the jobs it made, as a file holds what its
+credential could read. `ExportViewer.onlyTokenOf` is written as what narrows nothing (a verb ceiling
+that covers reads, `dropAdmin`, `stmtTimeoutMs`, the expiry), like `TokenRestriction.dropsAdmin`, so
+a new restriction axis narrows until it is added there on purpose. Admin standing comes from the
+API's view of a token on REST and from MCP's on MCP ("What a scoped token keeps of its owner's
+standing" below).
+
+**Destinations** (`qodstate_export_destination`, Liquibase `0074`, at most 16 per tenant). The
+secret is write-only: no answer (`secretSet`), log line or audit row holds it, and no manifest holds
+a destination or a job (an import leaves the stored ones alone). A change of the location, endpoint,
+region, URL style or key id must send it again, so stored keys go only where they were saved for.
+`ExportDestinationRules` takes the endpoint and key rules of a user's S3 credentials
+(`QOD_USER_S3_ALLOWED_ENDPOINTS`), and wants a folder, never a bucket's root nor the managed bucket;
+one at, under or above any of `LiveLocationRules.dataFolders` is `409 data_path_taken`. The keys are
+proved by a one byte upload that is then aborted. Every update moves `updated_at`, which the last
+checks compare, so any update, one that changes nothing included, ends the exports running there. A
+link is presigned with the destination's current keys, and only once a look with those keys found
+the file: a missing one is `file_gone`, a refused look `file_unreadable`. A refusal quotes the
+store's HTTP status and nothing else it said. Audit: `export.start|finish|fail` in the family
+`data-export`, and `tenant.export-destination.add|update|remove`; no row holds a link.
+
 ### Encryption at rest (create-time, per tenant-db)
 
 `TenantDb.encrypted` (Liquibase `0039`) turns on at-rest encryption for one database. It is
@@ -2553,7 +2629,7 @@ admin routes (`UserHandlers`' self guard, `FederatedSourceHandlers`, audit attri
 guard refuses such a token and both views agree. A handler a non-admin reaches on `/api` must read
 the API's view.
 
-Cookie attributes are configurable: `sessionCookieSecure` (env `QOD_SESSION_COOKIE_SECURE`, default `true`), `sessionCookiePath` (env `QOD_SESSION_COOKIE_PATH`, default `/api` -- override behind a path-rewriting reverse proxy). **Lifetime and the idle timeout.** A session lives at most `QOD_SESSION_MAX_LIFETIME_SEC` (`sessionMaxLifetimeSec`, 8 h; formerly `QOD_SESSION_IDLE_TTL_SEC`, which `checkRetiredSettings` now refuses when non-blank, since ignoring a shortened lifetime would lengthen every session) from its login, the `auth_time` claim. `mintWithScope` answers the canonical token, whose `exp` is that deadline: the login body's, and the one `ssoTicket` hands Starlake. The cookie holds `SessionTokenStore.browserToken` of it: the same claims and jti, `exp` at most `QOD_SESSION_BROWSER_IDLE_SEC` (default 1800, 0 off) away and never past the absolute deadline. The console renews it through `POST /api/auth/refresh` (cookie only, `AuthHandlers.refresh`, through `liveSession` like whoami, not audited; on the profile and staff allowlists), at most once a minute and only on the user's own input (`ui/src/auth/idleSession.ts`: pointer, keyboard, wheel, touch, scroll, and input inside a same-origin framed console link), never on a request a page makes by itself, so a page that polls keeps no unattended session alive; at the deadline it asks whoami (`expiresInSec`), since another tab may have renewed the shared cookie, and on a 401 returns to the login form with a notice. An OIDC console then redirects to its identity provider, whose own session may sign the user straight back in. `SessionTokenStore.canonical` maps any form back to the canonical token byte for byte (HS256 over claims built in one order), so Starlake's back-channel logout, which names a session by its token's SHA-256, gets the hash of the canonical form whichever form the logout presented. `revoke` denylists the jti until the absolute deadline, not the presented form's `exp`, so a logout ends every form. A `qod login` token is the canonical one and has no idle timeout. The secret is resolved by `BootPreflight.withSessionSecret` (over `SessionSecretStore`, `ondemand/state/`) right after the Liquibase apply and before anything reads it: a non-empty (after trim) `QOD_SESSION_JWT_SECRET` wins, is used as given and is never written to the database; otherwise the first boot generates one and stores it in `qodstate_boot_secret` (Liquibase `0049`, row `session_jwt`; Postgres generates the value, 96 hex digits from three `gen_random_uuid()`, at least as strong as `SessionTokenStore.randomSecret()`, so it never travels as a bind parameter that statement logging would record), and every later boot and every HA replica reads it (`INSERT ... ON CONFLICT (name) DO NOTHING` then `SELECT`, so replicas booting together converge on one value). Sessions and password-reset links therefore survive restarts. While a value is configured the stored row is left untouched, so removing the env falls back to it. Boot prints one line naming the source (`from QOD_SESSION_JWT_SECRET (quack-on-demand.auth.management.sessionJwtSecret)`, `generated and stored in the control plane`, `stored in the control plane`), never the value (println, not the logger, so the default ERROR level can't swallow it); `/api/config` shows the configured key only as `(set)` / `(unset)`, and neither manifest export nor telemetry reads the table. Every consumer takes the resolved `mgrCfg`: `SessionTokenStore`, `ResetTokenStore`, the management `OidcStateCodec` and `SqlTokenOidcService`. Rotation: change `QOD_SESSION_JWT_SECRET`, or, for the stored one, `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and restart every replica; either way every session and outstanding reset link dies. Set a value only when another service verifies the sessions: Starflow (`qod start --with-starflow` generates one into the profile, Compose's `SESSION_JWT_SECRET` feeds both `QOD_SESSION_JWT_SECRET` and the `JWT_SECRET_KEY` bearer provider). **Trust boundary (read is not write):** a writer of the control-plane database (the Postgres admin, or anyone holding the control-plane login, nodes that inherit it included) gains nothing new, since it can already rewrite `qodstate_user`. A read-only holder (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) now also gets the management plane: on an install with no `QOD_SESSION_JWT_SECRET` it can forge a superuser session. That comes on top of the credentials the same database already stores, among them: each tenant-db's catalog `pgPassword` and duckdb-file `encryptionKey` (`qodstate_tenant_db.metastore_params`), its object-store keys (`object_store_params`), inline federation secrets (`qodstate_federated_secret.value`), the node-key secret (`qodstate_node_authz`), the manager's bearer to each node's `/quack` endpoint (`qodstate_node.token`), tenant OIDC client secrets (`qodstate_tenant.auth_client_secret`), tenant OPA tokens (`qodstate_tenant.opa_token`) and each user's own S3 keys (`qodstate_user_s3_credential.secret_access_key`, `session_token`). Protect control-plane backups and replicas like the secret itself; when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store: nothing is persisted then, and backups never carry it.
+Cookie attributes are configurable: `sessionCookieSecure` (env `QOD_SESSION_COOKIE_SECURE`, default `true`), `sessionCookiePath` (env `QOD_SESSION_COOKIE_PATH`, default `/api` -- override behind a path-rewriting reverse proxy). **Lifetime and the idle timeout.** A session lives at most `QOD_SESSION_MAX_LIFETIME_SEC` (`sessionMaxLifetimeSec`, 8 h; formerly `QOD_SESSION_IDLE_TTL_SEC`, which `checkRetiredSettings` now refuses when non-blank, since ignoring a shortened lifetime would lengthen every session) from its login, the `auth_time` claim. `mintWithScope` answers the canonical token, whose `exp` is that deadline: the login body's, and the one `ssoTicket` hands Starlake. The cookie holds `SessionTokenStore.browserToken` of it: the same claims and jti, `exp` at most `QOD_SESSION_BROWSER_IDLE_SEC` (default 1800, 0 off) away and never past the absolute deadline. The console renews it through `POST /api/auth/refresh` (cookie only, `AuthHandlers.refresh`, through `liveSession` like whoami, not audited; on the profile and staff allowlists), at most once a minute and only on the user's own input (`ui/src/auth/idleSession.ts`: pointer, keyboard, wheel, touch, scroll, and input inside a same-origin framed console link), never on a request a page makes by itself, so a page that polls keeps no unattended session alive; at the deadline it asks whoami (`expiresInSec`), since another tab may have renewed the shared cookie, and on a 401 returns to the login form with a notice. An OIDC console then redirects to its identity provider, whose own session may sign the user straight back in. `SessionTokenStore.canonical` maps any form back to the canonical token byte for byte (HS256 over claims built in one order), so Starlake's back-channel logout, which names a session by its token's SHA-256, gets the hash of the canonical form whichever form the logout presented. `revoke` denylists the jti until the absolute deadline, not the presented form's `exp`, so a logout ends every form. A `qod login` token is the canonical one and has no idle timeout. The secret is resolved by `BootPreflight.withSessionSecret` (over `SessionSecretStore`, `ondemand/state/`) right after the Liquibase apply and before anything reads it: a non-empty (after trim) `QOD_SESSION_JWT_SECRET` wins, is used as given and is never written to the database; otherwise the first boot generates one and stores it in `qodstate_boot_secret` (Liquibase `0049`, row `session_jwt`; Postgres generates the value, 96 hex digits from three `gen_random_uuid()`, at least as strong as `SessionTokenStore.randomSecret()`, so it never travels as a bind parameter that statement logging would record), and every later boot and every HA replica reads it (`INSERT ... ON CONFLICT (name) DO NOTHING` then `SELECT`, so replicas booting together converge on one value). Sessions and password-reset links therefore survive restarts. While a value is configured the stored row is left untouched, so removing the env falls back to it. Boot prints one line naming the source (`from QOD_SESSION_JWT_SECRET (quack-on-demand.auth.management.sessionJwtSecret)`, `generated and stored in the control plane`, `stored in the control plane`), never the value (println, not the logger, so the default ERROR level can't swallow it); `/api/config` shows the configured key only as `(set)` / `(unset)`, and neither manifest export nor telemetry reads the table. Every consumer takes the resolved `mgrCfg`: `SessionTokenStore`, `ResetTokenStore`, the management `OidcStateCodec` and `SqlTokenOidcService`. Rotation: change `QOD_SESSION_JWT_SECRET`, or, for the stored one, `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` and restart every replica; either way every session and outstanding reset link dies. Set a value only when another service verifies the sessions: Starflow (`qod start --with-starflow` generates one into the profile, Compose's `SESSION_JWT_SECRET` feeds both `QOD_SESSION_JWT_SECRET` and the `JWT_SECRET_KEY` bearer provider). **Trust boundary (read is not write):** a writer of the control-plane database (the Postgres admin, or anyone holding the control-plane login, nodes that inherit it included) gains nothing new, since it can already rewrite `qodstate_user`. A read-only holder (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) now also gets the management plane: on an install with no `QOD_SESSION_JWT_SECRET` it can forge a superuser session. That comes on top of the credentials the same database already stores, among them: each tenant-db's catalog `pgPassword` and duckdb-file `encryptionKey` (`qodstate_tenant_db.metastore_params`), its object-store keys (`object_store_params`), inline federation secrets (`qodstate_federated_secret.value`), the node-key secret (`qodstate_node_authz`), the manager's bearer to each node's `/quack` endpoint (`qodstate_node.token`), tenant OIDC client secrets (`qodstate_tenant.auth_client_secret`), tenant OPA tokens (`qodstate_tenant.opa_token`), each user's own S3 keys (`qodstate_user_s3_credential.secret_access_key`, `session_token`) and each tenant's export destination keys (`qodstate_export_destination.secret_access_key`). Protect control-plane backups and replicas like the secret itself; when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store: nothing is persisted then, and backups never carry it.
 
 Forced password change: `qodstate_user.must_change_password` (set via `mustChangePassword`
 on `user/create` / `user/update`) makes `DatabaseAuthenticator` refuse the password on BOTH
@@ -2573,6 +2649,7 @@ a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
 `/api/auth/logout`, `/api/auth/refresh`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
 `/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, their own OAuth grants of MCP `/api/profile/apps/{list,revoke}`,
+their own query exports `/api/export/{start,get,list,cancel,link,destinations}`,
 and `/api/auth/sso/ticket` when the Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
@@ -2988,7 +3065,9 @@ Every scalar in [src/main/resources/application.conf](src/main/resources/applica
   that creates it. The one exception is the platform role tables (`0061`): staff never reach the
   node decider, so they change no verdict, and bumping every tenant on a staff edit would flush
   every node's verdict cache for nothing. Nor are the token lifetime columns (`0069`): a token a
-  maximum stops is refused where it resolves, before any statement reaches a node.
+  maximum stops is refused where it resolves, before any statement reaches a node. Nor are the two
+  query export tables (`0074`): the manager writes the files, so no node verdict reads a destination
+  or a job.
 - **List every new Liquibase changelog file in `src/main/resources/release/upgrades.json`**, under
   the entry of the release it ships in (`changesets`), and set that entry's
   `rollback_without_restore` false with a reason in `rollback_blocked_by` when the change is one way

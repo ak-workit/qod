@@ -10,6 +10,7 @@ The full list behind the summary in the [README](README.md). Each table lists wh
 | Native Quack front door (`:9494`) | A plain DuckDB client runs `ATTACH 'quack:host:9494'` and queries remotely, result bytes relayed untouched | Turns a local DuckDB into a thin client of the shared warehouse, with hybrid local-plus-remote joins, while the base tables never leave the server |
 | REST data edge (`/data/v1` on `:20900`, opt-in) | Read-only `GET /data/v1/...` over tables and views, JSON or CSV, filters, paging and DuckLake time travel, PAT bearer only | HTTP-only tools read governed data with no driver and no SQL, through the same grants, policies, audit and caps |
 | `qod serve <target>` | One command over a `.duckdb` file, a parquet/csv directory, or an object-store prefix, control plane on a bundled embedded Postgres | Zero-install path from "files on disk" to a secured multi-user endpoint |
+| Query exports (opt-in) | A tenant user runs one `SELECT` in the background and its whole result lands as one CSV or Parquet file in an object-store folder an admin of their tenant set up, from the CLI, an AI agent (MCP) or REST, with a download link | Users take out a large result without holding keys to the bucket, through their own grants, masks and row policies, each export audited |
 | `qod sql` and MCP query | Ad-hoc SQL from the CLI or from an AI agent, with optional `--branch` targeting | Scripted and agentic access share the same auth, ACL and audit path as BI users |
 
 ## Authentication and identity
