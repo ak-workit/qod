@@ -143,10 +143,17 @@ final class StatementClassifier(
   // turns a NBSP inside a dollar tag into a space (`$<NBSP>$` stops being a tag) and stripping a
   // comment changes what DuckDB's unicode-space pre-pass keeps (see `SqlLexer`), so either copy can
   // open a literal DuckDB does not and hide a DML verb (or an EXPLAIN's ANALYZE) behind it.
-  def classify(sql: String): StatementKind =
-    classifyStripped(SqlCommentStripper.stripComments(SqlTrivia.stripLeading(sql)), sql)
+  def classify(sql: String): StatementKind = classified(sql, explained = false)
 
-  private def classifyStripped(raw: String, original: String): StatementKind =
+  /** `explained`: `sql` is the statement an EXPLAIN runs. */
+  private def classified(sql: String, explained: Boolean): StatementKind =
+    classifyStripped(
+      SqlCommentStripper.stripComments(SqlTrivia.stripLeading(sql)),
+      sql,
+      explained
+    )
+
+  private def classifyStripped(raw: String, original: String, explained: Boolean): StatementKind =
     val sql = SqlTrivia.normalize(raw)
     firstToken(sql).map(_.toUpperCase(Locale.ROOT)) match
       // A WITH prefix says nothing about what the statement DOES: the verb after the
@@ -168,12 +175,16 @@ final class StatementClassifier(
                 case k                   => k
             case None => StatementKind.Select
       // An executing EXPLAIN (ANALYZE / ANALYSE, or an analyze option) RUNS the explained
-      // statement; any other EXPLAIN only plans it. Classify the executed statement,
-      // recursively so EXPLAIN ANALYZE WITH ... INSERT resolves too.
+      // statement; any other EXPLAIN only plans it. Classify the executed statement, as a whole so
+      // EXPLAIN ANALYZE WITH ... INSERT resolves too. One level only, as DuckDB 2.0 has no EXPLAIN
+      // of an EXPLAIN: one found there is a syntax error on the node, and a write here (fail
+      // closed).
       case Some("EXPLAIN") if cfg.select.contains("EXPLAIN") =>
-        executedByExplain(original) match
-          case Some(stmt) => classify(stmt)
-          case None       => StatementKind.Select
+        if explained then StatementKind.Dml
+        else
+          executedByExplain(original) match
+            case Some(stmt) => classified(stmt, explained = true)
+            case None       => StatementKind.Select
       // FORCE CHECKPOINT and CALL checkpoint(...) run a checkpoint like CHECKPOINT does (see the
       // `ddl` bucket's doc); only while CHECKPOINT sits in that bucket, so an operator who moves it
       // keeps control.
