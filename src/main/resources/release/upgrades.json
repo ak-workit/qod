@@ -319,6 +319,15 @@
         { "when": "after", "boot_refuses_until_done": false, "text": "qod serve on a folder or a glob only: an unnamed glob is now named after its pattern, and csv subfolders of a folder are served too, so the same command can ask for a new database and be refused. Pass --name with the old name to keep a glob's database; for a folder whose views change, pass another --name and another --pool." },
         { "when": "after", "boot_refuses_until_done": false, "text": "Under HA, set metadataSchema on a database, or QOD_EXPORT_ENABLED=true, only once every replica runs this release. While a database has metadataSchema, do not go back to an earlier release: it ignores the key and can write to the wrong catalog." }
       ]
+    },
+    {
+      "version": "0.20.1",
+      "changesets": [],
+      "min_from_version": "0.10.0",
+      "rollback_without_restore": true,
+      "rollback_blocked_by": [],
+      "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.20.1/CHANGELOG.md",
+      "steps": []
     }
   ]
 }
