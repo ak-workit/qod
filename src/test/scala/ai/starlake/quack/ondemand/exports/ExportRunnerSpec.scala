@@ -10,7 +10,7 @@ import ai.starlake.quack.edge.{
   StatementStopped,
   StoppableReader
 }
-import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.model.{PoolKey, TenantDb}
 import ai.starlake.quack.ondemand.api.ExecCaller
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
@@ -49,6 +49,10 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     0L,
     None
   )
+
+  /** The manager's own metastore, whose server a tenant's user is not shown. */
+  private val Defaults =
+    Map("pgHost" -> "pg.qod.internal", "pgPort" -> "5432", "pgUser" -> "qod")
 
   /** An answer the executor hands out once: `ends` records what the runner did with it at its end,
     * in order (`left`, unless `leaves` says that nothing was left to record, then `close`, after
@@ -114,7 +118,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       stopBound: FiniteDuration = 50.seconds,
       endBound: FiniteDuration = 50.seconds,
       touch: PoolKey => Unit = _ => (),
-      opened: ExportObjectStore => ExportObjectStore = identity
+      opened: ExportObjectStore => ExportObjectStore = identity,
+      shownToTenant: String => String = TenantDb.textShownToTenant(_, Defaults)
   ):
     /** Runs as an audit row is written, before it is. */
     @volatile var onAudit: ExportAudit.Event => Unit = _ => ()
@@ -168,6 +173,7 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       audit = new ExportAudit(e => { onAudit(e); events.synchronized { events += e; () } }),
       poolAdmits = (_, _) => admits(),
       touch = touch,
+      shownToTenant = shownToTenant,
       heartbeat = heartbeat,
       retryPause = retryPause,
       checkBound = checkBound,
@@ -313,6 +319,85 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     (o.status, o.errorCode) shouldBe (ExportStatus.Failed, Some("refused"))
     w.calls.get shouldBe 1
     w.objects.started shouldBe empty
+  }
+
+  // P1: what the job's row keeps of a failure's reason, decided once, as the export ends.
+
+  /** The outcome of an export refused with `reason`, which its row holds too, and what was logged
+    * at ERROR.
+    */
+  private def refusedWith(reason: String): (ExportOutcome, List[String]) =
+    val w          = new World(List(refused(RouterFailure.BadRequest(reason))))
+    val (o, lines) = logged(w.run())
+    (w.row.errorCode, w.row.error) shouldBe ((Some("failed"), o.error))
+    (o, errorsOf(lines).map(_.replace(w.job.id, "<id>")))
+
+  it should "keep a reason as it was, without the statement's excerpt or a NUL" in {
+    val node = "Binder Error: no column\u0000 a\n\nLINE 1: SELECT a FROM t\n               ^"
+    refusedWith(node) shouldBe ((ExportOutcome.failed("failed", "Binder Error: no column a"), Nil))
+    val spaced = "no   column\t\ta,     b"
+    refusedWith(spaced) shouldBe ((ExportOutcome.failed("failed", spaced), Nil))
+  }
+
+  it should "keep no more of a reason than its row holds" in {
+    val (o, lines) = refusedWith("x" * 5000)
+    o.error shouldBe Some("x" * 2000)
+    lines shouldBe Nil
+  }
+
+  it should "withhold a reason that names the manager's own Postgres server, and log it once" in {
+    val ends = List(
+      "IO Error: connection to server at \"pg.qod.internal\", port 5432 failed",
+      "IO Error: connection to  server  at \"pg.qod.internal\" failed",
+      "IO Error: host =\t \tpg.qod.internal"
+    )
+    ends.foreach { reason =>
+      val (o, lines) = refusedWith(reason)
+      o shouldBe ExportOutcome.failed("failed", TenantDb.ServerTextWithheld)
+      lines shouldBe
+        List(
+          s"export <id>: its error is withheld from its row: ${reason.replace("\t", "\\u0009")}"
+        )
+    }
+    // Across the end of what the row keeps.
+    val across = "x" * 1980 + " host=pg.qod.internal"
+    refusedWith(across)._1.error shouldBe Some(TenantDb.ServerTextWithheld)
+  }
+
+  it should "decide on the reason of the try that ended the export, and on no other" in {
+    val named                         = RouterFailure.Unavailable("host=pg.qod.internal is down")
+    def ending(tries: RouterFailure*) =
+      val (o, lines) = logged(new World(tries.toList.map(refused)).run())
+      (o, errorsOf(lines).size)
+    ending(named, NoNode) shouldBe ((ExportOutcome.failed("unavailable", NoNode.reason), 0))
+    ending(NoNode, named) shouldBe
+      ((ExportOutcome.failed("unavailable", TenantDb.ServerTextWithheld), 1))
+  }
+
+  it should "judge a reason on a thread that may block" in {
+    val judging = new AtomicReference("")
+    val w       = new World(
+      List(refused(RouterFailure.BadRequest("no"))),
+      shownToTenant = t => { judging.set(Thread.currentThread.getName); t }
+    )
+    w.run().error shouldBe Some("no")
+    judging.get should include("blocker")
+  }
+
+  it should "read no more of a reason than its start" in {
+    val judged = new AtomicInteger(0)
+    val w      = new World(
+      List(refused(RouterFailure.BadRequest("x" * 100000))),
+      shownToTenant = t => { judged.set(t.length); t }
+    )
+    w.run().error shouldBe Some("x" * 2000)
+    judged.get shouldBe 4000
+    // The row's part is cut before the excerpt goes, so what follows does not take its place.
+    val excerpt = "\nLINE 1: SELECT " + "a" * 500 + "\n               ^"
+    val kept = refusedWith("Binder Error: no column a" + excerpt + "\n" + "z" * 5000)._1.error.get
+    kept should startWith("Binder Error: no column a")
+    kept should not include "LINE"
+    kept.length should be <= 2000 - 500
   }
 
   it should "run once more after a cut stream, then publish" in {
@@ -1356,11 +1441,13 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
 
   private def code(t: TryOutcome): Option[String] = t match
     case TryOutcome.Ended(o)        => o.errorCode
+    case TryOutcome.Failed(c, _)    => Some(c)
     case TryOutcome.Retry(_)        => Some("retry")
     case TryOutcome.Published(_, _) => None
 
   private def text(t: TryOutcome): String = t match
     case TryOutcome.Ended(o)        => o.error.getOrElse("")
+    case TryOutcome.Failed(_, r)    => r
     case TryOutcome.Retry(r)        => r
     case TryOutcome.Published(_, _) => ""
 
@@ -1386,11 +1473,9 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     code(ofThrown(ExportLimitExceeded.tooLarge(1))) shouldBe Some("too_large")
   }
 
-  it should "quote neither the statement, a NUL nor what a writer threw" in {
-    import ExportFailures.*
-    val node = "Binder Error: no column\u0000 a\n\nLINE 1: SELECT a FROM t\n               ^"
-    text(ofRouter(RouterFailure.BadRequest(node))) shouldBe "Binder Error: no column a"
-    text(ofThrown(new RuntimeException("/tmp/qod-export-1/x: disk full"))) should not include "tmp"
+  it should "quote nothing of what a writer threw" in {
+    text(ExportFailures.ofThrown(new RuntimeException("/tmp/qod-export-1/x: disk full"))) should
+      not include "tmp"
   }
 
   // The audit.

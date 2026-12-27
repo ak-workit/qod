@@ -1152,6 +1152,8 @@ from a dead one's, which boot removes).
 
 **What ends an export** (`ExportRunner`). Nothing it runs is ever interrupted, as an interrupted
 store call reads as a refusal: a stop makes the writer's next read or part throw, then waits.
+- Everyone who may read a job reads its row's error as it is. So a new text there is a fixed one, or
+  goes through `ExportFailures.kept`, which withholds one that names QoD's Postgres server.
 - The last checks (`ExportRecheck`: the credential, the account, the pool, the destination, none of
   them guessed: a reader throws when it cannot read, and never answers "no" for it) and the upload's
   completion are one uncancelable step, and what it settled stands over a cancel that came

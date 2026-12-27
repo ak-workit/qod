@@ -1,6 +1,5 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.model.TenantDb
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.auth.{SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.exports.*
@@ -57,16 +56,13 @@ final class ExportHandlers(
             spreadsheet = req.spreadsheet
           )
         )
-        // Whoever exports is a tenant user.
-        .map(answered(_)(jobResponse(superuser = false)))
+        .map(answered(_)(jobResponse))
     }
 
   def get(req: ExportIdRequest, token: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[ExportJobResponse] =
-    after(viewer(token, scopeOf))((v, _) =>
-      service.get(v, req.id).map(answered(_)(jobResponse(v.superuser)))
-    )
+    after(viewer(token, scopeOf))((v, _) => service.get(v, req.id).map(answered(_)(jobResponse)))
 
   /** With a tenant, a caller who administers it: the scope first, so that no one else learns which
     * tenants exist, then the id it names ([[HandlerResolvers.resolveTenantId]]).
@@ -82,17 +78,13 @@ final class ExportHandlers(
     after(asked) { (v, tenant) =>
       service
         .list(v, tenant, req.limit)
-        .map(
-          answered(_)(jobs => ExportListResponse(service.enabled, jobs.map(shown(v.superuser))))
-        )
+        .map(answered(_)(jobs => ExportListResponse(service.enabled, jobs.map(dto))))
     }
 
   def cancel(req: ExportIdRequest, token: Option[String])(
       scopeOf: SessionScope.Resolver
   ): Out[ExportJobResponse] =
-    after(viewer(token, scopeOf))((v, _) =>
-      service.cancel(v, req.id).map(answered(_)(jobResponse(v.superuser)))
-    )
+    after(viewer(token, scopeOf))((v, _) => service.cancel(v, req.id).map(answered(_)(jobResponse)))
 
   def link(req: ExportIdRequest, token: Option[String])(
       scopeOf: SessionScope.Resolver
@@ -114,19 +106,6 @@ final class ExportHandlers(
         case Some(tenant) =>
           service.destinationsNow(tenant).map(answered(_)(listOf(_, admin = false)))
     }
-
-  /** A job as its reader is answered it. Its error can be a node's own text, so whoever is no
-    * superuser reads one that names QoD's Postgres server as [[TenantDb.textShownToTenant]] has it;
-    * the row keeps the text as it was.
-    */
-  private def shown(superuser: Boolean)(j: ExportJob): ExportJobDto =
-    dto(
-      j,
-      if superuser then identity else TenantDb.textShownToTenant(_, sup.metastoreDefaults)
-    )
-
-  private def jobResponse(superuser: Boolean)(j: ExportJob): ExportJobResponse =
-    ExportJobResponse(shown(superuser)(j))
 
   // ---------------------------------------------------------------- the tenant's destinations
 
@@ -316,8 +295,12 @@ object ExportHandlers:
 
   private def at(ms: Long): Instant = Instant.ofEpochMilli(ms)
 
-  /** `shown` is what the reader may see of the job's error. */
-  private def dto(j: ExportJob, shown: String => String): ExportJobDto =
+  private def jobResponse(j: ExportJob): ExportJobResponse = ExportJobResponse(dto(j))
+
+  /** A job as everyone who may read it is answered it. Its error is the row's own: what a tenant's
+    * user may not read never got there ([[ExportFailures.kept]]).
+    */
+  private def dto(j: ExportJob): ExportJobDto =
     ExportJobDto(
       id = j.id,
       tenant = j.tenantId,
@@ -335,7 +318,7 @@ object ExportHandlers:
       rows = j.rowCount,
       bytes = j.byteCount,
       errorCode = j.errorCode,
-      error = j.error.map(shown),
+      error = j.error,
       createdAt = at(j.createdAt),
       finishedAt = j.finishedAt.map(at)
     )

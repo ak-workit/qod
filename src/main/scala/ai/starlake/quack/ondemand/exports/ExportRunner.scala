@@ -51,6 +51,8 @@ final case class ExportTask(
   *   - A completion the store did not confirm is settled by an abort, then a look at the object
   *     (`publish`).
   *   - A failure that may not repeat runs the whole export once more; nothing else is retried.
+  *   - What the job's row keeps of a failure in the router's words is decided once, when the export
+  *     ends (`outcomeOf`): the row is then read as it is, by everyone.
   *   - The job's start is audited first, its heartbeat running: an audit write that waits must not
   *     read as a silent job to the sweep. Its end is recorded once, then audited by whoever
   *     recorded it, or by the run when its row went with the user or the tenant.
@@ -76,6 +78,10 @@ final class ExportRunner(
       * than the pool's idle window, whose sweep sees a statement only as it starts.
       */
     touch: PoolKey => Unit,
+    /** A failure's text as a tenant's user may read it: itself, or another in its place
+      * ([[ExportFailures.kept]]).
+      */
+    shownToTenant: String => String,
     heartbeat: FiniteDuration = 10.seconds,
     retryPause: FiniteDuration = 1.second,
     checkBound: FiniteDuration = ExportRunner.CheckBound,
@@ -203,16 +209,28 @@ final class ExportRunner(
     attempt(task, settled).flatMap {
       case TryOutcome.Retry(_) =>
         IO.sleep(retryPause) >> IO.blocking(store.nextTry(task.job.id)).flatMap {
-          case true  => attempt(task, settled).map(outcomeOf)
+          case true  => attempt(task, settled).flatMap(outcomeOf(task.job.id, _))
           case false => IO.pure(ExportOutcome.ReplicaLost)
         }
-      case other => IO.pure(outcomeOf(other))
+      case other => outcomeOf(task.job.id, other)
     }
 
-  private def outcomeOf(t: TryOutcome): ExportOutcome = t match
-    case TryOutcome.Published(r, b) => ExportOutcome.published(r, b)
-    case TryOutcome.Retry(reason)   => ExportOutcome.failed("unavailable", reason)
-    case TryOutcome.Ended(o)        => o
+  /** What the try that ended the export came to, as the job's row keeps it. A reason withheld from
+    * the row is logged, where the row's text in its place says to look.
+    */
+  private def outcomeOf(id: String, t: TryOutcome): IO[ExportOutcome] =
+    def failed(code: String, reason: String) = IO.blocking {
+      val (text, withheld) = ExportFailures.kept(reason, shownToTenant)
+      withheld.foreach(r =>
+        log.error(s"export $id: its error is withheld from its row: ${printable(r)}")
+      )
+      ExportOutcome.failed(code, text)
+    }
+    t match
+      case TryOutcome.Published(r, b)      => IO.pure(ExportOutcome.published(r, b))
+      case TryOutcome.Retry(reason)        => failed("unavailable", reason)
+      case TryOutcome.Failed(code, reason) => failed(code, reason)
+      case TryOutcome.Ended(o)             => IO.pure(o)
 
   /** One try, its time limit counted from here: the statement first, so a refused one starts no
     * upload, then the upload.
@@ -564,6 +582,10 @@ object ExportRunner:
     */
   private enum Recorded:
     case Here, Elsewhere, RowGone
+
+  /** `text` for a log line: every control character shown as an escape, so it forges no line. */
+  private def printable(text: String): String =
+    text.flatMap(c => if c.isControl then f"\\u${c.toInt}%04x" else c.toString)
 
   private val Failed = ExportOutcome.failed("failed", "the export failed; nothing was published")
 

@@ -135,6 +135,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       audit,
       (c, _) => admits(c),
       _ => (),
+      identity,
       heartbeat = 50.millis,
       retryPause = 10.millis
     )

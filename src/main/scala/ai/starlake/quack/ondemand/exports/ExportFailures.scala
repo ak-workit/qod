@@ -8,15 +8,22 @@ import ai.starlake.quack.edge.{FlightSqlRouter, RouterFailure, StatementStopped}
 enum TryOutcome:
   case Published(rows: Long, bytes: Long)
 
-  /** A failure that may not repeat (decision 19): the whole export runs once more. */
+  /** A failure that may not repeat (decision 19): the whole export runs once more. `reason` is as
+    * in [[Failed]].
+    */
   case Retry(reason: String)
+
+  /** A failure in the router's own words, whole: what the job's row keeps of them is decided when
+    * the export ends ([[ExportFailures.kept]]).
+    */
+  case Failed(code: String, reason: String)
 
   case Ended(outcome: ExportOutcome)
 
 /** What a failure means for an export (decision 19): only a node or store failure that may not
   * repeat is retried; a refusal, a limit, a timeout, a kill, a cancel or a failed check never is.
-  * Texts are the router's, without any statement excerpt, or fixed ones: never a store's, nor what
-  * the writer threw, which can name a local path.
+  * Texts are the router's, as [[kept]] leaves them, or fixed ones: never a store's, nor what the
+  * writer threw, which can name a local path.
   *
   * Every failure classed here came before the upload was asked to complete, or is a completion's
   * that the store then showed to have made no object, so "nothing was published" is true of it. An
@@ -66,11 +73,11 @@ object ExportFailures:
     case RouterFailure.AccessDenied(r, _) if r == FlightSqlRouter.KilledReason =>
       TryOutcome.Ended(ExportOutcome.Killed)
     case RouterFailure.AccessDenied(r, _) =>
-      TryOutcome.Ended(ExportOutcome.failed("refused", said(r)))
+      TryOutcome.Failed("refused", r)
     case RouterFailure.Unavailable(r) if r.startsWith(OpaOutage) =>
-      TryOutcome.Ended(ExportOutcome.failed("unavailable", said(r)))
-    case RouterFailure.Unavailable(r) => TryOutcome.Retry(said(r))
-    case other => TryOutcome.Ended(ExportOutcome.failed("failed", said(other.reason)))
+      TryOutcome.Failed("unavailable", r)
+    case RouterFailure.Unavailable(r) => TryOutcome.Retry(r)
+    case other                        => TryOutcome.Failed("failed", other.reason)
 
   def ofStore(f: StoreFailure): TryOutcome =
     if f.transient then TryOutcome.Retry(f.text)
@@ -92,11 +99,25 @@ object ExportFailures:
             case Some(_) => NodeFailed
             case None    => Unexplained
 
-  /** The router's text as the job's row keeps it. It can quote a value of the statement's own, and
-    * Postgres stores no NUL: a text holding one would keep the job's end from being recorded.
+  /** The most characters of a reason that [[kept]] judges: past the end of what a row keeps, so
+    * that a name lying across that end is seen whole.
     */
-  private def said(reason: String): String =
-    StatementExcerpt.strip(reason).filterNot(_ == '\u0000')
+  private val MaxJudged = 4000
+
+  /** What the job's row keeps of a failure's `reason`, and the reason itself when that is not it.
+    *
+    * Everyone reads the row as it is, so what a tenant's user may not read is decided here, once:
+    * `shownToTenant` answers the text it is given, or another in its place. It is given the reason
+    * with each run of blanks as one, so that blanks hide no name; a reason it lets through is kept
+    * as it was, without the statement's excerpt. Postgres stores no NUL: a text holding one would
+    * keep the job's end from being recorded.
+    */
+  def kept(reason: String, shownToTenant: String => String): (String, Option[String]) =
+    val said   = reason.take(MaxJudged).filterNot(_ == '\u0000')
+    val judged = said.replaceAll("\\s+", " ")
+    val shown  = shownToTenant(judged)
+    if shown == judged then (StatementExcerpt.strip(said.take(ExportOutcome.MaxError)), None)
+    else (shown, Some(said))
 
   private def causes(t: Throwable): Iterator[Throwable] =
     Iterator.iterate(t)(_.getCause).takeWhile(_ != null).take(16)

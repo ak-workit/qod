@@ -2,7 +2,7 @@ package ai.starlake.quack.boot
 
 import ai.starlake.quack.ExportConfig
 import ai.starlake.quack.edge.FlightSqlRouter
-import ai.starlake.quack.model.PoolKey
+import ai.starlake.quack.model.{PoolKey, TenantDb}
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{
   CatalogPreviewHandlers,
@@ -79,7 +79,8 @@ final class ExportWiring(
       ),
       exportAudit,
       poolAdmits,
-      touch
+      touch,
+      TenantDb.textShownToTenant(_, sup.metastoreDefaults)
     ),
     ExportService.Deps(
       isLoneRead = isLoneRead,

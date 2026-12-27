@@ -143,11 +143,14 @@ final case class ExportOutcome(
 )
 
 object ExportOutcome:
+  /** The most characters of its error that a job's row keeps. */
+  val MaxError: Int = 2000
+
   def published(rows: Long, bytes: Long): ExportOutcome =
     ExportOutcome(ExportStatus.Succeeded, Some(rows), Some(bytes), None, None)
 
   def failed(code: String, message: String): ExportOutcome =
-    ExportOutcome(ExportStatus.Failed, None, None, Some(code), Some(message.take(2000)))
+    ExportOutcome(ExportStatus.Failed, None, None, Some(code), Some(message.take(MaxError)))
 
   val Cancelled: ExportOutcome = ExportOutcome(
     ExportStatus.Cancelled,

@@ -718,21 +718,23 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
 
   // ---------------------------------------------------------------- codes
 
-  it should "name QoD's Postgres server to a superuser only" in {
+  it should "carry the error its row holds, to whoever reads it" in {
     val w = world()
     ok(w.add("carol-tok"))
-    val said = """connection to server at "pg.qod.internal", port 5432 failed"""
-    val id   = w.exports.failedLike(w.published("alice-tok"), "SELECT 1", "failed", said)
-    def got(token: String)    = ok(w.get(token, id)).job.error
-    def listed(token: String) =
-      ok(w.list(token, Some("acme"))).exports.find(_.id == id).flatMap(_.error)
-    (got("root-tok"), listed("root-tok")) shouldBe ((Some(said), Some(said)))
-    List(got("alice-tok"), got("carol-tok"), listed("carol-tok"))
-      .foreach(_ shouldBe Some(TenantDb.ServerTextWithheld))
-    w.exports.store.job(id).flatMap(_.error) shouldBe Some(said)
-    // The export's own reasons stay as they are.
-    val own = w.exports.failedLike(id, "SELECT 1", "manager_stopped", "the manager stopped")
-    ok(w.get("alice-tok", own)).job.error shouldBe Some("the manager stopped")
+    // What a tenant's user may not read was decided as the export ended, and not again here.
+    List(
+      "the manager   stopped",
+      TenantDb.ServerTextWithheld,
+      """connection to server at "pg.qod.internal", port 5432 failed"""
+    ).foreach { said =>
+      val id = w.exports.failedLike(w.published("alice-tok"), "SELECT 1", "failed", said)
+      List("alice-tok", "carol-tok", "root-tok")
+        .foreach(token => ok(w.get(token, id)).job.error shouldBe Some(said))
+      List("carol-tok", "root-tok").foreach(token =>
+        ok(w.list(token, Some("acme"))).exports.find(_.id == id).flatMap(_.error) shouldBe
+          Some(said)
+      )
+    }
   }
 
   "a refusal" should "keep the service's code, under its status (R12)" in {
