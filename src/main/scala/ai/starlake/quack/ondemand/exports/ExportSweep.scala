@@ -35,6 +35,12 @@ object ExportSweep:
   /** Three 10 s heartbeats, at least 60 s. */
   val SilentSec: Int = 60
 
+  /** The longest from one good pass to the next that is no gap: `SilentSec` less one heartbeat, as
+    * a live job's last one can be 10 s old when a pass begins, and less 5 s of margin. Never 40 s
+    * or less: a pass that waits its whole `AuditBound` comes 40 s before the next.
+    */
+  val MaxGap: FiniteDuration = 45.seconds
+
   val KeepDays: Int = 30
 
   /** The longest a pass waits for its audits. */
@@ -93,7 +99,9 @@ object ExportSweep:
         _      <- audits.join.void.timeoutTo(
           bound,
           left.get.flatMap(ids =>
-            IO(log.error(s"exports ended and not audited yet: ${ids.mkString(", ")}"))
+            IO.whenA(ids.nonEmpty)(
+              IO(log.error(s"exports ended and not audited yet: ${ids.mkString(", ")}"))
+            )
           )
         )
       yield jobs.flatMap(j =>
@@ -183,9 +191,11 @@ object ExportSweep:
 
   /** `pass` every `every`, on the leader only, told whether it may end silent jobs: once the lead
     * is held for `SilentSec`. A pass that fails is logged and ends the hold, and so does a turn
-    * without the lead, more than `SilentSec` between two good passes, or a clock that steps back.
+    * without the lead, more than `MaxGap` between two good passes, or a clock that steps back.
     * `clock` is the wall clock, as a monotonic one may stand still while the machine sleeps. The
-    * aborts a pass hands over run apart and are cancelled with the loop.
+    * gap is read on this machine's clock and silence on the database's, so a suspended host whose
+    * clock lags after it resumes is not covered. The aborts a pass hands over run apart and are
+    * cancelled with the loop.
     */
   def loop(
       isLeader: () => Boolean,
@@ -197,7 +207,7 @@ object ExportSweep:
       def lead(held: Option[Held]): IO[Option[Held]] =
         for
           now <- clock
-          unbroken = held.filter(h => now >= h.last && now - h.last <= Silent)
+          unbroken = held.filter(h => now >= h.last && now - h.last <= MaxGap)
           _   <- pass(unbroken.exists(h => now - h.since >= Silent), aborts.supervise(_).void)
           end <- clock
         yield Some(unbroken.fold(Held(end, end))(_.copy(last = now)))

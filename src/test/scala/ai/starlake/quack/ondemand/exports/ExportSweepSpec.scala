@@ -534,11 +534,11 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
   it should "wait again after a jump of the clock, either way" in {
     val led = List.fill(3)(Turn())
     new World().turns()(
-      led ++ (Turn(61.seconds) :: led.tail) ++ (Turn(-1.second) :: led.tail)*
+      led ++ (Turn(46.seconds) :: led.tail) ++ (Turn(-1.second) :: led.tail)*
     ) shouldBe
       Waits ++ Waits ++ Waits
-    // A minute between two passes is no gap.
-    new World().turns()(led :+ Turn(60.seconds)*) shouldBe Waits :+ true
+    // A pass that waited its whole 10 s for audits is inside: 40 s.
+    new World().turns()(led :+ Turn(45.seconds)*) shouldBe Waits :+ true
   }
 
   it should "count a pass that the store held, or the machine slept through" in {
@@ -576,6 +576,12 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     eventually("closed")(w.clients("hung").calls == List("abort", "close"))
   }
 
+  it should "say nothing of audits when none is left at their bound" in {
+    val (_, lines) =
+      logged(new World().turns(auditBound = Duration.Zero)(List.fill(50)(Turn())*))
+    lines shouldBe empty
+  }
+
   it should "go on, and name the exports not audited yet, while an audit hangs" in {
     val w    = new World("ann", "bob", "cid")
     val hang = new Hang
@@ -586,7 +592,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
         w.silentRun("dan", "ann")
         ()
       val (looked, lines) = logged(
-        w.turns(auditBound = 1.second)(Turn(), Turn(), Turn(), Turn(before = next))
+        w.turns(auditBound = 5.seconds)(Turn(), Turn(), Turn(), Turn(before = next))
       )
       looked shouldBe Waits :+ true
       w.purged should have size 4
