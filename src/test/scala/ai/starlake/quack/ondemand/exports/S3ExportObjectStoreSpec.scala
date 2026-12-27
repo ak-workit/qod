@@ -6,8 +6,9 @@ import org.scalatest.{BeforeAndAfterAll, Tag}
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails
 import software.amazon.awssdk.services.s3.model.S3Exception
 
-import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.net.{InetAddress, ServerSocket, URI}
+import scala.concurrent.duration.*
 
 /** The tests tagged [[S3ExportObjectStoreSpec.Weed]] run against a real SeaweedFS store and cancel
   * without one; the others need no store.
@@ -28,6 +29,9 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     if test.tags.contains(Weed.name) && WeedStore.bin.isEmpty then
       org.scalatest.Canceled("no weed: set QOD_DEMO_WEED_BIN or put one on PATH")
     else super.withFixture(test)
+
+  /** A bound no look here reaches. */
+  private val Look = 30.seconds
 
   private def bytes(n: Int, fill: Char) = Array.fill(n)(fill.toByte)
 
@@ -84,20 +88,44 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     val bad = new S3ExportObjectStore(weed.destination("exports", "f/", secret = "wrong-secret"))
     try
       val key = "f/x.csv"
-      s.exists(key) shouldBe Right(false)
+      s.exists(key, Look) shouldBe Right(false)
       val id = s.start(key).toOption.get
       val p  = s.part(key, id, 1, bytes(10, 'a'), 10).toOption.get
       // An upload that is not completed is no object.
-      s.exists(key) shouldBe Right(false)
+      s.exists(key, Look) shouldBe Right(false)
       s.complete(key, id, List(p)) shouldBe Right(())
-      s.exists(key) shouldBe Right(true)
-      s.exists("f/x") shouldBe Right(false)
+      s.exists(key, Look) shouldBe Right(true)
+      s.exists("f/x", Look) shouldBe Right(false)
+      weed.remove("exports", key)
+      s.exists(key, Look) shouldBe Right(false)
       // Keys the store refuses learn nothing of either.
-      bad.exists(key) shouldBe Left(StoreFailure(Some(403), transient = false))
-      bad.exists("f/x") shouldBe Left(StoreFailure(Some(403), transient = false))
+      bad.exists(key, Look) shouldBe Left(StoreFailure(Some(403), transient = false))
+      bad.exists("f/x", Look) shouldBe Left(StoreFailure(Some(403), transient = false))
     finally
       s.close()
       bad.close()
+  }
+
+  it should "end a look at the bound it is given, with its thread, on a store that never answers" in {
+    val silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
+    val s      = new S3ExportObjectStore(
+      onAws(None).copy(
+        endpoint = Some(s"http://127.0.0.1:${silent.getLocalPort}"),
+        urlStyle = Some("path")
+      )
+    )
+    try
+      val began = System.nanoTime()
+      val r     = s.exists("a/x.csv", 1.second)
+      val took  = (System.nanoTime() - began).nanos
+      // The client ends its own call by an interrupt, which is not left on the thread.
+      val stillSet = Thread.interrupted()
+      r shouldBe Left(StoreFailure(None, transient = true))
+      took should (be >= 900.millis and be < 10.seconds)
+      stillSet shouldBe false
+    finally
+      s.close()
+      silent.close()
   }
 
   it should "leave no upload after an abort" taggedAs Weed in {
@@ -131,9 +159,10 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
         seen(key, uploadId)
         s.abort(key, uploadId)
-      def exists(key: String): Either[StoreFailure, Boolean] = s.exists(key)
-      def link(key: String, seconds: Int): String            = s.link(key, seconds)
-      def close(): Unit                                      = s.close()
+      def exists(key: String, within: FiniteDuration): Either[StoreFailure, Boolean] =
+        s.exists(key, within)
+      def link(key: String, seconds: Int): String = s.link(key, seconds)
+      def close(): Unit                           = s.close()
 
   it should "prove good keys, leaving nothing, and answer a refusal with its status only" taggedAs Weed in {
     val good = new S3ExportObjectStore(weed.destination("exports", "c/"))

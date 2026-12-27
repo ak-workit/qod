@@ -949,6 +949,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       w.objects.failAbort = abort
       w.run() shouldBe ExportOutcome.published(3, 12)
       ending(w) shouldBe List("complete", "abort", "exists")
+      // As long as any call of a run on its store.
+      w.objects.lookBounds.toList shouldBe List(5.minutes)
       w.objects.text(w.job.key) shouldBe "i\r\n0\r\n1\r\n2\r\n"
       (w.row.status, w.row.rowCount, w.row.byteCount) shouldBe
         (ExportStatus.Succeeded, Some(3L), Some(12L))
@@ -1410,9 +1412,10 @@ private final class HookedObjects(inner: FakeExportObjectStore) extends ExportOb
   def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
     onAbort()
     inner.abort(key, uploadId)
-  def exists(key: String): Either[StoreFailure, Boolean] = inner.exists(key)
-  def link(key: String, seconds: Int): String            = inner.link(key, seconds)
-  def close(): Unit                                      = inner.close()
+  def exists(key: String, within: FiniteDuration): Either[StoreFailure, Boolean] =
+    inner.exists(key, within)
+  def link(key: String, seconds: Int): String = inner.link(key, seconds)
+  def close(): Unit                           = inner.close()
 
 /** Serves `inner`'s first batch again every 50 ms, without end, as a slow node stream does.
   * `reading` opens once a second batch is asked for.

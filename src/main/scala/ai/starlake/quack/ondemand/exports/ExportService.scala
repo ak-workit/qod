@@ -377,6 +377,9 @@ final class ExportService(
   /** A download link to a published export, for its owner alone. The keys that sign it are the
     * destination's as they are now, so a rotated key keeps links working, and a destination that
     * was removed, or that no longer holds the file's folder, signs none.
+    *
+    * The same keys look at the file first: a link to a file that is gone, or that they cannot read,
+    * would open the store's error page wherever it is followed.
     */
   def link(v: ExportViewer, id: String): IO[Either[ExportError, Link]] =
     guarded("link")(IO.blocking {
@@ -402,11 +405,37 @@ final class ExportService(
           (),
           conflict("links_off", "the destination gives no download links")
         )
-        // Read before the signature, whose own clock starts the link's life: never told too late.
-        expiresAt = deps.now().plusSeconds(seconds.toLong)
-        url <- withStoreOf(d)(_.link(j.key, seconds))
-      yield Link(url, expiresAt)
+        link <- withStoreOf(d)(os =>
+          readable(os, j.key).map { _ =>
+            // Read before the signature, whose own clock starts the link's life: never told too
+            // late.
+            val expiresAt = deps.now().plusSeconds(seconds.toLong)
+            Link(os.link(j.key, seconds), expiresAt)
+          }
+        ).flatten
+      yield link
     })
+
+  /** Whether the destination's keys can read the object now; if not, why no link to it is made. */
+  private def readable(os: ExportObjectStore, key: String): Either[ExportError, Unit] =
+    os.exists(key, LinkLook) match
+      case Right(true)                                => Right(())
+      case Right(false)                               => Left(FileGone)
+      case Left(f) if f.transient || f.status.isEmpty =>
+        Left(
+          unavailable(
+            "store_failed",
+            s"the store did not say whether the file is there (${f.text}); try again"
+          )
+        )
+      // On AWS an object that is absent reads 403 to keys that may not list the bucket.
+      case Left(f) =>
+        Left(
+          conflict(
+            "file_unreadable",
+            s"the destination's keys could not read the file, or it is gone: ${f.text}"
+          )
+        )
 
   def destinations(tenant: String): IO[Either[ExportError, List[ExportDestination]]] =
     guarded("destinations")(IO.blocking(Right(store.listDestinations(tenant))))
@@ -669,6 +698,9 @@ object ExportService:
     */
   val MaxSqlChars: Int = 100000
 
+  /** The longest the look at a file may hold a link back. */
+  private val LinkLook: FiniteDuration = 10.seconds
+
   final case class Deps(
       /** Whether a statement is one SELECT, by the router's own rule. */
       isLoneRead: String => Boolean,
@@ -718,8 +750,10 @@ object ExportService:
     "export_running",
     "you already run an export: wait for its end or cancel it"
   )
-  private val Finished    = ExportError.conflict("export_finished", "the export has already ended")
-  private val JobNotFound = ExportError.notFound("export_not_found", "no such export")
+  private val Finished = ExportError.conflict("export_finished", "the export has already ended")
+  private val FileGone =
+    ExportError.conflict("file_gone", "the file is no longer at the export's location")
+  private val JobNotFound         = ExportError.notFound("export_not_found", "no such export")
   private val DestinationNotFound = ExportError.notFound(
     "destination_not_found",
     "the tenant has no export destination of that name"

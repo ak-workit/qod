@@ -471,7 +471,7 @@ final class ExportRunner(
 
     /** Whether the export's object is there. */
     def exists: IO[Either[StoreFailure, Boolean]] =
-      storeCall(store.exists(job.key)).flatTap {
+      storeCall(store.exists(job.key, ExportObjectStore.CallBound)).flatTap {
         case Left(f) =>
           IO(log.warn(s"export ${job.id}: the store does not say whether it is there: ${f.text}"))
         case Right(_) => IO.unit
@@ -497,9 +497,8 @@ object ExportRunner:
   /** The longest the last checks may take, the heartbeat before them included. */
   val CheckBound: FiniteDuration = 30.seconds
 
-  /** The longest a run waits for its writer once it is stopped: longer than the 5 minutes one call
-    * on the object store may take ([[S3ExportObjectStore]]), so that a part in flight is waited
-    * for.
+  /** The longest a run waits for its writer once it is stopped: longer than one call on the object
+    * store may take ([[ExportObjectStore.CallBound]]), so that a part in flight is waited for.
     */
   val StopBound: FiniteDuration = 6.minutes
 

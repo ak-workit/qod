@@ -103,6 +103,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   ):
     /** Runs as the service opens a destination's store. */
     @volatile var opening: () => Unit   = () => ()
+    @volatile var clock: () => Instant  = () => Now
     val store                           = new InMemoryExportStore
     val faults                          = new FaultyStore(store)
     val objects                         = new FakeExportObjectStore
@@ -150,7 +151,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
         limits = ExportDestinationRules
           .Limits(List(Minio), cfg.maxBytes, cfg.maxLinkSec, Some("qod-managed")),
         audit = audit,
-        now = () => Now
+        now = () => clock()
       )
     )
     def add(): ExportDestination =
@@ -667,10 +668,79 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
   it should "close the store's client, whether it signs or fails" in {
     val w = new World()
     w.add()
-    val job = w.published(requester(alice))
-    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe List("link", "close")
+    val job   = w.published(requester(alice))
+    val whole = List("exists", "link", "close")
+    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe whole
     w.objects.failLink = Some(new IllegalStateException("no signer"))
-    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe List("link", "close")
+    w.callsOf(ended(w.service.link(viewer(alice), job.id))) shouldBe whole
+  }
+
+  it should "look at the file first, with a short bound, and tell its end after the look" in {
+    val w = new World()
+    w.add()
+    val job = w.published(requester(alice))
+    w.objects.lookBounds.clear()
+    // The clock is read between the look and the signature: a slow look shortens no link.
+    w.clock = () => {
+      w.objects.calls += "now"
+      Now
+    }
+    val calls = w.callsOf(
+      ended(w.service.link(viewer(alice), job.id)).map(_.expiresAt) shouldBe
+        Right(Now.plusSeconds(900))
+    )
+    calls shouldBe List("exists", "now", "link", "close")
+    w.objects.lookBounds.toList shouldBe List(10.seconds)
+  }
+
+  it should "be made only for a file the destination's keys can read now" in {
+    val w = new World()
+    w.add()
+    val job                                           = w.published(requester(alice))
+    def refused(f: Option[StoreFailure]): ExportError =
+      w.objects.failExists = f
+      var answer = Option.empty[Either[ExportError, ExportService.Link]]
+      // Nothing is signed, and the client is closed.
+      w.callsOf { answer = Some(ended(w.service.link(viewer(alice), job.id))) } shouldBe
+        List("exists", "close")
+      answer.flatMap(_.left.toOption).getOrElse(fail("it was not refused"))
+    // 403 is also what AWS answers for an absent object to keys that may not list.
+    for status <- List(403, 400, 301) do
+      val e = refused(Some(StoreFailure(Some(status), transient = false)))
+      withClue(s"$e: ") {
+        (e.kind, e.code) shouldBe ((ExportError.Kind.Conflict, "file_unreadable"))
+        e.message should include(s"HTTP $status")
+        e.message should include("or it is gone")
+      }
+    // The store said nothing of the file: it did not answer, was busy, or the call was cut.
+    for f <- List(
+        StoreFailure(None, transient = true),
+        StoreFailure(Some(503), transient = true),
+        StoreFailure(None, transient = false)
+      )
+    do
+      val e = refused(Some(f))
+      withClue(s"$e: ") {
+        (e.kind, e.code) shouldBe ((ExportError.Kind.Unavailable, "store_failed"))
+        e.message should include("did not say whether the file is there")
+      }
+    w.objects.completed.remove(job.key)
+    val gone = refused(None)
+    (gone.kind, gone.code) shouldBe ((ExportError.Kind.Conflict, "file_gone"))
+    val before = w.events.size
+    code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("file_gone")
+    w.events.size shouldBe before
+  }
+
+  it should "not look at the file of a destination that gives no links" in {
+    val w = new World()
+    w.add()
+    val job = w.published(requester(alice))
+    w.objects.completed.remove(job.key)
+    w.update(ExportDestinationPatch(linkSeconds = Some(0))).isRight shouldBe true
+    val calls =
+      w.callsOf(code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("links_off"))
+    calls shouldBe Nil
   }
 
   it should "refuse an export that published nothing" in {

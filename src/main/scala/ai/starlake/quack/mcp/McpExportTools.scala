@@ -84,12 +84,15 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         s"export normally publishes nothing, but $MayHaveFile Your own succeeded export carries " +
         "a download link (link, good until linkExpiresAt) when its destination gives them: " +
         "anyone holding the link can download the file, so hand it only to the user. linkError " +
-        "is the code of a link that could not be made just now: try once or twice more, then " +
-        "give the user the location. With neither link nor linkError there is no link for you: " +
-        "the destination gives none or has changed, or this token did not start the export; the " +
-        "file is at location. A tenant admin reads the tenant's exports, without links. A token " +
-        "limited to some data reads only the exports it started. sql is the start of a long " +
-        "statement when sqlTruncated is true, and the whole of it beside an error.",
+        "is the code of a link that could not be made. file_gone: the file is no longer at " +
+        "location. file_unreadable: the destination's keys could not read the file, or it is " +
+        "gone; give the user the location, as a tenant admin must check the keys. For any other, " +
+        "try once or twice more, then give the user the location. With neither link nor " +
+        "linkError there is no link for you: the destination gives none or has changed, or this " +
+        "token did not start the export; the file is at location. A tenant admin reads the " +
+        "tenant's exports, without links. A token limited to some data reads only the exports it " +
+        "started. sql is the start of a long statement when sqlTruncated is true, and the whole " +
+        "of it beside an error.",
     inputSchema = objectSchema(required = List("id"), props = "id" -> strProp("Export id.")),
     adminOnly = false,
     run = (principal, args) =>

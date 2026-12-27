@@ -3,6 +3,8 @@ package ai.starlake.quack.ondemand.exports
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.concurrent.duration.FiniteDuration
+
 /** [[ExportObjectStore.probe]] over the store in memory; S3ExportObjectStoreSpec runs it against a
   * real store.
   */
@@ -83,9 +85,9 @@ class ExportObjectStoreSpec extends AnyFlatSpec with Matchers:
         inner.complete(key, uploadId, parts)
       def abort(key: String, uploadId: String): Either[StoreFailure, Unit] =
         if Thread.currentThread().isInterrupted then Left(stopped) else inner.abort(key, uploadId)
-      def exists(key: String)             = inner.exists(key)
-      def link(key: String, seconds: Int) = inner.link(key, seconds)
-      def close()                         = inner.close()
+      def exists(key: String, within: FiniteDuration) = inner.exists(key, within)
+      def link(key: String, seconds: Int)             = inner.link(key, seconds)
+      def close()                                     = inner.close()
     try
       ExportObjectStore.probe(store, "c/") shouldBe Left(stopped)
       val stillSet = Thread.currentThread().isInterrupted

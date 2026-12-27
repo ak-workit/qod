@@ -650,6 +650,19 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     code(w.link("alice-tok", id)) shouldBe ((409, "links_off"))
   }
 
+  it should "say what became of a file that cannot be linked" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val id                               = w.published("alice-tok")
+    def refused(f: Option[StoreFailure]) =
+      w.exports.objects.failExists = f
+      code(w.link("alice-tok", id))
+    refused(Some(StoreFailure(Some(403), transient = false))) shouldBe ((409, "file_unreadable"))
+    refused(Some(StoreFailure(None, transient = true))) shouldBe ((503, "store_failed"))
+    w.exports.objects.completed.clear()
+    refused(None) shouldBe ((409, "file_gone"))
+  }
+
   it should "pass the masking of answers whole, on the managed storage's own endpoint too (R7)" in {
     // As a tenant user reads an answer (ManagerServer.withManagedBucketMasked): the bucket the
     // operator keeps is rewritten, a presigned link to a tenant's own never is.

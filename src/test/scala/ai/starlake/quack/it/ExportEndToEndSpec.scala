@@ -475,6 +475,15 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     }
   }
 
+  it should "give no link to a file that was deleted from its bucket" in {
+    val job  = exported(Orders)
+    val byId = obj("id" -> s(field(job, "id")))
+    csv(job) shouldBe Visible
+    weed.remove(Bucket, field(job, "location").stripPrefix(s"s3://$Bucket/"))
+    val (status, body) = stack.postStatus("/api/export/link", byId, token = token.value)
+    (status, parse(body).toOption.map(field(_, "error"))) shouldBe ((409, Some("file_gone")))
+  }
+
   it should "be out of reach of its owner's token of another database" in {
     val job = exported(Orders, as = session)
     csv(job, as = session) shouldBe Visible

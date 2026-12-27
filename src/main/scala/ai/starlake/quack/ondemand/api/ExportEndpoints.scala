@@ -109,8 +109,10 @@ object ExportEndpoints:
           "the user who started an export gets one. 404 export_not_found. 409 " +
           "export_not_published: the export did not succeed, or not yet. 409 links_off: the " +
           "destination gives no links; read the file at the export's `location`. 409 " +
-          "destination_changed: the destination was removed or moved since. 503 store_failed or " +
-          "store_unavailable: try again."
+          "destination_changed: the destination was removed or moved since. 409 file_gone: the " +
+          "file is no longer at the export's location. 409 file_unreadable: the destination's " +
+          "keys could not read the file, or it is gone. 503 store_failed or store_unavailable: " +
+          "try again."
       )
       .in(jsonBody[ExportIdRequest])
       .in(authToken)

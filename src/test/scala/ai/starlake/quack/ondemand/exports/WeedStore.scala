@@ -5,6 +5,7 @@ import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.{
   CreateBucketRequest,
+  DeleteObjectRequest,
   ListMultipartUploadsRequest,
   ListObjectsV2Request,
   ListPartsRequest
@@ -95,6 +96,13 @@ object WeedStore:
           .asScala
           .map(_.key())
           .toList
+      finally c.close()
+
+    def remove(bucket: String, key: String): Unit =
+      val c = client()
+      try
+        c.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build())
+        ()
       finally c.close()
 
     /** The ids of the multipart uploads under `prefix` that are neither completed nor aborted: an

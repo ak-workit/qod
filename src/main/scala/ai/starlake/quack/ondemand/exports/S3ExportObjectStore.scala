@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.exports
 
 import software.amazon.awssdk.auth.credentials.{AwsBasicCredentials, StaticCredentialsProvider}
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration
 import software.amazon.awssdk.awscore.exception.AwsServiceException
 import software.amazon.awssdk.core.checksums.{
   RequestChecksumCalculation,
@@ -19,7 +20,9 @@ import software.amazon.awssdk.services.s3.{S3Client, S3Configuration}
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.time.Duration
+import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
+import scala.jdk.DurationConverters.*
 import scala.util.control.NonFatal
 
 /** [[ExportObjectStore]] over the AWS SDK's synchronous client, with the destination's own keys:
@@ -61,7 +64,7 @@ final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
           .builder()
           .defaultProfileFile(noProfile)
           .apiCallAttemptTimeout(Duration.ofMinutes(2))
-          .apiCallTimeout(Duration.ofMinutes(5))
+          .apiCallTimeout(ExportObjectStore.CallBound.toJava)
           .build()
       )
     val checked =
@@ -147,8 +150,18 @@ final class S3ExportObjectStore(d: ExportDestination) extends ExportObjectStore:
     ()
   }
 
-  def exists(key: String): Either[StoreFailure, Boolean] =
-    call(client.headObject(HeadObjectRequest.builder().bucket(d.bucket).key(key).build())) match
+  def exists(key: String, within: FiniteDuration): Either[StoreFailure, Boolean] =
+    val bound = AwsRequestOverrideConfiguration.builder().apiCallTimeout(within.toJava).build()
+    call(
+      client.headObject(
+        HeadObjectRequest
+          .builder()
+          .bucket(d.bucket)
+          .key(key)
+          .overrideConfiguration(bound)
+          .build()
+      )
+    ) match
       case Right(_)                         => Right(true)
       case Left(StoreFailure(Some(404), _)) => Right(false)
       case Left(f)                          => Left(f)

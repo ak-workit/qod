@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.exports
 
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 
 /** An [[ExportObjectStore]] in memory: what was started, uploaded, completed and aborted. Each
   * `fail*` makes the matching call answer that failure and record nothing but its name in `calls`,
@@ -26,6 +27,9 @@ final class FakeExportObjectStore extends ExportObjectStore:
   val aborted         = mutable.ArrayBuffer.empty[(String, String)]
   val started         = mutable.ArrayBuffer.empty[String]
   val calls           = mutable.ArrayBuffer.empty[String]
+
+  /** The bound each look was given. */
+  val lookBounds = mutable.ArrayBuffer.empty[FiniteDuration]
 
   def start(key: String): Either[StoreFailure, String] = synchronized {
     calls += "start"
@@ -75,8 +79,9 @@ final class FakeExportObjectStore extends ExportObjectStore:
     }
   }
 
-  def exists(key: String): Either[StoreFailure, Boolean] = synchronized {
+  def exists(key: String, within: FiniteDuration): Either[StoreFailure, Boolean] = synchronized {
     calls += "exists"
+    lookBounds += within
     failExists.toLeft(completed.contains(key))
   }
 

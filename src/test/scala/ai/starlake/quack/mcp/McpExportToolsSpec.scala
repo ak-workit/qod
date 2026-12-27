@@ -465,6 +465,25 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     keys(ok(w.get(alice, id))) intersect LinkKeys shouldBe Set("link", "linkExpiresAt")
   }
 
+  it should "say why the file of a succeeded export cannot be linked, never that it has none" in {
+    val w                                          = world()
+    val alice                                      = w.token("alice", "pat-alice")
+    val id                                         = w.published(alice)
+    def linkError(f: Option[StoreFailure]): String =
+      w.exports.objects.failExists = f
+      val job = ok(w.get(alice, id))
+      str(job, "status") shouldBe "succeeded"
+      keys(job) intersect Set("link", "linkExpiresAt") shouldBe empty
+      str(job, "linkError")
+    linkError(Some(StoreFailure(Some(403), transient = false))) shouldBe "file_unreadable"
+    linkError(Some(StoreFailure(None, transient = true))) shouldBe "store_failed"
+    w.exports.objects.completed.clear()
+    linkError(None) shouldBe "file_gone"
+    val said = descriptionOf(w, alice, "get_export")
+    said should include("file_gone: the file is no longer at location")
+    said should include("file_unreadable: ")
+  }
+
   it should "give a tenant admin another user's job with neither a link nor an error (M2)" in {
     val w     = world()
     val id    = w.published(w.token("alice", "pat-alice"))
@@ -748,7 +767,7 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val get = descriptionOf(w, alice, "get_export")
     get should include("wait a few seconds between two calls")
     get should include("hand it only to the user")
-    get should include("try once or twice more, then give the user the location")
+    get should include("For any other, try once or twice more, then give the user the location")
     for tool <- List("get_export", "list_exports") do
       descriptionOf(w, alice, tool) should include("only the exports it started")
     toolsOf(w, alice).find(str(_, "name") == "export_query").get.noSpaces should include(

@@ -1,6 +1,7 @@
 package ai.starlake.quack.ondemand.exports
 
 import java.util.UUID
+import scala.concurrent.duration.*
 
 /** What an object store answered when a call failed: its HTTP status (None when nothing answered)
   * and whether a later try may succeed. Never the store's message, which can quote a bucket policy,
@@ -36,9 +37,10 @@ trait ExportObjectStore extends AutoCloseable:
 
   /** Whether the object is there. Left when the store does not say: keys that may only write read
     * HTTP 403, and so do, on AWS and for an object that is absent, keys that may not list the
-    * bucket.
+    * bucket. The call ends itself `within` that time, its retries included, as a store that did not
+    * answer: whoever asks says how long it may hold the thread.
     */
-  def exists(key: String): Either[StoreFailure, Boolean]
+  def exists(key: String, within: FiniteDuration): Either[StoreFailure, Boolean]
 
   /** A GET of `key` signed for `seconds` seconds. */
   def link(key: String, seconds: Int): String
@@ -46,6 +48,11 @@ trait ExportObjectStore extends AutoCloseable:
   def close(): Unit
 
 object ExportObjectStore:
+
+  /** The longest one call on the store may take, its retries included, where the caller names no
+    * bound of its own.
+    */
+  val CallBound: FiniteDuration = 5.minutes
 
   /** Proves the keys may write under `prefix` and leaves no object (decision 7): starts a multipart
     * upload of a probe key, uploads one part holding one byte through the store's own part call,
