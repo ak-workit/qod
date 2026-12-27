@@ -12,6 +12,7 @@ import ai.starlake.quack.route.StatementClassifier
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.effect.unsafe.{IORuntime, IORuntimeConfig, Scheduler}
+import ch.qos.logback.classic.Level
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -422,7 +423,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     for (d, why) <- heldBack do
       val w = new World()
       w.store.insertDestination(d) shouldBe ExportStore.Insert.Inserted
-      w.callsOf(refusedAs(w.submit(alice), why)) shouldBe Nil
+      warnedOf(d)(w.callsOf(refusedAs(w.submit(alice), why)) shouldBe Nil)
       w.store.listJobs(Some("acme"), None, None, 10) shouldBe Nil
       // Listed again, or no longer the managed bucket, it works as it is.
       w.store.destination("acme", "finance") shouldBe Some(d)
@@ -522,6 +523,16 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       e.message should not include "qod-managed"
     }
     ()
+
+  /** `call`, of which the operator reads one line: the tenant and the destination, by name alone.
+    */
+  private def warnedOf(d: ExportDestination)(call: => Any): Unit =
+    val (_, lines) = LogCapture.logged(classOf[ExportService].getName)(call)
+    lines.map(_.getLevel) shouldBe List(Level.WARN)
+    val line = lines.head.getFormattedMessage
+    line should startWith(s"export destination ${d.name} of tenant ${d.tenantId} is not used: ")
+    (d.endpoint.toList ++ List(d.location, "qod-managed", d.accessKeyId))
+      .foreach(kept => line should not include kept)
 
   /** Runs `body` on one thread that takes the newest task first, with a timer that fires a sleep of
     * 0 at once: a race against such a sleep, started last, is lost every time.
@@ -708,7 +719,9 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       w.store.insertJob(job) shouldBe true
       w.store.finishJob(job.id, ExportOutcome.published(1, 1)) shouldBe true
       var answer = Option.empty[Either[ExportError, ExportService.Link]]
-      w.callsOf { answer = Some(ended(w.service.link(viewer(alice), job.id))) } shouldBe Nil
+      warnedOf(held) {
+        w.callsOf { answer = Some(ended(w.service.link(viewer(alice), job.id))) } shouldBe Nil
+      }
       refusedAs(answer.get, why)
   }
 

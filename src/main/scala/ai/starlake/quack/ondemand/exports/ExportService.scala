@@ -633,11 +633,16 @@ final class ExportService(
       .flatMap(store.destination(tenant, _))
       .toRight(DestinationNotFound)
 
-  /** No request goes to the store of a destination held back: not a start's, not a link's. */
+  /** No request goes to the store of a destination held back: not a start's, not a link's. The
+    * operator, whose setting holds it back, reads which one in the log, by its name.
+    */
   private def allowedNow(d: ExportDestination): Either[ExportError, Unit] =
     ExportDestinationRules
       .notAllowed(d, deps.limits)
-      .map(conflict("destination_not_allowed", _))
+      .map { why =>
+        log.warn(s"export destination ${d.name} of tenant ${d.tenantId} is not used: $why")
+        conflict("destination_not_allowed", why)
+      }
       .toLeft(())
 
   /** `in` as stored, or why it may not be a destination. */
