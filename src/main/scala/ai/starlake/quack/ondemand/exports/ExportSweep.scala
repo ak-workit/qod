@@ -43,7 +43,7 @@ object ExportSweep:
 
   val KeepDays: Int = 30
 
-  /** The longest a pass waits for its audits. */
+  /** The longest a pass waits for its audits, and a run ([[ExportRunner]]) for one of its own. */
   val AuditBound: FiniteDuration = 10.seconds
 
   /** The longest one abort is waited for, the read of its destination included. */

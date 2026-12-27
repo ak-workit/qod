@@ -119,7 +119,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       endBound: FiniteDuration = 50.seconds,
       touch: PoolKey => Unit = _ => (),
       opened: ExportObjectStore => ExportObjectStore = identity,
-      shownToTenant: String => String = TenantDb.textShownToTenant(_, Defaults)
+      shownToTenant: String => String = TenantDb.textShownToTenant(_, Defaults),
+      auditBound: FiniteDuration = 50.seconds
   ):
     /** Runs as an audit row is written, before it is. */
     @volatile var onAudit: ExportAudit.Event => Unit = _ => ()
@@ -178,7 +179,8 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       retryPause = retryPause,
       checkBound = checkBound,
       stopBound = stopBound,
-      endBound = endBound
+      endBound = endBound,
+      auditBound = auditBound
     )
     def task(
         limit: Option[FiniteDuration] = None,
@@ -1325,6 +1327,40 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       e => if e.action == "export.start" then throw new IllegalStateException("audit down")
     logged(w.run())._1.status shouldBe ExportStatus.Succeeded
     w.audited shouldBe List("export.finish")
+  }
+
+  it should "hold neither its statement nor its end for an audit write that never ends" in {
+    val never  = new CountDownLatch(1)
+    val w      = new World(List(rows("SELECT 1 AS x")), auditBound = 100.millis)
+    val writes = new AtomicInteger(0)
+    w.onAudit = _ => { writes.incrementAndGet(); never.await() }
+    try
+      val (o, lines) = logged(w.run())
+      o.status shouldBe ExportStatus.Succeeded
+      w.row.status shouldBe ExportStatus.Succeeded
+      eventually(20.seconds)(writes.get == 2) shouldBe true
+      w.audited shouldBe Nil
+      errorsOf(lines) shouldBe
+        List("start", "end").map(what => s"export ${w.job.id}: its $what is not audited yet")
+    finally never.countDown()
+    // Each write ends by itself.
+    eventually(20.seconds)(w.audited.size == 2) shouldBe true
+  }
+
+  it should "end cancelled while the audit of its start never ends" in {
+    val never   = new CountDownLatch(1)
+    val reading = new CountDownLatch(1)
+    val w       = new World(List(endless(reading).io), auditBound = 100.millis)
+    w.onAudit = e => if e.action == "export.start" then never.await()
+    try
+      val (o, _) = logged(
+        w.stoppedBy()(stop =>
+          awaiting(reading, "the first batch") >> stop.complete(ExportOutcome.Cancelled).void
+        )
+      )
+      o shouldBe ExportOutcome.Cancelled
+      w.actions shouldBe List("export.fail")
+    finally never.countDown()
   }
 
   // A4: whoever closes the answer.

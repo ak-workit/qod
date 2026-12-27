@@ -55,7 +55,8 @@ final case class ExportTask(
   *     ends (`outcomeOf`): the row is then read as it is, by everyone.
   *   - The job's start is audited first, its heartbeat running: an audit write that waits must not
   *     read as a silent job to the sweep. Its end is recorded once, then audited by whoever
-  *     recorded it, or by the run when its row went with the user or the tenant.
+  *     recorded it, or by the run when its row went with the user or the tenant. Neither audit is
+  *     waited for longer than `auditBound`.
   *
   * A run's outcome says that nothing was published only where the store was never asked to complete
   * the upload, or showed afterwards that no object came of it and none can.
@@ -86,7 +87,8 @@ final class ExportRunner(
     retryPause: FiniteDuration = 1.second,
     checkBound: FiniteDuration = ExportRunner.CheckBound,
     stopBound: FiniteDuration = ExportRunner.StopBound,
-    endBound: FiniteDuration = ExportRunner.EndBound
+    endBound: FiniteDuration = ExportRunner.EndBound,
+    auditBound: FiniteDuration = ExportSweep.AuditBound
 ):
   import ExportRunner.*
 
@@ -135,11 +137,18 @@ final class ExportRunner(
             beats(task, ended)
       }
 
-  /** An audit write, which ends nothing when it fails. */
+  /** An audit write, which ends nothing when it fails. It waits for the audit log's lock with no
+    * bound, so the run waits for it `auditBound` at most: past that it is left to end by itself.
+    */
   private def audited(id: String, what: String)(write: => Unit): IO[Unit] =
     IO.blocking(write)
       .handleErrorWith(t =>
         IO(log.error(s"export $id: its $what could not be audited: ${t.getClass.getName}"))
+      )
+      .start
+      .flatMap(
+        _.join.void
+          .timeoutTo(auditBound, IO(log.error(s"export $id: its $what is not audited yet")))
       )
 
   /** Records the job's end, however long the control plane fails the write (`endBound` at most: the
