@@ -1170,7 +1170,7 @@ qod export cancel exp-...
 **The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
 and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
 text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so no
-formula runs. One row of a CSV holds at most 16 MiB, and at most 1,000,000 values in its lists,
+formula runs. One row of a CSV holds at most 16 MiB, and at most 500,000 values in its lists,
 structs and maps, nested ones counted: export wider ones as Parquet. In Parquet, ENUM, UUID and
 INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an earlier one
 gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580): cast such a

@@ -88,7 +88,7 @@ object CsvExportEncoder:
 
   /** The most values the lists, structs and maps of a CSV export's row hold together, at any depth.
     */
-  private val MaxNestedValues: Int = 1000000
+  private val MaxNestedValues: Int = 500000
 
   private val Bom: Array[Byte]   = Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte)
   private val Formula: Set[Char] = Set('=', '+', '-', '@', '\t', '\r')

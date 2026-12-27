@@ -220,18 +220,18 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     list
 
   private val TooManyNested =
-    "one row holds more than 1,000,000 nested values, the most a CSV export takes; export it as " +
+    "one row holds more than 500,000 nested values, the most a CSV export takes; export it as " +
       "Parquet"
 
-  it should "refuse a row of more than 1,000,000 nested values, counted from the lists' offsets" in {
-    List(1000001, Int.MaxValue).foreach { length =>
+  it should "refuse a row of more than 500,000 nested values, counted from the lists' offsets" in {
+    List(500001, Int.MaxValue).foreach { length =>
       val (t, held) = ending(integers(length, held = 0), maxBytes = 1L << 30)
       t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
       t.getMessage shouldBe TooManyNested
       held shouldBe Header
     }
     // The control: a row at the limit is decoded, and its first cell throws.
-    ending(integers(1000000, held = 1000000), maxBytes = 1L << 30)._1 shouldBe
+    ending(integers(500000, held = 500000), maxBytes = 1L << 30)._1 shouldBe
       a[DateTimeException]
   }
 
@@ -243,30 +243,30 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       n => s"SELECT range($n)::INTEGER[] AS a",
       n => s"SELECT list(NULL::BOOLEAN) AS a, 1 AS b, 'x' AS c FROM range($n)",
       // A thousand lists, and all theirs.
-      n => s"SELECT [range(if(i = 0, $n - 999001, 999)) FOR i IN range(1000)] AS a",
+      n => s"SELECT [range(if(i = 0, $n - 499501, 499)) FOR i IN range(1000)] AS a",
       // A struct its two members, and the list one of them is.
       n => s"SELECT {'a': range($n - 2), 'b': 'x'} AS a",
       // A map its entries, and the key and the value of each.
-      n => s"SELECT map(range(333333), range(333333)) AS a, range($n - 999999) AS b",
+      n => s"SELECT map(range(166666), range(166666)) AS a, range($n - 499998) AS b",
       // An array its elements, and theirs.
       n =>
-        s"SELECT [range(99999)::INTEGER[99999] FOR i IN range(10)]::INTEGER[99999][10] AS a, " +
-          s"range($n - 1000000) AS b",
+        s"SELECT [range(49999)::INTEGER[49999] FOR i IN range(10)]::INTEGER[49999][10] AS a, " +
+          s"range($n - 500000) AS b",
       // A union nothing of its own: it is written as the member it holds.
       n => s"SELECT [union_value(n := i::INTEGER) FOR i IN range($n)] AS a",
       // Every column of the row.
-      n => s"SELECT range(400000) AS a, range($n - 400000) AS b, NULL::INTEGER[] AS c"
+      n => s"SELECT range(200000) AS a, range($n - 200000) AS b, NULL::INTEGER[] AS c"
     )
     rows.zipWithIndex.foreach { (sql, k) =>
       withClue(s"row $k: ") {
-        csv(sql(1000000))._1 shouldBe 1
-        intercept[ExportLimitExceeded](csv(sql(1000001))).getMessage shouldBe TooManyNested
+        csv(sql(500000))._1 shouldBe 1
+        intercept[ExportLimitExceeded](csv(sql(500001))).getMessage shouldBe TooManyNested
       }
     }
   }
 
   it should "hold each row to the nested values of its own" in {
-    csv("SELECT range(400000) AS a FROM range(3)")._1 shouldBe 3
+    csv("SELECT range(200000) AS a FROM range(3)")._1 shouldBe 3
   }
 
   it should "write exactly the data edge's CSV" in {

@@ -1143,7 +1143,7 @@ token's `tools` axis must list `export_query` on every surface, REST and the CLI
 caller carries no `arrivedAt`: each try has a statement limit of its own, which also covers the
 writing and the upload. One running job per user is a partial unique index of `qodstate_export_job`,
 so it holds across replicas; `QOD_EXPORT_MAX_CONCURRENT` is per replica. A CSV streams through
-memory, one 8 MiB part at a time, and a row past 16 MiB (`CsvExportEncoder.MaxRowMiB`) or 1,000,000
+memory, one 8 MiB part at a time, and a row past 16 MiB (`CsvExportEncoder.MaxRowMiB`) or 500,000
 nested values (`MaxNestedValues`, counted from the vectors' offsets) is `too_large` before any of
 its cells is decoded. A Parquet file is written by an in-process DuckDB in a folder of its own under
 `QOD_EXPORT_TEMP_DIR` (`ExportWorkspace`: a lock file held by the live manager tells its folders
