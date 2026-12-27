@@ -483,9 +483,9 @@ object ManagerServerHarness:
       // Builds the workload identity handlers (tenant/workload/*) from this harness's own
       // supervisor, the way Main builds them. None leaves those routes unmounted.
       workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None,
-      // Builds the query export handlers (export/*, tenant/export-destination/*) from this harness's
-      // own supervisor, credential resolver and audit recorder, the way Main builds them. None
-      // leaves those routes unmounted.
+      // Builds the query export handlers (export/*, tenant/export-destination/*, and MCP's export
+      // tools) from this harness's own supervisor, credential resolver and audit recorder, the way
+      // Main builds them. None leaves those routes and tools unmounted.
       exportsOf: Option[(PoolSupervisor, RestCaller, AuditRecorder) => ExportHandlers] = None
   ): Harness =
     // MCP admits an OAuth access token through McpCredentials.live, which needs the PAT
@@ -869,6 +869,7 @@ object ManagerServerHarness:
     // MCP endpoint over the SAME handler instances the REST surface uses, mirroring
     // Main's wiring (total scopeOf; PAT resolution via patAuth).
     val tenantLocationHandlers                       = new TenantLocationHandlers(sup, None)
+    val exportHandlers                               = exportsOf.map(_(sup, restCaller, audit))
     val mcpRoutes: Option[org.http4s.HttpRoutes[IO]] =
       if !mcpEnabled then None
       else
@@ -943,7 +944,10 @@ object ManagerServerHarness:
               ),
               dataTools.tools ++ adminTools.tools ++ identityTools.tools ++
                 accessTools.tools ++ platformTools.tools ++
-                new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
+                new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools ++
+                exportHandlers.toList.flatMap(
+                  new ai.starlake.quack.mcp.McpExportTools(_, credentials.mcpScopeOf).tools
+                ),
               serverVersion = "test-harness",
               limits = mgrCfg.restLimits,
               textForTenant = pools.textForTenant,
@@ -1052,7 +1056,7 @@ object ManagerServerHarness:
       tenantLocations = Some(tenantLocationHandlers),
       workloadIdentity = workloadIdentityOf.map(_(sup)),
       s3Credentials = Some(s3CredentialHandlers),
-      exports = exportsOf.map(_(sup, restCaller, audit)),
+      exports = exportHandlers,
       oauthGrants = oauthGrantHandlers,
       mcpOAuthIssuer = mcpOAuth.map(_.issuer),
       staffPrincipal = sup.staffPrincipal,

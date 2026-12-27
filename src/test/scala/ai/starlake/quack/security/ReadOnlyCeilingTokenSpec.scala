@@ -8,7 +8,7 @@ import ai.starlake.quack.edge.workload.{
   WorkloadDirectory,
   WorkloadSignIn
 }
-import ai.starlake.quack.mcp.{McpRoutes, McpToolCatalog}
+import ai.starlake.quack.mcp.McpRoutes
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{ExportHandlers, WorkloadIdentityHandlers}
 import ai.starlake.quack.ondemand.auth.{PatAuthenticator, TokenRestriction}
@@ -301,12 +301,16 @@ class ReadOnlyCeilingTokenSpec
     (toolNames(h, mint(ceiling("RO"))) -- McpRoutes.ReadOnlyTools) shouldBe empty
   }
 
-  it should "name only tools that exist" in withHarness() { h =>
-    val all = toolNames(h, mint(TokenRestriction.Unrestricted))
-    // The harness does not mount McpBranchTools, where these three are defined, nor McpExportTools.
-    val branchTools = Set("list_branches", "branch_changes", "diff")
-    val exportTools = McpToolCatalog.exportTier.map(_.name)
-    (McpRoutes.ReadOnlyTools -- all -- branchTools -- exportTools) shouldBe empty
+  it should "name only tools that exist" in {
+    val exports = new TestExports(ExportAudit.over(AuditRecorder.noop))
+    try
+      withHarness(exports = Some(exports)) { h =>
+        val all = toolNames(h, mint(TokenRestriction.Unrestricted))
+        // The harness does not mount McpBranchTools, where these three are defined.
+        val branchTools = Set("list_branches", "branch_changes", "diff")
+        (McpRoutes.ReadOnlyTools -- all -- branchTools) shouldBe empty
+      }
+    finally exports.close()
   }
 
   it should "still leave every tool to an unrestricted token" in withHarness() { h =>

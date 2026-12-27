@@ -2,6 +2,7 @@ package ai.starlake.quack.boot
 
 import ai.starlake.quack.edge.FlightEdgeServer
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
+import ai.starlake.quack.ondemand.exports.{ExportWorkspace, PostgresExportStore}
 import ai.starlake.quack.ondemand.ha.HaCoordinator
 import ai.starlake.quack.ondemand.module.ModuleEventBus
 import ai.starlake.quack.ondemand.runtime.QuackBackend
@@ -16,6 +17,8 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.foldable.*
 import com.typesafe.scalalogging.LazyLogging
+
+import scala.concurrent.duration.*
 
 /** Manager teardown, extracted from Main.bootManager: the graceful cats-effect finalizer chain plus
   * the belt-and-braces JVM shutdown hook.
@@ -42,6 +45,14 @@ final class ShutdownCoordinator(
     patStore: PatStore,
     // MCP's OAuth grants (issue #496), present while OAuth is on: its own Hikari pool.
     oauthGrantStore: Option[OAuthGrantStore],
+    /** Refuses new query exports, ends the running ones and waits for them, at most the time given
+      * (`ExportService.stopAll`). Required, so that no wiring forgets it: an export whose node goes
+      * under it tries again on another before it fails.
+      */
+    stopExports: FiniteDuration => IO[Unit],
+    exportStore: PostgresExportStore,
+    /** The folder of the exports' temporary files; None while exports are off. */
+    exportWorkspace: Option[ExportWorkspace],
     catalogReaders: CatalogReaders,
     tracker: NodeLoadTracker,
     modules: List[ai.starlake.quack.spi.ManagerModule],
@@ -91,6 +102,10 @@ final class ShutdownCoordinator(
         catch case _: Throwable => ()
         try oauthGrantStore.foreach(_.close())
         catch case _: Throwable => ()
+        try exportStore.close()
+        catch case _: Throwable => ()
+        try exportWorkspace.foreach(_.close())
+        catch case _: Throwable => ()
           // Stop the idle-eviction sweeper, then close every cached
           // catalog reader's Hikari pool.
         try catalogReaders.closeAllAndShutdown()
@@ -114,34 +129,50 @@ final class ShutdownCoordinator(
     * stop can still reach its qodhosted_* tables; a stop failure is logged, not fatal), then child
     * Quack nodes get SIGTERM via `backend.cleanup()`. The native front door still stops at once,
     * closing its sessions' node connections (#221).
+    *
+    * The query exports are stopped while the drain runs, not after it: an export is in-flight work
+    * too, and a drain that did not stop them would wait for one to its deadline. The nodes stop
+    * once both have ended ([[ShutdownCoordinator.drainBeside]]). REST still answers meanwhile, so a
+    * new export reads `503 manager_stopping`.
     */
   def gracefulShutdown: IO[Unit] =
     (ShutdownCoordinator
-      .drainPhase(
-        coordinator,
-        stopIntake =
-          IO.delay(logger.info("graceful shutdown: FlightSQL edge refusing new calls")) *>
-            IO.delay(edge.refuseNewCalls()) *>
-            IO.delay(quackFrontDoor.foreach(_.stop())) *>
-            IO.delay(
-              logger.info(
-                s"graceful shutdown: awaiting in-flight statements (up to ${drainTimeoutSec}s)"
-              )
-            ),
-        inFlight = inFlight,
-        timeout = scala.concurrent.duration.DurationInt(drainTimeoutSec).seconds
-      )
-      .flatMap {
-        case Some(left) =>
+      .drainBeside(
+        ShutdownCoordinator.drainPhase(
+          coordinator,
+          stopIntake =
+            IO.delay(logger.info("graceful shutdown: FlightSQL edge refusing new calls")) *>
+              IO.delay(edge.refuseNewCalls()) *>
+              IO.delay(quackFrontDoor.foreach(_.stop())) *>
+              IO.delay(
+                logger.info(
+                  s"graceful shutdown: awaiting in-flight statements (up to ${drainTimeoutSec}s)"
+                )
+              ),
+          inFlight = inFlight,
+          timeout = drainTimeoutSec.seconds
+        ),
+        stopExports,
+        ShutdownCoordinator.exportStopTime(drainTimeoutSec)
+      )(left =>
+        left.fold(IO.unit)(n =>
           IO.delay(
             logger.warn(
-              s"graceful shutdown: $left statement(s) still in-flight " +
+              s"graceful shutdown: $n statement(s) still in-flight " +
                 s"after ${drainTimeoutSec}s; proceeding"
             )
           )
-        case None => IO.unit
-      } *>
-      IO.delay(logger.info("graceful shutdown: stopping FlightSQL edge")) *>
+        ) *> stopServing
+      ) *>
+      IO.delay(logger.info("graceful shutdown: complete")))
+      // Release the JVM shutdown hook whichever way the WHOLE chain
+      // ends (success, error, cancellation); otherwise the hook's
+      // fallback wait runs its full timeout before forcing teardown.
+      .guaranteeCase(_ => IO.delay(gracefulDone.countDown()))
+
+  /** What stops once the work in flight has ended: the FlightSQL edge, the modules, the nodes. */
+  private def stopServing: IO[Unit] =
+    IO.delay(logger.info("graceful shutdown: stopping FlightSQL edge")) *>
       IO.delay(edge.stop()) *>
       IO.delay(logger.info("graceful shutdown: stopping modules")) *>
       modules.traverse_(m =>
@@ -151,16 +182,54 @@ final class ShutdownCoordinator(
       ) *>
       IO.delay(moduleEventBus.shutdown()) *>
       IO.delay(logger.info("graceful shutdown: stopping child Quack nodes")) *>
-      backend.cleanup() *>
-      IO.delay(logger.info("graceful shutdown: complete")))
-      // Release the JVM shutdown hook whichever way the WHOLE chain
-      // ends (success, error, cancellation); otherwise the hook's
-      // fallback wait runs its full timeout before forcing teardown.
-      .guaranteeCase(_ => IO.delay(gracefulDone.countDown()))
+      backend.cleanup()
 
 object ShutdownCoordinator extends LazyLogging:
 
-  private val PollEvery = scala.concurrent.duration.DurationInt(200).millis
+  private val PollEvery = 200.millis
+
+  /** The longest the exports get to end at shutdown. */
+  private val ExportStop = 30.seconds
+
+  /** What a stopping manager waits past the time it gave the exports, for their stop to answer. */
+  private val StopMargin = 1.second
+
+  /** How long the exports get to end: they never hold a shutdown longer than its drain may. A run
+    * whose node or store no longer answers can take 6 minutes (`ExportRunner.StopBound`), so it can
+    * still be going when the process ends. Its job then reads as running until the sweep of the
+    * leading manager, or of the next boot, ends it as `replica_lost` and aborts its upload.
+    */
+  private[boot] def exportStopTime(drainTimeoutSec: Int): FiniteDuration =
+    drainTimeoutSec.seconds.min(ExportStop)
+
+  /** `drain` and the exports' stop, started together, then `rest` once both ended: `rest` stops the
+    * nodes, which a stopping export still needs for the interrupt of its statement. The stop gets
+    * `within`, and one that fails, or does not answer by then, holds nothing back.
+    */
+  private[boot] def drainBeside(
+      drain: IO[Option[Int]],
+      stopExports: FiniteDuration => IO[Unit],
+      within: FiniteDuration
+  )(rest: Option[Int] => IO[Unit]): IO[Unit] =
+    drain
+      .both(atMost(within + StopMargin, "stopping the query exports")(stopExports(within)))
+      .flatMap((left, _) => rest(left))
+
+  /** Runs `io` on a fiber of its own and waits for its end, at most `bound`: past it `io` goes on
+    * by itself. A plain `timeout` would wait all the same for one that cannot be cancelled, such as
+    * the cancel of a fiber blocked in a database call. Never fails: a failure is logged by its
+    * class.
+    */
+  private[boot] def atMost(bound: FiniteDuration, what: String)(io: IO[Unit]): IO[Unit] =
+    io.handleErrorWith(t =>
+      IO.delay(logger.warn(s"graceful shutdown: $what failed: ${t.getClass.getName}"))
+    ).start
+      .flatMap(
+        _.join.void.timeoutTo(
+          bound,
+          IO.delay(logger.warn(s"graceful shutdown: $what takes longer than $bound; proceeding"))
+        )
+      )
 
   /** The drain itself: release HA leadership, stop taking new work, then await the in-flight work.
     * Leadership goes first because nothing this replica still does needs it (its duty fibers and
@@ -172,7 +241,7 @@ object ShutdownCoordinator extends LazyLogging:
       coordinator: Option[HaCoordinator],
       stopIntake: IO[Unit],
       inFlight: IO[Int],
-      timeout: scala.concurrent.duration.FiniteDuration
+      timeout: FiniteDuration
   ): IO[Option[Int]] =
     releaseLeadership(coordinator) *> stopIntake *> awaitDrain(inFlight, timeout)
 
@@ -191,8 +260,8 @@ object ShutdownCoordinator extends LazyLogging:
     */
   private[boot] def awaitDrain(
       inFlight: IO[Int],
-      timeout: scala.concurrent.duration.FiniteDuration,
-      pollEvery: scala.concurrent.duration.FiniteDuration = PollEvery
+      timeout: FiniteDuration,
+      pollEvery: FiniteDuration = PollEvery
   ): IO[Option[Int]] =
     IO.monotonic.flatMap { start =>
       val deadline              = start + timeout

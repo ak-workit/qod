@@ -20,6 +20,7 @@ import ai.starlake.quack.boot.{
   BootPreflight,
   CatalogReaders,
   EdgeRewriters,
+  ExportWiring,
   HaRuntimeWiring,
   ManagementAuthWiring,
   NettyMemory
@@ -2550,6 +2551,45 @@ object Main extends IOApp with LazyLogging:
         mcpOAuthRevocations,
         auditRecorder
       )
+      // Query exports (issue 495). A new one runs through the same routed executor as MCP's
+      // run_sql, as the caller, recorded in history and audit. The folder of their temporary files
+      // is made, and those of dead managers removed, only while exports are on.
+      val exportStore = ai.starlake.quack.ondemand.exports.PostgresExportStore
+        .fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, pgTls)
+      val exportWorkspace = Option.when(mgrCfg.queryExport.enabled)(
+        ai.starlake.quack.ondemand.exports.ExportWorkspace
+          .open(java.nio.file.Path.of(mgrCfg.queryExport.tempRoot))
+      )
+      val exportWiring = new ExportWiring(
+        mgrCfg.queryExport,
+        exportStore,
+        exportWorkspace,
+        sup,
+        execute = routedExecutor(recordExecution = true),
+        isLoneRead = fsRouter.isLoneRead,
+        statementTimeout = BootPreflight.statementTimeout(mgrCfg.statementTimeoutSec),
+        session = credentialScopes.lookupResult,
+        pat = patStore.recheck,
+        grant = oauthGrantStore.grant,
+        dataFolders = () => locationRules.dataFolders(),
+        limits = ai.starlake.quack.ondemand.exports.ExportDestinationRules.Limits(
+          allowedEndpoints = mgrCfg.userS3.endpoints,
+          maxBytes = mgrCfg.queryExport.maxBytes,
+          maxLinkSec = mgrCfg.queryExport.maxLinkSec,
+          managedBucket =
+            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket)
+        ),
+        audit = auditRecorder
+      )
+      // restCaller reads a session JWT only, so a token is always the PAT or the grant it is, with
+      // its restriction and id.
+      val exportHandlers = new ai.starlake.quack.ondemand.api.ExportHandlers(
+        exportWiring.service,
+        restCaller,
+        sup,
+        sessionTokens.canonical,
+        auditRecorder
+      )
       // The node-to-manager credentials fetch (POST /api/internal/authz/credentials), served by the
       // node verdict listener, not the REST port; it answers only handles this replica minted
       // (issuedHandles).
@@ -2819,7 +2859,11 @@ object Main extends IOApp with LazyLogging:
                 ai.starlake.quack.mcp.McpCredentials.live(patAuthenticator, mcpOAuthAuth),
                 dataTools.tools ++ branchTools.toList.flatMap(_.tools) ++ adminTools.tools ++
                   identityTools.tools ++ accessTools.tools ++ platformTools.tools ++
-                  new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools,
+                  new ai.starlake.quack.mcp.McpProfileTools(s3CredentialHandlers).tools ++
+                  new ai.starlake.quack.mcp.McpExportTools(
+                    exportHandlers,
+                    credentialScopes.mcpScopeOf
+                  ).tools,
                 serverVersion = "dev",
                 limits = mgrCfg.restLimits,
                 textForTenant = TenantDb.textShownToTenant(_, sup.metastoreDefaults),
@@ -2931,6 +2975,7 @@ object Main extends IOApp with LazyLogging:
         workloadIdentity = Some(workloadIdentityHandlers),
         s3Credentials = Some(s3CredentialHandlers),
         oauthGrants = Some(oauthGrantHandlers),
+        exports = Some(exportHandlers),
         mcpOAuthIssuer = mcpOAuth.map(_.issuer),
         staffPrincipal = sup.staffPrincipal,
         accountStanding = accountStanding
@@ -3150,6 +3195,9 @@ object Main extends IOApp with LazyLogging:
                   userStore = userStore,
                   patStore = patStore,
                   oauthGrantStore = Some(oauthGrantStore),
+                  stopExports = exportWiring.service.stopAll,
+                  exportStore = exportStore,
+                  exportWorkspace = exportWorkspace,
                   catalogReaders = catalogReaders,
                   tracker = tracker,
                   modules = modules,
@@ -3347,6 +3395,10 @@ object Main extends IOApp with LazyLogging:
                       revocations = mcpOAuthRevocations
                     )
                   )
+                // Query exports (issue 495): the leader ends the jobs of a manager that stopped
+                // answering, aborts the uploads they left open and deletes old job records.
+                val exportSweepFiber =
+                  exportWiring.sweepFiber(() => coordinator.forall(_.isLeader))
 
                 // `dispatchers` builds fresh loop closures per call, so it is
                 // evaluated exactly once here.
@@ -3374,21 +3426,25 @@ object Main extends IOApp with LazyLogging:
                                           moduleSingletonFibers.flatMap { modSingFibers =>
                                             statementDeadlineFiber.flatMap { sdFiber =>
                                               mcpOAuthSweepFiber.flatMap { oaFiber =>
-                                                IO.never[Unit]
-                                                  .guarantee(
-                                                    fiber.cancel *> stopHaLoops *> jFiber.cancel *>
-                                                      sdFiber.cancel *>
-                                                      oaFiber.traverse_(_.cancel) *>
-                                                      pFiber.cancel *>
-                                                      rlFiber.cancel *> msFiber.cancel *>
-                                                      mdFiber.cancel *> asFiber.cancel *>
-                                                      hbFiber.cancel *> mpFiber.cancel *>
-                                                      beFiber.cancel *>
-                                                      pxFiber.cancel *>
-                                                      modDispFibers.traverse_(_.cancel) *>
-                                                      modSingFibers.traverse_(_.cancel) *>
-                                                      gracefulShutdown
-                                                  )
+                                                exportSweepFiber.flatMap { exFiber =>
+                                                  IO.never[Unit]
+                                                    .guarantee(
+                                                      fiber.cancel *> stopHaLoops *>
+                                                        jFiber.cancel *>
+                                                        sdFiber.cancel *>
+                                                        oaFiber.traverse_(_.cancel) *>
+                                                        ExportWiring.stopSweep(exFiber) *>
+                                                        pFiber.cancel *>
+                                                        rlFiber.cancel *> msFiber.cancel *>
+                                                        mdFiber.cancel *> asFiber.cancel *>
+                                                        hbFiber.cancel *> mpFiber.cancel *>
+                                                        beFiber.cancel *>
+                                                        pxFiber.cancel *>
+                                                        modDispFibers.traverse_(_.cancel) *>
+                                                        modSingFibers.traverse_(_.cancel) *>
+                                                        gracefulShutdown
+                                                    )
+                                                }
                                               }
                                             }
                                           }
