@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import sys
 
+import httpx
 import typer
 
-from ..output import render
+from ..output import print_fields, print_rows, show
 from ..registry import covers
-from ..rest import UNTIL_ANSWERED
-from ._run import call
-from .export import print_fields, print_rows
+from ._run import call, call_once
 
 app = typer.Typer(
     help="Export destinations: the object-store folders a tenant's query exports go to, each with "
@@ -30,6 +29,10 @@ _ENDPOINT = (
     "none for AWS."
 )
 _LINK_SECONDS = "How long a download link lives, in seconds; 0 for no links."
+
+# For a write that tries the keys: the manager makes three calls on the store, each ended after 5
+# minutes, and then answers.
+_KEYS_TRIED = httpx.Timeout(30.0, read=20 * 60)
 
 _COLUMNS = [
     "name",
@@ -60,15 +63,19 @@ def _read_secret(stdin: bool, prompt: bool) -> str | None:
     return value
 
 
-def _send(ctx: typer.Context, path: str, body: dict, **options) -> None:
-    """Sends `body` with the options that were given, and shows the destination answered. A write
-    that tries the keys waits for as long as the manager waits for the store, which it bounds."""
-    body.update({name: value for name, value in options.items() if value is not None})
-    answer = call(ctx, "POST", path, body=body, quiet=True, timeout=UNTIL_ANSWERED)
-    if ctx.obj.json_output:
-        render(answer, True)
-    else:
-        print_fields(answer)
+def _write(
+    ctx: typer.Context, verb: str, tenant: str, name: str, timeout: httpx.Timeout | None = None, **given
+) -> None:
+    """Sends the write `verb` with the fields that were given, once, and shows the destination it
+    answered."""
+    answer = call_once(
+        ctx,
+        f"/api/tenant/export-destination/{verb}",
+        {"tenant": tenant, "name": name, **{k: v for k, v in given.items() if v is not None}},
+        f"the change may have been made: look with `qod tenant export-destination list {tenant}`",
+        timeout,
+    )
+    show(answer, ctx.obj.json_output, print_fields)
 
 
 @app.command("list")
@@ -76,10 +83,7 @@ def _send(ctx: typer.Context, path: str, body: dict, **options) -> None:
 def list_destinations(ctx: typer.Context, tenant: str = _TENANT):
     """The tenant's destinations, with their key ids and never a secret."""
     answer = call(ctx, "POST", "/api/tenant/export-destination/list", body={"tenant": tenant}, quiet=True)
-    if ctx.obj.json_output:
-        render(answer, True)
-    else:
-        print_rows(answer["destinations"], _COLUMNS)
+    show(answer, ctx.obj.json_output, lambda found: print_rows(found["destinations"], _COLUMNS))
 
 
 @app.command("add")
@@ -126,10 +130,14 @@ def add(
     secret = _read_secret(secret_stdin, secret_prompt)
     if secret is None:
         raise typer.BadParameter("pass exactly one of --secret-stdin / --secret-prompt")
-    _send(
+    _write(
         ctx,
-        "/api/tenant/export-destination/add",
-        {"tenant": tenant, "name": name, "location": location, "accessKeyId": access_key_id},
+        "add",
+        tenant,
+        name,
+        _KEYS_TRIED,
+        location=location,
+        accessKeyId=access_key_id,
         secretAccessKey=secret,
         region=region,
         endpoint=endpoint,
@@ -173,20 +181,22 @@ def update(
     link_seconds: int = typer.Option(None, "--link-seconds", help=_LINK_SECONDS),
 ):
     """Change a destination; what is left out stays as it is. A change of the location, endpoint,
-    region, URL style or key id needs the secret again."""
-    _send(
-        ctx,
-        "/api/tenant/export-destination/update",
-        {"tenant": tenant, "name": name},
-        location=location,
-        accessKeyId=access_key_id,
-        secretAccessKey=_read_secret(secret_stdin, secret_prompt),
-        region=region,
-        endpoint=endpoint,
-        urlStyle=url_style,
-        maxBytes=max_bytes,
-        linkSeconds=link_seconds,
-    )
+    region, URL style or key id needs the secret again. After any change, exports running there
+    publish nothing, unless already completing."""
+    given = {
+        "location": location,
+        "accessKeyId": access_key_id,
+        "region": region,
+        "endpoint": endpoint,
+        "urlStyle": url_style,
+        "maxBytes": max_bytes,
+        "linkSeconds": link_seconds,
+    }
+    # The manager takes an update with nothing to change for a change, and ends the exports there.
+    if not (secret_stdin or secret_prompt) and all(value is None for value in given.values()):
+        raise typer.BadParameter("nothing to change: give at least one option")
+    secret = _read_secret(secret_stdin, secret_prompt)
+    _write(ctx, "update", tenant, name, _KEYS_TRIED, secretAccessKey=secret, **given)
 
 
 @app.command("remove")
@@ -194,4 +204,4 @@ def update(
 def remove(ctx: typer.Context, tenant: str = _TENANT, name: str = _NAME):
     """Remove a destination. Exports running there publish nothing, unless already completing;
     published files stay, without links."""
-    _send(ctx, "/api/tenant/export-destination/remove", {"tenant": tenant, "name": name})
+    _write(ctx, "remove", tenant, name)

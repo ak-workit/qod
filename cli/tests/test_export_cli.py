@@ -14,12 +14,16 @@ ID = "exp-" + "a" * 32
 LOCATION = "s3://exports/finance/alice/2026-12-27-" + ID + ".csv"
 SECRET = "s3cr3t-export-key"
 SIGN_IN_PAGE = "<html><title>Sign in</title></html>"
+NOT_SAID = (
+    "the manager did not say whether the export started: see `qod export list` before you start it again"
+)
 START = ["export", "start", "acme_sales", "SELECT 1", "--destination", "finance"]
 ADD = [
     "tenant", "export-destination", "add", "acme", "finance", "s3://exports/finance/",
     "--access-key-id", "AKIAEXAMPLE",
 ]
 UPDATE = ["tenant", "export-destination", "update", "acme", "finance"]
+REMOVE = ["tenant", "export-destination", "remove", "acme", "finance"]
 
 
 def _job(status: str = "running", **extra) -> dict:
@@ -218,20 +222,20 @@ def test_start_whose_answer_is_lost_is_not_sent_again(runner, lost):
     assert result.exit_code == 1, result.output
     assert route.call_count == 1
     assert result.stdout == ""
-    assert "may be running" in result.stderr and "qod export list" in result.stderr
+    assert _said(result)[-1] == NOT_SAID
 
 
 @respx.mock
-def test_start_that_reached_no_manager_does_not_say_that_it_may_run(runner):
+def test_start_that_reached_no_manager_does_not_say_that_it_may_have_started(runner):
     route = _route("/api/export/start", httpx.ConnectError("connection refused"))
     result = runner.invoke(app, START)
     assert result.exit_code == 1, result.output
     assert route.call_count == 1
-    assert "connection_error" in result.stderr and "may be running" not in result.stderr
+    assert "connection_error" in result.stderr and NOT_SAID not in result.stderr
 
 
 @respx.mock
-def test_start_interrupted_before_its_answer_says_that_the_export_may_run(runner):
+def test_start_interrupted_before_its_answer_says_that_it_may_have_started(runner):
     sent = []
 
     def interrupted(request):
@@ -242,7 +246,7 @@ def test_start_interrupted_before_its_answer_says_that_the_export_may_run(runner
     result = runner.invoke(app, START)
     assert result.exit_code == 130, result.output
     assert len(sent) == 1
-    assert "may be running" in result.stderr and "qod export list" in result.stderr
+    assert _said(result)[-1] == NOT_SAID
 
 
 # ---- start --wait ----
@@ -319,7 +323,7 @@ def test_wait_reads_again_after_a_lost_connection_and_a_503(runner, clock):
     assert result.stderr.count("trying again") == 2
 
 
-@pytest.mark.parametrize("status,code", [(401, "unauthorized"), (403, "tenant_forbidden"), (404, "export_not_found")])
+@pytest.mark.parametrize("status,code", [(401, "unauthorized"), (403, "tenant_forbidden")])
 @respx.mock
 def test_wait_ends_when_the_export_can_no_longer_be_read(runner, clock, status, code):
     start = _route("/api/export/start", _ok(_job()))
@@ -329,6 +333,18 @@ def test_wait_ends_when_the_export_can_no_longer_be_read(runner, clock, status, 
     assert start.call_count == 1 and get.call_count == 1
     assert f"{status} {code}" in result.stderr
     assert "may still be running" in result.stderr and f"qod export get {ID}" in result.stderr
+    assert json.loads(result.stdout) == _job()
+
+
+@respx.mock
+def test_wait_on_an_export_no_longer_there_points_to_the_list(runner, clock):
+    _route("/api/export/start", _ok(_job()))
+    get = _route("/api/export/get", _refused(404, "export_not_found"))
+    result = runner.invoke(app, ["--json", *START, "--wait"])
+    assert result.exit_code == 1, result.output
+    assert get.call_count == 1
+    # `qod export get` would answer the same 404.
+    assert "`qod export list`" in _said(result)[-1] and "qod export get" not in result.stderr
     assert json.loads(result.stdout) == _job()
 
 
@@ -380,6 +396,20 @@ def test_wait_interrupted_says_the_export_goes_on(runner, clock, monkeypatch):
     assert not cancel.called
 
 
+@respx.mock
+def test_start_leaves_out_the_statement_the_user_just_gave(runner, clock):
+    long = _job(sql="SELECT 1 -- the statement")
+    _route("/api/export/start", _ok(long))
+    _route("/api/export/get", _ok(_job("succeeded", sql="SELECT 1 -- the statement")))
+    for argv in (START, [*START, "--wait"]):
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert result.stdout.splitlines()[0].split() == ["id", ID]
+        assert "the statement" not in result.stdout and "sql" not in result.stdout
+    assert json.loads(runner.invoke(app, ["--json", *START]).stdout) == long
+    assert "the statement" in runner.invoke(app, ["export", "get", ID]).stdout
+
+
 # ---- get, cancel ----
 
 
@@ -415,6 +445,20 @@ def test_get_prints_every_value_whole(runner):
     assert lines[at + 1] == "              FROM t [/x]"
     # What a running or failed export does not have yet takes no line.
     assert not any(line.startswith(("rows", "bytes", "finishedAt")) for line in lines)
+
+
+@respx.mock
+def test_another_users_text_moves_nothing_on_an_admins_terminal(runner):
+    hostile = "\x1b]0;title\x07\r\x9b2J"
+    theirs = _job("failed", user="al" + hostile, sql="SELECT" + hostile, errorCode="refused", error="no" + hostile)
+    _route("/api/export/get", _ok(theirs))
+    _route("/api/export/list", _ok({"enabled": True, "exports": [theirs["job"]]}))
+    for argv, shown in ((["export", "get", ID], 3), (["export", "list", "--tenant", "acme"], 1)):
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 0, result.output
+        assert not any(c in result.stdout for c in "\x1b\x07\r\x9b")
+        assert result.stdout.count(r"\x1b]0;title\x07\x0d\x9b2J") == shown
+    assert json.loads(runner.invoke(app, ["--json", "export", "get", ID]).stdout) == theirs
 
 
 @respx.mock
@@ -475,7 +519,7 @@ def test_json_is_the_managers_answer_untouched(runner):
         (["export", "list"], "/api/export/list", {"enabled": False, "exports": [_listed()]}),
         (["export", "link", ID], "/api/export/link", link),
         (["export", "destinations"], "/api/export/destinations", {"destinations": [_destination()]}),
-        (UPDATE, "/api/tenant/export-destination/update", _destination()),
+        ([*UPDATE, "--link-seconds", "0"], "/api/tenant/export-destination/update", _destination()),
     ]:
         _route(path, _ok(answer))
         result = runner.invoke(app, ["--json", *argv])
@@ -523,6 +567,13 @@ def test_destination_list_shows_an_admin_each_name_whole(runner):
     assert row[:3] == ["finance", "s3://exports/finance/", "AKIAEXAMPLE"]
 
 
+def _outlasts_the_store(route) -> bool:
+    """The manager makes three calls on the store, each ended after 5 minutes: its answer is waited
+    for past that, and not for ever."""
+    read = route.calls.last.request.extensions["timeout"]["read"]
+    return read is not None and 3 * 5 * 60 < read < 3600
+
+
 @respx.mock
 def test_destination_add_reads_the_secret_from_stdin(runner):
     route = _route("/api/tenant/export-destination/add", _ok(_destination()))
@@ -536,8 +587,7 @@ def test_destination_add_reads_the_secret_from_stdin(runner):
         "secretAccessKey": SECRET,
     }
     assert SECRET not in result.output
-    # The manager bounds its own calls on the store: a slow one is no reason to give up on the answer.
-    assert route.calls.last.request.extensions["timeout"]["read"] is None
+    assert _outlasts_the_store(route)
 
 
 @respx.mock
@@ -620,7 +670,67 @@ def test_destination_update_moves_the_keys_and_clears_what_is_empty(runner):
         "urlStyle": "",
         "maxBytes": 0,
     }
-    assert route.calls.last.request.extensions["timeout"]["read"] is None
+    assert _outlasts_the_store(route)
+
+
+@respx.mock
+def test_destination_update_with_nothing_to_change_is_a_usage_error(runner):
+    route = _route("/api/tenant/export-destination/update", _ok(_destination()))
+    result = runner.invoke(app, UPDATE)
+    assert result.exit_code == 2, result.output
+    assert "nothing to change" in result.stderr
+    assert not route.called
+
+
+@respx.mock
+def test_destination_update_of_the_secret_alone_is_a_change(runner):
+    route = _route("/api/tenant/export-destination/update", _ok(_destination()))
+    result = runner.invoke(app, [*UPDATE, "--secret-stdin"], input=SECRET + "\n")
+    assert result.exit_code == 0, result.output
+    assert _sent(route) == {"tenant": "acme", "name": "finance", "secretAccessKey": SECRET}
+
+
+@respx.mock
+def test_destination_remove_waits_no_longer_than_any_command(runner):
+    route = _route("/api/tenant/export-destination/remove", _ok(_destination()))
+    result = runner.invoke(app, REMOVE)
+    assert result.exit_code == 0, result.output
+    assert route.calls.last.request.extensions["timeout"]["read"] == 30
+    assert "name         finance" in result.stdout.splitlines()
+
+
+WRITES = [("add", [*ADD, "--secret-stdin"]), ("update", [*UPDATE, "--secret-stdin"]), ("remove", REMOVE)]
+MAY_BE_MADE = "the change may have been made: look with `qod tenant export-destination list acme`"
+
+
+@pytest.mark.parametrize("path,argv", WRITES, ids=[path for path, _ in WRITES])
+@respx.mock
+def test_a_destination_write_without_an_answer_says_where_to_look(runner, path, argv):
+    def interrupted(_request):
+        raise KeyboardInterrupt
+
+    for answer, code in [
+        (httpx.ReadTimeout("timed out"), 1),
+        (httpx.Response(502, text="bad gateway"), 1),
+        (httpx.Response(200, text=SIGN_IN_PAGE), 1),
+        (httpx.Response(500, json={"error": "internal", "message": "x"}), 1),
+        (interrupted, 130),
+    ]:
+        _route(f"/api/tenant/export-destination/{path}", answer)
+        result = runner.invoke(app, argv, input=SECRET + "\n")
+        assert result.exit_code == code, (answer, result.output)
+        assert _said(result)[-1] == MAY_BE_MADE, (answer, result.output)
+        assert result.stdout == ""
+    for refusal in [
+        _refused(400, "invalid_name"),
+        _refused(404, "tenant_not_found"),
+        _refused(503, "store_unavailable"),
+        httpx.ConnectError("refused"),
+    ]:
+        _route(f"/api/tenant/export-destination/{path}", refusal)
+        result = runner.invoke(app, argv, input=SECRET + "\n")
+        assert result.exit_code == 1, result.output
+        assert MAY_BE_MADE not in result.stderr
 
 
 # ---- help ----
@@ -636,5 +746,7 @@ def test_the_help_says_what_the_manager_does(runner):
     assert "publishes nothing" in cancel and "ends succeeded, with its file" in cancel
     assert "qod export get" in _help(runner, "export", "list")
     assert "one byte" in _help(runner, "tenant", "export-destination", "add")
+    update = _help(runner, "tenant", "export-destination", "update")
+    assert "After any change, exports running there publish nothing, unless already completing" in update
     remove = _help(runner, "tenant", "export-destination", "remove")
     assert "unless already completing" in remove and "without links" in remove

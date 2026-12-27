@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 import typer
 
 from ..fix_actions import action_lines
 from ..output import render
 from ..rest import ApiError, RestClient
+
+# Nothing was sent: no connection, or an address no request can go to.
+_NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.UnsupportedProtocol)
 
 
 def print_error(exc: ApiError) -> None:
@@ -38,6 +42,31 @@ def call(
     if not quiet:
         render(data, ctx.obj.json_output)
     return data
+
+
+def _may_be_done(exc: ApiError) -> bool:
+    """Whether a write that failed as `exc` may have reached the manager and been done."""
+    if exc.status == 0:
+        return not isinstance(exc.__context__, _NEVER_SENT)
+    # The manager's own 503 names why nothing was done. A proxy's names nothing, and like any other
+    # 5xx it can come after the manager took the request.
+    return exc.status >= 500 and (exc.status != 503 or exc.error == "error")
+
+
+def call_once(ctx: typer.Context, path: str, body: dict, unknown: str, timeout: Any = None) -> Any:
+    """POSTs a write once and answers what the manager answered. When its answer is lost, or Ctrl-C
+    ends the wait for it, the last line of stderr is `unknown`: what may be done, where to look."""
+    extra = {} if timeout is None else {"timeout": timeout}
+    try:
+        return RestClient(ctx.obj.settings).request("POST", path, body=body, **extra)
+    except ApiError as exc:
+        print_error(exc)
+        if _may_be_done(exc):
+            typer.echo(unknown, err=True)
+        raise typer.Exit(1)
+    except KeyboardInterrupt:
+        typer.echo(unknown, err=True)
+        raise typer.Exit(130)
 
 
 def warn_init_sql(data: Any) -> None:

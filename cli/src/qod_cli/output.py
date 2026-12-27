@@ -4,7 +4,8 @@ scripting interface)."""
 from __future__ import annotations
 
 import json
-from typing import Any
+import unicodedata
+from typing import Any, Callable
 
 from rich.console import Console
 from rich.table import Table
@@ -70,3 +71,46 @@ def render(data: Any, as_json: bool) -> None:
         _console.print(table)
         return
     print(_cell(data))
+
+
+def show(data: Any, as_json: bool, for_people: Callable[[Any], None]) -> None:
+    """The manager's answer as it came with --json, else what `for_people` prints of it."""
+    if as_json:
+        render(data, True)
+    else:
+        for_people(data)
+
+
+def _visible(text: str) -> str:
+    """`text` with every control character but the tab as its escape: a statement, a name or an error
+    can be another user's text, and a raw one could move the cursor, recolour or retitle the terminal."""
+    return "".join(
+        f"\\x{ord(c):02x}" if c != "\t" and unicodedata.category(c) == "Cc" else c for c in text
+    )
+
+
+def print_fields(data: dict) -> None:
+    """One `name value` line per field that has a value, whole: `render`'s table cuts a value to
+    the terminal's width, and a location cut there is of no use."""
+    shown = {name: _cell(value) for name, value in data.items() if value is not None}
+    width = max(map(len, shown), default=0)
+    for name, value in shown.items():
+        # Not `splitlines`: it also ends a line at a lone CR and at some C1 characters.
+        first, *rest = map(_visible, value.replace("\r\n", "\n").removesuffix("\n").split("\n"))
+        print(f"{name:<{width}}  {first}".rstrip())
+        for line in rest:
+            print(f"{'':<{width}}  {line}".rstrip())
+
+
+def print_rows(rows: list[dict], columns: list[str]) -> None:
+    """`rows` as a table of `columns` alone, one line each and no value cut: a terminal narrower than
+    a row wraps it, so that an id or a name can always be copied."""
+    if not rows:
+        return
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    for column in columns:
+        table.add_column(column, no_wrap=True)
+    for row in rows:
+        table.add_row(*(Text(_visible(_cell(row.get(column)))) for column in columns))
+    # A table takes the width it needs of the console's, and cuts its cells only past that.
+    Console(soft_wrap=True, width=100_000).print(table)

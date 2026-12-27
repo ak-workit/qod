@@ -1,6 +1,8 @@
 import json
 
-from qod_cli.output import render
+import pytest
+
+from qod_cli.output import print_fields, print_rows, render, show
 
 
 def test_json_mode(capsys):
@@ -53,3 +55,36 @@ def test_brackets_in_a_table_value_print_as_text(capsys):
 def test_brackets_in_a_plain_list_print_unchanged(capsys):
     render(["laptop [prod]", "ci [/x]"], as_json=False)
     assert capsys.readouterr().out == "laptop [prod]\nci [/x]\n"
+
+
+# ESC (a colour, a title), BEL, a lone CR (it writes over the line) and CSI, a C1 character that
+# some terminals read as ESC [.
+HOSTILE = "a\x1b[31mb\x07c\rd\x9b2Je"
+HOSTILE_SHOWN = "a\\x1b[31mb\\x07c\\x0dd\\x9b2Je"
+
+
+def test_print_fields_shows_control_characters_as_escapes(capsys):
+    print_fields({"user": HOSTILE, "sql": f"SELECT\t1\r\n-- {HOSTILE}\nFROM t\n", "error": HOSTILE})
+    assert capsys.readouterr().out == (
+        f"user   {HOSTILE_SHOWN}\n"
+        "sql    SELECT\t1\n"
+        f"       -- {HOSTILE_SHOWN}\n"
+        "       FROM t\n"
+        f"error  {HOSTILE_SHOWN}\n"
+    )
+
+
+def test_print_rows_shows_control_characters_as_escapes_and_keeps_one_line_a_row(capsys):
+    print_rows([{"user": HOSTILE + "\nf", "id": 1}], ["user", "id"])
+    head, row = capsys.readouterr().out.splitlines()
+    assert row.split() == [HOSTILE_SHOWN + "\\x0af", "1"]
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_show_prints_the_answer_or_what_a_person_reads(capsys, as_json):
+    show({"user": HOSTILE}, as_json, lambda answer: print("for people", len(answer)))
+    out = capsys.readouterr().out
+    if as_json:
+        assert json.loads(out) == {"user": HOSTILE}
+    else:
+        assert out == "for people 1\n"
