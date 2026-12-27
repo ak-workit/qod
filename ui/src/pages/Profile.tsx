@@ -14,6 +14,7 @@ import { StatementDrawer } from '../components/LazyStatementDrawer';
 import { PatSection } from '../components/PatSection';
 import ConnectedAppsCard from '../components/ConnectedAppsCard';
 import { S3CredentialsSection } from '../components/S3CredentialsSection';
+import { ExportsSection } from '../components/ExportsSection';
 import { RecoverTablesSection } from '../components/RecoverTablesSection';
 
 // The profile usage endpoint groups by user only (never by pool), so it
@@ -200,6 +201,8 @@ export default function Profile() {
       {section === 'tokens' && <><PatSection />{!staff && !superuser && <ConnectedAppsCard mode="mine" />}</>}
 
       {section === 's3' && <S3CredentialsSection />}
+
+      {section === 'exports' && <ExportsSection />}
 
       {section === 'recover' && <RecoverTablesSection />}
 

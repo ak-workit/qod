@@ -1,0 +1,214 @@
+import { ApiError, errorMessage } from './client';
+import type {
+  ExportDestination, ExportDestinationAddRequest, ExportDestinationUpdateRequest, ExportJob,
+  ExportJobResponse, ExportLinkResponse, ExportStartRequest,
+} from './types';
+
+/** How many exports one list asks for: the most the manager answers. */
+export const EXPORT_LIST_LIMIT = 200;
+
+/** Whether the export has not ended yet. */
+export function isRunning(j: ExportJob): boolean {
+  return j.status === 'running';
+}
+
+const STATUS_WORDS: Record<string, string> = {
+  running: 'Running', succeeded: 'Succeeded', failed: 'Failed', cancelled: 'Cancelled', killed: 'Killed',
+};
+
+export function statusWords(status: string): string {
+  return STATUS_WORDS[status] ?? status;
+}
+
+/** Whether an export that did not succeed may have left its file at its location all the same: its
+  * last step was not confirmed, or its manager was lost before it recorded the end. */
+export function fileMayBeThere(j: ExportJob): boolean {
+  return j.errorCode === 'publish_unknown' || j.errorCode === 'replica_lost';
+}
+
+/** `row` with its whole statement and its error, or null while they are unknown: a listing cuts a
+  * long statement and then leaves the error's text out. `read` is the export as last read on its
+  * own; one read before the export ended lacks the error, so it no longer counts. */
+export function wholeExport(row: ExportJob, read: ExportJob | undefined): ExportJob | null {
+  if (!row.sqlTruncated) return row;
+  if (!read || read.status !== row.status) return null;
+  return { ...row, sql: read.sql, sqlTruncated: false, error: read.error };
+}
+
+/** The new export "Run again" asks for: the statement and options of `j`, checked like any new one.
+  * `j` is an export read on its own, as a listing can cut its statement. */
+export function runAgain(j: ExportJob): ExportStartRequest {
+  return {
+    database: j.database, pool: j.pool, sql: j.sql, destination: j.destination,
+    format: j.format, spreadsheet: j.spreadsheet,
+  };
+}
+
+/** `e` with `more` said after its own message. */
+function withMore(e: unknown, more: string): ApiError {
+  const said = errorMessage(e);
+  const text = `${said}${/[.!?]$/.test(said) ? '' : '.'} ${more}`;
+  return e instanceof ApiError ? new ApiError(e.status, text, e.code) : new ApiError(0, text);
+}
+
+/** Whether a write that failed as `e` may have reached the manager and been done. The manager's own
+  * 503 names a code and says that nothing was done; a proxy's names none. */
+function mayBeDone(e: unknown): boolean {
+  if (!(e instanceof ApiError)) return true;
+  return e.status >= 500 && (e.status !== 503 || e.code === undefined);
+}
+
+/** The error to show for a write that failed as `e`: with `unknown` after it when the write may be
+  * done all the same. */
+export function writeError(e: unknown, unknown: string): unknown {
+  return mayBeDone(e) ? withMore(e, unknown) : e;
+}
+
+/** Runs the export `id` again: reads it whole first, then starts it once. */
+export async function exportAgain(id: string, calls: {
+  getExport: (id: string) => Promise<ExportJobResponse>;
+  startExport: (req: ExportStartRequest) => Promise<ExportJobResponse>;
+}): Promise<void> {
+  const { job } = await calls.getExport(id);
+  try {
+    await calls.startExport(runAgain(job));
+  } catch (e) {
+    throw writeError(e, 'The manager did not say whether the export started: look at this list before you run it again.');
+  }
+}
+
+/** Downloads the file of `j` through a link made for this one click. `go` navigates in place: the
+  * answer is an attachment, so the page stays, and no popup blocker sees it. Whoever holds a link
+  * can use it, so it goes nowhere else. */
+export async function downloadExport(j: ExportJob, calls: {
+  exportLink: (id: string) => Promise<ExportLinkResponse>;
+}, go: (url: string) => void): Promise<void> {
+  let link: ExportLinkResponse;
+  try {
+    link = await calls.exportLink(j.id);
+  } catch (e) {
+    const noLink = e instanceof ApiError && (e.code === 'links_off' || e.code === 'destination_changed');
+    throw noLink ? withMore(e, `The file is at ${j.location}.`) : e;
+  }
+  go(link.url);
+}
+
+/** Runs one call at a time and says which one runs, for buttons to be off meanwhile. A second call
+  * while one runs, such as a double click's, does nothing. */
+export function oneCall(onChange: (running: string | null) => void) {
+  let busy = false;
+  return async (name: string, call: () => Promise<void>): Promise<void> => {
+    if (busy) return;
+    busy = true;
+    onChange(name);
+    try {
+      await call();
+    } finally {
+      busy = false;
+      onChange(null);
+    }
+  };
+}
+
+/** The destination form, as typed. The secret is write-only: never prefilled. */
+export interface DestinationForm {
+  name: string;
+  location: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  region: string;
+  endpoint: string;
+  urlStyle: string;
+  maxBytes: string;
+  linkSeconds: string;
+}
+
+export const EMPTY_DESTINATION_FORM: DestinationForm = {
+  name: '', location: '', accessKeyId: '', secretAccessKey: '', region: '', endpoint: '', urlStyle: '',
+  maxBytes: '', linkSeconds: '',
+};
+
+/** The form an edit of `d` opens on. */
+export function destinationForm(d: ExportDestination): DestinationForm {
+  return {
+    name: d.name,
+    location: d.location,
+    accessKeyId: d.accessKeyId ?? '',
+    secretAccessKey: '',
+    region: d.region ?? '',
+    endpoint: d.endpoint ?? '',
+    urlStyle: d.urlStyle ?? '',
+    maxBytes: d.maxBytes === null ? '' : String(d.maxBytes),
+    linkSeconds: String(d.linkSeconds),
+  };
+}
+
+/** The add request for `form`: the secret as typed, and a blank optional field left out, so that the
+  * manager's own defaults apply (a link lifetime sent from here could pass its maximum). */
+export function addDestinationRequest(tenant: string, form: DestinationForm): ExportDestinationAddRequest {
+  const req: ExportDestinationAddRequest = {
+    tenant,
+    name: form.name.trim(),
+    location: form.location.trim(),
+    accessKeyId: form.accessKeyId.trim(),
+    secretAccessKey: form.secretAccessKey,
+  };
+  if (form.region.trim() !== '') req.region = form.region.trim();
+  if (form.endpoint.trim() !== '') req.endpoint = form.endpoint.trim();
+  if (form.urlStyle !== '') req.urlStyle = form.urlStyle;
+  if (form.maxBytes.trim() !== '') req.maxBytes = Number(form.maxBytes);
+  if (form.linkSeconds.trim() !== '') req.linkSeconds = Number(form.linkSeconds);
+  return req;
+}
+
+/** A folder and an endpoint as the manager compares them with the stored ones. */
+const folder = (s: string) => s.trim().replace(/\/$/, '');
+const host = (s: string) => s.trim().replace(/\/$/, '').toLowerCase().replace(/^https:\/\//, '');
+
+/** The fields of `form` that name where the keys go, or which keys, and that differ from `before`. */
+function moved(before: ExportDestination, form: DestinationForm): Partial<ExportDestinationUpdateRequest> {
+  const req: Partial<ExportDestinationUpdateRequest> = {};
+  if (folder(form.location) !== folder(before.location)) req.location = form.location.trim();
+  if (form.accessKeyId.trim() !== (before.accessKeyId ?? '')) req.accessKeyId = form.accessKeyId.trim();
+  if (form.region.trim() !== (before.region ?? '')) req.region = form.region.trim();
+  if (host(form.endpoint) !== host(before.endpoint ?? '')) req.endpoint = form.endpoint.trim();
+  if (form.urlStyle !== (before.urlStyle ?? '')) req.urlStyle = form.urlStyle;
+  return req;
+}
+
+/** Whether an edit sends the keys elsewhere or changes the key id: it then takes the secret again. */
+export function movesKeys(before: ExportDestination, form: DestinationForm): boolean {
+  return Object.keys(moved(before, form)).length > 0;
+}
+
+/** Whether an edit leaves the files published until now outside the folder: the manager makes links
+  * only to what lies in it. */
+export function leavesFiles(before: ExportDestination, form: DestinationForm): boolean {
+  return !`${folder(before.location)}/`.startsWith(`${folder(form.location)}/`);
+}
+
+/** The update an edit sends: only what it changes, and the secret when one was typed. Null when it
+  * changes nothing: a save then would only end the exports running there. */
+export function destinationUpdate(
+  before: ExportDestination, form: DestinationForm,
+): ExportDestinationUpdateRequest | null {
+  const req: ExportDestinationUpdateRequest = { tenant: before.tenant, name: before.name, ...moved(before, form) };
+  if (Number(form.maxBytes) !== (before.maxBytes ?? 0)) req.maxBytes = Number(form.maxBytes);
+  if (form.linkSeconds.trim() !== '' && Number(form.linkSeconds) !== before.linkSeconds) {
+    req.linkSeconds = Number(form.linkSeconds);
+  }
+  if (form.secretAccessKey !== '') req.secretAccessKey = form.secretAccessKey;
+  return Object.keys(req).length > 2 ? req : null;
+}
+
+/** Whether `form` can be saved, as a new destination or as an edit of `before`. */
+export function destinationReady(before: ExportDestination | null, form: DestinationForm): boolean {
+  if (form.location.trim() === '' || form.accessKeyId.trim() === '') return false;
+  if (before === null) return form.name.trim() !== '' && form.secretAccessKey !== '';
+  return destinationUpdate(before, form) !== null && (!movesKeys(before, form) || form.secretAccessKey !== '');
+}
+
+export function removalWarning(name: string): string {
+  return `Remove ${name}? Exports running there publish nothing, unless already completing. ` +
+    'Published files stay, without download links.';
+}

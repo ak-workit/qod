@@ -9,7 +9,7 @@ export function profileSectionsFor(staff: boolean): ProfileSections {
 }
 
 export type ProfileSectionId =
-  | 'account' | 'password' | 'tokens' | 's3' | 'recover' | 'usage' | 'statements';
+  | 'account' | 'password' | 'tokens' | 's3' | 'exports' | 'recover' | 'usage' | 'statements';
 
 /** One Profile section: a page of its own at [[profileSectionPath]], and an entry under Profile in
  *  the sidebar. `rules` are the sidebar's visibility rules, and the page applies the same ones. */
@@ -20,6 +20,8 @@ export const PROFILE_SECTIONS: ProfileSectionDef[] = [
   { id: 'password', label: 'Change password', icon: 'key' },
   { id: 'tokens', label: 'Access tokens', icon: 'shield' },
   { id: 's3', label: 'S3 credentials', icon: 'database', rules: ['notStaff'] },
+  // No superuser can export: a destination belongs to a tenant. They see a tenant's exports on its page.
+  { id: 'exports', label: 'Exports', icon: 'cloud', rules: ['notStaff', 'notSuperuser'] },
   { id: 'recover', label: 'Recover tables', icon: 'maintenance', rules: ['notStaff', 'notSuperuser'] },
   { id: 'usage', label: 'Usage', icon: 'usage', rules: ['notStaff'] },
   { id: 'statements', label: 'Recent statements', icon: 'statements', rules: ['notStaff'] },

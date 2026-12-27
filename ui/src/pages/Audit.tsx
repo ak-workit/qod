@@ -4,7 +4,7 @@ import type { AuditEventEntry } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { useTenantScope } from '../nav/TenantScope';
 
-const FAMILIES = ['control-plane', 'auth', 'data-denial', 'data-write'];
+const FAMILIES = ['control-plane', 'auth', 'data-denial', 'data-write', 'data-export'];
 const NO_TENANT = '__none__'; // client-side sentinel; never sent as ?tenant=
 
 function OutcomeBadge({ outcome }: { outcome: string }) {

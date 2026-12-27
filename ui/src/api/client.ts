@@ -21,6 +21,14 @@ import type {
   RemoveTenantLocationRequest,
   TenantLocationChangeResponse,
   TenantLocationListResponse,
+  ExportDestination,
+  ExportDestinationAddRequest,
+  ExportDestinationListResponse,
+  ExportDestinationUpdateRequest,
+  ExportJobResponse,
+  ExportLinkResponse,
+  ExportListResponse,
+  ExportStartRequest,
   WorkloadCheckResponse,
   WorkloadIssuerCreateRequest,
   WorkloadIssuerListResponse,
@@ -364,6 +372,23 @@ export const api = {
     post<TenantLocationChangeResponse>('/tenant/location/add', req),
   removeTenantLocation: (req: RemoveTenantLocationRequest) =>
     post<TenantLocationChangeResponse>('/tenant/location/remove', req),
+  listExportDestinations:  (tenant: string) =>
+    post<ExportDestinationListResponse>('/tenant/export-destination/list', { tenant }),
+  addExportDestination:    (req: ExportDestinationAddRequest) =>
+    post<ExportDestination>('/tenant/export-destination/add', req),
+  updateExportDestination: (req: ExportDestinationUpdateRequest) =>
+    post<ExportDestination>('/tenant/export-destination/update', req),
+  removeExportDestination: (tenant: string, name: string) =>
+    post<ExportDestination>('/tenant/export-destination/remove', { tenant, name }),
+
+  // Query exports: the caller's own, or with `tenant` every one of a tenant they administer
+  listExports:  (limit: number, tenant?: string) =>
+    post<ExportListResponse>('/export/list', tenant === undefined ? { limit } : { tenant, limit }),
+  getExport:    (id: string)              => post<ExportJobResponse>('/export/get', { id }),
+  startExport:  (req: ExportStartRequest) => post<ExportJobResponse>('/export/start', req),
+  cancelExport: (id: string)              => post<ExportJobResponse>('/export/cancel', { id }),
+  exportLink:   (id: string)              => post<ExportLinkResponse>('/export/link', { id }),
+
   listWorkloadIssuers:   (tenant: string) =>
     post<WorkloadIssuerListResponse>('/tenant/workload/issuer/list', { tenant }),
   createWorkloadIssuer:  (req: WorkloadIssuerCreateRequest) =>

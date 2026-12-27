@@ -45,6 +45,7 @@ export const NAV: NavItem[] = [
       { id: 'branches', label: 'Branches', icon: 'branch', section: 'branches', needsTenant: true },
       { id: 'auth-provider', label: 'Authentication', icon: 'key', section: 'auth-provider', needsTenant: true },
       { id: 'workload-identities', label: 'Workload identities', icon: 'cloud', section: 'workload-identities', needsTenant: true },
+      { id: 'export-destinations', label: 'Export destinations', icon: 'cloud', section: 'export-destinations', needsTenant: true },
       { id: 'access-control', label: 'Authorization', icon: 'shield', section: 'access-control', needsTenant: true },
     ],
   },
