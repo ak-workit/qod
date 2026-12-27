@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.policy
 
+import ai.starlake.quack.BoundedRun
 import ai.starlake.quack.edge.RouterFailure
 import ai.starlake.quack.edge.cls.{ColumnCatalog, SchemaContext}
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
@@ -10,6 +11,7 @@ import org.scalatest.matchers.should.Matchers
 
 import java.sql.Connection
 import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
 import scala.util.Using
 
 /** Owner ruling D27: a write aimed at the table a principal's row policy covers reached every row,
@@ -606,6 +608,19 @@ class ProtectedWriteGuardDirectWriteSpec extends AnyFlatSpec with Matchers:
             rowLeaks(sql) shouldBe false
           case Left(f) => fail(s"refused: $f")
       }
+    }
+
+  it should "still be allowed with a long text in it, #n and quotes included" in
+    List("x" * 200000, "#1 it''s " * 20000).foreach { text =>
+      val insert = s"INSERT INTO secret VALUES (3, 'alice', 30, 31, '$text')"
+      val update = s"UPDATE secret SET a = 0 WHERE owner = '$text'"
+      val refer  = s"INSERT INTO secret SELECT #1, 'alice', 0, 0, '$text' FROM other"
+      BoundedRun(5.seconds)(guarded(insert, rowEff)) shouldBe GuardOutcome.Allow
+      BoundedRun(5.seconds)(guarded(insert, maskEff)) shouldBe GuardOutcome.Allow
+      BoundedRun(5.seconds)(guarded(update, maskEff)) shouldBe GuardOutcome.Allow
+      BoundedRun(5.seconds)(guarded(refer, rowEff)) match
+        case GuardOutcome.Deny(reason, _) => reason should include(Positional)
+        case other                        => fail(s"expected a refusal, got $other")
     }
 
   "a column-policy holder's write reading the protected column" should "be refused by the guard" in {

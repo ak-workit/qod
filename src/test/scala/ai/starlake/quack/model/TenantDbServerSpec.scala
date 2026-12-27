@@ -1,7 +1,10 @@
 package ai.starlake.quack.model
 
+import ai.starlake.quack.BoundedRun
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** QoD fills in its own user and password only when a database uses QoD's own server, host and port
   * both, compared after normalizing. Every value here is made up.
@@ -386,6 +389,64 @@ class TenantDbServerSpec extends AnyFlatSpec with Matchers:
       "user \"qod\" at h:5432",
       Map.empty
     ) shouldBe "user \"qod\" at h:5432"
+  }
+
+  it should "withhold the same names in a JSON error, whose quotes are escaped" in {
+    def read(text: String) = TenantDb.textShownToTenant(text, qodServer)
+    val named              = List(
+      "connection to server at \"pg.internal\", port 1 failed",
+      "\"pg.internal\" (10.0.0.5), port 5432 failed",
+      "could not translate host name \"pg.internal\" to address",
+      "for host \"pg.internal\"",
+      "Connection to \"pg.internal\" refused",
+      "password authentication failed for user \"qod\"",
+      "role \"qod\" does not exist"
+    )
+    val other = List("server at \"other.example\", port 5432", "user \"qodder\"", "\"pg.internal\"")
+    def json(text: String) = io.circe.Json.fromString(text).noSpaces
+    named.foreach { t =>
+      withClue(t)(read(json(t)) shouldBe TenantDb.ServerTextWithheld)
+      withClue(t)(read(json(json(t))) shouldBe TenantDb.ServerTextWithheld)
+    }
+    other.foreach(t => withClue(t)(read(json(t)) shouldBe json(t)))
+  }
+
+  it should "read a host after any words and separators" in {
+    def read(text: String) = TenantDb.textShownToTenant(text, qodServer)
+    List(
+      "the hostname could not be resolved to any address that was tried for pg.internal",
+      "host:          pg.internal",
+      "HOST = \"PG.INTERNAL\"",
+      "host host hosthost pg.internal",
+      "hostx pg.internal"
+    ).foreach(t => withClue(t)(read(t) shouldBe TenantDb.ServerTextWithheld))
+    List(
+      "hostpg.internal",
+      "host, pg.internal",
+      "host1 pg.internal",
+      "host=x pg.internal",
+      "hos pg.internal",
+      "host pg.internal2",
+      "host"
+    ).foreach(t => withClue(t)(read(t) shouldBe t))
+  }
+
+  it should "read a long text once" in {
+    val local = Map("pgHost" -> "db", "pgPort" -> "5432", "pgUser" -> "qod")
+    List(
+      "host" * 100_000 + " " * 400_000,
+      "host " * 100_000,
+      "host=" * 100_000,
+      "db (" * 100_000,
+      "server at " + "\\" * 400_000,
+      "user" + " " * 400_000
+    ).foreach { long =>
+      withClue(long.take(8))(
+        BoundedRun(3.seconds)(TenantDb.textShownToTenant(long, local)) shouldBe long
+      )
+      BoundedRun(3.seconds)(TenantDb.textShownToTenant(s"$long\nhost=db", local)) shouldBe
+        TenantDb.ServerTextWithheld
+    }
   }
 
   "TenantDb.superuserChoiceError" should "take a create naming no path, or a remote one with keys" in {

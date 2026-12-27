@@ -125,6 +125,11 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
         )
       )
 
+  private def readerExecutor(
+      reader: org.apache.arrow.vector.ipc.ArrowReader
+  ): CatalogPreviewHandlers.PreviewExecutor =
+    (_, _, _) => IO.pure(Right(ai.starlake.quack.edge.QueryResult(reader, () => (), "n1", 5L)))
+
   /** The default `executor` of [[fixture]] when `executorOf` builds the executor instead. It fails
     * any statement, so a case that forgets both never reads as a pass.
     */
@@ -458,6 +463,90 @@ class McpDataToolsSpec extends AnyFlatSpec with Matchers:
     val json = out.toOption.getOrElse(fail(s"expected Right, got $out"))
     json.hcursor.downField("rows").as[List[Json]].toOption.get should have size 3
     json.hcursor.get[Boolean]("truncated").toOption shouldBe Some(true)
+  }
+
+  private def runSql(tools: McpDataTools, sql: String): Either[String, Json] =
+    call(
+      tools,
+      "run_sql",
+      McpSuperuserPat.principal,
+      "sql"      -> Json.fromString(sql),
+      "database" -> Json.fromString(TenantDb),
+      "tenant"   -> Json.fromString(Tenant)
+    )
+
+  it should "cut an answer past the size limit at a row, and say so" in {
+    val texts = "SELECT repeat('x', 500) AS s FROM range(10)"
+    val tools =
+      fixture(readerExecutor(TestArrow.readerFor(texts)), McpConfig(maxResultBytes = 1100))
+    val json = runSql(tools, texts).fold(fail(_), identity).hcursor
+    json.downField("rows").as[List[Json]].toOption.get should have size 2
+    json.get[Boolean]("truncated") shouldBe Right(true)
+    json.downField("note").focus shouldBe None
+  }
+
+  it should "say that a single row is past the size limit" in {
+    val text  = "SELECT repeat('x', 5000) AS s"
+    val tools = fixture(readerExecutor(TestArrow.readerFor(text)), McpConfig(maxResultBytes = 1024))
+    val json  = runSql(tools, text).fold(fail(_), identity).hcursor
+    json.downField("rows").as[List[Json]].toOption.get shouldBe empty
+    json.get[Boolean]("truncated") shouldBe Right(true)
+    json.get[String]("note").toOption.get should include("a single row is larger than the limit")
+  }
+
+  /** The batches of 100,000 rows, counting what is read and failing past the first when told to. */
+  private final class Batches(failLater: Boolean = false)
+      extends org.apache.arrow.vector.ipc.ArrowReader(TestArrow.sharedAllocator):
+    private val rows = TestArrow.readerFor("SELECT * FROM range(100000) t(x)")
+    var read         = 0
+    var ended        = false
+
+    override def getVectorSchemaRoot: org.apache.arrow.vector.VectorSchemaRoot =
+      rows.getVectorSchemaRoot
+    override def loadNextBatch(): Boolean =
+      if failLater && read > 0 then throw new java.io.IOException("the node went away")
+      val more = rows.loadNextBatch()
+      if more then read += 1 else ended = true
+      more
+    override def bytesRead(): Long                                                 = 0L
+    override protected def closeReadSource(): Unit                                 = rows.close()
+    override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+      rows.getVectorSchemaRoot.getSchema
+
+  private val writes = List(
+    "INSERT INTO t SELECT * FROM range(100000) RETURNING *",
+    "WITH s AS (SELECT 1 AS x) UPDATE t SET x = s.x FROM s RETURNING *",
+    "SELECT 1; DELETE FROM t RETURNING *"
+  )
+
+  it should "read the answer of a write it cuts to its end" in {
+    for
+      write <- writes
+      cfg   <- List(McpConfig(maxRows = 3), McpConfig(maxResultBytes = 1024))
+    do
+      withClue(s"$write, $cfg: ") {
+        val answer = new Batches()
+        val json   = runSql(fixture(readerExecutor(answer), cfg), write).fold(fail(_), identity)
+        json.hcursor.get[Boolean]("truncated") shouldBe Right(true)
+        answer.ended shouldBe true
+      }
+  }
+
+  it should "fail a write whose answer breaks after the rows it kept" in {
+    for write <- writes do
+      withClue(s"$write: ") {
+        val tools = fixture(readerExecutor(new Batches(failLater = true)), McpConfig(maxRows = 3))
+        the[java.io.IOException] thrownBy runSql(tools, write) should have message
+          "the node went away"
+      }
+  }
+
+  it should "leave the rest of a read it cuts" in {
+    val answer = new Batches(failLater = true)
+    val tools  = fixture(readerExecutor(answer), McpConfig(maxRows = 3))
+    val json   = runSql(tools, "SELECT * FROM t").fold(fail(_), identity)
+    json.hcursor.get[Boolean]("truncated") shouldBe Right(true)
+    answer.read shouldBe 1
   }
 
   it should "surface an ACL denial with the validator's reason text" in {

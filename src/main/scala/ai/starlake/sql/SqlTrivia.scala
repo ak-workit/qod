@@ -63,8 +63,8 @@ object SqlTrivia:
     * Unicode space and format set with ASCII spaces before parsing -- which is why a non-breaking
     * space or a zero-width space BETWEEN two keywords is executable SQL, not just one sitting
     * before the first keyword. `stripLeading` only fixes the leading position; a scan that
-    * terminates on `Character.isWhitespace` (e.g. `StatementClassifier.firstToken`) still misses an
-    * interior occurrence, so the same hidden-verb bypass reappears one word to the right.
+    * terminates on `Character.isWhitespace` still misses an interior occurrence, so the same
+    * hidden-verb bypass reappears one word to the right.
     *
     * SAFETY: the returned string is for CLASSIFICATION ONLY. The original `sql` string passed in
     * remains what is sent to the node and what every other consumer (audit, ACL, rewriters) sees --
@@ -78,37 +78,29 @@ object SqlTrivia:
       i += 1
     new String(chars)
 
-  /** The first token of `sql` as the ENGINE sees it: `--`/`/* */` comments and leading trivia
-    * removed, remaining (interior) trivia normalized to ASCII spaces, then read up to the first
-    * remaining whitespace character. Every first-token decision in the manager -- the router's
-    * classifier, the protected-write guard, the prepare-strategy chooser -- must go through this
-    * one primitive, so the manager and DuckDB can never again disagree about where a statement's
-    * verb ends: that disagreement, reproduced independently at each hand-rolled reader, is the
-    * exact defect this arc closed three times over (BOM+ZWSP by name, then U+2060, then the whole
-    * `Cf` category) and left open a fourth and fifth time in two readers this normalization never
-    * reached (`FlightSqlRouter.stampPrelude`'s audit verb, `PrepareStrategy.choose`'s own reader).
-    *
-    * Deliberately minimal: it does NOT drop a leading `(`, does NOT stop at `;`, and does NOT
-    * change case. Those are call-site extras, not universal to "what is the engine's first token"
-    * -- e.g. `stampPrelude` wants the bare verb for a human-read audit log and never sees a leading
-    * paren or an embedded `;`, while `StatementClassifier` and `PrepareStrategy` need both. Callers
-    * fold their own `.dropWhile(_ == '(')` / `.takeWhile(_ != ';')` / `.toUpperCase` /
-    * `.toLowerCase` onto the result instead.
+  /** A statement's verb as DuckDB reads it, in the statement's own case (empty when the statement
+    * begins with something else, a quoted name or an operator), and whether a parenthesis encloses
+    * it.
+    */
+  final case class Verb(text: String, enclosed: Boolean)
+
+  /** The verb of `sql` as the ENGINE sees it: past blanks, comments, opening parentheses (DuckDB
+    * runs `( /* c */ (WITH ...` as it runs `WITH ...`) and semicolons (it runs nothing for an empty
+    * statement), the run of characters DuckDB's lexer reads as one name. So a quote, a parenthesis
+    * or an operator ends it (`UPDATE"t"SET a=9`, `COPY(SELECT 1)TO 'f'`, `SELECT*FROM t`), while
+    * `DELETE5` and `UPDATE$1` are names of their own. Every decision made on a statement's first
+    * word in the manager -- the router's classifier, the protected-write guard, the
+    * prepare-strategy chooser -- must go through this one primitive, so the manager and DuckDB can
+    * never disagree about where a statement's verb is. It does NOT change case.
     *
     * Composed as `stripLeading -> stripComments -> normalize`. Each pass covers something the other
     * two do not, which is why all three are here:
     *
-    *   - `stripLeading` is the only one that DELETES leading Unicode trivia. `normalize` rewrites
-    *     such a character to an ASCII space IN PLACE, and an ASCII space at index 0 stops a
-    *     `takeWhile` just as dead as the original NBSP did; `stripComments` does not touch it at
-    *     all. Mutation-tested: dropping this pass flips the "verb hidden behind a leading NBSP"
-    *     cases straight back to an empty first token.
+    *   - `stripLeading` is the only one that DELETES leading Unicode trivia, and must see index 0
+    *     untouched; `stripComments` does not touch it at all.
     *   - `stripComments` is the only one that removes an INTERIOR comment, and the only one that
-    *     knows DuckDB's quoting forms. It now tracks block-comment nesting depth as well, so this
-    *     order no longer depends on `stripLeading` reaching a nested LEADING comment first; the two
-    *     agree on that shape rather than one rescuing the other. Keeping `stripLeading` in front is
-    *     still right (it is the pass that must see index 0 untouched) and it keeps the leading
-    *     position covered by two independent scanners rather than one.
+    *     knows DuckDB's quoting forms. It tracks block-comment nesting depth as `stripLeading`
+    *     does, so the leading position is covered by two independent scanners rather than one.
     *   - `normalize` runs LAST because `stripComments` can re-expose an interior trivia character
     *     that was sitting next to a comment body.
     *
@@ -119,5 +111,15 @@ object SqlTrivia:
     * discrimination" but a MISCLASSIFICATION, since `c` is not a keyword and lands in `Other`, the
     * bucket every gate treats as read-shaped / not-proven-a-write.
     */
-  def firstToken(sql: String): String =
-    normalize(SqlCommentStripper.stripComments(stripLeading(sql))).takeWhile(!_.isWhitespace)
+  def verb(sql: String): Verb =
+    val text = normalize(SqlCommentStripper.stripComments(stripLeading(sql)))
+    def past(from: Int, skip: Char => Boolean) =
+      var i = from
+      while i < text.length && skip(text.charAt(i)) do i += 1
+      i
+    val at  = past(0, c => c == '(' || c == ';' || c.isWhitespace)
+    val end = past(at, SqlLexer.isNameChar)
+    Verb(text.substring(at, end), enclosed = text.substring(0, at).contains('('))
+
+  /** [[verb]], its text alone. */
+  def firstVerb(sql: String): String = verb(sql).text

@@ -1,8 +1,11 @@
 package ai.starlake.acl.parser
 
 import ai.starlake.acl.model.{Config, DenyReason, TableRef}
+import ai.starlake.quack.BoundedRun
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** What the ACL parser does with DuckDB 2.0 syntax (design spec section 8). A ParseError is refused
   * for principals without a wildcard ALL grant; that is the accepted fail-closed state for the
@@ -131,4 +134,11 @@ class DuckDb20SyntaxSpec extends AnyFunSuite with Matchers:
         case _: StatementResult.ParseError => succeed
         case other                         => fail(s"$v: $other")
     }
+  }
+
+  test("a client's BEGIN TRANSACTION is told from another text at once, however long the blanks") {
+    val blanks = " " * 300000
+    BoundedRun(5.seconds)(isParseError(s"BEGIN TRANSACTION${blanks}x")) shouldBe true
+    BoundedRun(5.seconds)(outcome(s"BEGIN TRANSACTION$blanks;$blanks")) shouldBe
+      a[StatementResult.ControlFlow]
   }

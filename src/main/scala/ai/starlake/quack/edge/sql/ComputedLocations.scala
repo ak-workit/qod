@@ -168,27 +168,33 @@ private[quack] object ComputedLocations:
     private def opens(k: Int): Boolean  = punct(k, '(') || punct(k, '[') || punct(k, '{')
     private def closes(k: Int): Boolean = punct(k, ')') || punct(k, ']') || punct(k, '}')
 
+    /** Per opening bracket, by token index: the token closing it, and the first `,` at its own
+      * level (-1 where there is none). One pass over the statement, so a call nested in others is
+      * not read again for each of them.
+      */
+    private val (closingOf, commaOf): (Array[Int], Array[Int]) =
+      val close = Array.fill(toks.length)(-1)
+      val comma = Array.fill(toks.length)(-1)
+      val open  = new java.util.ArrayDeque[Int]
+      toks.indices.foreach { i =>
+        if opens(i) then open.push(i)
+        else if !open.isEmpty then
+          if closes(i) then close(open.pop()) = i
+          else if punct(i, ',') && comma(open.peek()) < 0 then comma(open.peek()) = i
+      }
+      (close, comma)
+
     /** The index of the token closing the bracket at `open`, or -1. */
-    private def closing(open: Int): Int =
-      var depth = 0
-      var i     = open
-      var close = -1
-      while close < 0 && i < toks.length do
-        if opens(i) then depth += 1
-        else if closes(i) then
-          depth -= 1
-          if depth == 0 then close = i
-        i += 1
-      close
+    private def closing(open: Int): Int = closingOf(open)
 
     /** The tokens `[from, until)` as one expression the node can evaluate alone: not empty, not a
       * named argument, no subquery, no parameter, no file reader of its own.
       */
     private def evaluable(from: Int, until: Int): Boolean =
-      val span  = toks.slice(from, until)
-      def named = span.length > 1 && span(0).kind == SqlLexer.Kind.Word &&
-        Set(":=", "=>")(text(view, span(1)))
-      span.nonEmpty && !named && span.forall { t =>
+      def named = until - from > 1 && toks(from).kind == SqlLexer.Kind.Word &&
+        Set(":=", "=>")(text(view, toks(from + 1)))
+      from < until && !named && (from until until).forall { k =>
+        val t         = toks(k)
         val s         = text(view, t)
         val parameter =
           t.kind != SqlLexer.Kind.Literal && (s.startsWith("?") || s.startsWith("$"))
@@ -230,11 +236,7 @@ private[quack] object ComputedLocations:
         else
           val close = closing(i + 1)
           // The first argument: up to the first top-level `,`, else the call's `)`.
-          var end   = i + 2
-          var depth = 0
-          while end < close && !(depth == 0 && punct(end, ',')) do
-            if opens(end) then depth += 1 else if closes(end) then depth -= 1
-            end += 1
+          val end = if commaOf(i + 1) < 0 then close else commaOf(i + 1)
           if close < 0 || end == i + 2 || literalLocation(i + 2, end) || !evaluable(i + 2, end)
           then None
           else Some(location(i + 2, end, list = true, i + 2, end))

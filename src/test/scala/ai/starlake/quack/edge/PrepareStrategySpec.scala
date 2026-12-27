@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge
 
 import ai.starlake.quack.model.StatementKind
+import ai.starlake.quack.route.StatementClassifier
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -72,6 +73,42 @@ class PrepareStrategySpec extends AnyFlatSpec with Matchers:
       StatementKind.Dml
     ) shouldBe
       PrepareStrategy.SkipExecute
+
+  it should "read the verb past opening parentheses and blanks, as the classifier does" in:
+    PrepareStrategy.choose("( SHOW TABLES )", StatementKind.Select) shouldBe
+      PrepareStrategy.FullExecute
+    PrepareStrategy.choose("( /* c */ (SUMMARIZE t))", StatementKind.Select) shouldBe
+      PrepareStrategy.FullExecute
+    PrepareStrategy.choose("( SELECT 1)", StatementKind.Select) shouldBe
+      PrepareStrategy.ProbeWrap("SELECT * FROM (( SELECT 1)) AS _qod_probe LIMIT 0")
+    // a write behind a parenthesis answers with rows of its own
+    PrepareStrategy.choose(
+      "( WITH x AS (DELETE FROM t RETURNING a) SELECT count(*) FROM x)",
+      StatementKind.Dml
+    ) shouldBe PrepareStrategy.Unprobed
+
+  it should "probe a read whose verb ends at a quote or a parenthesis" in:
+    List("SELECT*FROM t", "SELECT(1)", "VALUES(1)", "FROM\"t\"").foreach(sql =>
+      withClue(sql)(
+        PrepareStrategy.choose(sql, StatementClassifier.classify(sql)) shouldBe
+          PrepareStrategy.ProbeWrap(s"SELECT * FROM ($sql) AS _qod_probe LIMIT 0")
+      )
+    )
+    PrepareStrategy.choose("TABLE\"t\"", StatementKind.Select) shouldBe PrepareStrategy.FullExecute
+
+  it should "leave the empty statements before a read out of the probe" in:
+    List(";SELECT 1", "; ;SELECT 1", ";/* c */ ; SELECT 1;", ";\u00A0SELECT 1").foreach(sql =>
+      withClue(sql)(
+        PrepareStrategy.choose(sql, StatementClassifier.classify(sql)) shouldBe
+          PrepareStrategy.ProbeWrap("SELECT * FROM (SELECT 1) AS _qod_probe LIMIT 0")
+      )
+    )
+    PrepareStrategy.choose(
+      ";SHOW TABLES",
+      StatementKind.Select
+    ) shouldBe PrepareStrategy.FullExecute
+    PrepareStrategy.choose(";EXPLAIN ANALYZE SELECT 1", StatementKind.Select) shouldBe
+      PrepareStrategy.Unprobed
 
   it should "fall back to full execute for DESCRIBE" in:
     PrepareStrategy.choose("DESCRIBE customer", StatementKind.Select) shouldBe

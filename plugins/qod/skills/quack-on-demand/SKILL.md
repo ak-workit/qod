@@ -407,16 +407,16 @@ out; `--verb-ceiling RO` (which holds the admin API to reads) or `ALL`, `--max-r
 `--stmt-timeout-ms` keep the standing, so add `--drop-admin` to a token restricted only by
 them when it must not reach the admin API.
 
-**`roles` and `verbCeiling` are inert for a token whose owner is a tenant-less
-superuser.** A node allows a superuser's statement without asking the manager, so it
-never looks at a permission list, and attenuating an empty permission set changes nothing, and the
-example below (`verbCeiling: "RO"`, `dropAdmin: true`) minted by the default
-`admin@localhost.local` superuser still produces a token that can `DROP TABLE`. For a
-tenant-scoped admin the ceiling does bite, which is exactly what makes this easy to miss
-in testing: it only fails silently for a superuser owner. Scope a superuser-owned agent
-token with `databases`, `tools` and `dropAdmin` instead, or - better - mint the token
-from a tenant-scoped service user in the first place, where `roles` and `verbCeiling`
-are load-bearing.
+**A superuser's token is held to `verbCeiling` and `branchOnly` by the manager.** A node allows
+a superuser's statement without asking the manager, so the manager reads the statement itself
+before it sends it. With `RO`, and with `branchOnly` on a database that is not a branch, the token
+runs one read per call: no write, no batch, and no `CALL`, `SET` or `PRAGMA`. The read may not call
+a function kept to superusers, nor `nextval` or `query()`. The refusal is `access denied: this
+token may only read`, or `write_requires_branch`. `RW` refuses DDL, and `DDL` refuses reads and
+writes of rows. The manager reads the statement's own text: it does not follow what a view or a
+macro does. `roles` restricts nothing on such a token, as a superuser holds no role. For an agent,
+mint the token from a tenant user instead: the node then holds it to `roles` and `verbCeiling`
+table by table.
 
 ```bash
 # Mint an unscoped token (session required; the token is printed ONCE - store it now)
@@ -556,7 +556,12 @@ MCP troubleshooting:
   however old. Gaps in snapshot ids and jumps in `schemaVersion` show that a write or a DDL
   they cannot see took place, not where.
 - **"pool is resuming"**: the suspended pool is waking; retry in a few seconds.
-- Row caps: `run_sql` is truncated server-side at `QOD_MCP_MAX_ROWS` (default 500).
+- Result caps: `run_sql` answers at most `QOD_MCP_MAX_ROWS` rows (default 500) and
+  `QOD_MCP_MAX_RESULT_BYTES` bytes of them (default 16777216, at least 1024), cut at a row with
+  `truncated: true`. No rows and a `note` mean that a single row is larger than the limit: select
+  fewer columns or a part of the value. The size limit also bounds the `describe_table` sample, and
+  the catalog's table preview and data diff pages in the console and over REST. A write whose
+  returned rows are cut still runs to its end.
 
 ### Connect a chat client with OAuth (no token)
 

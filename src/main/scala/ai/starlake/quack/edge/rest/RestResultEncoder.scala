@@ -175,13 +175,13 @@ object RestResultEncoder:
       else
         val vectors = root.getFieldVectors.asScala.toVector
         val cols    = vectors.map(v => encoderFor(v, reader))
-        val floors  = vectors.map(floorOf)
+        val least   = vectors.map(v => leastOf(v, reader))
         val count   = root.getRowCount
         var i       = 0
         while !cut && !overdue && i < count && n < maxRows do
           if late() then overdue = true
-          // A row whose floor alone passes the budget is cut before any of its cells is decoded.
-          else if used + floors.foldLeft(0L)((acc, f) => acc + f(i)) > budget then cut = true
+          // A row that cannot fit the budget is cut before any of its cells is decoded.
+          else if used + least.foldLeft(0L)((acc, f) => acc + f(i)) > budget then cut = true
           else
             val bytes = render(cols.map(_(i)), n).getBytes(UTF_8)
             if used + bytes.length > budget then cut = true
@@ -212,6 +212,87 @@ object RestResultEncoder:
       if late() then stopped = true
       else found = reader.getVectorSchemaRoot.getRowCount > 0
     Option.unless(stopped)(found)
+
+  // ---- what a row takes at least --------------------------------------------------------------
+
+  /** The least bytes of UTF-8 row `i` of `v` renders to, in either format, before any value of it
+    * is decoded. A text or a binary counts what [[floorOf]] says and an ENUM its label. A list, a
+    * struct or a map counts as the compact JSON both formats write it as: its brackets and commas,
+    * every element, a struct's member names and a map's `key` and `value` at each use. A NULL,
+    * which CSV writes as nothing, and any other value count nothing: a row holds one per column.
+    */
+  private[quack] def leastOf(v: ValueVector, dicts: DictionaryProvider): Int => Long = v match
+    case _ if v.getField.getDictionary != null =>
+      val (labels, index) = labelsOf(v, dicts)
+      val label           = floorOf(labels)
+      i => if v.isNull(i) then 0L else label(index(i))
+    case _: ListVector | _: LargeListVector | _: FixedSizeListVector | _: StructVector =>
+      val nested = nestedLeast(v, dicts)
+      i => if v.isNull(i) then 0L else nested(i)
+    case x: UnionVector      => i => leastOf(x.getVector(i), dicts)(i)
+    case x: DenseUnionVector =>
+      i => leastOf(x.getVectorByType(x.getTypeId(i)), dicts)(x.getOffset(i))
+    case _ => floorOf(v)
+
+  /** The least bytes a value held by another one takes as compact JSON: a number, a date or a
+    * boolean counts one, a text its quotes too, a NULL four.
+    */
+  private def nestedLeast(v: ValueVector, dicts: DictionaryProvider): Int => Long =
+    val least: Int => Long = v match
+      case _ if v.getField.getDictionary != null =>
+        val (labels, index) = labelsOf(v, dicts)
+        val label           = nestedLeast(labels, dicts)
+        i => label(index(i))
+      // MapVector is a ListVector of structs whose members are `key` and `value`.
+      case x: ListVector =>
+        val in = elementsLeast(x.getDataVector, dicts)
+        i => in(x.getElementStartIndex(i).toLong, x.getElementEndIndex(i).toLong)
+      case x: LargeListVector =>
+        val in = elementsLeast(x.getDataVector, dicts)
+        i => in(x.getElementStartIndex(i), x.getElementEndIndex(i))
+      case x: FixedSizeListVector =>
+        val in   = elementsLeast(x.getDataVector, dicts)
+        val size = x.getListSize.toLong
+        i => in(i * size, (i + 1) * size)
+      case x: StructVector =>
+        val members = x.getChildrenFromFields.asScala.toVector
+        // {"name":value,...}: two quotes and a colon for each name
+        val names = members.map(_.getField.getName.getBytes(UTF_8).length + 3L).sum
+        val own   = 2L + names + math.max(0, members.size - 1)
+        val cells = members.map(nestedLeast(_, dicts))
+        i => cells.foldLeft(own)((acc, c) => acc + c(i))
+      case x: UnionVector      => i => nestedLeast(x.getVector(i), dicts)(i)
+      case x: DenseUnionVector =>
+        i => nestedLeast(x.getVectorByType(x.getTypeId(i)), dicts)(x.getOffset(i))
+      case _ if holdsText(v) =>
+        val text = floorOf(v)
+        i => 2L + text(i)
+      case _ => _ => 1L
+    i => if v.isNull(i) then 4L else least(i)
+
+  /** The least bytes of a list holding the elements of `child` from one index until another: one
+    * multiplication, whatever their number, when each counts one byte.
+    */
+  private def elementsLeast(child: ValueVector, dicts: DictionaryProvider): (Long, Long) => Long =
+    val each: (Long, Long) => Long =
+      if child.getField.getDictionary == null && child.getField.getChildren.isEmpty &&
+        !holdsText(child)
+      then (from, until) => until - from
+      else
+        val cell = nestedLeast(child, dicts)
+        (from, until) => sumOver(from, until, cell)
+    (from, until) => 2L + math.max(0L, until - from - 1) + each(from, until)
+
+  /** Whether a value of `v` is written as a text of the length the vector holds, base64 included.
+    */
+  private def holdsText(v: ValueVector): Boolean = v match
+    case _: VariableWidthFieldVector | _: FixedSizeBinaryVector => true
+    case _                                                      => false
+
+  /** The labels a dictionary column (an ENUM) names, and the label of its row `i`. */
+  private def labelsOf(v: ValueVector, dicts: DictionaryProvider): (ValueVector, Int => Int) =
+    val index = v.asInstanceOf[BaseIntVector]
+    (dicts.lookup(v.getField.getDictionary.getId).getVector, i => index.getValueAsLong(i).toInt)
 
   // ---- CSV -----------------------------------------------------------------------------------
 

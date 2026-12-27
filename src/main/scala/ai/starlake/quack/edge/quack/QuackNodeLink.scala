@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge.quack
 
 import ai.starlake.quack.edge.adapter.{
+  NestedTypes,
   NodeHold,
   NodeInterrupt,
   QuackNativeBridge,
@@ -512,12 +513,12 @@ object QuackNodeLink:
   def nativeNeedsMore(resp: Array[Byte]): Option[Boolean] =
     try
       QuackNativeSupport.requireLoaded()
-      Some(QuackNativeBridge.needsMoreFetch(resp))
+      Some(NestedTypes.decoding(resp)(QuackNativeBridge.needsMoreFetch(resp)))
     catch case _: Throwable => None
 
   /** The result uuid of a node PREPARE_RESPONSE through the bridge, or None (same rule). */
   def nativeResultUuid(resp: Array[Byte]): Option[QuackWire.Hugeint] =
     try
       QuackNativeSupport.requireLoaded()
-      Some(hugeintOf(QuackNativeBridge.extractResultUuid(resp)))
+      Some(hugeintOf(NestedTypes.decoding(resp)(QuackNativeBridge.extractResultUuid(resp))))
     catch case _: Throwable => None

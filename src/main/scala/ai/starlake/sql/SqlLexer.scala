@@ -137,9 +137,10 @@ private[starlake] object SqlLexer:
   // ---- the tokenizer (base_tokenizer.cpp), over the engine view ----
 
   private def scan(s: String): Vector[Token] =
-    val n   = s.length
-    val out = Vector.newBuilder[Token]
-    var i   = 0
+    val n         = s.length
+    val out       = Vector.newBuilder[Token]
+    lazy val tags = lastTags(s)
+    var i         = 0
     while i < n do
       val c    = s.charAt(i)
       var kind = Kind.Punct
@@ -152,7 +153,7 @@ private[starlake] object SqlLexer:
         end = quotedIdentEnd(s, i)
       else if c == ';' then ()
       else if c == '$' then
-        dollarQuotedEnd(s, i) match
+        dollarQuotedEnd(s, i, tags) match
           case Some(e) =>
             kind = Kind.Literal
             end = e
@@ -229,18 +230,35 @@ private[starlake] object SqlLexer:
   /** Index just past the closing tag of the dollar-quoted string opening at the token-initial `$`
     * at `from`, or None: `$` followed by a digit is a parameter, a tag broken by a non-tag
     * character is a lone `$`, and so (a departure, see the object scaladoc) is an opener with no
-    * closing tag.
+    * closing tag. `tags` ([[lastTags]]) says whether there is one, so the text after an opener is
+    * read only when it becomes the token.
     */
-  private def dollarQuotedEnd(s: String, from: Int): Option[Int] =
+  private def dollarQuotedEnd(
+      s: String,
+      from: Int,
+      tags: => java.util.HashMap[String, Int]
+  ): Option[Int] =
     if from + 1 >= s.length || isAsciiDigit(s.charAt(from + 1)) then None
     else
       var t = from + 1
       while t < s.length && s.charAt(t) != '$' && isDollarTagChar(s.charAt(t)) do t += 1
       if t >= s.length || s.charAt(t) != '$' then None
       else
-        val tag   = s.substring(from, t + 1)
-        val close = s.indexOf(tag, t + 1)
-        if close < 0 then None else Some(close + tag.length)
+        val tag = s.substring(from, t + 1)
+        if tags.getOrDefault(tag, -1) <= t then None
+        else Some(s.indexOf(tag, t + 1) + tag.length)
+
+  /** Where each `$tag$` of `s` last starts. A tag holds no `$`, so each is the text from one `$` to
+    * the next, and one pass finds them all.
+    */
+  private def lastTags(s: String): java.util.HashMap[String, Int] =
+    val last = new java.util.HashMap[String, Int]
+    var from = s.indexOf('$')
+    while from >= 0 do
+      val next = s.indexOf('$', from + 1)
+      if next >= 0 then last.put(s.substring(from, next + 1), from)
+      from = next
+    last
 
   /** End of the number starting at `from`, DuckDB's NUMERIC state: digits and `.`, `_` between
     * digits, one exponent marker after a digit, a sign right after it; then back off to the last
@@ -301,6 +319,9 @@ private[starlake] object SqlLexer:
     */
   private def isKeywordChar(c: Char): Boolean =
     c >= 0x80 || !(isSingleByteOperator(c) || isAsciiOperator(c) || isSpace(c))
+
+  /** Whether `c` continues a bare name (a keyword or an identifier) as DuckDB reads one. */
+  private[sql] def isNameChar(c: Char): Boolean = c == '$' || isKeywordChar(c)
 
   private def isDollarTagChar(c: Char): Boolean =
     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || isAsciiDigit(c) || c == '_' || c >= 0x80

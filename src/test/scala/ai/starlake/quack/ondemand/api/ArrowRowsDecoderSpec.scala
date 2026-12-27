@@ -158,3 +158,47 @@ class ArrowRowsDecoderSpec extends AnyFlatSpec with Matchers:
       finally reader.close()
     finally allocator.close()
   }
+
+  /** One batch of a text column. With `claimed`, the last text says it is that long and holds
+    * nothing of it, so that decoding it fails.
+    */
+  private def pageOf(texts: List[String], claimed: Option[Int], max: Long): ArrowRowsDecoder.Page =
+    val allocator = new RootAllocator()
+    val vector    = new VarCharVector("name", allocator)
+    texts.zipWithIndex.foreach((t, i) => vector.setSafe(i, t.getBytes(StandardCharsets.UTF_8)))
+    vector.setValueCount(texts.size)
+    claimed.foreach { length =>
+      val start = vector.getOffsetBuffer.getInt((texts.size - 1) * 4L)
+      vector.getOffsetBuffer.setInt(texts.size * 4L, start + length)
+    }
+    val root = new VectorSchemaRoot(java.util.List.of[org.apache.arrow.vector.FieldVector](vector))
+    var served = false
+    val reader = new org.apache.arrow.vector.ipc.ArrowReader(allocator):
+      override def getVectorSchemaRoot: VectorSchemaRoot = root
+      override def loadNextBatch(): Boolean              =
+        val first = !served
+        served = true
+        first
+      override def bytesRead(): Long                 = 0L
+      override protected def closeReadSource(): Unit = ()
+      override protected def readSchema(): Schema    = root.getSchema
+    try ArrowRowsDecoder.page(reader, 100, max)
+    finally
+      root.close()
+      allocator.close()
+
+  "page" should "end at the row the size limit falls in, without decoding it" in {
+    val texts = List("a" * 100, "b" * 100, "c" * 100)
+    val cut   = pageOf(texts, claimed = Some(1 << 20), max = 250)
+    cut.rows.map(_.head.asString.get.head) shouldBe List('a', 'b')
+    (cut.truncated, cut.cut, cut.rowTooLarge) shouldBe (true, true, false)
+
+    val first = pageOf(List("a"), claimed = Some(1 << 20), max = 1000)
+    first.rows shouldBe empty
+    (first.truncated, first.rowTooLarge) shouldBe (true, true)
+
+    val whole = pageOf(texts, claimed = None, max = 306)
+    whole.rows should have size 3
+    (whole.truncated, whole.cut) shouldBe (false, false)
+    an[Exception] should be thrownBy pageOf(texts, claimed = Some(1 << 20), max = 1L << 30)
+  }

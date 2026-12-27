@@ -505,51 +505,54 @@ final class Connection private[adapter] (
     // Inside the IO: a throw must fail the IO, so the caller's error path closes us.
     val prepBody = QuackProtocol.prepareRequest(connectionId, sql)
     transport.post(url, prepBody).map { respBytes =>
-      val wireOrdinal = QuackNativeBridge.parseMessageType(respBytes)
-      MessageType.fromWireOrdinal(wireOrdinal) match
-        case Some(MessageType.PrepareResponse) =>
-          val needsMore  = QuackNativeBridge.needsMoreFetch(respBytes)
-          val resultUuid = QuackNativeBridge.extractResultUuid(respBytes)
-          val streamPtr  = QuackNativeBridge.extractArrowStream(respBytes)
-          val initial    = QuackArrowImport.importStream(allocator, streamPtr)
-          // The reader runs synchronous network I/O via this closure.
-          // Materialising the IO with the caller-supplied runtime
-          // keeps the reader implementation free of cats-effect
-          // imports and free of any global-runtime assumption.
-          // Quack v3 FETCHes name their batch: 1, 2, ... in order, one per call.
-          val nextBatch                    = java.util.concurrent.atomic.AtomicLong(0L)
-          val fetchSync: () => Array[Byte] =
-            () => fetch(resultUuid, nextBatch.incrementAndGet()).unsafeRunSync()
-          val closeSync: () => Unit = () => close().unsafeRunSync()
-          // A result closed before its end: the node still runs the statement, and a DISCONNECT
-          // alone does not stop it while a FETCH waits on it (GHSA-5px6-7m8w-p99q).
-          val interruptSync: () => Unit =
-            () => interrupt(NodeInterrupt.Within).unsafeRunSync()
-          // The import is lazy: the schema is exported only when the reader is built, and that
-          // throws for a column type with no Arrow mapping. Until the reader exists nothing else
-          // owns `initial`, whose close is the only release of the native result.
-          try
-            new ChainedQuackArrowReader(
-              allocator,
-              initial,
-              fetchSync,
-              closeSync,
-              interruptSync,
-              needsMore
+      NestedTypes.decoding(respBytes) {
+        val wireOrdinal = QuackNativeBridge.parseMessageType(respBytes)
+        MessageType.fromWireOrdinal(wireOrdinal) match
+          case Some(MessageType.PrepareResponse) =>
+            val needsMore  = QuackNativeBridge.needsMoreFetch(respBytes)
+            val resultUuid = QuackNativeBridge.extractResultUuid(respBytes)
+            val streamPtr  = QuackNativeBridge.extractArrowStream(respBytes)
+            val initial    = QuackArrowImport.importStream(allocator, streamPtr)
+            // The reader runs synchronous network I/O via this closure.
+            // Materialising the IO with the caller-supplied runtime
+            // keeps the reader implementation free of cats-effect
+            // imports and free of any global-runtime assumption.
+            // Quack v3 FETCHes name their batch: 1, 2, ... in order, one per call.
+            val nextBatch                    = java.util.concurrent.atomic.AtomicLong(0L)
+            val fetchSync: () => Array[Byte] =
+              () => fetch(resultUuid, nextBatch.incrementAndGet()).unsafeRunSync()
+            val closeSync: () => Unit = () => close().unsafeRunSync()
+            // A result closed before its end: the node still runs the statement, and a DISCONNECT
+            // alone does not stop it while a FETCH waits on it (GHSA-5px6-7m8w-p99q).
+            val interruptSync: () => Unit =
+              () => interrupt(NodeInterrupt.Within).unsafeRunSync()
+            // The import is lazy: the schema is exported only when the reader is built, and that
+            // throws for a column type with no Arrow mapping. Until the reader exists nothing else
+            // owns `initial`, whose close is the only release of the native result.
+            try
+              new ChainedQuackArrowReader(
+                allocator,
+                initial,
+                fetchSync,
+                closeSync,
+                interruptSync,
+                needsMore,
+                NestedTypes.nested(respBytes)
+              )
+            catch
+              case NonFatal(e) =>
+                try initial.close()
+                catch case NonFatal(c) => e.addSuppressed(c)
+                throw unexportable(e).getOrElse(e)
+          case Some(MessageType.ErrorResponse) =>
+            val msg = QuackProtocol.errorText(respBytes)
+            throw QuackWireError.Permanent(msg)
+          case other =>
+            val label = other.map(_.toString).getOrElse(wireOrdinal.toString)
+            throw QuackWireError.Permanent(
+              s"unexpected response type after PREPARE_REQUEST: $label"
             )
-          catch
-            case NonFatal(e) =>
-              try initial.close()
-              catch case NonFatal(c) => e.addSuppressed(c)
-              throw unexportable(e).getOrElse(e)
-        case Some(MessageType.ErrorResponse) =>
-          val msg = QuackProtocol.errorText(respBytes)
-          throw QuackWireError.Permanent(msg)
-        case other =>
-          val label = other.map(_.toString).getOrElse(wireOrdinal.toString)
-          throw QuackWireError.Permanent(
-            s"unexpected response type after PREPARE_REQUEST: $label"
-          )
+      }
     }
   }
 
@@ -659,12 +662,30 @@ private[adapter] final class ChainedQuackArrowReader(
       * it (GHSA-5px6-7m8w-p99q). Bounded, and never throws.
       */
     interruptSync: () => Unit,
-    initialNeedsMoreFetch: Boolean
+    initialNeedsMoreFetch: Boolean,
+    /** What [[NestedTypes.nested]] says of the answer `initial` reads. */
+    initialNested: Boolean
 ) extends ArrowReader(allocator)
     with InterruptsNode
     with LazyLogging:
 
-  private val currentRef: AtomicReference[ArrowReader] = AtomicReference(initial)
+  /** The reader of one answer, whose rows are read and freed where the answer was decoded. */
+  private final class Child(val reader: ArrowReader, nested: Boolean):
+
+    /** Pulls the next batch (if any) into the stable `out` root. */
+    def loadInto(): Boolean = NestedTypes.on(nested) {
+      if reader.loadNextBatch() then
+        val batch = new VectorUnloader(reader.getVectorSchemaRoot).getRecordBatch
+        try loader.load(batch)
+        finally batch.close()
+        true
+      else false
+    }
+
+    def close(): Unit = NestedTypes.on(nested)(reader.close())
+
+  private val currentRef: AtomicReference[Child] =
+    AtomicReference(new Child(initial, initialNested))
   // FETCH_RESPONSE has no `needs_more_fetch` flag (see design §6.2).
   // We start the FETCH loop iff PREPARE_RESPONSE said so, and stop
   // when the next FETCH_RESPONSE comes back with zero chunks.
@@ -690,46 +711,19 @@ private[adapter] final class ChainedQuackArrowReader(
     VectorSchemaRoot.create(initial.getVectorSchemaRoot.getSchema, allocator)
   private val loader: VectorLoader = new VectorLoader(out)
 
-  /** Pull the next batch from `child` (if any) into the stable `out` root. */
-  private def loadInto(child: ArrowReader): Boolean =
-    if child.loadNextBatch() then
-      val batch = new VectorUnloader(child.getVectorSchemaRoot).getRecordBatch
-      try loader.load(batch)
-      finally batch.close()
-      true
-    else false
-
-  override def loadNextBatch(): Boolean =
-    if closed.get() then return false
-    // Drain the current child first. If it has more batches, return.
-    // Otherwise loop: close it, fire next FETCH, swap, retry -- until
-    // either we land a batch or the FETCH loop terminates.
-    if loadInto(currentRef.get()) then return true
-    while moreFetchPending.get() do
-      // Close the exhausted child so its native ArrowArrayStream's
-      // `release` callback runs (freeing the moved-out DataChunkWrappers)
-      // before we open the next one. Otherwise two C-side holders would
-      // briefly co-exist. `out` already holds its own reference to the last
-      // loaded batch's buffers, so closing the child does not free them.
-      currentRef.get().close()
-      val fetchBytes = fetchSync()
-      val wireOrd    = QuackNativeBridge.parseMessageType(fetchBytes)
+  /** The reader of a FETCH_RESPONSE, or None when it holds no chunk: the end of the result
+    * (upstream quack_scan.cpp:331).
+    */
+  private def childOf(fetchBytes: Array[Byte]): Option[Child] =
+    val nested = NestedTypes.nested(fetchBytes)
+    NestedTypes.on(nested) {
+      val wireOrd = QuackNativeBridge.parseMessageType(fetchBytes)
       MessageType.fromWireOrdinal(wireOrd) match
         case Some(MessageType.FetchResponse) =>
-          val chunkCount = QuackNativeBridge.fetchResponseChunkCount(fetchBytes)
-          if chunkCount == 0 then
-            // Mirror upstream quack_scan.cpp:331: empty results -> done.
-            moreFetchPending.set(false)
-            return false
-          val ptr       = QuackNativeBridge.extractArrowStream(fetchBytes)
-          val nextChild = QuackArrowImport.importStream(allocator, ptr)
-          currentRef.set(nextChild)
-          // A non-empty FETCH_RESPONSE may still contain only zero-row
-          // batches; if loadNextBatch returns false we loop again
-          // rather than recurse (avoids stack-overflow on a pathological
-          // server that keeps sending non-empty-but-rowless responses).
-          if loadInto(nextChild) then return true
-          // else: fall through to loop, fire another FETCH.
+          Option.when(QuackNativeBridge.fetchResponseChunkCount(fetchBytes) > 0) {
+            val ptr = QuackNativeBridge.extractArrowStream(fetchBytes)
+            new Child(QuackArrowImport.importStream(allocator, ptr), nested)
+          }
         case Some(MessageType.ErrorResponse) =>
           throw QuackWireError.Permanent(QuackProtocol.errorText(fetchBytes))
         case other =>
@@ -737,6 +731,33 @@ private[adapter] final class ChainedQuackArrowReader(
           throw QuackWireError.Permanent(
             s"unexpected response type after FETCH_REQUEST: $label"
           )
+    }
+
+  override def loadNextBatch(): Boolean =
+    if closed.get() then return false
+    // Drain the current child first. If it has more batches, return.
+    // Otherwise loop: close it, fire next FETCH, swap, retry -- until
+    // either we land a batch or the FETCH loop terminates.
+    if currentRef.get().loadInto() then return true
+    while moreFetchPending.get() do
+      // Close the exhausted child so its native ArrowArrayStream's
+      // `release` callback runs (freeing the moved-out DataChunkWrappers)
+      // before we open the next one. Otherwise two C-side holders would
+      // briefly co-exist. `out` already holds its own reference to the last
+      // loaded batch's buffers, so closing the child does not free them.
+      currentRef.get().close()
+      childOf(fetchSync()) match
+        case None =>
+          moreFetchPending.set(false)
+          return false
+        case Some(nextChild) =>
+          currentRef.set(nextChild)
+          // A non-empty FETCH_RESPONSE may still contain only zero-row
+          // batches; if loadInto returns false we loop again
+          // rather than recurse (avoids stack-overflow on a pathological
+          // server that keeps sending non-empty-but-rowless responses).
+          if nextChild.loadInto() then return true
+          // else: fall through to loop, fire another FETCH.
     end while
     // moreFetchPending dropped to false without producing a batch -- done.
     false
@@ -753,21 +774,21 @@ private[adapter] final class ChainedQuackArrowReader(
   override def getVectorSchemaRoot(): VectorSchemaRoot = out
 
   override def getDictionaryVectors(): java.util.Map[java.lang.Long, Dictionary] =
-    currentRef.get().getDictionaryVectors
+    currentRef.get().reader.getDictionaryVectors
 
   // The base class answers these only once it initialized itself, which this reader never does.
   // Each child imports the same schema, so its dictionary ids are the initial child's.
-  override def lookup(id: Long): Dictionary = currentRef.get().lookup(id)
+  override def lookup(id: Long): Dictionary = currentRef.get().reader.lookup(id)
 
   override def getDictionaryIds(): java.util.Set[java.lang.Long] =
-    currentRef.get().getDictionaryIds
+    currentRef.get().reader.getDictionaryIds
 
   override def bytesRead(): Long =
     // Best-effort: only the current reader's bytesRead is visible --
     // exhausted children have been closed. The Arrow C-data reader
     // currently returns 0 here anyway (see
     // `ArrowArrayStreamReader.bytesRead`), so this is correct.
-    currentRef.get().bytesRead()
+    currentRef.get().reader.bytesRead()
 
   override def close(closeReadSource: Boolean): Unit =
     if closed.compareAndSet(false, true) then

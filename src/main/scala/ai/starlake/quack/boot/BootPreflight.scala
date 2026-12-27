@@ -588,6 +588,14 @@ object BootPreflight extends LazyLogging:
   def checkMcpOAuth(mcp: ai.starlake.quack.McpConfig, publicBaseUrl: String): Either[String, Unit] =
     ai.starlake.quack.mcp.oauth.McpOAuthSettings.from(mcp, publicBaseUrl).map(_ => ())
 
+  /** Refuses a size limit on MCP's results that no useful row fits (`QOD_MCP_MAX_RESULT_BYTES`). */
+  def checkMcpMaxResultBytes(v: Long): Either[String, Unit] =
+    Either.cond(
+      v >= 1024,
+      (),
+      s"QOD_MCP_MAX_RESULT_BYTES (quack-on-demand.mcp.maxResultBytes) is $v: it must be at least 1024"
+    )
+
   /** Refuses a negative statement time limit (`QOD_STATEMENT_TIMEOUT_SEC`); 0 is none. */
   def checkStatementTimeout(v: Int): Either[String, Unit] =
     Either.cond(

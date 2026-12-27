@@ -72,7 +72,7 @@ object PrepareStrategy:
       case _ if isMultiStatement(sql)                                          => Unprobed
       case StatementKind.Other  => if verbOf(sql) == "PRAGMA" then FullExecute else Unprobed
       case StatementKind.Select =>
-        // Same composition the verb reader below goes through (`SqlTrivia.firstToken` is
+        // Same composition the verb reader below goes through (`SqlTrivia.firstVerb` is
         // `stripLeading -> stripComments -> normalize`), minus the normalize pass, which must NOT
         // run here: `stripped` becomes the executed probe SQL, and rewriting an interior Unicode
         // character inside a string literal would change the statement's data. Dropping the
@@ -81,8 +81,12 @@ object PrepareStrategy:
         // `c */` residue of a naively-closed nested comment, so the probe went out as
         // `SELECT * FROM (c */ SELECT 1) AS _qod_probe LIMIT 0` and DuckDB answered with a parser
         // error naming a query the caller never wrote.
-        val stripped = SqlCommentStripper.stripComments(SqlTrivia.stripLeading(sql)).trim
-        // Reads its own verb through the one shared reader (`SqlTrivia.firstToken`) instead of a
+        // The empty statements before it are left out: `(;SELECT 1)` is a syntax error.
+        val stripped = SqlCommentStripper
+          .stripComments(SqlTrivia.stripLeading(sql))
+          .dropWhile(c => c == ';' || SqlTrivia.isTriviaSpace(c))
+          .trim
+        // Reads its own verb through the one shared reader (`SqlTrivia.firstVerb`) instead of a
         // hand-rolled takeWhile of its own -- that hand-rolled version read RAW `sql`, disagreeing
         // with `StatementClassifier`'s (normalized) verdict on `kind` the moment either a leading
         // or interior trivia character sat in front of a `NotSubquerySafe` verb: `kind` came back
@@ -101,12 +105,7 @@ object PrepareStrategy:
           val inner = stripTrailingSemicolon(stripped)
           ProbeWrap(s"SELECT * FROM ($inner) AS _qod_probe LIMIT 0")
 
-  private def verbOf(sql: String): String =
-    SqlTrivia
-      .firstToken(sql)
-      .takeWhile(_ != ';')
-      .dropWhile(_ == '(')
-      .toUpperCase(Locale.ROOT)
+  private def verbOf(sql: String): String = SqlTrivia.firstVerb(sql).toUpperCase(Locale.ROOT)
 
   /** True when the node would run more than one statement of `sql`: split at every `;` DuckDB's
     * lexer separates on, so one inside a literal, a quoted name or a comment does not count, nor

@@ -413,6 +413,10 @@ reaches it): `FROM 'x.csv'` is "table not found". Every node opens with `remote_
 `node_config.cpp`), for every principal: a bare word as a table function argument is a binder
 error, never the string it spells, since `summary(<bare word>)` then ran over no input and returned
 rows without end (GHSA-5px6-7m8w-p99q); the manager sends only literals.
+`RegisterFirstAnswerPolicy` (`node_config.cpp`) sets `quack_prepare_inline_rows` to 2048 (quack's own:
+24576) as quack loads, so the first answer to a statement ends at the first part of the result that
+takes it to 2,048 rows, however wide they are; a trusted init statement can set another value after
+`LOAD quack`.
 A DuckLake read at any snapshot (current, `AT (...)`, the change feed) is described as the table its
 stable id names now (DuckLake keeps one oid per table id), under its current names, columns matched
 by field id, `renamed: true` when the statement wrote an old name (the decider then refuses it to a
@@ -1288,7 +1292,9 @@ main's changes needs consecutive snapshots; the maintenance scheduler skips bran
 `deleteTenantDb` refuses a parent with live branches. Targeting: FlightSQL header `branch=<name>`
 (authorized against the named parent pool), MCP `branch` argument, `qod sql --branch`.
 `TokenRestriction.branchOnly` (PAT `--branch-only`, column `branch_only`) refuses
-WRITE/DDL on a non-branch pool in `routedExecutor`. Merge is REST/CLI only (no
+WRITE/DDL on a non-branch pool: the node decides for a tenant user's token (`routedExecutor` answers
+the plain cases early), the router for a superuser's (`SuperuserToken`, "What a scoped token keeps of
+its owner's standing" below). Merge is REST/CLI only (no
 MCP tool, `McpCoverageSpec` exclusion). See
 docs/superpowers/specs/2026-09-20-branching-v1-design.md and 2026-11-01-branch-three-way-merge-design.md.
 
@@ -2635,6 +2641,17 @@ returns a token value. A revoke cascades, kills and broadcasts as the owner's ow
 on `/api/auth/pat`; one with an `RO` ceiling lists only (`ReadOnlyCeilingRoutes.ReadsByPost`). A
 refused revoke or delete, the owner's or an admin's, is audited with the id it was sent only when
 that has a token id's shape (`PatHandlers.isPatId`), as a pasted token would be stored otherwise.
+
+**A superuser's scoped token in SQL** (`edge/policy/SuperuserToken`, asked by
+`FlightSqlRouter.executeWith` ahead of the policy steps, so every REST and MCP statement passes it,
+with the history and audit rows of any refusal). A node asks for no verdict on a superuser's
+statement, so nothing there reads the token. With a ceiling of `RO`, and with `branchOnly` on a pool
+that is no branch's, only a lone read runs (`FlightSqlRouter.repeatable`), and one calling no
+superuser-only function (`function-classes.tsv`), nor `nextval`, `query`, `mysql_query` or
+`mysql_execute`: `access denied: this token may only read`, or the `write_requires_branch` text. Any
+other ceiling refuses a statement of a kind it does not cover, in a batch too (`RW` no DDL). It reads
+the statement's text alone; `roles` narrows nothing, a superuser holding none. The system caller
+carries no restriction, so it never meets it, and a tenant user's token is the node's to hold.
 
 **What a scoped token keeps of its owner's standing** (GHSA-vg6c-5r7v-wqr8). No admin route and no
 admin MCP tool holds a token to its `roles`, `databases`, `pools` or `branchOnly` axis or to a verb

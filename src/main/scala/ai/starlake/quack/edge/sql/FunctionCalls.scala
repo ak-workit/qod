@@ -199,11 +199,14 @@ private[quack] object FunctionCalls:
 
   /** The value of `t`, a token of `view`, when it is one VARCHAR string literal (plain `'...'`,
     * national `n'...'`, escape `e'...'` or dollar-quoted), decoded as DuckDB decodes it. None for
-    * any other token: a quoted identifier, a blob or bit-string literal, a word, a parameter.
+    * any other token: a quoted identifier, a blob or bit-string literal, a word, a parameter. Only
+    * the token is read: it begins with a quote, a `$` or a prefix, so the spaces kept inside it are
+    * told apart without what stands before it.
     */
   def varcharValue(view: String, t: SqlLexer.Token): Option[String] =
     if t.kind == SqlLexer.Kind.Literal && "'$eEnN".indexOf(view.charAt(t.start).toInt) >= 0 then
-      stringBody(SqlLexer.keptSpacesRestored(view), t)
+      val own = view.substring(t.start, t.end)
+      stringBody(SqlLexer.keptSpacesRestored(own), SqlLexer.Token(t.kind, 0, own.length))
     else None
 
   /** The locations a file reader `call` names, when its argument list has the one shape the gateway

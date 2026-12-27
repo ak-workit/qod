@@ -3,6 +3,7 @@ package ai.starlake.quack.edge
 import java.util.Locale
 import ai.starlake.quack.edge.adapter._
 import ai.starlake.quack.edge.authz.{AccessLog, DecidePurpose, NodeHandles, NodePrincipal}
+import ai.starlake.quack.edge.policy.SuperuserToken
 import ai.starlake.quack.edge.sql.{ComputedLocations, RefusedForms}
 import ai.starlake.quack.model.{PoolKey, RunningNode, SqlLiterals, StatementKind, TenantDb}
 import ai.starlake.quack.ondemand.{PoolSupervisor, SupervisorError}
@@ -584,15 +585,15 @@ final class FlightSqlRouter(
     else
       Option(TenantDb.catalogAlias(poolMeta)).filter(_.nonEmpty).map { db =>
         val author = s"tenant:$tenant/user:$user"
-        // Reuses the same first-token reader `StatementClassifier` classified `kind` with (see
-        // `SqlTrivia.firstToken`), so a leading or interior trivia character that made `kind`
+        // Reuses the same verb reader `StatementClassifier` classified `kind` with (see
+        // `SqlTrivia.firstVerb`), so a leading or interior trivia character that made `kind`
         // Dml/Ddl in the first place (e.g. `INSERT<NBSP>INTO`) cannot also survive into this
         // verb. Once the classifier started seeing through such trivia, this path became
         // reachable for exactly those statements, and this reader had not caught up: an
         // invisible character leaked into the DuckLake commit ledger's verb field (rendering as
         // `flightsql insert<NBSP>into`) -- a ledger-integrity regression, not an injection risk
         // (`SqlLiterals.duckdbLiteral` below escapes it regardless).
-        val verb = SqlTrivia.firstToken(sql).toLowerCase(Locale.ROOT)
+        val verb = SqlTrivia.firstVerb(sql).toLowerCase(Locale.ROOT)
         s"BEGIN; CALL ducklake_set_commit_message(" +
           s"${SqlLiterals.duckdbLiteral(db)}, " +
           s"${SqlLiterals.duckdbLiteral(author)}, " +
@@ -1710,6 +1711,20 @@ final class FlightSqlRouter(
           )
           Left(RouterFailure.AccessDenied(s"access denied: $reason"))
 
+    // What a superuser's scoped token may not run: the node asks for no verdict on its owner.
+    def superuserToken(): Either[RouterFailure, Unit] =
+      effectiveSet.flatMap(SuperuserToken.refusal(_, poolKey, sql, classifier.classify)) match
+        case None                                       => Right(())
+        case Some(SuperuserToken.Refusal(reason, rule)) =>
+          maybeRecord(
+            nodeId = "-",
+            durationMs = 0,
+            status = "denied",
+            error = Some(reason),
+            rule = rule
+          )
+          Left(RouterFailure.AccessDenied(s"access denied: $reason"))
+
     // Session coordinates for metadata filtering and policy guards.
     val schemaCtx = ai.starlake.quack.edge.cls.SchemaContext(
       defaultDatabase = defaultDb,
@@ -2089,11 +2104,12 @@ final class FlightSqlRouter(
           )
         )
 
-    // client scan -> protected write -> metadata filter -> rewrite scope; every
+    // client scan -> superuser's token -> protected write -> metadata filter -> rewrite scope; every
     // denial arm has already journaled itself. Bound to resultIO so one flatTap below emits
     // exactly one StatementExecuted event on every exit path, including the denial arms.
     val resultIO: IO[Either[RouterFailure, Routed[A]]] =
       clientScan()
+        .flatMap(_ => superuserToken())
         .flatMap(_ => protectedWrite())
         .flatMap(_ => metadataFiltered(sql))
         .flatMap(rewriteRevalidated) match
@@ -3653,19 +3669,18 @@ object FlightSqlRouter:
 
   private val TransactionEnds = Set("ROLLBACK", "ABORT", "COMMIT", "END")
 
-  /** True when the first statement of `sql` ends a transaction (its verb as the engine reads it,
-    * past leading comments and trivia).
+  /** True when the first statement of `sql` ends a transaction: its verb as the engine reads it
+    * ([[SqlTrivia.verb]]), which in parentheses names a table.
     */
   private[edge] def endsTransaction(sql: String): Boolean =
-    TransactionEnds.contains(
-      SqlTrivia.firstToken(sql).takeWhile(_.isLetter).toUpperCase(Locale.ROOT)
-    )
+    val verb = SqlTrivia.verb(sql)
+    !verb.enclosed && TransactionEnds.contains(verb.text.toUpperCase(Locale.ROOT))
 
   // A bare one-part USE target: an unquoted identifier or one quoted identifier
   // (quoted may contain anything but a quote, including dots). Two-part
   // `USE a.b` deliberately does not match and passes through untouched.
   private val BareUseRe =
-    """(?is)^\s*use\s+("[^"]+"|[a-z_][a-z0-9_$]*)\s*;?\s*$""".r
+    """(?is)^\s*use\s+("[^"]+"|[a-z_][a-z0-9_$]*)\s*+;?+\s*+$""".r
 
   /** Qualify a bare one-part `USE x` into `USE <dbName>.x`. On the node the DuckLake catalog is
     * attached under the tenant-db name and the session's current catalog is the transient memory

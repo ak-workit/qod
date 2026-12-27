@@ -53,41 +53,85 @@ class SqlTriviaSpec extends AnyFlatSpec with Matchers:
     SqlTrivia.isTriviaSpace('0') shouldBe false
     SqlTrivia.isTriviaSpace('_') shouldBe false
 
-  // ---- firstToken: the one shared reader every classification call site now routes through ----
+  // ---- firstVerb: the one shared reader every classification call site routes through ----
 
-  "firstToken" should "read a plain verb" in:
-    SqlTrivia.firstToken("SELECT * FROM t") shouldBe "SELECT"
+  "firstVerb" should "read a plain verb" in:
+    SqlTrivia.firstVerb("SELECT * FROM t") shouldBe "SELECT"
 
   it should "strip a leading line comment before reading the verb" in:
-    SqlTrivia.firstToken("-- hint\nINSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("-- hint\nINSERT INTO t VALUES (1)") shouldBe "INSERT"
 
   it should "strip a leading block comment before reading the verb" in:
-    SqlTrivia.firstToken("/* hint */ CREATE TABLE t (x INT)") shouldBe "CREATE"
+    SqlTrivia.firstVerb("/* hint */ CREATE TABLE t (x INT)") shouldBe "CREATE"
 
   it should "strip a leading trivia character before reading the verb" in:
-    SqlTrivia.firstToken("\u00A0INSERT INTO t VALUES (1)") shouldBe "INSERT"
-    SqlTrivia.firstToken("\uFEFFEXPLAIN SELECT 1") shouldBe "EXPLAIN"
+    SqlTrivia.firstVerb("\u00A0INSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("\uFEFFEXPLAIN SELECT 1") shouldBe "EXPLAIN"
 
   it should "normalize an interior trivia character so it doesn't extend the token" in:
     // The exact bug (I1/I2): a reader that only strips LEADING trivia still reads
     // "INSERT<NBSP>INTO" as one token when the trivia sits between the verb and what follows it.
-    SqlTrivia.firstToken("INSERT\u00A0INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("INSERT\u00A0INTO t VALUES (1)") shouldBe "INSERT"
 
   it should "return the empty string for blank or all-trivia input" in:
-    SqlTrivia.firstToken("") shouldBe ""
-    SqlTrivia.firstToken("   \u00A0\uFEFF  ") shouldBe ""
+    SqlTrivia.firstVerb("") shouldBe ""
+    SqlTrivia.firstVerb("   \u00A0\uFEFF  ") shouldBe ""
 
-  it should "not drop a leading '(' -- that is a call-site extra, not universal" in:
-    SqlTrivia.firstToken("(SELECT 1)") shouldBe "(SELECT"
+  it should "read past every leading parenthesis and semicolon, blanks and comments between them" in:
+    List(
+      "(SELECT 1)",
+      "( ( SELECT 1))",
+      ";SELECT 1",
+      "; /* c */ ;\n( SELECT 1)",
+      ";;-- c\n;SELECT 1"
+    )
+      .foreach(sql => withClue(sql)(SqlTrivia.firstVerb(sql) shouldBe "SELECT"))
 
-  it should "not stop at ';' -- that is also a call-site extra" in:
-    // A trailing ';' with nothing after it is dropped by `SqlCommentStripper` itself (its
-    // `removeEmptyLines` step), so a mid-statement ';' with no following space is the
-    // discriminating case: `firstToken` reads straight through it.
-    SqlTrivia.firstToken("COMMIT;SELECT 1") shouldBe "COMMIT;SELECT"
+  it should "end the verb where DuckDB's lexer ends a name" in:
+    List(
+      "",
+      " ",
+      ";",
+      "(",
+      ")",
+      "*",
+      "'a'",
+      "\"a\"",
+      "`a`",
+      "-1",
+      "[1]",
+      "{'a': 1}",
+      ",",
+      ".",
+      "/**/",
+      "--"
+    )
+      .foreach(end => withClue(end)(SqlTrivia.firstVerb(s"SELECT$end") shouldBe "SELECT"))
 
-  it should "not change case -- callers choose their own" in:
-    SqlTrivia.firstToken("select 1") shouldBe "select"
+  it should "read letters, digits, `_`, `$` and what is not ASCII as one name, as DuckDB does" in:
+    List("DELETE5", "DELETE_x", "UPDATE$1", "DELETE$$t$$", "DELETE\u00e9", "\u0394DELETE").foreach(
+      name => withClue(name)(SqlTrivia.firstVerb(s"$name FROM t") shouldBe name)
+    )
+
+  it should "read no verb where the statement begins with something else" in:
+    List(
+      "\"DELETE\" FROM t",
+      "'DELETE'",
+      "`DELETE` FROM t",
+      "+DELETE FROM t",
+      ")DELETE FROM t",
+      ";;",
+      "( ; ("
+    )
+      .foreach(sql => withClue(sql)(SqlTrivia.firstVerb(sql) shouldBe ""))
+
+  "verb" should "say whether a parenthesis encloses it" in:
+    SqlTrivia.verb("; ( commit )") shouldBe SqlTrivia.Verb("commit", enclosed = true)
+    SqlTrivia.verb("(;commit") shouldBe SqlTrivia.Verb("commit", enclosed = true)
+    SqlTrivia.verb("/* ( */ ;COMMIT") shouldBe SqlTrivia.Verb("COMMIT", enclosed = false)
+
+  "firstVerb" should "not change case -- callers choose their own" in:
+    SqlTrivia.firstVerb("select 1") shouldBe "select"
 
   // ---- a nested leading block comment must not put a non-keyword first ----
   //
@@ -100,21 +144,21 @@ class SqlTriviaSpec extends AnyFlatSpec with Matchers:
   // not a missed normalization, a MISCLASSIFICATION into a bucket (`Other`) every gate treats as
   // safe. `stripLeading -> stripComments -> normalize` is the only order that survives this.
   it should "not let a nested leading block comment expose its own interior text as the first token" in:
-    SqlTrivia.firstToken("/* a /* b */ c */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("/* a /* b */ c */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
 
   it should "close arbitrarily deep nesting, not just two levels" in:
-    SqlTrivia.firstToken(
+    SqlTrivia.firstVerb(
       "/* L1 /* L2 /* L3 */ back2 */ back1 */ INSERT INTO t VALUES (1)"
     ) shouldBe "INSERT"
 
   it should "not over-correct: a non-nested leading comment still behaves as before" in:
-    SqlTrivia.firstToken("/* x */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("/* x */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
 
   it should "close a nested leading comment preceded by a plain trivia character" in:
-    SqlTrivia.firstToken("\u00A0/* a /* b */ c */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("\u00A0/* a /* b */ c */ INSERT INTO t VALUES (1)") shouldBe "INSERT"
 
   it should "not be defeated by a nested comment that sits AFTER the verb (benign shape, verb stays first)" in:
-    SqlTrivia.firstToken("INSERT /* a /* b */ c */ INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("INSERT /* a /* b */ c */ INTO t VALUES (1)") shouldBe "INSERT"
 
   // ---- C2: a line comment ends at a bare carriage return, not at a line feed alone ----
   //
@@ -140,10 +184,10 @@ class SqlTriviaSpec extends AnyFlatSpec with Matchers:
     SqlTrivia.stripLeading("-- x" + "\r" + "\nINSERT INTO t VALUES (1)") shouldBe
       "INSERT INTO t VALUES (1)"
 
-  "firstToken" should "read the verb behind a bare carriage return in a leading line comment" in:
-    SqlTrivia.firstToken("-- x" + "\r" + "INSERT INTO t VALUES (1)") shouldBe "INSERT"
-    SqlTrivia.firstToken("-- h" + "\r" + "DROP TABLE t") shouldBe "DROP"
-    SqlTrivia.firstToken("--" + "\r" + "CREATE TABLE z(a int)") shouldBe "CREATE"
+  "firstVerb" should "read the verb behind a bare carriage return in a leading line comment" in:
+    SqlTrivia.firstVerb("-- x" + "\r" + "INSERT INTO t VALUES (1)") shouldBe "INSERT"
+    SqlTrivia.firstVerb("-- h" + "\r" + "DROP TABLE t") shouldBe "DROP"
+    SqlTrivia.firstVerb("--" + "\r" + "CREATE TABLE z(a int)") shouldBe "CREATE"
 
   // ---- escape hygiene of this file's own invisible-character test literals ----
   //

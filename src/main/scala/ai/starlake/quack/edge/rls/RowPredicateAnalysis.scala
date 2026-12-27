@@ -1,7 +1,7 @@
 package ai.starlake.quack.edge.rls
 
 import ai.starlake.acl.parser.AstChildren
-import ai.starlake.sql.IdentifierFold
+import ai.starlake.sql.{IdentifierFold, TooDeep}
 import net.sf.jsqlparser.expression.{Expression, LambdaExpression}
 import net.sf.jsqlparser.schema.{Column, Table}
 import net.sf.jsqlparser.parser.CCJSqlParserUtil
@@ -95,10 +95,12 @@ object RowPredicateAnalysis:
         List(fold(catalog), fold(schema), fold(table))
       )
     try
-      val one = RowPolicyIdentity.neutralize(predicateSql)
-      if wholePredicate(one).isLeft then throw new IllegalArgumentException("not whole")
-      val expr = CCJSqlParserUtil.parseCondExpression("(" + one + ")")
-      Right(expressionColumns(expr, qualifiers) - "rowid")
+      TooDeep.orElse(Left(PredicateErrorCause)) {
+        val one = RowPolicyIdentity.neutralize(predicateSql)
+        if wholePredicate(one).isLeft then throw new IllegalArgumentException("not whole")
+        val expr = CCJSqlParserUtil.parseCondExpression("(" + one + ")")
+        Right(expressionColumns(expr, qualifiers) - "rowid")
+      }
     catch
       case _: UnqualifiablePredicate      => Left(UnqualifiableCause)
       case scala.util.control.NonFatal(_) => Left(PredicateErrorCause)

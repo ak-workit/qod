@@ -764,6 +764,23 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     out shouldBe a[Right[?, ?]]
     out.foreach(_.close())
 
+  "FlightSqlRouter.endsTransaction" should "read the verb as the classifier does" in:
+    List("ROLLBACK", ";ROLLBACK", "; /* c */ ;commit;", "END", "-- c\nABORT").foreach(sql =>
+      withClue(sql)(FlightSqlRouter.endsTransaction(sql) shouldBe true)
+    )
+    List("( commit )", "ROLLBACK5", "commits", "SELECT 1; ROLLBACK", "").foreach(sql =>
+      withClue(sql)(FlightSqlRouter.endsTransaction(sql) shouldBe false)
+    )
+
+  "FlightSQL execute" should "refuse a transaction statement behind a semicolon as it does one alone" in:
+    val (router, _, _, calls) = stampedSetup()
+    List(";BEGIN" -> "opens a transaction", "; ;COMMIT" -> "ends a transaction").foreach {
+      (sql, why) =>
+        val out = router.execute("c-tx9", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
+        withClue(sql)(out.left.toOption.get.reason should include(why))
+    }
+    calls shouldBe empty
+
   "FlightSqlRouter.transactionControl" should "pair transaction statements within one request" in:
     def tc(sql: String) =
       FlightSqlRouter.transactionControl(sql, ai.starlake.quack.route.StatementClassifier.classify)
@@ -3390,6 +3407,33 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
       .execute("c-s9", "alice", poolKey, "/* hint */ INSERT INTO t VALUES (1)", recordAs = None)
       .unsafeRunSync()
     calls.head._1.get should include("'flightsql insert'")
+
+  it should "stamp a write behind an opening parenthesis and a blank, with its verb" in:
+    val (router, _, _, calls) = stampedSetup()
+    router
+      .execute(
+        "c-s9b",
+        "alice",
+        poolKey,
+        "( WITH x AS (DELETE FROM t RETURNING a) SELECT count(*) FROM x)",
+        recordAs = None
+      )
+      .unsafeRunSync()
+    calls.head._1.map(_.contains("'flightsql with'")) shouldBe Some(true)
+
+  it should "stamp a write whose verb touches what follows it, or follows a semicolon" in:
+    List(
+      "UPDATE\"t\"SET a=9"      -> "update",
+      "TRUNCATE\"t\""           -> "truncate",
+      ";DELETE FROM t"          -> "delete",
+      "; ;INSERT INTO t FROM u" -> "insert"
+    ).foreach { (sql, verb) =>
+      val (router, _, _, calls) = stampedSetup()
+      router.execute("c-s9c", "alice", poolKey, sql, recordAs = None).unsafeRunSync()
+      withClue(sql)(
+        calls.head._1.map(_.contains(s"'flightsql $verb'")) shouldBe Some(true)
+      )
+    }
 
   // ---- I1 regression: an invisible character must not leak into the audit ledger's verb ----
   //

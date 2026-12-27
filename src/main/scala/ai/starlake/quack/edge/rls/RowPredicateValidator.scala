@@ -3,6 +3,7 @@ package ai.starlake.quack.edge.rls
 import java.util.Locale
 import ai.starlake.acl.parser.AstChildren
 import ai.starlake.quack.edge.authz.{FunctionClass, FunctionClasses}
+import ai.starlake.sql.TooDeep
 import net.sf.jsqlparser.expression.{AnalyticExpression, Function as SqlFunction, LambdaExpression}
 import net.sf.jsqlparser.statement.select.Select
 import scala.jdk.CollectionConverters.*
@@ -60,15 +61,22 @@ object RowPredicateValidator:
   // Single-quoted SQL string literal, honouring doubled-quote escapes: 'O''Brien'.
   private val StringLiteral = "'(?:[^']|'')*'".r
 
+  /** The verdict on a predicate, its length checked before anything reads it. One within the limit
+    * can still nest deeper than the thread's stack holds: it is refused like any other that cannot
+    * be judged.
+    */
   def validate(predicateSql: String): Result =
     val trimmed = Option(predicateSql).map(_.trim).getOrElse("")
+    if trimmed.length > MaxLen then
+      Invalid(s"predicateSql exceeds $MaxLen chars (got ${trimmed.length})")
+    else TooDeep.orElse(Invalid("predicateSql is nested too deeply"))(judged(trimmed))
+
+  private def judged(trimmed: String): Result =
     if trimmed.isEmpty then return Invalid("predicateSql is empty")
     if RowPolicyIdentity.hasUnknownToken(trimmed) then
       return Invalid("unknown identity token in predicateSql")
     if !RowPolicyIdentity.safeTokenLocations(trimmed) then
       return Invalid("identity tokens must be complete SQL values outside literals and identifiers")
-    if trimmed.length > MaxLen then
-      return Invalid(s"predicateSql exceeds $MaxLen chars (got ${trimmed.length})")
 
     // Preserve the administrative expression contract: reject comments and statement separators
     // before parsing, because JSqlParser may silently validate only their leading fragment.

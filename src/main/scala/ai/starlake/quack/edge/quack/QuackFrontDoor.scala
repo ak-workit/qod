@@ -10,6 +10,7 @@ import ai.starlake.quack.edge.{
   RouterFailure
 }
 import ai.starlake.quack.edge.adapter.{
+  NestedTypes,
   NodeHold,
   NodeOutcome,
   QuackError,
@@ -822,17 +823,20 @@ final class QuackFrontDoor(
     * native bridge.
     */
   private def decoded(messages: List[Array[Byte]]): Either[String, NodeRows] =
-    val readers = scala.collection.mutable.ListBuffer.empty[org.apache.arrow.vector.ipc.ArrowReader]
-    try
-      messages.foreach { m =>
-        readers += ai.starlake.quack.edge.adapter.QuackArrowImport
-          .importStream(allocator, QuackNativeBridge.extractArrowStream(m))
-      }
-      NodeRows.readAll(readers.toList)
-    catch
-      case scala.util.control.NonFatal(e) =>
-        Left(s"cannot read the node's result: ${Option(e.getMessage).getOrElse(e.toString)}")
-    finally readers.foreach(r => scala.util.Try(r.close()))
+    NestedTypes.decoding(messages*) {
+      val readers =
+        scala.collection.mutable.ListBuffer.empty[org.apache.arrow.vector.ipc.ArrowReader]
+      try
+        messages.foreach { m =>
+          readers += ai.starlake.quack.edge.adapter.QuackArrowImport
+            .importStream(allocator, QuackNativeBridge.extractArrowStream(m))
+        }
+        NodeRows.readAll(readers.toList)
+      catch
+        case scala.util.control.NonFatal(e) =>
+          Left(s"cannot read the node's result: ${Option(e.getMessage).getOrElse(e.toString)}")
+      finally readers.foreach(r => scala.util.Try(r.close()))
+    }
 
   private def quoteIdent(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
 

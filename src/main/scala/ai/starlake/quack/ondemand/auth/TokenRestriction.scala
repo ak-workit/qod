@@ -19,15 +19,18 @@ final case class TokenRestriction(
     maxRows: Option[Int],
     expiresAt: Option[Instant],
     /** Epic 1: WRITE/DDL statements are admitted only on a branch (never on a live tenant-db);
-      * reads stay as granted. A parent's `true` cannot be lowered by a child. Enforced in the
-      * routed executor (MCP / REST callers) and, for a FlightSQL token session, by the node's
-      * decide step.
+      * reads stay as granted. A parent's `true` cannot be lowered by a child. Enforced by the
+      * node's decide step for a tenant user's token, and by the router for a superuser's
+      * ([[ai.starlake.quack.edge.policy.SuperuserToken]]).
       */
     branchOnly: Boolean = false
 ):
   def allowsDatabase(db: String): Boolean = databases.forall(_.contains(db))
 
-  /** A ceiling of `RO`: the token reads and never writes, in SQL, on REST and on MCP alike. */
+  /** A ceiling of `RO`: the token reads and never writes, in SQL, on REST and on MCP alike. In SQL
+    * the node's decide step holds a tenant user's token to it, and the router a superuser's
+    * ([[ai.starlake.quack.edge.policy.SuperuserToken]]).
+    */
   def readOnly: Boolean = verbCeiling.exists(v => TokenRestriction.covers(v) == Set("Read"))
 
   /** Plain axis membership. A branch pool (`__br_<id8>`) is never named on the axis; the routed

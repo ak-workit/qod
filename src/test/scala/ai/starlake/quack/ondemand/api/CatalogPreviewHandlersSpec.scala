@@ -202,7 +202,8 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
         sessionsOverride: String => Option[SessionTokenStore.Session] = _ => None,
         readerOverride: DuckLakeCatalogReader = stubReader(),
         executorOverride: CatalogPreviewHandlers.PreviewExecutor = executor,
-        patsOverride: String => Option[PatPrincipal] = _ => None
+        patsOverride: String => Option[PatPrincipal] = _ => None,
+        maxResultBytes: Long = Long.MaxValue
     ): CatalogPreviewHandlers =
       new CatalogPreviewHandlers(
         sup,
@@ -212,7 +213,8 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
         (_, _) => readerOverride,
         cfgOverride,
         catalogAlias = (t, td) => sup.effectiveMetastoreFor(t, td).getOrElse("dbName", td),
-        audit = audit
+        audit = audit,
+        maxResultBytes = maxResultBytes
       )
 
     def preview(
@@ -678,6 +680,22 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
     e.detail.get("from") shouldBe Some("12")
     e.detail.get("to") shouldBe Some("42")
 
+  "preview" should "cut its rows at the size limit and say so" in new Stubs:
+    executorResult = IO.pure(
+      Right(
+        QueryResult(
+          ai.starlake.quack.edge.adapter.TestArrow
+            .readerFor("SELECT repeat('x', 500) AS s FROM range(10)"),
+          () => (),
+          "node-1",
+          5L
+        )
+      )
+    )
+    val r = preview(handlers(maxResultBytes = 1100)).toOption.get
+    r.rows should have size 2
+    r.truncated shouldBe true
+
   // ---------- data diff (Spec 02) ----------
 
   "dataDiff" should "pair update pre/post rows, strip metadata columns, and pass the summary through" in new Stubs:
@@ -780,6 +798,25 @@ class CatalogPreviewHandlersSpec extends AnyFlatSpec with Matchers:
     r.rows.map(_.changeType) shouldBe List("insert")
     r.nextCursor shouldBe Some("13:7")
     r.truncated shouldBe true
+
+  it should "end a page at the size limit, never between an update's two rows" in new Stubs:
+    val changes = List(
+      (13L, 7L, "insert", 1),
+      (13L, 8L, "update_preimage", 2),
+      (13L, 8L, "update_postimage", 3)
+    )
+    // The insert and the update's first row take 33 bytes, its second one 22 more.
+    queueDiffResults(summary = Nil, page = changes)
+    val r = dataDiff(handlers(executorOverride = queuedExecutor, maxResultBytes = 40)).toOption.get
+    r.rows.map(_.changeType) shouldBe List("insert")
+    r.nextCursor shouldBe Some("13:7")
+    r.truncated shouldBe true
+
+    queueDiffResults(summary = Nil, page = changes)
+    val all =
+      dataDiff(handlers(executorOverride = queuedExecutor, maxResultBytes = 60)).toOption.get
+    all.rows.map(_.changeType) shouldBe List("insert", "update")
+    all.truncated shouldBe false
 
   it should "pass a genuinely orphaned update half-row through with its raw change type" in new Stubs:
     queueDiffResults(

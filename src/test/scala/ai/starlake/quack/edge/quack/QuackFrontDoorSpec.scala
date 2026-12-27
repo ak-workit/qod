@@ -967,6 +967,14 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
     prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
 
+  it should "take a ROLLBACK behind a semicolon as the one that lifts the fence" in:
+    val fx     = setup()
+    val connId = failedInTx(fx)
+    errorText(prepare(fx, connId, "SELECT 2")) shouldBe TxAbortedError
+    prepare(fx, connId, ";ROLLBACK") shouldBe prepareResp(false)
+    fx.transport.shape.takeRight(4) shouldBe List(HandleMarker, "BEGIN", HandleMarker, ";ROLLBACK")
+    fx.sessions.get(connId).get.txAborted.get() shouldBe None
+
   "an admin statement's rendering" should "follow a session handle of the system principal" in:
     val fx     = setup(superuser = true, withAdmin = true)
     val connId = connect(fx)
@@ -1406,6 +1414,31 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.transport.typesSinceHandshake should not contain Type.Disconnect
     prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
     fx.transport.typesSinceHandshake.count(_ == Type.Disconnect) shouldBe 1
+    fx.sessions.get(connId).get.txLink.get() shouldBe None
+
+  "a transaction statement behind a semicolon" should "open and end the client's transaction" in:
+    List(";COMMIT", "; ;ROLLBACK").foreach { end =>
+      val fx     = setup()
+      val connId = connect(fx)
+      prepare(fx, connId, ";BEGIN") shouldBe prepareResp(false)
+      withClue(end) {
+        fx.sessions.get(connId).get.txLink.get().isDefined shouldBe true
+        fx.router.sessions.get(connId).get.txOpen shouldBe true
+        prepare(fx, connId, end) shouldBe prepareResp(false)
+        fx.sessions.get(connId).get.txLink.get() shouldBe None
+        fx.router.sessions.get(connId).get.txOpen shouldBe false
+        fx.transport.typesSinceHandshake.count(_ == Type.Disconnect) shouldBe 1
+      }
+    }
+
+  "a transaction verb in parentheses" should "leave the client's transaction open, as it names a table" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    prepare(fx, connId, "( commit )") shouldBe prepareResp(false)
+    fx.sessions.get(connId).get.txLink.get().isDefined shouldBe true
+    fx.router.sessions.get(connId).get.txOpen shouldBe true
+    prepare(fx, connId, "COMMIT") shouldBe prepareResp(false)
     fx.sessions.get(connId).get.txLink.get() shouldBe None
 
   "an admin statement" should "keep its rendering link open while the result needs FETCH" in:
