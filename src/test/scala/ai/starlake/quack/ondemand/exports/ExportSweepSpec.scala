@@ -8,7 +8,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.collection.mutable
 import scala.concurrent.duration.*
@@ -56,6 +56,15 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
         catch case _: InterruptedException => interrupted.countDown()
       running.decrementAndGet()
 
+  /** A turn of the loop: `after` the one before by the clock, on the leader or not, once `before`
+    * ran.
+    */
+  private final case class Turn(
+      after: FiniteDuration = 30.seconds,
+      leads: Boolean = true,
+      before: () => Unit = () => ()
+  )
+
   /** A control plane holding one silent export per name of `silent`, each of its own user, at its
     * own destination, with an upload started.
     */
@@ -64,6 +73,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     val reaped, purged                               = mutable.ListBuffer.empty[Int]
     val events                                       = mutable.ListBuffer.empty[ExportAudit.Event]
     val clients                                      = silent.map(_ -> new Client).toMap
+    @volatile var down: Boolean                      = false
     @volatile var onPurge: () => Unit                = () => ()
     @volatile var onDestination: String => Unit      = _ => ()
     @volatile var onOpen: String => Unit             = _ => ()
@@ -73,9 +83,11 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       export rows.{age as _, destinationById as _, purgeFinished as _, reapSilent as _, *}
       def reapSilent(silentSec: Int): List[ExportJob] =
         reaped.synchronized(reaped += silentSec)
+        if down then broken()
         rows.reapSilent(silentSec)
       def purgeFinished(keepDays: Int): Int =
         purged.synchronized(purged += keepDays)
+        if down then broken()
         onPurge()
         rows.purgeFinished(keepDays)
       def destinationById(id: String): Option[ExportDestination] =
@@ -105,10 +117,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     }.toMap
 
     val jobs: Map[String, ExportJob] = silent.map { name =>
-      val j = running(name, name)
-      rows.startUpload(j.id, s"up-$name")
-      rows.age(j.id, 120000)
-      name -> j
+      name -> silentRun(name, name)
     }.toMap
 
     /** An export of `user` that runs, at `destination`, with no upload yet. */
@@ -143,24 +152,68 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       rows.insertJob(j) shouldBe true
       j
 
+    /** A user's export that runs and whose manager stopped answering. */
+    def silentRun(user: String, destination: String): ExportJob =
+      val j = running(user, destination)
+      rows.startUpload(j.id, s"up-$user")
+      rows.age(j.id, 120000)
+      j
+
+    private val objectStore = (d: ExportDestination) =>
+      onOpen(d.name)
+      clients(d.name).opened.incrementAndGet()
+      clients(d.name)
+
+    private val audit = new ExportAudit(e =>
+      onAudit(e)
+      events.synchronized { events += e; () }
+    )
+
+    /** A pass that ends silent jobs, its aborts to their end within it. */
     def once(
         abortBound: FiniteDuration = 30.seconds,
-        passBound: FiniteDuration = 2.minutes
+        batchBound: FiniteDuration = 2.minutes
     ): IO[Unit] =
       ExportSweep.once(
         store,
-        d =>
-          onOpen(d.name)
-          clients(d.name).opened.incrementAndGet()
-          clients(d.name)
-        ,
-        new ExportAudit(e =>
-          onAudit(e)
-          events.synchronized { events += e; () }
-        ),
-        abortBound,
-        passBound
-      )
+        objectStore,
+        audit,
+        abortBound = abortBound,
+        batchBound = batchBound
+      )(reap = true, apart = identity)
+
+    /** The loop's wall clock, moved by the turns of a script and by nothing else. */
+    val clock = new AtomicLong(1000000000L)
+
+    /** Runs the loop through `script`, cancels it, and answers which turns looked for silent jobs.
+      */
+    def turns(auditBound: FiniteDuration = 10.seconds)(script: Turn*): List[Boolean] =
+      val left  = script.iterator
+      val looks = mutable.ListBuffer.empty[Int]
+      val over  = new CountDownLatch(1)
+      // Asked once a turn, first: the turn before is over by then.
+      val leads = () =>
+        if over.getCount > 0 then looks += reaped.synchronized(reaped.size)
+        if left.hasNext then
+          val t = left.next()
+          clock.addAndGet(t.after.toMillis)
+          t.before()
+          t.leads
+        else
+          over.countDown()
+          false
+      val fiber = ExportSweep
+        .loop(
+          leads,
+          ExportSweep.once(store, objectStore, audit, auditBound),
+          every = 1.milli,
+          clock = IO(clock.get.millis)
+        )
+        .start
+        .unsafeRunSync()
+      try await(over, "the script's turns")
+      finally ended(fiber.cancel, within = 10.seconds)
+      looks.toList.zip(looks.toList.drop(1)).map((before, after) => after > before)
 
     def status(j: ExportJob): Option[ExportStatus] = rows.job(j.id).map(_.status)
 
@@ -289,13 +342,11 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
   it should "abort the uploads though the old records could not be deleted" in {
     val w = new World("ann", "bob")
     w.onPurge = () => broken()
-    val (_, lines) = logged(ended(w.once()))
+    // The pass fails, and the loop says so: it did not reach the store.
+    ended(w.once().attempt).isLeft shouldBe true
     w.purged.toList shouldBe List(30)
     w.audited shouldBe w.jobs.keySet
     w.aborted shouldBe w.jobs.keySet
-    lines.map(_.getLevel) shouldBe List(Level.ERROR)
-    lines.head.getFormattedMessage should include("IllegalStateException")
-    sayNothingOfTheStore(lines)
   }
 
   // W3: an abort only where the upload is.
@@ -319,9 +370,11 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "say what a store answered that refused an abort, by its status only" in {
-    val w = new World("refused", "silent", "ann")
+    val w = new World("refused", "silent", "vanished", "ann")
     w.clients("refused").objects.failAbort = Some(StoreFailure(Some(403), transient = false))
     w.clients("silent").objects.failAbort = Some(StoreFailure(None, transient = true))
+    // The upload is gone already: nothing to say.
+    w.clients("vanished").objects.failAbort = Some(StoreFailure(Some(404), transient = false))
     val (_, lines) = logged(ended(w.once()))
     w.audited shouldBe w.jobs.keySet
     w.aborted shouldBe Set("ann")
@@ -332,14 +385,14 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     sayNothingOfTheStore(lines)
   }
 
-  // W5: a store that hangs holds a pass back only so long.
+  // W5: a store that hangs is waited for only so long.
 
   it should "interrupt an abort past its bound, and go on without waiting for it" in {
     val w    = new World("hung", "ann")
     val hang = new Hang
     w.clients("hung").onAbort = () => hang()
     try
-      val (_, lines) = logged(ended(w.once(abortBound = 1.second)))
+      val (_, lines) = logged(ended(w.once(abortBound = 5.seconds)))
       w.audited shouldBe w.jobs.keySet
       w.aborted shouldBe Set("ann")
       warned(lines, w.jobs("hung"))
@@ -360,18 +413,18 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       reached.countDown()
       new CountDownLatch(1).await(60, TimeUnit.SECONDS)
       ()
-    val (_, lines) = logged(ended(w.once(abortBound = 1.second)))
+    val (_, lines) = logged(ended(w.once(abortBound = 5.seconds)))
     await(reached, "the abort")
     warned(lines, w.jobs("hung"))
     eventually("closed")(w.clients("hung").calls == List("close"))
   }
 
-  it should "end a pass at its own bound, and name each upload it did not abort" in {
+  it should "end a batch at its own bound, and name each upload it did not abort" in {
     val w    = new World("ann", "bob", "cid", "dan", "eve", "fay")
     val hang = new Hang(callers = 4)
     w.clients.values.foreach(_.onAbort = () => hang())
     try
-      val (_, lines) = logged(ended(w.once(abortBound = 60.seconds, passBound = 1.second)))
+      val (_, lines) = logged(ended(w.once(abortBound = 60.seconds, batchBound = 5.seconds)))
       w.audited shouldBe w.jobs.keySet
       w.jobs.values.foreach(warned(lines, _))
       lines should have size 6
@@ -384,19 +437,6 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     eventually("closed")(w.clients.values.count(_.calls == List("abort", "close")) == 4)
   }
 
-  it should "not hold up its own cancel behind a store that hangs" in {
-    val w    = new World("hung")
-    val hang = new Hang
-    w.clients("hung").onAbort = () => hang()
-    val pass = w.once().start.unsafeRunSync()
-    try
-      await(hang.reached, "the abort")
-      ended(pass.cancel)
-      await(hang.interrupted, "the interrupt")
-    finally hang.go.countDown()
-    eventually("closed")(w.clients("hung").calls == List("abort", "close"))
-  }
-
   "loop" should "run only on the leader" in {
     val runs   = new AtomicInteger(0)
     val leader = new AtomicBoolean(false)
@@ -404,7 +444,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     val ran    = new CountDownLatch(2)
     val pass   = IO { runs.incrementAndGet(); ran.countDown() }
     val fiber  = ExportSweep
-      .loop(() => { asked.countDown(); leader.get }, pass, every = 10.millis)
+      .loop(() => { asked.countDown(); leader.get }, (_, _) => pass, every = 10.millis)
       .start
       .unsafeRunSync()
     try
@@ -422,7 +462,7 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
       val fiber = ExportSweep
         .loop(
           () => if asks.incrementAndGet() == 1 then broken() else true,
-          IO { ran.countDown(); if ran.getCount == 2 then broken() },
+          (_, _) => IO { ran.countDown(); if ran.getCount == 2 then broken() },
           every = 10.millis
         )
         .start
@@ -433,4 +473,131 @@ class ExportSweepSpec extends AnyFlatSpec with Matchers:
     lines.map(_.getLevel) shouldBe List(Level.ERROR, Level.ERROR)
     lines.foreach(_.getFormattedMessage should include("IllegalStateException"))
     sayNothingOfTheStore(lines)
+  }
+
+  // J1: silent jobs are ended only after a minute of unbroken lead.
+
+  private val Waits = List(false, false, true)
+
+  it should "end silent jobs on every pass of an uninterrupted leader, after a minute's wait" in {
+    val w = new World("ann")
+    w.turns()(List.fill(6)(Turn())*) shouldBe Waits ++ List(true, true, true)
+    w.audited shouldBe Set("ann")
+    // Every pass deletes old records, those that wait too: that is how they reach the store.
+    w.purged should have size 6
+  }
+
+  it should "leave live jobs the time to beat after the store was out of reach" in {
+    val w = new World("ann")
+    ended(w.once())
+    val live = w.running("live", "ann")
+    val dead = w.running("dead", "ann")
+    val back = () =>
+      w.down = false
+      List(live, dead).foreach(j => w.rows.age(j.id, 120000))
+    val (looked, lines) = logged(
+      w.turns()(
+        Turn(),
+        Turn(),
+        Turn(),
+        Turn(before = () => w.down = true), // fails as it looks for silent jobs
+        Turn(),                             // fails as it deletes old records
+        Turn(before = back),
+        Turn(before = () => { w.status(live) shouldBe Some(ExportStatus.Running); beat(w, live) }),
+        Turn(before = () => w.status(dead) shouldBe Some(ExportStatus.Running))
+      )
+    )
+    looked shouldBe Waits ++ List(true) ++ List(false) ++ Waits
+    w.status(live) shouldBe Some(ExportStatus.Running)
+    w.status(dead) shouldBe Some(ExportStatus.Failed)
+    lines.map(_.getLevel) shouldBe List(Level.ERROR, Level.ERROR)
+    sayNothingOfTheStore(lines)
+  }
+
+  private def beat(w: World, j: ExportJob): Unit =
+    w.rows.heartbeat(j.id) shouldBe ExportStore.Beat.Running(false)
+
+  it should "wait again after a pass that could not delete old records" in {
+    val w    = new World()
+    val fail = () => w.onPurge = () => { w.onPurge = () => (); broken() }
+    w.turns()(Turn(), Turn(before = fail), Turn(), Turn(), Turn(before = fail), Turn()) shouldBe
+      List(false, false) ++ Waits ++ List(false)
+  }
+
+  it should "wait again for a lead it gained, or lost and regained" in {
+    val led    = List.fill(3)(Turn())
+    val follow = Turn(leads = false)
+    new World().turns()((follow :: led) ++ (follow :: led)*) shouldBe
+      (false :: Waits) ++ (false :: Waits)
+  }
+
+  it should "wait again after a jump of the clock, either way" in {
+    val led = List.fill(3)(Turn())
+    new World().turns()(
+      led ++ (Turn(61.seconds) :: led.tail) ++ (Turn(-1.second) :: led.tail)*
+    ) shouldBe
+      Waits ++ Waits ++ Waits
+    // A minute between two passes is no gap.
+    new World().turns()(led :+ Turn(60.seconds)*) shouldBe Waits :+ true
+  }
+
+  it should "count a pass that the store held, or the machine slept through" in {
+    val w     = new World()
+    val stall = (d: FiniteDuration) =>
+      () =>
+        w.onPurge = () => {
+          w.clock.addAndGet(d.toMillis)
+          w.onPurge = () => ()
+        }
+    // The first pass reached the store as it ended, not as it began.
+    w.turns()(Turn(before = stall(35.seconds)), Turn(), Turn()) shouldBe Waits
+    w.turns()(Turn(), Turn(), Turn(before = stall(10.minutes)), Turn(), Turn(), Turn()) shouldBe
+      Waits ++ Waits
+  }
+
+  // J2, J3: neither a store nor an audit that hangs holds the passes.
+
+  it should "go on ending jobs, and stop at once, while a store hangs" in {
+    val w    = new World("hung", "ann")
+    val hang = new Hang
+    w.clients("hung").onAbort = () => hang()
+    try
+      val next = () =>
+        await(hang.reached, "the abort")
+        w.silentRun("bob", "ann")
+        ()
+      w.turns()(Turn(), Turn(), Turn(), Turn(before = next)) shouldBe Waits :+ true
+      w.audited shouldBe Set("hung", "ann", "bob")
+      // The loop was cancelled, and with it the abort.
+      await(hang.interrupted, "the interrupt")
+      hang.running.get shouldBe 1
+      w.clients("hung").calls shouldBe empty
+    finally hang.go.countDown()
+    eventually("closed")(w.clients("hung").calls == List("abort", "close"))
+  }
+
+  it should "go on, and name the exports not audited yet, while an audit hangs" in {
+    val w    = new World("ann", "bob", "cid")
+    val hang = new Hang
+    w.onAudit = e => if e.actor == "bob" then hang()
+    try
+      val next = () =>
+        eventually("the aborts")(w.aborted == w.jobs.keySet)
+        w.silentRun("dan", "ann")
+        ()
+      val (looked, lines) = logged(
+        w.turns(auditBound = 1.second)(Turn(), Turn(), Turn(), Turn(before = next))
+      )
+      looked shouldBe Waits :+ true
+      w.purged should have size 4
+      w.audited shouldBe Set("ann", "dan")
+      lines.map(_.getLevel) shouldBe List(Level.ERROR)
+      val line = lines.head.getFormattedMessage
+      List("ann", "bob", "cid").filter(n => line.contains(w.jobs(n).id)) shouldBe List("bob", "cid")
+      sayNothingOfTheStore(lines)
+    finally hang.go.countDown()
+    eventually("the audits left")(w.audited == Set("ann", "bob", "cid", "dan"))
+    // One at a time, in the order the jobs were ended.
+    w.events.synchronized(w.events.map(_.actor).toList).filter(_ != "dan") shouldBe
+      List("ann", "bob", "cid")
   }

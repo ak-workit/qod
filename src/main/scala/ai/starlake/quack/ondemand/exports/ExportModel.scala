@@ -156,6 +156,11 @@ object ExportOutcome:
   val ManagerStopped: ExportOutcome =
     failed("manager_stopped", "the manager stopped while the export ran; nothing was published")
 
+  /** What the sweep writes on a job whose replica stopped answering ([[ExportStore.reapSilent]]).
+    */
+  val ReplicaLost: ExportOutcome =
+    failed(ExportStore.ReplicaLost, ExportStore.ReplicaLostText)
+
 /** Object names (decision 8): `<prefix><user>/<UTC time>-<id8>.<extension>`. The caller never
   * chooses the key. A user name keeps ASCII letters, digits, `.`, `_`, `@` and `-`; anything else
   * reads `_`, and a name that would read as `.` or `..` is `_`.

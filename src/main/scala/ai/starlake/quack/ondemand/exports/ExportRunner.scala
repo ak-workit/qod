@@ -112,7 +112,7 @@ final class ExportRunner(
     IO.sleep(heartbeat) >> IO.blocking(store.heartbeat(id)).attempt.flatMap {
       case Right(ExportStore.Beat.Running(cancel)) =>
         IO.whenA(cancel)(ended.complete(ExportOutcome.Cancelled).void) >> beats(id, ended)
-      case Right(ExportStore.Beat.Gone) => ended.complete(ReplicaLost).void
+      case Right(ExportStore.Beat.Gone) => ended.complete(ExportOutcome.ReplicaLost).void
       case Left(t)                      =>
         IO(log.warn(s"export $id: heartbeat not written: ${t.getClass.getName}")) >>
           beats(id, ended)
@@ -126,7 +126,7 @@ final class ExportRunner(
   private def record(task: ExportTask, o: ExportOutcome): IO[ExportOutcome] =
     val id = task.job.id
     // The sweep wrote, and audited, an end that reads as the outcome of a run it reaped.
-    def landed(): Boolean = o != ReplicaLost && store.job(id).exists { j =>
+    def landed(): Boolean = o != ExportOutcome.ReplicaLost && store.job(id).exists { j =>
       (j.status, j.errorCode, j.rowCount, j.byteCount) ==
         (o.status, o.errorCode, o.rowCount, o.byteCount)
     }
@@ -165,7 +165,7 @@ final class ExportRunner(
       case TryOutcome.Retry(_) =>
         IO.sleep(retryPause) >> IO.blocking(store.nextTry(task.job.id)).flatMap {
           case true  => attempt(task, settled).map(outcomeOf)
-          case false => IO.pure(ReplicaLost)
+          case false => IO.pure(ExportOutcome.ReplicaLost)
         }
       case other => IO.pure(outcomeOf(other))
     }
@@ -229,7 +229,7 @@ final class ExportRunner(
               val upload = new Upload(task.job, os, uploadId)
               poll(IO.blocking(store.startUpload(task.job.id, uploadId)).flatMap {
                 case true  => write(task, answer, upload, deadline, settled)
-                case false => IO.pure(TryOutcome.Ended(ReplicaLost))
+                case false => IO.pure(TryOutcome.Ended(ExportOutcome.ReplicaLost))
               }).guarantee(settled.get.flatMap(s => IO.whenA(s.isEmpty)(upload.abortOnce)))
           }
         }
@@ -374,7 +374,7 @@ final class ExportRunner(
     val checked = IO
       .blocking {
         store.heartbeat(task.job.id) match
-          case ExportStore.Beat.Gone           => Left(ReplicaLost)
+          case ExportStore.Beat.Gone           => Left(ExportOutcome.ReplicaLost)
           case ExportStore.Beat.Running(true)  => Left(ExportOutcome.Cancelled)
           case ExportStore.Beat.Running(false) =>
             recheck.check(
@@ -507,9 +507,6 @@ object ExportRunner:
   private val EndTries = 3
 
   private val Failed = ExportOutcome.failed("failed", "the export failed; nothing was published")
-
-  private val ReplicaLost =
-    ExportOutcome.failed(ExportStore.ReplicaLost, ExportStore.ReplicaLostText)
 
   /** What a stopped answer and its sink throw to the writer. The run's own outcome says why. */
   private val Stopped = RouterFailure.Cancelled("the export was stopped")
