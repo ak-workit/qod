@@ -494,6 +494,22 @@ class StatementClassifierSpec extends AnyFlatSpec with Matchers:
       "EXPLAIN ANALYZE SELECT * FROM t"
     ) shouldBe StatementKind.Select
 
+  it should "answer an EXPLAIN under an executing EXPLAIN as a write, without following it" in:
+    // DuckDB 2.0.1 refuses each of these as a syntax error.
+    List(
+      "EXPLAIN ANALYZE EXPLAIN SELECT 1",
+      "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1",
+      "EXPLAIN (ANALYZE) EXPLAIN (ANALYZE) SELECT 1",
+      "EXPLAIN ANALYZE (EXPLAIN ANALYZE SELECT 1)",
+      "EXPLAIN ANALYZE EXPLAIN ANALYZE DELETE FROM t"
+    ).foreach(sql => withClue(sql)(StatementClassifier.classify(sql) shouldBe StatementKind.Dml))
+    // A plain EXPLAIN runs nothing, whatever follows it.
+    StatementClassifier.classify("EXPLAIN EXPLAIN ANALYZE SELECT 1") shouldBe StatementKind.Select
+
+  it should "answer however deep the EXPLAINs go" in:
+    val nested = "EXPLAIN ANALYZE " * 20000 + "SELECT 1"
+    StatementClassifier.classify(nested) shouldBe StatementKind.Dml
+
   // ---- configurable keyword set ----
 
   "StatementClassifierConfig.parseCsv" should "trim whitespace and drop empties" in:
