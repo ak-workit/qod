@@ -77,9 +77,13 @@ export async function exportAgain(id: string, calls: {
   }
 }
 
-/** Downloads the file of `j` through a link made for this one click. `go` navigates in place: the
-  * answer is an attachment, so the page stays, and no popup blocker sees it. Whoever holds a link
-  * can use it, so it goes nowhere else. */
+/** The refusals of a link that leave the file at its location, where the user's own tools may read it. */
+const FILE_AT_LOCATION = ['links_off', 'destination_changed', 'file_unreadable'];
+
+/** Downloads the file of `j` through a link made for this one click. `go` navigates in place, which
+  * no popup blocker sees. The page stays because the manager looked at the file before it made the
+  * link: the store then answers an attachment, never an error page in the console's place. Whoever
+  * holds a link can use it, so it goes nowhere else. */
 export async function downloadExport(j: ExportJob, calls: {
   exportLink: (id: string) => Promise<ExportLinkResponse>;
 }, go: (url: string) => void): Promise<void> {
@@ -87,8 +91,8 @@ export async function downloadExport(j: ExportJob, calls: {
   try {
     link = await calls.exportLink(j.id);
   } catch (e) {
-    const noLink = e instanceof ApiError && (e.code === 'links_off' || e.code === 'destination_changed');
-    throw noLink ? withMore(e, `The file is at ${j.location}.`) : e;
+    const there = e instanceof ApiError && FILE_AT_LOCATION.includes(e.code ?? '');
+    throw there ? withMore(e, `The file is at ${j.location}.`) : e;
   }
   go(link.url);
 }
@@ -181,10 +185,17 @@ export function movesKeys(before: ExportDestination, form: DestinationForm): boo
   return Object.keys(moved(before, form)).length > 0;
 }
 
-/** Whether an edit leaves the files published until now outside the folder: the manager makes links
-  * only to what lies in it. */
+/** Whether a save has the manager try the keys in the bucket: a new destination, keys sent elsewhere
+  * or a secret typed. An edit of the limits alone does not. */
+export function probesKeys(before: ExportDestination | null, form: DestinationForm): boolean {
+  return before === null || movesKeys(before, form) || form.secretAccessKey !== '';
+}
+
+/** Whether an edit leaves the files published until now behind: outside the folder, where the
+  * manager makes no link, or at another endpoint, where it looks for them no more. */
 export function leavesFiles(before: ExportDestination, form: DestinationForm): boolean {
-  return !`${folder(before.location)}/`.startsWith(`${folder(form.location)}/`);
+  return !`${folder(before.location)}/`.startsWith(`${folder(form.location)}/`)
+    || host(form.endpoint) !== host(before.endpoint ?? '');
 }
 
 /** The update an edit sends: only what it changes, and the secret when one was typed. Null when it
@@ -206,6 +217,32 @@ export function destinationReady(before: ExportDestination | null, form: Destina
   if (form.location.trim() === '' || form.accessKeyId.trim() === '') return false;
   if (before === null) return form.name.trim() !== '' && form.secretAccessKey !== '';
   return destinationUpdate(before, form) !== null && (!movesKeys(before, form) || form.secretAccessKey !== '');
+}
+
+/** The form while it is open. */
+export interface DestinationEdit {
+  /** The stored destination an edit compares with, null for a new one. */
+  before: ExportDestination | null;
+  form: DestinationForm;
+  /** Whether the tenant no longer has that destination. */
+  gone: boolean;
+}
+
+/** The open form after a save that failed, `rows` being the list read after it (null when it could
+  * not be): it compares with the destination as it is now. What was typed stays. A field left as it
+  * was takes the value stored now, or the next save would undo another admin's change. */
+export function editAfterFailedSave(edit: DestinationEdit, rows: ExportDestination[] | null): DestinationEdit {
+  const { before, form } = edit;
+  if (before === null || rows === null) return edit;
+  const now = rows.find(d => d.name === before.name);
+  if (now === undefined) return { ...edit, gone: true };
+  const opened = destinationForm(before);
+  const stored = destinationForm(now);
+  const next = { ...form };
+  for (const field of Object.keys(form) as (keyof DestinationForm)[]) {
+    if (form[field] === opened[field]) next[field] = stored[field];
+  }
+  return { before: now, form: next, gone: false };
 }
 
 export function removalWarning(name: string): string {

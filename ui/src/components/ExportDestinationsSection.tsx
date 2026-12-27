@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api/client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
-  leavesFiles, movesKeys, oneCall, removalWarning, writeError, type DestinationForm,
+  editAfterFailedSave, leavesFiles, movesKeys, oneCall, probesKeys, removalWarning, writeError,
+  type DestinationEdit, type DestinationForm,
 } from '../api/exports';
 import { describeEndpoint } from '../api/s3Credentials';
 import type { ExportDestination } from '../api/types';
@@ -65,16 +66,37 @@ export function DestinationsTable({ rows, busy, onEdit, onRemove }: {
   );
 }
 
-/** The form of a new destination, or of an edit of `before`, without state. */
-export function DestinationEditor({ before, form, busy, error, onChange, onSubmit, onClose }: {
-  before: ExportDestination | null;
-  form: DestinationForm;
+/** The list under its last error, without state. A first load that failed can be tried again. */
+export function DestinationsBody({ rows, error, busy, onEdit, onRemove, onRetry }: {
+  rows: ExportDestination[] | null;
+  error: string | null;
+  busy: boolean;
+  onEdit: (d: ExportDestination) => void;
+  onRemove: (d: ExportDestination) => void;
+  onRetry: () => void;
+}) {
+  return (
+    <>
+      {error && <div className="login-err">Error: {error}</div>}
+      {rows !== null
+        ? <DestinationsTable rows={rows} busy={busy} onEdit={onEdit} onRemove={onRemove} />
+        : error
+          ? <button type="button" className="secondary" onClick={onRetry}>Try again</button>
+          : <div className="loading">Loading...</div>}
+    </>
+  );
+}
+
+/** The form of a new destination, or of an edit, without state. */
+export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClose }: {
+  edit: DestinationEdit;
   busy: boolean;
   error: string | null;
   onChange: (form: DestinationForm) => void;
   onSubmit: () => void;
   onClose: () => void;
 }) {
+  const { before, form, gone } = edit;
   const field = (name: keyof DestinationForm) => ({
     value: form[name],
     onChange: (ev: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => onChange({ ...form, [name]: ev.target.value }),
@@ -134,28 +156,32 @@ export function DestinationEditor({ before, form, busy, error, onChange, onSubmi
             Life of a download link, in seconds{before ? '' : ' (optional)'}
             <input type="number" min={0} required={before !== null} {...field('linkSeconds')} />
             <span className="subtle">
-              By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC). 0 for no links.
-              Anyone holding a link downloads the file until it expires.
+              {!before && "By default 900, or the manager's maximum when lower (QOD_EXPORT_MAX_LINK_SEC). "}
+              0 for no links. Anyone holding a link downloads the file until it expires.
             </span>
           </label>
         </div>
-        <p className="subtle">The manager checks the keys by uploading one byte in an upload it then aborts.</p>
+        {!gone && probesKeys(before, form) && (
+          <p className="subtle">The manager checks the keys by uploading one byte in an upload it then aborts.</p>
+        )}
         {moves && (
           <p className="subtle">
             A change of the folder, endpoint, region, URL style or access key id takes the secret again.
-            {leavesFiles(before, form) && ' Files published until now stay where they are, without download links.'}
+            {leavesFiles(before, form) && ' Files published until now stay where they are, and get no download link from here.'}
           </p>
         )}
         {error && <div className="login-err">Error: {error}</div>}
         <div className="cred-form-actions" style={{ alignItems: 'center' }}>
-          <button type="submit" style={{ flexShrink: 0 }} disabled={busy || !destinationReady(before, form)}>
+          <button type="submit" style={{ flexShrink: 0 }} disabled={busy || gone || !destinationReady(before, form)}>
             {busy ? 'Saving...' : before ? 'Save changes' : 'Add destination'}
           </button>
           <button type="button" className="cancel-button" onClick={onClose} disabled={busy}>Cancel</button>
           {before && (
             <span className="subtle">
-              After any change, exports running there publish nothing, unless already completing.
-              {destinationUpdate(before, form) === null && ' Nothing is changed yet.'}
+              {gone
+                ? `${before.name} was removed meanwhile, so there is nothing to save.`
+                : 'After any change, exports running there publish nothing, unless already completing.'}
+              {!gone && destinationUpdate(before, form) === null && ' This is what is stored: there is nothing to save.'}
             </span>
           )}
         </div>
@@ -170,25 +196,29 @@ export function DestinationEditor({ before, form, busy, error, onChange, onSubmi
 export function ExportDestinationsSection({ tenant }: { tenant: string }) {
   const [rows, setRows] = useState<ExportDestination[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ before: ExportDestination | null; form: DestinationForm } | null>(null);
+  const [editing, setEditing] = useState<DestinationEdit | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const run = useRef(oneCall(setBusy));
 
-  const reload = useCallback(async () => {
+  /** Reads the list again and answers it, or null when it could not be read. */
+  const reload = useCallback(async (): Promise<ExportDestination[] | null> => {
     try {
-      setRows((await api.listExportDestinations(tenant)).destinations);
+      const { destinations } = await api.listExportDestinations(tenant);
+      setRows(destinations);
       setError(null);
+      return destinations;
     } catch (e) {
       setError(errorMessage(e));
+      return null;
     }
   }, [tenant]);
 
   useEffect(() => { void reload(); }, [reload]);
 
   function edit(before: ExportDestination | null) {
-    setEditing({ before, form: before ? destinationForm(before) : EMPTY_DESTINATION_FORM });
+    setEditing({ before, form: before ? destinationForm(before) : EMPTY_DESTINATION_FORM, gone: false });
     setFormError(null);
     setNotice('');
   }
@@ -207,10 +237,12 @@ export function ExportDestinationsSection({ tenant }: { tenant: string }) {
           setNotice(`Saved ${saved.name}.`);
         }
         setEditing(null);
+        await reload();
       } catch (e) {
         setFormError(errorMessage(writeError(e, LOST)));
+        const now = await reload();
+        setEditing(open => open && editAfterFailedSave(open, now));
       }
-      await reload();
     });
   }
 
@@ -241,16 +273,16 @@ export function ExportDestinationsSection({ tenant }: { tenant: string }) {
         there for download links. A folder never lies in, under or above a database's data folder. Published files are
         never deleted: set a lifecycle rule on the bucket, for incomplete multipart uploads too.
       </p>
-      {error && <div className="login-err">Error: {error}</div>}
       {notice && <div className="subtle" role="status">{notice}</div>}
-      {rows === null
-        ? (!error && <div className="loading">Loading...</div>)
-        : <DestinationsTable rows={rows} busy={busy !== null} onEdit={edit} onRemove={remove} />}
+      <DestinationsBody
+        rows={rows} error={error} busy={busy !== null} onEdit={edit} onRemove={remove}
+        onRetry={() => { setError(null); void reload(); }}
+      />
 
       {editing && (
         <DestinationEditor
-          before={editing.before} form={editing.form} busy={busy !== null} error={formError}
-          onChange={form => setEditing({ before: editing.before, form })}
+          edit={editing} busy={busy !== null} error={formError}
+          onChange={form => setEditing(open => open && { ...open, form })}
           onSubmit={() => save(editing.before, editing.form)}
           onClose={() => { if (busy === null) setEditing(null); }}
         />

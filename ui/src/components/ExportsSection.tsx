@@ -1,5 +1,8 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api/client';
+import {
+  NOTHING_SAID, nextToRead, readLabel, saidAfterFailure, saidAfterList, saidAtStart, type Said,
+} from '../api/exportList';
 import { pollExports, type ExportPoll } from '../api/exportPolling';
 import {
   EXPORT_LIST_LIMIT, downloadExport, exportAgain, fileMayBeThere, isRunning, oneCall, statusWords, wholeExport,
@@ -59,7 +62,7 @@ function ExportDetails({ job, whole, busy, onRead }: {
       </pre>
       {!whole && (
         <button type="button" className="secondary" disabled={busy !== null} onClick={() => onRead(job)}>
-          {busy === `read:${job.id}` ? 'Reading...' : 'Read the whole statement'}
+          {busy === `read:${job.id}` ? 'Reading...' : readLabel(job)}
         </button>
       )}
     </>
@@ -160,6 +163,17 @@ export function ExportsBody(p: ExportsBodyProps) {
   );
 }
 
+/** What the page says of its calls, without state (the tests render it). */
+export function CallsSaid({ said }: { said: Said }) {
+  return (
+    <>
+      {said.failed && <div className="login-err">Error: {said.failed}</div>}
+      {said.unread && <div className="login-err">The statement could not be read: {said.unread}</div>}
+      {said.notice && <div className="subtle" role="status">{said.notice.text}</div>}
+    </>
+  );
+}
+
 /** Query exports: the caller's own (Profile > Exports), or with `tenant` every one of that tenant,
   * for its admins (Tenant > Export destinations). A list with a running export is read again every
   * 3 s. */
@@ -167,19 +181,25 @@ export function ExportsSection({ tenant }: { tenant?: string }) {
   const [rows, setRows] = useState<ExportJob[] | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [readError, setReadError] = useState<string | null>(null);
-  // Apart from the read's: the next read, 3 s later, must not take away why an action failed.
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [notice, setNotice] = useState('');
+  // Apart from the list's own error: its next read, 3 s later, must not take away why an action failed.
+  const [said, setSaid] = useState<Said>(NOTHING_SAID);
   const [busy, setBusy] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [read, setRead] = useState<Record<string, ExportJob>>({});
   const poll = useRef<ExportPoll | null>(null);
   const run = useRef(oneCall(setBusy));
+  // The status each export had when it was last read on its own.
+  const asked = useRef<Record<string, string>>({});
 
   useEffect(() => {
     const p = pollExports({
       read: () => api.listExports(EXPORT_LIST_LIMIT, tenant),
-      onRead: r => { setRows(r.exports); setEnabled(r.enabled); setReadError(null); },
+      onRead: r => {
+        setRows(r.exports);
+        setEnabled(r.enabled);
+        setReadError(null);
+        setSaid(s => saidAfterList(s, r.exports));
+      },
       onError: e => setReadError(errorMessage(e)),
       hidden: () => document.visibilityState === 'hidden',
       setTimer: (fn, ms) => window.setTimeout(fn, ms),
@@ -197,16 +217,17 @@ export function ExportsSection({ tenant }: { tenant?: string }) {
 
   /** One action on `j`. The list is read again after it, failed or not: a refusal can mean that what
     * is shown is out of date, and what lost its answer may be done. A download changes nothing. */
-  function act(name: string, j: ExportJob, call: () => Promise<void>, said = '') {
-    void run.current(`${name}:${j.id}`, async () => {
-      setActionError(null);
-      setNotice('');
+  function act(name: string, j: ExportJob, call: () => Promise<void>, done?: string) {
+    const id = `${name}:${j.id}`;
+    void run.current(id, async () => {
+      setSaid(s => saidAtStart(s, id));
       try {
         await call();
         if (name === 'download') return;
-        setNotice(said);
+        if (done) setSaid(s => ({ ...s, notice: { of: id, text: done } }));
       } catch (e) {
-        setActionError(errorMessage(e));
+        const why = errorMessage(e);
+        setSaid(s => saidAfterFailure(s, id, why));
       }
       await poll.current?.refresh();
     });
@@ -214,19 +235,26 @@ export function ExportsSection({ tenant }: { tenant?: string }) {
 
   function readWhole(j: ExportJob) {
     act('read', j, async () => {
+      asked.current[j.id] = j.status;
       const { job } = await api.getExport(j.id);
       setRead(r => ({ ...r, [job.id]: job }));
     });
   }
 
+  // Another call may run, such as the cancel that ended the export: the read then goes right after it.
+  useEffect(() => {
+    const next = busy === null && rows !== null ? nextToRead(rows, open, read, asked.current) : undefined;
+    if (next) readWhole(next);
+  }, [rows, open, read, busy]);
+
   function toggle(j: ExportJob) {
-    const closing = open.has(j.id);
+    // Opened anew, it is read again if its last read failed.
+    if (!open.has(j.id)) delete asked.current[j.id];
     setOpen(ids => {
       const next = new Set(ids);
-      if (closing) next.delete(j.id); else next.add(j.id);
+      if (!next.delete(j.id)) next.add(j.id);
       return next;
     });
-    if (!closing && wholeExport(j, read[j.id]) === null) readWhole(j);
   }
 
   return (
@@ -244,8 +272,7 @@ export function ExportsSection({ tenant }: { tenant?: string }) {
               it or runs it again, on their Profile page.
             </>}
       </p>
-      {actionError && <div className="login-err">Error: {actionError}</div>}
-      {notice && <div className="subtle" role="status">{notice}</div>}
+      <CallsSaid said={said} />
       <ExportsBody
         rows={rows} enabled={enabled} who={tenant === undefined ? 'mine' : 'tenant'} readError={readError}
         busy={busy} open={open} read={read}

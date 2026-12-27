@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ExportJob } from '../api/types';
-import { ExportsBody, type ExportsBodyProps } from './ExportsSection';
+import { NOTHING_SAID } from '../api/exportList';
+import { CallsSaid, ExportsBody, type ExportsBodyProps } from './ExportsSection';
 
 const job = (status: string, more: Partial<ExportJob> = {}): ExportJob => ({
   id: `exp-${status}`, tenant: 'acme', user: 'alice', destination: 'finance', database: 'acme_sales', pool: 'bi',
@@ -20,6 +21,18 @@ const seen = (html: string) =>
   html.replace(/<\/?code>/g, '').replace(/<[^>]*>/g, ' ').replace(/&#x27;/g, "'").replace(/\s+/g, ' ');
 const buttons = (html: string) =>
   [...html.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)].map(m => `${m[2]}${m[1].includes('disabled') ? ' (off)' : ''}`);
+
+describe('CallsSaid', () => {
+  it('shows why an action failed beside why a statement was not read, and the notice', () => {
+    const html = renderToStaticMarkup(createElement(CallsSaid, {
+      said: { failed: 'you already run an export', unread: 'server unreachable', notice: { of: 'cancel:exp-1', text: 'Cancel asked.' } },
+    }));
+    expect(seen(html)).toContain('Error: you already run an export');
+    expect(seen(html)).toContain('The statement could not be read: server unreachable');
+    expect(seen(html)).toContain('Cancel asked.');
+    expect(renderToStaticMarkup(createElement(CallsSaid, { said: NOTHING_SAID }))).toBe('');
+  });
+});
 
 describe('ExportsBody', () => {
   it('shows each export with its size and what its owner may do with it', () => {
@@ -69,15 +82,17 @@ describe('ExportsBody', () => {
       expect(seen(render({ who, rows: [cut] }))).toContain('Failed refused: Details has the reason.');
       const open = render({ who, rows: [cut], open: new Set([cut.id]) });
       expect(seen(open)).toContain('SELECT the start...');
-      expect(buttons(open)).toContain('Read the whole statement');
+      expect(buttons(open)).toContain('Read the whole statement and the reason');
       const read = render({
         who, rows: [cut], open: new Set([cut.id]),
         read: { [cut.id]: { ...cut, sql: 'SELECT the start and the end', sqlTruncated: false, error: 'not granted' } },
       });
       expect(seen(read)).toContain('SELECT the start and the end');
       expect(seen(read)).toContain('refused: not granted');
-      expect(buttons(read)).not.toContain('Read the whole statement');
+      expect(buttons(read)).not.toContain('Read the whole statement and the reason');
     }
+    const going = job('running', { sqlTruncated: true });
+    expect(buttons(render({ rows: [going], open: new Set([going.id]) }))).toContain('Read the whole statement');
   });
 
   it('has the statement, the database and the location in the details', () => {

@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError, errorMessage } from './client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
-  downloadExport, exportAgain, fileMayBeThere, isRunning, leavesFiles, movesKeys, oneCall, removalWarning,
-  runAgain, statusWords, wholeExport, writeError,
+  downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, isRunning, leavesFiles, movesKeys, oneCall,
+  probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError,
 } from './exports';
 import type { ExportDestination, ExportJob } from './types';
 
@@ -105,13 +105,15 @@ describe('downloadExport', () => {
     expect(go).not.toHaveBeenCalled();
     return why;
   };
-  it('says where the file is when the destination gives no link to it', async () => {
+  it('says where the file is when no link to it can be made', async () => {
     expect(await refused(new ApiError(409, 'the destination gives no download links', 'links_off')))
       .toContain('the destination gives no download links. The file is at s3://b/f/alice/x.csv.');
-    expect(await refused(new ApiError(409, 'moved', 'destination_changed')))
-      .toContain('The file is at s3://b/f/alice/x.csv.');
+    for (const code of ['destination_changed', 'file_unreadable']) {
+      expect(await refused(new ApiError(409, 'no link', code))).toContain('no link. The file is at s3://b/f/alice/x.csv.');
+    }
   });
-  it('says nothing of the file for any other failure', async () => {
+  it('says nothing of where the file is once it is gone, or for any other failure', async () => {
+    expect(await refused(new ApiError(409, 'the file is no longer there', 'file_gone'))).toBe('Error: the file is no longer there');
     expect(await refused(new ApiError(503, 'try again', 'store_failed'))).not.toContain('s3://');
   });
 });
@@ -203,9 +205,56 @@ describe('an edit of a destination', () => {
     expect(leavesFiles(deep, { ...destinationForm(deep), location: 's3://b/f' })).toBe(false);
     expect(leavesFiles(dest, edited({ region: 'us-east-1' }))).toBe(false);
   });
+  it('leaves them behind at another endpoint too', () => {
+    expect(leavesFiles(dest, edited({ endpoint: 'minio.local:9000' }))).toBe(true);
+    const held = { ...dest, endpoint: 'minio.local:9000' };
+    expect(leavesFiles(held, { ...destinationForm(held), endpoint: '' })).toBe(true);
+    expect(leavesFiles(held, { ...destinationForm(held), endpoint: 'https://MinIO.local:9000/' })).toBe(false);
+  });
+  it('has the keys tried when they move or are typed, and not for its limits alone', () => {
+    expect(probesKeys(null, EMPTY_DESTINATION_FORM)).toBe(true);
+    expect(probesKeys(dest, edited({}))).toBe(false);
+    expect(probesKeys(dest, edited({ linkSeconds: '0', maxBytes: '5' }))).toBe(false);
+    expect(probesKeys(dest, edited({ region: 'us-east-1' }))).toBe(true);
+    expect(probesKeys(dest, edited({ secretAccessKey: 's' }))).toBe(true);
+  });
   it('is not ready without a folder or a key id', () => {
     expect(destinationReady(dest, edited({ location: ' ', secretAccessKey: 's' }))).toBe(false);
     expect(destinationReady(dest, edited({ accessKeyId: '', secretAccessKey: 's' }))).toBe(false);
+  });
+});
+
+describe('the open form after a save that failed', () => {
+  const typed = edited({ location: 's3://b/g/', secretAccessKey: 's', linkSeconds: '60' });
+  const open = { before: dest, form: typed, gone: false };
+  const other = { ...dest, name: 'other' };
+  it('compares with the row as it is now, and keeps what was typed', () => {
+    const now = { ...dest, linkSeconds: 60, updatedAt: 'later' };
+    const after = editAfterFailedSave(open, [other, now]);
+    expect(after).toEqual({ before: now, form: typed, gone: false });
+    expect(destinationUpdate(dest, after.form)).toHaveProperty('linkSeconds');
+    expect(destinationUpdate(now, after.form)).toEqual({
+      tenant: 'acme', name: 'finance', location: 's3://b/g/', secretAccessKey: 's',
+    });
+  });
+  it('never undoes what another admin changed meanwhile in a field left as it was', () => {
+    const now = { ...dest, region: 'us-west-2', maxBytes: 10 };
+    const after = editAfterFailedSave(open, [now]);
+    expect(after.form).toEqual({ ...typed, region: 'us-west-2', maxBytes: '10' });
+    expect(Object.keys(destinationUpdate(now, after.form)!)).toEqual(['tenant', 'name', 'location', 'linkSeconds', 'secretAccessKey']);
+  });
+  it('changes nothing once the save turns out to be done', () => {
+    const limits = { ...open, form: edited({ linkSeconds: '60' }) };
+    const { before, form } = editAfterFailedSave(limits, [{ ...dest, linkSeconds: 60 }]);
+    expect(destinationReady(before, form)).toBe(false);
+  });
+  it('knows that the destination is gone', () => {
+    expect(editAfterFailedSave(open, [other])).toEqual({ ...open, gone: true });
+  });
+  it('stays as it is when the list could not be read, and for a new destination', () => {
+    expect(editAfterFailedSave(open, null)).toBe(open);
+    const adding = { before: null, form: typed, gone: false };
+    expect(editAfterFailedSave(adding, [dest])).toBe(adding);
   });
 });
 
