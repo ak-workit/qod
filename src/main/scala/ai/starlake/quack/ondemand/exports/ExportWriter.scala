@@ -62,7 +62,8 @@ final class ManagerExportWriter(tempRoot: Path) extends ExportWriter:
 object ManagerExportWriter:
 
   /** Removes `dir` and everything under it, as far as it can. A failure is dropped, so it never
-    * replaces the write's own outcome; what it left stays until the boot's sweep of `tempRoot`.
+    * replaces the write's own outcome; what it left stays until the manager's [[ExportWorkspace]]
+    * goes, at its shutdown or by the next boot's sweep.
     */
   private[exports] def deleteTree(dir: Path): Unit =
     Try {

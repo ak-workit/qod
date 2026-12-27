@@ -1010,8 +1010,18 @@ final case class ExportConfig(
       description = "The longest life of a download link a destination may set, in seconds " +
         "(0: no links anywhere)."
     )
-    maxLinkSec: Int = 3600
-)
+    maxLinkSec: Int = 3600,
+    @field @ConfigField(
+      envVar = "QOD_EXPORT_TEMP_DIR",
+      description = "Folder for the temporary files of Parquet exports; it must exist, and the " +
+        "manager must be able to write in it. Empty: the JVM's own temporary folder " +
+        "(java.io.tmpdir). It takes up to QOD_EXPORT_MAX_CONCURRENT x QOD_EXPORT_MAX_BYTES, plus " +
+        "what DuckDB spills while it writes. A CSV export streams and uses none of it."
+    )
+    tempDir: String = ""
+):
+  /** [[tempDir]], or the JVM's own when it is not set. */
+  def tempRoot: String = if tempDir.isBlank then System.getProperty("java.io.tmpdir") else tempDir
 
 object ExportConfig:
   /** The size of every part of an export's multipart upload but the last. */
