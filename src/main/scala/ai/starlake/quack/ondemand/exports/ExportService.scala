@@ -552,14 +552,16 @@ final class ExportService(
     * most `within`: a run whose node or store does not answer can take minutes.
     */
   def stopAll(within: FiniteDuration): IO[Unit] =
-    def idle: IO[Boolean] = IO(slots.availablePermits() >= cfg.maxConcurrent).flatMap {
+    val free              = IO(slots.availablePermits() >= cfg.maxConcurrent)
+    def idle: IO[Boolean] = free.flatMap {
       case true  => IO.pure(true)
       case false => IO.sleep(100.millis) >> idle
     }
     IO { stopping = true } >>
       IO(stops.values.asScala.toList)
         .flatMap(_.traverse_(_.complete(ExportOutcome.ManagerStopped))) >>
-      idle.timeoutTo(within, IO.pure(false)).flatMap { done =>
+      // Looked at once outside the race, which a bound of 0 wins now and then with nothing running.
+      free.ifM(IO.pure(true), idle.timeoutTo(within, IO.pure(false))).flatMap { done =>
         IO.unlessA(done)(
           IO(log.error(s"exports still ran $within after they were stopped; the sweep ends them"))
         )

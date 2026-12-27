@@ -20,7 +20,14 @@ import java.nio.file.{Files, Path}
 import java.sql.SQLException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{
+  ConcurrentLinkedQueue,
+  CountDownLatch,
+  Executors,
+  LinkedBlockingDeque,
+  ThreadPoolExecutor,
+  TimeUnit
+}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -468,6 +475,37 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       w.store.job(job.id).map(_.status) shouldBe Some(ExportStatus.Running)
     finally go.countDown()
     w.awaitEnd(job.id).errorCode shouldBe Some("manager_stopped")
+  }
+
+  /** Runs `body` on one thread that takes the newest task first, with a timer that fires a sleep of
+    * 0 at once: a race against such a sleep, started last, is lost every time.
+    */
+  private def onAHastyTimer[A](body: IORuntime => A): A =
+    val newestFirst = new LinkedBlockingDeque[Runnable]() {
+      override def offer(r: Runnable): Boolean = offerFirst(r)
+    }
+    val thread = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, newestFirst)
+    val ec     = ExecutionContext.fromExecutor(thread)
+    val (default, stopDefault) = Scheduler.createDefaultScheduler()
+    val hasty                  = new Scheduler:
+      def sleep(delay: FiniteDuration, task: Runnable): Runnable =
+        if delay > Duration.Zero then default.sleep(delay, task)
+        else
+          task.run()
+          () => ()
+      def nowMillis(): Long      = default.nowMillis()
+      def monotonicNanos(): Long = default.monotonicNanos()
+    try body(IORuntime(ec, ec, hasty, () => (), IORuntimeConfig()))
+    finally
+      stopDefault()
+      thread.shutdownNow()
+
+  it should "say nothing when no export runs, whatever its bound" in {
+    // What QOD_DRAIN_TIMEOUT_SEC=0 gives it.
+    val (_, lines) = LogCapture.logged(classOf[ExportService].getName) {
+      onAHastyTimer(hasty => ended(new World().service.stopAll(0.seconds))(using hasty))
+    }
+    lines.map(_.getFormattedMessage) shouldBe Nil
   }
 
   "get and list" should "show a job to its owner, the tenant's admins and superusers only" in {

@@ -29,9 +29,10 @@ object ExportCredential:
     if OAuthGrantStore.isGrantId(id) then OAuthGrant(id) else Pat(id)
 
 /** Decision 11 and plan decision 7: right before an export's upload completes, the credential it
-  * was started with must still be live, its owner's row enabled (and its tenant not disabled), the
-  * pool still admitting the caller, and the destination unchanged since the export took it. Grants
-  * and policies are not read again: they were fixed when the statement started, as for any stream.
+  * was started with must still be live, its owner's row enabled (and its tenant not disabled, as
+  * this replica sees it), the pool still admitting the caller, and the destination unchanged since
+  * the export took it. Grants and policies are not read again: they were fixed when the statement
+  * started, as for any stream.
   *
   * [[check]] reads in that order (the credential, the owner, the pool, the destination) and stops
   * at the first answer that settles the outcome, so nothing after it is read.
@@ -72,9 +73,10 @@ final class ExportRecheck(
       * under its cap). A grant gone is false. A read that fails throws, never false.
       */
     grantLive: String => Boolean,
-    /** Whether user `userId`'s row still exists, is enabled and belongs to a tenant that is not
-      * disabled, as the control plane holds it now. A row gone is false. A read that fails throws,
-      * never false.
+    /** Whether user `userId`'s row still exists and is enabled, as the control plane holds it now,
+      * and belongs to a tenant that is not disabled as this replica sees it: its cache learns of a
+      * tenant another replica disabled with that change's notification, or at the next refresh. A
+      * row gone is false. A read that fails throws, never false.
       */
     ownerEnabled: String => Boolean,
     /** Destination `id` as stored now (`ExportStore.destinationById`), None once it is deleted. A
