@@ -338,7 +338,9 @@ object RestResultEncoder:
     else number(bd.toPlainString)
 
   private def instantOf(raw: Long, unit: TimeUnit): Instant = unit match
-    case TimeUnit.SECOND      => Instant.ofEpochSecond(raw)
+    // Through milliseconds, which stop at their bounds: infinity is more seconds than an Instant has.
+    case TimeUnit.SECOND =>
+      Instant.ofEpochMilli(java.util.concurrent.TimeUnit.SECONDS.toMillis(raw))
     case TimeUnit.MILLISECOND => Instant.ofEpochMilli(raw)
     case TimeUnit.MICROSECOND =>
       Instant.ofEpochSecond(Math.floorDiv(raw, 1000000L), Math.floorMod(raw, 1000000L) * 1000L)

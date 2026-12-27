@@ -565,6 +565,8 @@ MCP troubleshooting:
   fewer columns or a part of the value. The size limit also bounds the `describe_table` sample, and
   the catalog's table preview and data diff pages in the console and over REST. A write whose
   returned rows are cut still runs to its end.
+- Values in a result: dates, times and timestamps are ISO-8601 texts, a zoned timestamp in UTC with
+  `Z`. An ENUM is its label, a BLOB is base64, and a list, a struct or a map is a text of JSON.
 
 ### Connect a chat client with OAuth (no token)
 
