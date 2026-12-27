@@ -624,7 +624,7 @@ writes each table's schema into the stored query (its catalog too when it is not
 as DuckDB resolves a bare name again at each bind and would move to another table once this one is
 dropped. A bare name in a `query()` / `query_table()` literal or under an `AT` clause is refused
 (`QoD: a view names the schema of each table it reads: write <schema>.<table>`). A superuser's view
-is stored as written, and views made before 0.19.1 are left as they are (owner ruling 2026-12-25).
+is stored as written, and views made before 0.20.0 are left as they are (owner ruling 2026-12-25).
 A plain view still runs with its reader's rights.
 
 **One session path.** A pool's unqualified table names resolve in one place,
@@ -2524,7 +2524,7 @@ superuser or staff, one per managed tenant for an admin, else the user's own. `A
 compares it with the rows on every use, so a session ends when one of them is locked, deleted,
 created again, promoted, demoted or given another password, by any writer, a manifest import or
 `qod admin reset-password` included; unlocking makes an unexpired one good again. Roles, groups,
-grants and the email are not in it. A token with neither claim (minted before 0.19.1) never holds.
+grants and the email are not in it. A token with neither claim (minted before 0.20.0) never holds.
 The digest is served from memory for 5 s under the policy generation (`PolicyVersionCache`), and a
 mismatch reads the rows again before it refuses. A user's own password change or reset moves no
 generation: `AccountStanding.invalidateAll` covers it on the replica that served it, and the others

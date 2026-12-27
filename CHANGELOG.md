@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.19.1
+## 0.20.0
 
 ### Added
 
@@ -454,7 +454,7 @@
 
 Thanks to the external contributors whose work ships in this release:
 
-- [@ak-workit](https://github.com/ak-workit) (#494)
+- [@ak-workit](https://github.com/ak-workit) (#494, #522, #523, #525, #529, #531, #532, #533, #534, #535, #536, #537, #541, #542, #544, #555, #556, #585), who also reported seven of the security issues fixed here
 
 ## 0.19.0
 
