@@ -72,6 +72,31 @@
   an older node, and no fleet server of an earlier release gets a node. A database whose data path
   another catalog of its Postgres database records (one an older release made in `public`) is
   blocked, with the fix in the boot banner and the pool listing, and no maintenance runs on it.
+- **A tenant user can export the whole result of a query to object storage** (#495). They run one
+  `SELECT` in the background, with their own grants, masks and row policies, and the manager writes
+  the result as one CSV or Parquet file to an S3 folder an admin of their tenant set up, with the
+  keys the admin gave. Start one with `qod export start`, from an AI agent (`export_query`) or over
+  REST. The console lists exports under Profile > Exports, with a download link, and the tenant's
+  folders under Tenant > Export destinations. Off by default: set `QOD_EXPORT_ENABLED=true`, then
+  add a folder with `qod tenant export-destination add`.
+  - A file holds at most `QOD_EXPORT_MAX_BYTES` (512 MiB), and a destination can set less. A user
+    runs one export at a time, a manager `QOD_EXPORT_MAX_CONCURRENT` (4). The statement time limit
+    covers the export up to the end of the upload. A Parquet file is written to
+    `QOD_EXPORT_TEMP_DIR` first.
+  - One row of a CSV holds at most 16 MiB, and at most 500,000 values inside lists, structs and
+    maps. Export a larger row as Parquet.
+  - An export that ends `publish_unknown` or `replica_lost` may have left its file: look at its
+    location before you run it again. After any other failure or a cancel nothing is published.
+  - A download link works for anyone who holds it until it expires (15 minutes by default, at most
+    `QOD_EXPORT_MAX_LINK_SEC`). A destination can turn links off.
+  - A destination whose endpoint leaves `QOD_USER_S3_ALLOWED_ENDPOINTS` stops working, for exports
+    and for links, until the endpoint is listed again.
+  - Each export and each change of a destination is audited. An export stays listed for 30 days.
+  - QoD never deletes a published file: set lifecycle rules on the bucket, one of them for
+    incomplete multipart uploads.
+  - A superuser cannot export: sign in as a user of the tenant. A token with a `tools` list must name
+    `export_query`, over REST and the CLI too.
+  - In a tenant whose access OPA decides, a Rego `connect` rule that lists edges must admit `export`.
 - **MCP shows table and column comments.** `list_tables` gives each table its `COMMENT ON` text,
   and `describe_table` the table's and each column's, as `comment`. The REST catalog routes carry
   the same fields. A comment is cut at 4096 characters, with `commentTruncated` set. A comment is
@@ -233,6 +258,8 @@
   statement is now stopped on its own.
 - **The `qod` CLI prints square brackets as they are in its tables.** A name such as `ci [/x]` made
   the command fail, and `laptop [prod]` lost its `[prod]`. `--json` was not affected.
+- **Most `qod` commands show the control characters of an error as escapes**, and also the
+  characters that change the order of the letters after them.
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
   others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
   message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left
@@ -266,6 +293,9 @@
   (`data1.parquet`).
 - **`qod` uses `JAVA_HOME` on Windows.** It looked for `java` there, where the file is `java.exe`, so
   it used the Java on `PATH` or downloaded one.
+- **`qod` says when the answer it got is not the manager's.** An answer that is not JSON, such as a
+  proxy's sign-in page, ended the command in a Python traceback. It is now an error that names the
+  manager URL.
 - **`qod serve` stops at once when another program holds the manager's port.** It took any HTTP
   answer for a running manager and waited the whole `--ready-timeout` (180 s). `qod serve --demo`
   and `qod start --with-starflow` told you to stop a manager that was not there.
@@ -336,6 +366,9 @@
   Host names only, comma-separated, with no scheme or port:
   `QOD_OPA_PRIVATE_HOSTS=opa.acme.internal`. A tenant with no URL of its own uses `QOD_OPA_URL` and
   needs nothing.
+- **Query exports need nothing at the upgrade.** Liquibase `0074` adds their two tables, and they
+  stay off until you set `QOD_EXPORT_ENABLED=true`. Under HA, do so after every replica runs this
+  release: an older one does not know them.
 
 ### Security
 

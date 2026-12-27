@@ -10,7 +10,7 @@ import java.time.Instant
   */
 final case class AuditEvent(
     ts: Instant,
-    family: String,     // "control-plane" | "auth" | "data-denial" | "data-write"
+    family: String,     // "control-plane" | "auth" | "data-denial" | "data-write" | "data-export"
     actor: String,      // username; "anonymous" when the caller is unresolved
     actorRealm: String, // "system" | "tenant"
     tenant: Option[String],

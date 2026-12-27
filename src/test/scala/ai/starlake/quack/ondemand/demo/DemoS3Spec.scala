@@ -1,12 +1,10 @@
 package ai.starlake.quack.ondemand.demo
 
 import ai.starlake.quack.ManagedObjectStoreConfig
+import ai.starlake.quack.ondemand.exports.WeedStore
 import ai.starlake.quack.ondemand.storage.S3ManagedStoreClient
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import software.amazon.awssdk.auth.credentials.{AwsBasicCredentials, StaticCredentialsProvider}
-import software.amazon.awssdk.regions.Region
-import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.{
   HeadBucketRequest,
   NoSuchBucketException,
@@ -21,7 +19,6 @@ import java.net.{
   ServerSocket,
   Socket
 }
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
 import scala.annotation.tailrec
@@ -35,7 +32,8 @@ import scala.util.control.NonFatal
   * [[DemoDifferentiatorSpec]] is. A cancel is not a pass.
   *
   * The demo reads `QOD_S3_*` from its process environment, so each case runs it in a child JVM. The
-  * `weed` flags repeat `qod_cli.demo_s3.weed_command`, which `test_demo_s3.py` pins.
+  * store is [[WeedStore]], whose `weed` flags repeat `qod_cli.demo_s3.weed_command`, which
+  * `test_demo_s3.py` pins.
   *
   * Nothing this spec prints carries the store's keys, a failing assertion included: text from the
   * demo or the store goes through [[masked]], and assertions on that text are plain booleans with a
@@ -44,8 +42,8 @@ import scala.util.control.NonFatal
 class DemoS3Spec extends AnyFlatSpec with Matchers:
 
   private val FlightPort = 31338
-  private val Key        = "demo-spec-key"
-  private val Secret     = "demo-spec-secret-value-0123456789"
+  private val Key        = WeedStore.Key
+  private val Secret     = WeedStore.Secret
   private val StopWait   = 120L
 
   /** Variables a developer's shell may carry that would change where the child demo stores data or
@@ -66,22 +64,11 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
       .find(Files.isExecutable(_))
       .map(_.toString)
 
-  private lazy val weedBin: Option[String] =
-    sys.env.get("QOD_DEMO_WEED_BIN").filter(_.trim.nonEmpty).orElse(onPath("weed"))
-
   private val loopback: InetAddress = InetAddress.getLoopbackAddress
 
-  /** Probed on loopback: on macOS a wildcard bind can succeed while a loopback socket holds the
-    * port.
-    */
-  private def freePorts(n: Int): List[Int] =
-    val socks = List.fill(n)(new ServerSocket(0, 50, loopback))
-    try socks.map(_.getLocalPort)
-    finally socks.foreach(_.close())
-
   /** The demo's REST and Quack ports. The node verdict listener takes the REST port + 1, so that
-    * port must be free too and must not be the Quack port: two ports from `freePorts(2)` are often
-    * consecutive, and boot then refuses the Quack port as the verdict listener's.
+    * port must be free too and must not be the Quack port: two ports taken one after the other are
+    * often consecutive, and boot then refuses the Quack port as the verdict listener's.
     */
   @tailrec
   private def demoPorts(): (Int, Int) =
@@ -113,11 +100,11 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
       case Right(keys) => keys
       case Left(err)   => fail(s"listing $prefix failed: ${masked(err)}")
 
-  private final class Store(val port: Int, proc: Process, dir: Path):
-    def client(bucket: String): S3ManagedStoreClient =
+  extension (store: WeedStore.Running)
+    private def managedClient(bucket: String): S3ManagedStoreClient =
       new S3ManagedStoreClient(
         ManagedObjectStoreConfig(
-          endpoint = s"http://127.0.0.1:$port",
+          endpoint = store.endpoint,
           bucket = bucket,
           accessKeyId = Key,
           secretAccessKey = Secret
@@ -127,16 +114,8 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
     /** A HEAD of the bucket: `Right(true)` only for the store's 404, so any other failure is not
       * read as "the bucket is missing".
       */
-    def bucketMissing(bucket: String): Either[String, Boolean] =
-      val s3 = S3Client
-        .builder()
-        .region(Region.US_EAST_1)
-        .credentialsProvider(
-          StaticCredentialsProvider.create(AwsBasicCredentials.create(Key, Secret))
-        )
-        .forcePathStyle(true)
-        .endpointOverride(java.net.URI.create(s"http://127.0.0.1:$port"))
-        .build()
+    private def bucketMissing(bucket: String): Either[String, Boolean] =
+      val s3 = store.client()
       try
         s3.headBucket(HeadBucketRequest.builder().bucket(bucket).build())
         Right(false)
@@ -146,93 +125,11 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
         case NonFatal(e) => Left(masked(s"HEAD $bucket failed: ${e.getMessage}"))
       finally s3.close()
 
-    def stop(): Unit = Store.kill(proc, dir)
-
-  private object Store:
-    def kill(proc: Process, dir: Path): Unit =
-      try
-        proc.destroyForcibly()
-        proc.waitFor(10, TimeUnit.SECONDS)
-      finally DemoHome(dir, dir, dir, dir).deleteRecursively()
-
-  /** `autoCreateBuckets` is SeaweedFS's default for an admin identity, unlike AWS: a case about a
-    * missing bucket, or about the demo creating one, must turn it off, or the store creates the
-    * bucket on the first write.
-    */
-  private def startStore(autoCreateBuckets: Boolean = true): Store =
-    val dir     = Files.createTempDirectory("demo-s3-spec-store")
-    val started =
-      try
-        Files.createDirectories(dir.resolve("data"))
-        Files.createDirectories(dir.resolve("logs"))
-        Files.writeString(
-          dir.resolve("s3.json"),
-          s"""{"identities":[{"name":"demo","credentials":[{"accessKey":"$Key","secretKey":"$Secret"}],
-             |"actions":["Admin","Read","Write","List","Tagging"]}]}""".stripMargin
-        )
-        val List(s3, s3g, m, mg, v, vg, f, fg) = freePorts(8): @unchecked
-        val proc                               = new ProcessBuilder(
-          weedBin.get,
-          s"-logdir=${dir.resolve("logs")}",
-          "server",
-          s"-dir=${dir.resolve("data")}",
-          "-ip=127.0.0.1",
-          "-ip.bind=127.0.0.1",
-          s"-master.port=$m",
-          s"-master.port.grpc=$mg",
-          s"-volume.port=$v",
-          s"-volume.port.grpc=$vg",
-          s"-filer.port=$f",
-          s"-filer.port.grpc=$fg",
-          "-s3",
-          s"-s3.port=$s3",
-          s"-s3.port.grpc=$s3g",
-          s"-s3.config=${dir.resolve("s3.json")}",
-          "-s3.port.iceberg=0",
-          "-s3.port.lance=0",
-          s"-s3.autoCreateBucket=$autoCreateBuckets",
-          "-master.volumeSizeLimitMB=1024"
-        ).redirectErrorStream(true).redirectOutput(dir.resolve("logs/weed.out").toFile).start()
-        Right((s3, proc))
-      catch
-        case NonFatal(e) =>
-          DemoHome(dir, dir, dir, dir).deleteRecursively()
-          Left(e)
-    started match
-      case Left(e)           => throw e
-      case Right((s3, proc)) =>
-        val ready =
-          try
-            val http = HttpClient.newHttpClient()
-            val req  =
-              HttpRequest.newBuilder(java.net.URI.create(s"http://127.0.0.1:$s3/")).build()
-            val deadline = System.nanoTime() + 60.seconds.toNanos
-            @tailrec
-            def poll(): Boolean =
-              if !proc.isAlive || System.nanoTime() >= deadline then false
-              else if Try(
-                  http.send(req, HttpResponse.BodyHandlers.discarding()).statusCode()
-                ).toOption
-                  .contains(403)
-              then true
-              else
-                Thread.sleep(100)
-                poll()
-            poll()
-          catch
-            case e: Throwable =>
-              Store.kill(proc, dir)
-              throw e
-        if !ready then
-          Store.kill(proc, dir)
-          fail("weed did not answer within 60 s")
-        new Store(s3, proc, dir)
-
   /** The demo in a child JVM. Its output goes to `log`, which holds no key: the demo redacts. */
   private def demoProcess(
       home: Path,
       log: Path,
-      store: Store,
+      store: WeedStore.Running,
       runFolder: String,
       local: Boolean,
       restPort: Int,
@@ -294,7 +191,7 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
     * user does, with SIGTERM, on every path. The node sweep and the temp cleanup run on every path
     * too. When `body` passes, the stop must have finished within [[StopWait]] seconds.
     */
-  private def withDemo(store: Store, runFolder: String, local: Boolean)(
+  private def withDemo(store: WeedStore.Running, runFolder: String, local: Boolean)(
       body: (Process, Int, Int, Path) => Unit
   ): Unit =
     val home                  = Files.createTempDirectory("demo-s3-spec-home")
@@ -317,7 +214,7 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
       Files.deleteIfExists(log)
 
   private def requireEnvironment(): Unit =
-    if weedBin.isEmpty then cancel("no weed: set QOD_DEMO_WEED_BIN or put one on PATH")
+    if WeedStore.bin.isEmpty then cancel("no weed: set QOD_DEMO_WEED_BIN or put one on PATH")
     if onPath("duckdb").isEmpty then cancel("duckdb CLI not on PATH")
     if accepts(loopback, FlightPort) then
       cancel(s"port $FlightPort is taken: the demo's FlightSQL port is fixed")
@@ -354,9 +251,9 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
       val lan = lanAddress.getOrElse(
         cancel("no non-loopback IPv4 address: the loopback-only check needs one")
       )
-      val store = startStore()
+      val store = WeedStore.start(autoCreateBuckets = true)
       try
-        val client = store.client("demospec")
+        val client = store.managedClient("demospec")
         client.ensureBucket() match
           case Right(()) => ()
           case Left(err) => fail(s"ensureBucket failed: ${masked(err)}")
@@ -385,7 +282,7 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
 
   it should "stop before seeding when the bucket does not exist, and create none" in {
     requireEnvironment()
-    val store = startStore(autoCreateBuckets = false)
+    val store = WeedStore.start(autoCreateBuckets = false)
     try
       withDemo(store, "s3://nosuchbucket/qod-demo-1a2b3c4d", local = false) { (proc, _, _, log) =>
         withClue("the demo did not exit within 90 s: ") {
@@ -405,9 +302,9 @@ class DemoS3Spec extends AnyFlatSpec with Matchers:
   "the demo on a local store" should
     "create its bucket, keep the configured listeners, and leave the objects to the store" in {
       requireEnvironment()
-      val store = startStore(autoCreateBuckets = false)
+      val store = WeedStore.start(autoCreateBuckets = false)
       try
-        val client = store.client("qod-demo")
+        val client = store.managedClient("qod-demo")
         val prefix = "qod-demo-1a2b3c4d/"
         store.bucketMissing("qod-demo") shouldBe Right(true)
         withDemo(store, s"s3://qod-demo/${prefix.stripSuffix("/")}", local = true) {

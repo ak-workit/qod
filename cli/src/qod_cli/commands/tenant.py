@@ -288,6 +288,10 @@ from . import tenant_workload  # noqa: E402
 
 app.add_typer(tenant_workload.app, name="workload")
 
+from . import tenant_export  # noqa: E402
+
+app.add_typer(tenant_export.app, name="export-destination")
+
 
 @location_app.command("list")
 @covers("POST", "/api/tenant/location/list", {"tenant": "TENANT"})

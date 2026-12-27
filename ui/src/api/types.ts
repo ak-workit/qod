@@ -484,6 +484,107 @@ export interface TenantLocationChangeResponse {
   location: TenantLocation;
 }
 
+/** One query export (`/api/export/*`): one SELECT run as its user, its result written as one file at
+  * `location`. `status` is running, succeeded, failed, cancelled or killed. In a listing a long
+  * statement is cut (`sqlTruncated`), and `error` is then null: `/api/export/get` has both whole. */
+export interface ExportJob {
+  id: string;
+  tenant: string;
+  user: string;
+  destination: string;
+  database: string;
+  pool: string;
+  sql: string;
+  sqlTruncated: boolean;
+  format: string;
+  spreadsheet: boolean;
+  status: string;
+  tries: number;
+  location: string;
+  rows: number | null;
+  bytes: number | null;
+  errorCode: string | null;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface ExportStartRequest {
+  database: string;
+  pool?: string;
+  sql: string;
+  destination: string;
+  format: string;
+  spreadsheet: boolean;
+}
+
+export interface ExportJobResponse {
+  job: ExportJob;
+}
+
+/** `enabled` false: exports are off on this manager, and none can be started. */
+export interface ExportListResponse {
+  enabled: boolean;
+  exports: ExportJob[];
+}
+
+/** Anyone holding `url` downloads the file until `expiresAt`: treat it as a password. */
+export interface ExportLinkResponse {
+  url: string;
+  expiresAt: string;
+}
+
+/** A folder a tenant's exports go to (`/api/tenant/export-destination/*`), with keys of its own. The
+  * secret is write-only: `secretSet` says that one is stored. `maxBytes` null means the manager's
+  * limit, `linkSeconds` 0 no download links, `endpoint` null AWS. */
+export interface ExportDestination {
+  tenant: string;
+  name: string;
+  location: string;
+  endpoint: string | null;
+  region: string | null;
+  urlStyle: string | null;
+  maxBytes: number | null;
+  linkSeconds: number;
+  accessKeyId: string | null;
+  secretSet: boolean;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string | null;
+}
+
+export interface ExportDestinationListResponse {
+  destinations: ExportDestination[];
+}
+
+export interface ExportDestinationAddRequest {
+  tenant: string;
+  name: string;
+  location: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  region?: string;
+  endpoint?: string;
+  urlStyle?: string;
+  maxBytes?: number;
+  linkSeconds?: number;
+}
+
+/** A field left out stays as it is; an empty `region`, `endpoint` or `urlStyle`, or a `maxBytes` of
+  * 0, clears it. */
+export interface ExportDestinationUpdateRequest {
+  tenant: string;
+  name: string;
+  location?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  region?: string;
+  endpoint?: string;
+  urlStyle?: string;
+  maxBytes?: number;
+  linkSeconds?: number;
+}
+
 /** Workload identity (`/api/tenant/workload/*`): an issuer a tenant trusts. `effectiveAudience`
   * null means no proof can sign in through it. Times are epoch milliseconds. */
 export interface WorkloadIssuer {

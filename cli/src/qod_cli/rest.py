@@ -48,6 +48,8 @@ def _warn_if_expiring(response: httpx.Response) -> None:
 
 
 class ApiError(Exception):
+    """A request the manager refused, or, with status 0, one that got no answer of the manager's."""
+
     def __init__(self, status: int, error: str, message: str, details: dict | None = None,
                  actions: list | None = None, retryable: bool | None = None):
         self.status = status
@@ -98,7 +100,17 @@ class RestClient:
                 return response.text
             if not response.content:
                 return None
-            return response.json()
+            try:
+                return response.json()
+            except ValueError:
+                pass
+            # Raised here and not in the handler: the decoder's error holds the whole body.
+            raise ApiError(
+                0,
+                "not_json",
+                f"{settings.manager_url} answered HTTP {response.status_code}, but not with the "
+                "manager's JSON: something else may answer there, such as a proxy's sign-in page",
+            )
         details = actions = retryable = None
         try:
             payload = response.json()

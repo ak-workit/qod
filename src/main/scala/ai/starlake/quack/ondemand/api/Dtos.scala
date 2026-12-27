@@ -870,6 +870,147 @@ final case class SetTenantMcpOAuthRequest(tenant: String, enabled: Boolean)
 /** `revoked`: the grants turning OAuth off revoked (0 when it was off already, or turned on). */
 final case class TenantMcpOAuthResponse(tenant: String, enabled: Boolean, revoked: Int)
 
+/** `POST /api/export/start`: one SELECT, run as the caller, whose result goes to one of the
+  * tenant's export destinations as one file (issue 495). `sql` holds at most 100,000 characters.
+  * `pool` names one of the database's pools; without it the manager picks one. `format` is `csv` or
+  * `parquet`. `spreadsheet`, for a CSV only, writes the file so that a spreadsheet opens every text
+  * cell as text and runs no formula.
+  */
+final case class ExportStartRequest(
+    database: String,
+    pool: Option[String] = None,
+    sql: String,
+    destination: String,
+    format: String = "csv",
+    spreadsheet: Boolean = false
+)
+
+/** One export, by its id (`POST /api/export/{get,cancel,link}`). */
+final case class ExportIdRequest(id: String)
+
+/** `POST /api/export/list`: the caller's own exports, or with `tenant` (its id) every export of a
+  * tenant they administer. A `limit` outside 1 to 200 is read as the nearest bound.
+  */
+final case class ExportListRequest(tenant: Option[String] = None, limit: Int = 50)
+
+/** `POST /api/export/destinations`: the caller's own tenant's; no field. */
+final case class ExportDestinationsRequest()
+
+/** One export. `status` is `running`, `succeeded`, `failed`, `cancelled` or `killed`; `errorCode`
+  * and `error` say why it did not succeed; `rows` and `bytes` are the file's, once it is published.
+  * `sql` is the whole statement, except in a listing, which keeps the start of a long one:
+  * `sqlTruncated` is then true, `errorCode` alone is given, `error` being left empty, and
+  * `/api/export/get` answers both whole.
+  */
+final case class ExportJobDto(
+    id: String,
+    tenant: String,
+    user: String,
+    destination: String,
+    database: String,
+    pool: String,
+    sql: String,
+    sqlTruncated: Boolean,
+    format: String,
+    spreadsheet: Boolean,
+    status: String,
+    tries: Int,
+    location: String,
+    rows: Option[Long],
+    bytes: Option[Long],
+    errorCode: Option[String],
+    error: Option[String],
+    createdAt: java.time.Instant,
+    finishedAt: Option[java.time.Instant]
+)
+
+final case class ExportJobResponse(job: ExportJobDto)
+
+/** `enabled`: whether this manager starts exports at all. */
+final case class ExportListResponse(enabled: Boolean, exports: List[ExportJobDto])
+
+/** A download link: anyone holding it downloads the file until `expiresAt`, so `toString` never
+  * prints it.
+  */
+final case class ExportLinkResponse(url: String, expiresAt: java.time.Instant):
+  override def toString: String = s"ExportLinkResponse(<url>, expiresAt=$expiresAt)"
+
+/** A tenant's export destination: a folder of a bucket, `s3://<bucket>/<folder>/`. Never the
+  * secret: `secretSet` is always true (one without a secret is never stored). `endpoint` as stored
+  * (`host[:port]` TLS, `http://host[:port]` plain), None for AWS's own. `maxBytes`: the largest
+  * file, None for the manager's own limit. `linkSeconds`: how long a download link lives, 0 for a
+  * destination that gives none. Both as stored for the tenant's admins, and as they apply now, the
+  * manager's limits counted, for its users.
+  */
+final case class ExportDestinationDto(
+    tenant: String,
+    name: String,
+    location: String,
+    endpoint: Option[String],
+    region: Option[String],
+    urlStyle: Option[String],
+    maxBytes: Option[Long],
+    linkSeconds: Int,
+    /** Shown on the tenant's own destination routes only, never to a tenant user. */
+    accessKeyId: Option[String],
+    secretSet: Boolean,
+    createdAt: java.time.Instant,
+    updatedAt: java.time.Instant,
+    /** An admin's login name, shown where `accessKeyId` is: never to a tenant user. */
+    createdBy: Option[String]
+)
+
+final case class ExportDestinationListResponse(destinations: List[ExportDestinationDto])
+
+/** `tenant`: the tenant's id, here and in the three requests below. */
+final case class TenantExportDestinationListRequest(tenant: String)
+
+/** A new export destination. The secret is write-only. */
+final case class TenantExportDestinationAddRequest(
+    tenant: String,
+    name: String,
+    location: String,
+    accessKeyId: String,
+    secretAccessKey: String,
+    region: Option[String] = None,
+    endpoint: Option[String] = None,
+    urlStyle: Option[String] = None,
+    maxBytes: Option[Long] = None,
+    linkSeconds: Option[Int] = None
+):
+  override def toString: String =
+    s"TenantExportDestinationAddRequest(tenant=$tenant,name=$name,location=$location," +
+      s"accessKeyId=$accessKeyId," +
+      s"secretAccessKey=${ai.starlake.quack.model.FederatedSecret.RedactedMarker}," +
+      s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
+      s"linkSeconds=$linkSeconds)"
+
+/** A change of the destination `name`: a field left out stays as it is. An empty `region`,
+  * `endpoint` or `urlStyle` clears it, and so does a `maxBytes` of 0.
+  */
+final case class TenantExportDestinationUpdateRequest(
+    tenant: String,
+    name: String,
+    location: Option[String] = None,
+    accessKeyId: Option[String] = None,
+    secretAccessKey: Option[String] = None,
+    region: Option[String] = None,
+    endpoint: Option[String] = None,
+    urlStyle: Option[String] = None,
+    maxBytes: Option[Long] = None,
+    linkSeconds: Option[Int] = None
+):
+  override def toString: String =
+    s"TenantExportDestinationUpdateRequest(tenant=$tenant,name=$name,location=$location," +
+      s"accessKeyId=$accessKeyId," +
+      s"secretAccessKey=${secretAccessKey.map(_ =>
+          ai.starlake.quack.model.FederatedSecret.RedactedMarker
+        )}," +
+      s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
+      s"linkSeconds=$linkSeconds)"
+
+final case class TenantExportDestinationRemoveRequest(tenant: String, name: String)
+
 /** OPA dry run for `user` on `pool`: without `sql`, the `connect` decision the edge would send;
   * with it, the statement run through a node of the (running) pool as the user, its `statement`
   * decision evaluated against the tenant's OPA. Nothing is executed and the decision cache is not
@@ -2340,99 +2481,113 @@ object Dtos:
   // drift from its case class. DtosWireContractSpec pins the wire contract.
   private given Configuration = Configuration.default.withDefaults
 
-  given Codec[RoleDistribution]               = deriveCodec
-  given Codec[NodeTolerationDto]              = ConfiguredCodec.derived
-  given Codec[NodePlacementDto]               = ConfiguredCodec.derived
-  given Codec[PoolCohortDto]                  = ConfiguredCodec.derived
-  given Codec[CreatePoolRequest]              = ConfiguredCodec.derived
-  given Codec[ScalePoolRequest]               = ConfiguredCodec.derived
-  given Codec[StopPoolRequest]                = ConfiguredCodec.derived
-  given Codec[DeletePoolRequest]              = ConfiguredCodec.derived
-  given Codec[SuspendPoolRequest]             = deriveCodec
-  given Codec[ResumePoolRequest]              = deriveCodec
-  given Codec[CatalogAttachFailureDto]        = deriveCodec
-  given Codec[NodeInfo]                       = ConfiguredCodec.derived
-  given Codec[PoolResponse]                   = deriveCodec
-  given Codec[SetPoolResourcesRequest]        = deriveCodec
-  given Codec[SetPoolInitSqlRequest]          = deriveCodec
-  given Codec[SetPoolTemplateRequest]         = deriveCodec
-  given Codec[SetPoolAutoscaleRequest]        = ConfiguredCodec.derived
-  given Codec[SetPoolSplitRequest]            = ConfiguredCodec.derived
-  given Codec[SetPoolStatementTimeoutRequest] = ConfiguredCodec.derived
-  given Codec[PoolListResponse]               = deriveCodec
-  given Codec[ProfilePool]                    = deriveCodec
-  given Codec[ProfilePoolsResponse]           = deriveCodec
-  given Codec[ProfileDatabase]                = deriveCodec
-  given Codec[ProfileDatabasesResponse]       = deriveCodec
-  given Codec[HealthResponse]                 = deriveCodec
-  given Codec[SetMaxConcurrentRequest]        = deriveCodec
-  given Codec[NodeOpRequest]                  = deriveCodec
-  given Codec[FleetNodeReportDto]             = deriveCodec
-  given Codec[FleetHeartbeatRequest]          = deriveCodec
-  given Codec[FleetPoolKeyDto]                = deriveCodec
-  given Codec[FleetNodeExtensionsDto]         = deriveCodec
-  given Codec[FleetNodeFilesDto]              = deriveCodec
-  given Codec[FleetNodeAuthzLimitsDto]        = deriveCodec
-  given Codec[FleetAssignmentDto]             = deriveCodec
-  given Codec[FleetHeartbeatResponse]         = deriveCodec
-  given Codec[FleetServerDto]                 = deriveCodec
-  given Codec[FleetServerListResponse]        = deriveCodec
-  given Codec[FleetServerOpRequest]           = deriveCodec
-  given Codec[TenantRequest]                  = ConfiguredCodec.derived
-  given Codec[TenantResponse]                 = deriveCodec
-  given Codec[TenantListResponse]             = deriveCodec
-  given Codec[TenantOpRequest]                = deriveCodec
-  given Codec[SetTenantDisabledRequest]       = deriveCodec
-  given Codec[SetTenantAuthRequest]           = ConfiguredCodec.derived
-  given Codec[SetTenantAclRequest]            = ConfiguredCodec.derived
-  given Codec[SetTenantPatMaxTtlRequest]      = ConfiguredCodec.derived
-  given Codec[TenantPatMaxTtlResponse]        = deriveCodec
-  given Codec[OpaTestRequest]                 = ConfiguredCodec.derived
-  given Codec[OpaTestResponse]                = deriveCodec
-  given Codec[TenantLocationDto]              = deriveCodec
-  given Codec[TenantLocationListRequest]      = deriveCodec
-  given Codec[TenantLocationListResponse]     = deriveCodec
-  given Codec[AddTenantLocationRequest]       = ConfiguredCodec.derived
-  given Codec[RemoveTenantLocationRequest]    = deriveCodec
-  given Codec[TenantLocationChangeResponse]   = deriveCodec
-  given Codec[WorkloadIssuerDto]              = deriveCodec
-  given Codec[WorkloadPresetDto]              = deriveCodec
-  given Codec[WorkloadDefaultsDto]            = deriveCodec
-  given Codec[WorkloadIssuerListRequest]      = deriveCodec
-  given Codec[WorkloadIssuerListResponse]     = deriveCodec
-  given Codec[WorkloadIssuerCreateRequest]    = ConfiguredCodec.derived
-  given Codec[WorkloadIssuerUpdateRequest]    = ConfiguredCodec.derived
-  given Codec[WorkloadIssuerDeleteRequest]    = deriveCodec
-  given Codec[WorkloadIssuerResponse]         = deriveCodec
-  given Codec[WorkloadMappingDto]             = deriveCodec
-  given Codec[WorkloadMappingListRequest]     = ConfiguredCodec.derived
-  given Codec[WorkloadMappingListResponse]    = deriveCodec
-  given Codec[WorkloadMappingCreateRequest]   = deriveCodec
-  given Codec[WorkloadMappingDeleteRequest]   = deriveCodec
-  given Codec[WorkloadMappingResponse]        = deriveCodec
-  given Codec[WorkloadCheckRequest]           = deriveCodec
-  given Codec[WorkloadCheckResponse]          = deriveCodec
-  given Codec[S3CredentialDto]                = deriveCodec
-  given Codec[S3CredentialListResponse]       = deriveCodec
-  given Codec[ProfileS3ListRequest]           = deriveCodec
-  given Codec[ProfileS3AddRequest]            = ConfiguredCodec.derived
-  given Codec[ProfileS3RemoveRequest]         = deriveCodec
-  given Codec[UserS3ListRequest]              = deriveCodec
-  given Codec[UserS3RemoveRequest]            = deriveCodec
-  given Codec[OAuthGrantEntry]                = deriveCodec
-  given Codec[OAuthGrantListResponse]         = deriveCodec
-  given Codec[ProfileAppsListRequest]         = deriveCodec
-  given Codec[OAuthGrantRevokeRequest]        = deriveCodec
-  given Codec[UserAppsListRequest]            = deriveCodec
-  given Codec[SetAccessDecisionsRequest]      = deriveCodec
-  given Codec[SetTenantMcpOAuthRequest]       = deriveCodec
-  given Codec[TenantMcpOAuthResponse]         = deriveCodec
-  given Codec[SetPoolDisabledRequest]         = deriveCodec
-  given Codec[ConsoleLinkView]                = deriveCodec
-  given Codec[ClientConfigResponse]           = deriveCodec
-  given Codec[ConfigEntryView]                = deriveCodec
-  given Codec[ConfigListResponse]             = deriveCodec
-  given Codec[ManifestImportSummary]          = deriveCodec
+  given Codec[RoleDistribution]                     = deriveCodec
+  given Codec[NodeTolerationDto]                    = ConfiguredCodec.derived
+  given Codec[NodePlacementDto]                     = ConfiguredCodec.derived
+  given Codec[PoolCohortDto]                        = ConfiguredCodec.derived
+  given Codec[CreatePoolRequest]                    = ConfiguredCodec.derived
+  given Codec[ScalePoolRequest]                     = ConfiguredCodec.derived
+  given Codec[StopPoolRequest]                      = ConfiguredCodec.derived
+  given Codec[DeletePoolRequest]                    = ConfiguredCodec.derived
+  given Codec[SuspendPoolRequest]                   = deriveCodec
+  given Codec[ResumePoolRequest]                    = deriveCodec
+  given Codec[CatalogAttachFailureDto]              = deriveCodec
+  given Codec[NodeInfo]                             = ConfiguredCodec.derived
+  given Codec[PoolResponse]                         = deriveCodec
+  given Codec[SetPoolResourcesRequest]              = deriveCodec
+  given Codec[SetPoolInitSqlRequest]                = deriveCodec
+  given Codec[SetPoolTemplateRequest]               = deriveCodec
+  given Codec[SetPoolAutoscaleRequest]              = ConfiguredCodec.derived
+  given Codec[SetPoolSplitRequest]                  = ConfiguredCodec.derived
+  given Codec[SetPoolStatementTimeoutRequest]       = ConfiguredCodec.derived
+  given Codec[PoolListResponse]                     = deriveCodec
+  given Codec[ProfilePool]                          = deriveCodec
+  given Codec[ProfilePoolsResponse]                 = deriveCodec
+  given Codec[ProfileDatabase]                      = deriveCodec
+  given Codec[ProfileDatabasesResponse]             = deriveCodec
+  given Codec[HealthResponse]                       = deriveCodec
+  given Codec[SetMaxConcurrentRequest]              = deriveCodec
+  given Codec[NodeOpRequest]                        = deriveCodec
+  given Codec[FleetNodeReportDto]                   = deriveCodec
+  given Codec[FleetHeartbeatRequest]                = deriveCodec
+  given Codec[FleetPoolKeyDto]                      = deriveCodec
+  given Codec[FleetNodeExtensionsDto]               = deriveCodec
+  given Codec[FleetNodeFilesDto]                    = deriveCodec
+  given Codec[FleetNodeAuthzLimitsDto]              = deriveCodec
+  given Codec[FleetAssignmentDto]                   = deriveCodec
+  given Codec[FleetHeartbeatResponse]               = deriveCodec
+  given Codec[FleetServerDto]                       = deriveCodec
+  given Codec[FleetServerListResponse]              = deriveCodec
+  given Codec[FleetServerOpRequest]                 = deriveCodec
+  given Codec[TenantRequest]                        = ConfiguredCodec.derived
+  given Codec[TenantResponse]                       = deriveCodec
+  given Codec[TenantListResponse]                   = deriveCodec
+  given Codec[TenantOpRequest]                      = deriveCodec
+  given Codec[SetTenantDisabledRequest]             = deriveCodec
+  given Codec[SetTenantAuthRequest]                 = ConfiguredCodec.derived
+  given Codec[SetTenantAclRequest]                  = ConfiguredCodec.derived
+  given Codec[SetTenantPatMaxTtlRequest]            = ConfiguredCodec.derived
+  given Codec[TenantPatMaxTtlResponse]              = deriveCodec
+  given Codec[OpaTestRequest]                       = ConfiguredCodec.derived
+  given Codec[OpaTestResponse]                      = deriveCodec
+  given Codec[TenantLocationDto]                    = deriveCodec
+  given Codec[TenantLocationListRequest]            = deriveCodec
+  given Codec[TenantLocationListResponse]           = deriveCodec
+  given Codec[AddTenantLocationRequest]             = ConfiguredCodec.derived
+  given Codec[RemoveTenantLocationRequest]          = deriveCodec
+  given Codec[TenantLocationChangeResponse]         = deriveCodec
+  given Codec[WorkloadIssuerDto]                    = deriveCodec
+  given Codec[WorkloadPresetDto]                    = deriveCodec
+  given Codec[WorkloadDefaultsDto]                  = deriveCodec
+  given Codec[WorkloadIssuerListRequest]            = deriveCodec
+  given Codec[WorkloadIssuerListResponse]           = deriveCodec
+  given Codec[WorkloadIssuerCreateRequest]          = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerUpdateRequest]          = ConfiguredCodec.derived
+  given Codec[WorkloadIssuerDeleteRequest]          = deriveCodec
+  given Codec[WorkloadIssuerResponse]               = deriveCodec
+  given Codec[WorkloadMappingDto]                   = deriveCodec
+  given Codec[WorkloadMappingListRequest]           = ConfiguredCodec.derived
+  given Codec[WorkloadMappingListResponse]          = deriveCodec
+  given Codec[WorkloadMappingCreateRequest]         = deriveCodec
+  given Codec[WorkloadMappingDeleteRequest]         = deriveCodec
+  given Codec[WorkloadMappingResponse]              = deriveCodec
+  given Codec[WorkloadCheckRequest]                 = deriveCodec
+  given Codec[WorkloadCheckResponse]                = deriveCodec
+  given Codec[S3CredentialDto]                      = deriveCodec
+  given Codec[S3CredentialListResponse]             = deriveCodec
+  given Codec[ProfileS3ListRequest]                 = deriveCodec
+  given Codec[ProfileS3AddRequest]                  = ConfiguredCodec.derived
+  given Codec[ProfileS3RemoveRequest]               = deriveCodec
+  given Codec[UserS3ListRequest]                    = deriveCodec
+  given Codec[UserS3RemoveRequest]                  = deriveCodec
+  given Codec[OAuthGrantEntry]                      = deriveCodec
+  given Codec[OAuthGrantListResponse]               = deriveCodec
+  given Codec[ProfileAppsListRequest]               = deriveCodec
+  given Codec[OAuthGrantRevokeRequest]              = deriveCodec
+  given Codec[UserAppsListRequest]                  = deriveCodec
+  given Codec[SetAccessDecisionsRequest]            = deriveCodec
+  given Codec[SetTenantMcpOAuthRequest]             = deriveCodec
+  given Codec[TenantMcpOAuthResponse]               = deriveCodec
+  given Codec[SetPoolDisabledRequest]               = deriveCodec
+  given Codec[ExportStartRequest]                   = ConfiguredCodec.derived
+  given Codec[ExportIdRequest]                      = deriveCodec
+  given Codec[ExportListRequest]                    = ConfiguredCodec.derived
+  given Codec[ExportDestinationsRequest]            = deriveCodec
+  given Codec[ExportJobDto]                         = deriveCodec
+  given Codec[ExportJobResponse]                    = deriveCodec
+  given Codec[ExportListResponse]                   = deriveCodec
+  given Codec[ExportLinkResponse]                   = deriveCodec
+  given Codec[ExportDestinationDto]                 = deriveCodec
+  given Codec[ExportDestinationListResponse]        = deriveCodec
+  given Codec[TenantExportDestinationListRequest]   = deriveCodec
+  given Codec[TenantExportDestinationAddRequest]    = ConfiguredCodec.derived
+  given Codec[TenantExportDestinationUpdateRequest] = ConfiguredCodec.derived
+  given Codec[TenantExportDestinationRemoveRequest] = deriveCodec
+  given Codec[ConsoleLinkView]                      = deriveCodec
+  given Codec[ClientConfigResponse]                 = deriveCodec
+  given Codec[ConfigEntryView]                      = deriveCodec
+  given Codec[ConfigListResponse]                   = deriveCodec
+  given Codec[ManifestImportSummary]                = deriveCodec
 
   given Codec[TenantDbRequest]           = ConfiguredCodec.derived
   given Codec[TenantDbResponse]          = deriveCodec

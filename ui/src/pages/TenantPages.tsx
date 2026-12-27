@@ -4,6 +4,8 @@ import { AuthorizedLocationsSection } from '../components/AuthorizedLocationsSec
 import BranchPanel from '../components/BranchPanel';
 import DatabaseSection from '../components/DatabaseSection';
 import DuckLakeDbSection from '../components/DuckLakeDbSection';
+import { ExportDestinationsSection } from '../components/ExportDestinationsSection';
+import { ExportsSection } from '../components/ExportsSection';
 import MaintenancePanel from '../components/MaintenancePanel';
 import { McpOAuthSection } from '../components/McpOAuthSection';
 import { PatMaxTtlSection } from '../components/PatMaxTtlSection';
@@ -93,6 +95,19 @@ export function WorkloadIdentitiesPage() {
     <>
       <TenantHeader title="Workload identities" />
       <WorkloadIdentitiesSection key={tenant} tenant={tenant} />
+    </>
+  );
+}
+
+/** Export destinations: the folders the tenant's query exports go to, and every export its users made. */
+export function ExportDestinationsPage() {
+  const tenant = useScopedTenant();
+  // Keyed on the tenant: a half-typed destination must never survive a change of tenant.
+  return (
+    <>
+      <TenantHeader title="Export destinations" />
+      <ExportDestinationsSection key={tenant} tenant={tenant} />
+      <ExportsSection key={`exports-${tenant}`} tenant={tenant} />
     </>
   );
 }

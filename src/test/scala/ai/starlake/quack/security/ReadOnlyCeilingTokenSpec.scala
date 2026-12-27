@@ -10,8 +10,9 @@ import ai.starlake.quack.edge.workload.{
 }
 import ai.starlake.quack.mcp.McpRoutes
 import ai.starlake.quack.ondemand.PoolSupervisor
-import ai.starlake.quack.ondemand.api.WorkloadIdentityHandlers
+import ai.starlake.quack.ondemand.api.{ExportHandlers, WorkloadIdentityHandlers}
 import ai.starlake.quack.ondemand.auth.{PatAuthenticator, TokenRestriction}
+import ai.starlake.quack.ondemand.exports.{ExportAudit, TestExports}
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
 import ai.starlake.quack.ondemand.state.{LiquibaseRunner, PatStore, UserGrant, UserStore}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
@@ -71,7 +72,8 @@ class ReadOnlyCeilingTokenSpec
 
   private def withHarness(
       telemetry: RecordingTelemetryStore = new RecordingTelemetryStore,
-      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None
+      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None,
+      exports: Option[TestExports] = None
   )(body: ManagerServerHarness.Harness => Unit): Unit =
     TestPostgres.ensureReachable()
     val fix = SecurityFixtures.freshStore()
@@ -84,7 +86,10 @@ class ReadOnlyCeilingTokenSpec
         Some((tenant, username) => users.userIdOf(tenant, username).flatMap(users.userById)),
       patAuth = Some(patAuth),
       mcpEnabled = true,
-      workloadIdentityOf = workloadIdentityOf
+      workloadIdentityOf = workloadIdentityOf,
+      exportsOf = exports.map(e =>
+        (sup, callers, audit) => new ExportHandlers(e.service, callers, sup, identity, audit)
+      )
     )
     try body(h)
     finally h.shutdown()
@@ -211,6 +216,42 @@ class ReadOnlyCeilingTokenSpec
       assertRefused(send(h, "POST", "/api/tenant/workload/check", token, check))
     }
 
+  it should "reach every export route and list destinations, never write one (decision 10)" in {
+    val exports = new TestExports(ExportAudit.over(AuditRecorder.noop))
+    try
+      withHarness(exports = Some(exports)) { h =>
+        val token  = mint(ceiling("RO"))
+        val tenant = s""""tenant":"${SecurityFixtures.TenantId}""""
+        // Each answer is a handler's own, so the guard let the call through. The harness keeps its
+        // users apart from the token's, so what needs the caller's row finds none; a superuser's
+        // token still reads, and the exports it names do not exist.
+        val start = """{"database":"acme_main","sql":"SELECT 1","destination":"finance"}"""
+        val byId  = """{"id":"exp-0"}"""
+        List(
+          ("start", start, 401, Some("no_session_identity")),
+          ("get", byId, 404, Some("export_not_found")),
+          ("cancel", byId, 404, Some("export_not_found")),
+          ("link", byId, 404, Some("export_not_found")),
+          ("list", "{}", 200, None),
+          ("destinations", "{}", 401, Some("no_session_identity"))
+        ).foreach { (route, body, status, code) =>
+          val resp = send(h, "POST", s"/api/export/$route", token, body)
+          withClue(s"$route: ${resp.body()}") {
+            (resp.statusCode(), errorCode(resp.body())) shouldBe ((status, code))
+          }
+        }
+        val listed = send(h, "POST", "/api/tenant/export-destination/list", token, s"{$tenant}")
+        withClue(listed.body())(listed.statusCode() shouldBe 200)
+        val named = s"""{$tenant,"name":"finance"}"""
+        val add   = s"""{$tenant,"name":"finance","location":"s3://exports/finance/",""" +
+          """"accessKeyId":"AKIAEXP","secretAccessKey":"exp-sekr3t"}"""
+        for (route, body) <- List("add" -> add, "update" -> named, "remove" -> named) do
+          assertRefused(send(h, "POST", s"/api/tenant/export-destination/$route", token, body))
+        exports.store.listDestinations(SecurityFixtures.TenantId) shouldBe Nil
+      }
+    finally exports.close()
+  }
+
   it should "be refused on an encoded spelling of a write" in withHarness() { h =>
     assertRefused(send(h, "POST", "/%61pi/manifest/import", mint(ceiling("RO"))))
   }
@@ -260,11 +301,16 @@ class ReadOnlyCeilingTokenSpec
     (toolNames(h, mint(ceiling("RO"))) -- McpRoutes.ReadOnlyTools) shouldBe empty
   }
 
-  it should "name only tools that exist" in withHarness() { h =>
-    val all = toolNames(h, mint(TokenRestriction.Unrestricted))
-    // The harness does not mount McpBranchTools, where these three are defined.
-    val branchTools = Set("list_branches", "branch_changes", "diff")
-    (McpRoutes.ReadOnlyTools -- all -- branchTools) shouldBe empty
+  it should "name only tools that exist" in {
+    val exports = new TestExports(ExportAudit.over(AuditRecorder.noop))
+    try
+      withHarness(exports = Some(exports)) { h =>
+        val all = toolNames(h, mint(TokenRestriction.Unrestricted))
+        // The harness does not mount McpBranchTools, where these three are defined.
+        val branchTools = Set("list_branches", "branch_changes", "diff")
+        (McpRoutes.ReadOnlyTools -- all -- branchTools) shouldBe empty
+      }
+    finally exports.close()
   }
 
   it should "still leave every tool to an unrestricted token" in withHarness() { h =>

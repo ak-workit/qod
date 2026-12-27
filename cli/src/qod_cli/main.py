@@ -12,6 +12,8 @@ from .registry import covers
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
+    # A frame can hold a secret or a token, and some Typer versions print every local by default.
+    pretty_exceptions_show_locals=False,
     help="quack-on-demand CLI. Try it: qod serve --demo. Serve your data: qod serve <target>. "
     "Run your deployment: qod start.",
 )
@@ -115,6 +117,10 @@ from .commands import database, profile, tenant  # noqa: E402
 app.add_typer(tenant.app, name="tenant")
 app.add_typer(database.app, name="database")
 app.add_typer(profile.app, name="profile")
+
+from .commands import export  # noqa: E402
+
+app.add_typer(export.app, name="export")
 
 from .commands import node, pool  # noqa: E402
 

@@ -123,6 +123,10 @@ final class ManagerServer(
     // Users' own S3 credentials (profile/s3/*, self-scoped, on the profile allowlist; user/s3/*,
     // TenantScopeCheck inside the handler). None leaves the routes unmounted; Main always wires it.
     s3Credentials: Option[UserS3CredentialHandlers] = None,
+    // Query exports (issue 495: export/*, the caller's own, on the profile allowlist;
+    // tenant/export-destination/*, TenantScopeCheck inside the handler). None leaves the routes
+    // unmounted; Main always wires it, whatever QOD_EXPORT_ENABLED says.
+    exports: Option[ExportHandlers] = None,
     // OAuth grants of MCP and the tenant opt-out (profile/apps/*, on the profile allowlist;
     // user/apps/* and tenant/setMcpOAuth, TenantScopeCheck inside the handler). Main always wires
     // it, whatever QOD_MCP_OAUTH_ENABLED says (issue #496).
@@ -973,6 +977,22 @@ final class ManagerServer(
         )
       }
 
+    val exportEndpoints: List[ServerEndpoint[Any, IO]] =
+      exports.toList.flatMap { h =>
+        List[ServerEndpoint[Any, IO]](
+          ExportEndpoints.start.serverLogic(h.start(_, _)),
+          ExportEndpoints.get.scoped(h.get(_, _)),
+          ExportEndpoints.list.scoped(h.list(_, _)),
+          ExportEndpoints.cancel.scoped(h.cancel(_, _)),
+          ExportEndpoints.link.scoped(h.link(_, _)),
+          ExportEndpoints.destinations.serverLogic(h.destinations(_, _)),
+          ExportEndpoints.tenantList.scoped(h.tenantList(_, _)),
+          ExportEndpoints.tenantAdd.scoped(h.tenantAdd(_, _)),
+          ExportEndpoints.tenantUpdate.scoped(h.tenantUpdate(_, _)),
+          ExportEndpoints.tenantRemove.scoped(h.tenantRemove(_, _))
+        )
+      }
+
     val oauthGrantEndpoints: List[ServerEndpoint[Any, IO]] =
       oauthGrants.toList.flatMap { h =>
         List[ServerEndpoint[Any, IO]](
@@ -1305,7 +1325,7 @@ final class ManagerServer(
       },
       NodeEndpoints.activeStatements.scoped(activeStmts.list(_)),
       NodeEndpoints.killStatement.scoped(activeStmts.kill(_, _))
-    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ workloadIdentityEndpoints ++ s3CredentialEndpoints ++ oauthGrantEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
+    ) ++ authEndpoints ++ ssoEndpoints ++ patEndpoints ++ passwordResetEndpoints ++ catalogEndpoints ++ tagEndpoints ++ maintenanceEndpoints ++ timeTravelEndpoints ++ icebergCatalogEndpoints ++ catalogHistoryEndpoints ++ undropEndpoints ++ restoreEndpoints ++ branchEndpoints ++ fleetEndpoints ++ tenantLocationEndpoints ++ workloadIdentityEndpoints ++ s3CredentialEndpoints ++ exportEndpoints ++ oauthGrantEndpoints ++ metricsEndpoints ++ rbacEndpoints ++ scimEndpoints ++ federatedSourceEndpoints ++ moduleEndpoints
 
     val collisions = ai.starlake.quack.ondemand.module.RouteCollisions.check(endpoints)
     if collisions.nonEmpty then
@@ -1514,6 +1534,14 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     "/api/profile/s3/list",
     "/api/profile/s3/add",
     "/api/profile/s3/remove",
+    // A user's own query exports (issue 495): the handlers act as the caller's own user row, and an
+    // export another user made reads as one that does not exist, but to an admin of its tenant.
+    "/api/export/start",
+    "/api/export/get",
+    "/api/export/list",
+    "/api/export/cancel",
+    "/api/export/link",
+    "/api/export/destinations",
     // A user's own OAuth grants of MCP (issue #496): the handlers act on the caller's own row.
     "/api/profile/apps/list",
     "/api/profile/apps/revoke",
@@ -1530,9 +1558,9 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
 
   /** The profile routes a staff caller reaches (issue #274): who it is, signing out, renewing its
     * console session and its own personal access tokens. Staff have no data plane, so none of the
-    * S3, pool, usage, statement or undrop routes, and no Starlake grant, so no Starlake SSO ticket.
-    * An explicit list, never `ProfileApiPaths` minus some: a profile path added later stays closed
-    * to staff.
+    * S3, pool, usage, statement, export or undrop routes, and no Starlake grant, so no Starlake SSO
+    * ticket. An explicit list, never `ProfileApiPaths` minus some: a profile path added later stays
+    * closed to staff.
     */
   val StaffProfilePaths: Set[String] = Set(
     "/api/auth/whoami",

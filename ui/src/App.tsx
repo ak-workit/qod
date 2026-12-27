@@ -104,6 +104,7 @@ const MaintenancePage = lazy(() => tenantPages().then(m => ({ default: m.Mainten
 const BranchesPage = lazy(() => tenantPages().then(m => ({ default: m.BranchesPage })));
 const AuthProviderPage = lazy(() => tenantPages().then(m => ({ default: m.AuthProviderPage })));
 const WorkloadIdentitiesPage = lazy(() => tenantPages().then(m => ({ default: m.WorkloadIdentitiesPage })));
+const ExportDestinationsPage = lazy(() => tenantPages().then(m => ({ default: m.ExportDestinationsPage })));
 const AccessControlPage = lazy(() => tenantPages().then(m => ({ default: m.AccessControlPage })));
 
 /** The Profile page, one section per route (`/settings/profile/<section>`); the bare path opens the
@@ -184,6 +185,7 @@ function scopedRoutes() {
       <Route path="branches" element={<BranchesPage />} />
       <Route path="auth-provider" element={<AuthProviderPage />} />
       <Route path="workload-identities" element={<WorkloadIdentitiesPage />} />
+      <Route path="export-destinations" element={<ExportDestinationsPage />} />
       <Route path="access-control" element={<AccessControlPage />} />
       <Route path="users" element={<UsersPage />} />
       <Route path="groups" element={<GroupsPage />} />

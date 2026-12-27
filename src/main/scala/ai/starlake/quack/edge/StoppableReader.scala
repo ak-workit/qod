@@ -59,6 +59,12 @@ final class StoppableReader(underlying: ArrowReader)
 
   @volatile private var lastRead = System.nanoTime()
 
+  /** Set under `reading` by [[closedByConsumer]]. */
+  private var ownClose = false
+
+  /** The first stop [[fence]] let through once the answer was read to its end. */
+  @volatile private var lateStop: Option[RouterFailure] = None
+
   /** The node's answer broke on its own: no stop came first. */
   @volatile private var broke = false
 
@@ -87,14 +93,28 @@ final class StoppableReader(underlying: ArrowReader)
     case State.Stopped(f) => Some(f)
     case _                => None
 
+  /** The failure of a kill or a time limit that [[fence]] let through after the whole answer was
+    * read, which leaves that end as it is: the statement reads as killed (or timed out) in history
+    * all the same, so whoever still works on the rows ends with it. Final once the answer's close
+    * ended the statement's registration. None for a write whose COMMIT was taken.
+    */
+  def stoppedAfterEnd: Option[RouterFailure] = lateStop
+
   /** Whether the answer was left or stopped before its end, and the node had not failed. */
   def cutShort: Boolean = !broke && state.get() != State.Finished
 
   /** The local half of a stop, which never blocks: marks the answer stopped with `failure` and
     * disarms a stamped write's COMMIT. False when that COMMIT was already taken: the write may
-    * land, so the statement must not be reported as stopped.
+    * land, so the statement must not be reported as stopped. An answer already read to its end
+    * keeps that end, and `failure` as [[stoppedAfterEnd]].
     */
-  def fence(failure: RouterFailure): Boolean = markStopped(failure) || tryDisarm()
+  def fence(failure: RouterFailure): Boolean = ending.synchronized {
+    markStopped(failure) || {
+      val admitted = tryDisarm()
+      if admitted && state.get() == State.Finished && lateStop.isEmpty then lateStop = Some(failure)
+      admitted
+    }
+  }
 
   /** True when this call stopped the answer: still being read, with no COMMIT taken. */
   private def markStopped(failure: RouterFailure): Boolean = ending.synchronized {
@@ -154,17 +174,26 @@ final class StoppableReader(underlying: ArrowReader)
 
   /** Closes the answer with `close` when no read of it is under way and none ended within `idle`:
     * an answer stopped while its consumer was not reading it, which nobody would otherwise close.
-    * True when it closed it.
+    * Never one whose consumer closes it itself ([[closedByConsumer]]). True when it closed it.
     */
   def closeIfIdle(idle: FiniteDuration, close: () => Unit): Boolean =
     if reading.tryLock() then
       try
-        if System.nanoTime() - lastRead >= idle.toNanos then
+        if !ownClose && System.nanoTime() - lastRead >= idle.toNanos then
           close()
           true
         else false
       finally reading.unlock()
     else false
+
+  /** The consumer closes the answer itself, once it reads it no more: [[closeIfIdle]] leaves it
+    * alone from here on, however long the consumer works on a batch between two reads. One that
+    * [[closeIfIdle]] closed before stays closed, and its next read raises the stop.
+    */
+  def closedByConsumer(): Unit =
+    reading.lock()
+    try ownClose = true
+    finally reading.unlock()
 
   override def getVectorSchemaRoot: VectorSchemaRoot = underlying.getVectorSchemaRoot
 

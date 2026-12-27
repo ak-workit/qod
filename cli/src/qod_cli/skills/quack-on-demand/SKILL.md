@@ -350,7 +350,7 @@ There is no static API key and no open mode: every non-public `/api/...` call ne
 
 ### Regular-user login (profile only)
 
-The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant` (the blank/system login and OIDC SSO still require an admin grant). The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
+The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant` (the blank/system login and OIDC SSO still require an admin grant). The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs, its own query exports (see "Query exports") and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
 
 ```bash
 # Log in as a regular tenant user (demo credentials from the bootstrap manifest)
@@ -1020,6 +1020,242 @@ commits without the connection secrets the nodes hold users' keys in, so a write
 403 at commit, until upstream duckdb-iceberg signs its commits with connection secrets. An Iceberg source's AWS credentials
 name no S3 endpoint, so a warehouse on an S3-compatible store (not AWS) is read only with the users'
 own keys (an endpoint the operator allowed) or credentials the catalog vends.
+
+### Query exports
+
+A tenant user runs one `SELECT` as themselves, with their own grants, masks and row policies, and
+the manager writes its whole result as one CSV or Parquet file to an object-store folder an admin
+of their tenant set up. The export runs in the background. Off by default.
+
+**Turn it on (operator).** Set `QOD_EXPORT_ENABLED=true` on every manager replica and restart it
+(Helm: under `env`). The other settings have defaults:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `QOD_EXPORT_ENABLED` | `false` | Whether an export can be started. While it is off, past exports can still be read and destinations managed |
+| `QOD_EXPORT_MAX_BYTES` | `536870912` (512 MiB) | The largest file, from 1 MiB to 83886080000 bytes. A destination can set a lower limit |
+| `QOD_EXPORT_MAX_CONCURRENT` | `4` | How many exports each manager runs at once (1 to 64) |
+| `QOD_EXPORT_MAX_LINK_SEC` | `3600` | The longest life of a download link, in seconds, at most `604800`; `0` = no links |
+| `QOD_EXPORT_TEMP_DIR` | the JVM's temporary folder (`/tmp` on Linux) | Where a Parquet file is written before its upload |
+
+With exports on, the temporary folder must be an absolute path to an existing folder the manager can
+write in, on a file system that has file locks. The manager refuses to boot otherwise, or with a
+number out of range.
+
+Only Parquet uses the temporary folder. Size the folder at `QOD_EXPORT_MAX_CONCURRENT` x
+`QOD_EXPORT_MAX_BYTES`, plus what DuckDB spills while it writes, and put it on a disk: where `/tmp`
+is a tmpfs, the files take memory. Each running Parquet export also takes up to 256 MB of memory
+outside the JVM's heap. A CSV is written in the heap: a row near a CSV's limits (16 MiB, or 500,000
+values inside lists, structs and maps) can take up to about 500 MiB of it while it is written, so
+size the heap for `QOD_EXPORT_MAX_CONCURRENT` of them. In Docker, a volume the image's user can
+write in:
+
+```bash
+docker volume create qod-export-tmp
+docker run --rm --user 0 --entrypoint chown -v qod-export-tmp:/export-tmp \
+  starlakeai/quack-on-demand:latest quack:quack /export-tmp
+# then add to the manager's docker run:
+#   -v qod-export-tmp:/var/lib/qod/export-tmp -e QOD_EXPORT_TEMP_DIR=/var/lib/qod/export-tmp
+```
+
+With the Helm chart:
+
+```yaml
+env:
+  QOD_EXPORT_ENABLED: "true"
+  QOD_EXPORT_TEMP_DIR: /var/lib/qod/export-tmp
+extraVolumes:
+  - name: export-tmp
+    emptyDir: {}
+extraVolumeMounts:
+  - name: export-tmp
+    mountPath: /var/lib/qod/export-tmp
+```
+
+Each Parquet export has a folder of its own there, removed when it ends, and a manager removes at
+boot those that dead managers left. While exports are off, a dead manager's folders stay. Managers
+on several hosts that share one volume need file locks that work across those hosts, or a folder
+each. On Windows an export's folder has the permissions of its parent.
+
+The manager itself writes to the destinations, so it must reach their endpoints. With the chart's
+`networkPolicy.enabled=true` it reaches no object store: add a NetworkPolicy of your own that lets
+the manager pods out to them.
+
+**Add a destination (tenant admin or superuser).** Until a tenant has one, its users cannot export:
+
+```bash
+# The secret is read from stdin (or --secret-prompt), never from the command line
+qod tenant export-destination add acme finance s3://acme-exports/finance/ \
+  --access-key-id AKIA... --secret-stdin --region eu-west-1 < key.secret
+# An S3-compatible store: only an endpoint the operator listed in QOD_USER_S3_ALLOWED_ENDPOINTS
+qod tenant export-destination add acme lake s3://exports/acme/ --access-key-id minio \
+  --secret-prompt --endpoint http://minio.internal:9000 --url-style path
+# Limits of its own: files of at most 100 MiB, links of 5 minutes (--link-seconds 0 = no links)
+qod tenant export-destination update acme finance --max-bytes 104857600 --link-seconds 300
+# Another key: a change of the key id, folder, endpoint, region or URL style sends the secret again
+qod tenant export-destination update acme finance --access-key-id AKIA... --secret-stdin < new.secret
+qod tenant export-destination list acme
+qod tenant export-destination remove acme finance
+```
+
+- The location is a folder of a bucket, never the bucket's root, never in the managed storage
+  bucket, and never at, under or above a database's data folder. A tenant has at most 16.
+- **Never place a database at, under or above a destination's folder.** The check above compares
+  bucket and folder names with the data folders known when a destination is added, or changed in
+  more than its limits. Nothing checks the other way: a database created there later, or moved
+  there, is not refused, and its maintenance can then delete the exported Parquet files under its
+  data path, as files its catalog does not know.
+- What the keys need under the folder, in AWS's names: `s3:PutObject` and `s3:AbortMultipartUpload`
+  to export, and `s3:GetObject` for download links; without links (`--link-seconds 0`) the first two
+  are enough. Grant `s3:ListBucket` on the bucket too: with it, and with read access, QoD can tell a
+  missing file from one it may not look at. If the keys lack either, an export whose last answer
+  from the store was lost can end `publish_unknown`, and someone must look for the file. A session
+  token is not taken, so temporary keys do not work.
+- The manager checks the keys by uploading one byte in an upload it then aborts, so no file is made.
+- On AWS, name the region of a bucket outside `us-east-1`: without it the check fails
+  (`400 destination_unreachable`, with the store's HTTP 400 or 301 in the text).
+- Any change of a destination, or its removal, ends the exports running there with nothing
+  published, unless they are already completing. Make it when nothing runs
+  (`qod export list --tenant acme`).
+- The secret is never shown again. It is stored in plaintext in the control-plane database, like the
+  users' own S3 keys. Destinations are not in manifests: a manager restored from one needs them
+  added again.
+- No MCP tool writes a destination, so its keys never go through an agent.
+
+**Set lifecycle rules on the bucket.** QoD never deletes a published file, so a rule has to expire
+them. Add one that aborts incomplete multipart uploads too: the parts of an upload QoD could not
+abort (the store hung, the manager died, the destination was moved or removed), the one byte of a
+key check included, stay in the bucket, unlisted and billed, until such a rule removes them.
+
+**Run one (tenant user).**
+
+```bash
+qod export destinations
+# --wait waits for the export's end (see below for its exit codes)
+qod export start acme_tpch "SELECT * FROM tpch1.orders" --destination finance --format parquet --wait
+qod export link exp-...
+# A statement in a file, and a CSV to open in a spreadsheet
+qod export start acme_tpch --file orders.sql --destination finance --spreadsheet
+qod export get exp-...
+qod export list
+qod export cancel exp-...
+```
+
+- The database goes by its full name, `<tenant>_<name>`. The file is
+  `<folder><user name>/<UTC time>-<start of the export's id>.<csv or parquet>`, and `qod export get`
+  gives its `location`, `rows` and `bytes`.
+- `--wait` waits for the end, at most `--wait-timeout` seconds (3600). Exit 0: the export succeeded.
+  Exit 1: it did not, or it was still running, or could no longer be read, when the wait stopped; a
+  refused start exits 1 too. Read `status` with `qod export get` (`qod export list` when no id was
+  printed), and never start it again on exit 1 alone.
+- From an agent: `list_export_destinations`, `export_query`, then `get_export` every few seconds
+  until the status is no longer `running`. Its answer carries the download link. `list_exports` and
+  `cancel_export` do the rest.
+- In the console, Profile > Exports lists a user's exports, with Details, Download, Cancel and Run
+  again; a new one starts from the CLI or a chat client. Tenant > Export destinations holds the
+  tenant's destinations and "This tenant's exports", every user's.
+- A superuser cannot export: sign in as a user of the tenant. A tenant admin can, and also reads the
+  exports of all the tenant's users (`qod export list --tenant acme`), but only the user who started
+  one cancels it or gets its link.
+- A cancel is refused with `409 export_finished` when the export had already ended, and with
+  `403 owner_only` for another user's, an admin's request included. One that comes while the export
+  is completing is taken but changes nothing: the export ends `succeeded`, with its file. Read how
+  it ended with `qod export get`.
+- To stop another user's export, an admin kills its statement (`qod node active-statements`, then
+  `qod statement kill <id>`): it ends `killed`. With several managers the list has only the
+  statements of the manager that answers: ask again until the export's shows. The kill reaches the
+  others.
+- A token with a `--tool` list must name `export_query` to export, over REST and the CLI too. A
+  `--verb-ceiling RO` token may export. A token restricted on roles, databases, pools, tools,
+  `--max-rows` or branch-only sees, cancels and links only the exports it made itself.
+
+**The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
+and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
+text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so no
+formula runs. One row of a CSV holds at most 16 MiB, and at most 500,000 values in its lists,
+structs and maps, nested ones counted: export wider ones as Parquet. In Parquet, ENUM, UUID and
+INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an earlier one
+gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580): cast such a
+column to `VARCHAR`. In a CSV, a UNION value that is a list or a struct comes out empty, and one that
+is a map, a fixed-size array, a decimal, a HUGEINT, a `TIMESTAMPTZ` or another union fails the export:
+cast the column to `VARCHAR`, or export it as Parquet, where a union is a struct with a field for each
+member and `element1`, the number of the one that is set.
+
+**Limits.** One running export for each user; one `SELECT` of at most 100,000 characters; the file
+size above; a token's `maxRows`; and the statement time limit (the pool's, else
+`QOD_STATEMENT_TIMEOUT_SEC`, one hour by default, or a token's shorter one), from the start of the
+query to the end of the upload. After a node or store failure that may pass, the export runs once
+more from the start, with the whole time limit again. An export stays listed for 30 days after it
+ended.
+
+**Download links.** A link is made for the user who started the export, once the manager has seen
+the file with the destination's keys. It lives as long as the destination says (900 seconds by
+default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloads the file until it
+expires, so treat it as a password. It carries the destination's access key id, never its secret.
+It opens in the user's browser, which must reach the destination's endpoint: for a store only the
+manager reaches, or a bucket policy that refuses the users' network, set `--link-seconds 0`. Users
+then read the file at its location. A user who lost the pool keeps downloading what they had already
+exported, until the export leaves the list or the file is deleted.
+
+**When a start is refused:**
+
+| Code | What to do |
+|---|---|
+| `409 export_running` | Wait for your running export or cancel it. If `qod export list` shows none, your token sees only its own: another session or token of yours started it |
+| `429 too_many_exports`, `503 authz_unavailable`, `503 manager_stopping` | Try again shortly. `authz_unavailable`: whether you may use the pool could not be decided |
+| `503 store_unavailable` | The control-plane database did not answer, and the export may have started all the same: look at `qod export list` before you start it again |
+| `400 select_required`, `400 sql_too_long`, `400 invalid_format` | Send one `SELECT` (no write, batch or `COPY`), within 100,000 characters, as `csv` or `parquet` |
+| `404 destination_not_found`, `404 pool_not_found` | Take a name from `qod export destinations`; give the database's full name, and a pool of that database |
+| `409 destination_not_allowed` | The operator no longer allows the destination: its endpoint left `QOD_USER_S3_ALLOWED_ENDPOINTS`, or its bucket is now the managed storage bucket. Use another one. It works again once its endpoint is listed again |
+| `403 no_pool_access`, `403 not_permitted` | The user needs a grant on the pool; the token must reach the database and the pool, and list `export_query` if it lists tools |
+| `403 tenant_user_required`, `400 export_disabled` | Sign in as a tenant user; turn exports on |
+
+**When an export did not succeed**, `qod export get` shows its `errorCode` and the reason:
+
+| Code | What to do |
+|---|---|
+| `publish_unknown`, `replica_lost` | **Look at `location` before running it again: the file may be there.** `publish_unknown`: the store did not confirm the last step. `replica_lost`: the manager running it stopped answering; this is recorded one to three minutes later. After any other code nothing was published |
+| `unavailable`, `check_unavailable`, `manager_stopped`, `destination_changed` | Run it again. `unavailable`: the node or the store failed twice, or the tenant's OPA did not answer. `check_unavailable`: the last checks before publishing could not be read. `destination_changed`: an admin changed or removed the destination meanwhile |
+| `too_large`, `too_many_rows`, `timeout` | Select less, or have the limit raised: the destination's or the manager's, the token's `maxRows`, or the pool's statement time limit. When the text of `too_large` says that one row holds too much for a CSV, export it as Parquet |
+| `refused`, `failed` | Fix the statement or the grant. When the text of `failed` has no reason, the statement's row in history has it (`qod profile statements`), or the manager's log |
+| `store_failed` | A tenant admin checks the destination's keys and bucket: the text has the store's HTTP status |
+| `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, the user or their tenant was disabled or removed, or the user lost the pool, before the file was published. Sign in again, or restore the access |
+| `cancelled`, `killed` | Stopped on purpose: by the user, or because its statement was killed (by an admin, or by a revoke of the token that started it) |
+
+**When a link is refused:**
+
+| Code | What to do |
+|---|---|
+| `409 file_gone` | The file is not at the export's location: it was deleted, by a lifecycle rule for example, or the destination was pointed at another store. Export again |
+| `409 file_unreadable` | The destination's keys may not read there, or the file is gone: on AWS, keys that may not list the bucket read 403 for both. A tenant admin adds `s3:GetObject` |
+| `409 links_off`, `409 destination_changed`, `409 destination_not_allowed` | The destination gives no links, was removed or moved to another folder since, or is one the operator no longer allows: read the file at its location |
+| `503 store_failed` | The store did not say whether the file is there, or its client failed: try again, then check the destination's settings |
+| `409 export_not_published`, `403 owner_only`, `404 export_not_found` | The export has no file, is another user's, or is unknown to you |
+
+**When a destination is refused:**
+
+| Code | What to do |
+|---|---|
+| `400 destination_unreachable` | The keys could not write there: read the store's HTTP status in the text, then check the keys, the bucket and its region |
+| `400 invalid_location`, `400 managed_bucket`, `409 data_path_taken` | Choose another folder (see the first rule above), or a shorter one when the text gives a length |
+| `400 endpoint_not_allowed` | Ask the operator to list the endpoint in `QOD_USER_S3_ALLOWED_ENDPOINTS` |
+| `400 secret_required` | Send the secret again with this change |
+| `409 destination_changed` | Someone changed it meanwhile: list the destinations and make the change again |
+| `409 destination_exists`, `409 too_many_destinations` | Update the one of that name; remove one the tenant no longer uses |
+| `503 store_failed`, `503 deny_set_unavailable` | The store's client failed, or the data folders could not be read: try again |
+| `503 store_unavailable` | The control-plane database did not answer, and the change may be done all the same: look at `qod tenant export-destination list <tenant>` before you try again |
+
+Any other code (`invalid_name`, `invalid_endpoint`, `invalid_max_bytes`, ...) names the value to
+fix.
+
+**Audit.** `export.start`, `export.finish` and `export.fail` are in the family `data-export`
+(`qod audit list --family data-export`), with the destination, the location, the rows and the bytes,
+and never a link. A change of a destination is `tenant.export-destination.add`, `update` or `remove`
+in the family `control-plane`.
+
+**OPA.** For a tenant on OPA, `client.edge` reads `export` in the `connect` check, made at the
+start and again before the file is published. The statement's own check reads `node`, as for any
+statement.
 
 ## RBAC grants
 
@@ -2569,7 +2805,7 @@ A table function argument must be a string literal or a subquery: nodes refuse a
 
 ## Audit log
 
-The audit log records control-plane mutations, auth events, data-plane denials, and data-plane writes. It is backed by the `qodstate_audit` Postgres table when `QOD_TELEMETRY_STORE=postgres` (the default).
+The audit log records control-plane mutations, auth events, data-plane denials, data-plane writes, and query exports. It is backed by the `qodstate_audit` Postgres table when `QOD_TELEMETRY_STORE=postgres` (the default).
 
 ```bash
 # Most recent 50 control-plane events
@@ -3622,6 +3858,7 @@ The audit reads the answering replica's configuration and the shared control pla
 - **Tenants, tenant-dbs, pools, nodes** - normalized `qodstate_tenant` / `qodstate_tenant_db` / `qodstate_pool` / `qodstate_node` tables (Liquibase-managed) in the dedicated control-plane Postgres database (`qod` by default, override with `QOD_PG_DBNAME`). The legacy single-JSONB-row `slkstate_pool_state` blob was dropped.
 - **Users + RBAC** - `qodstate_user` (bcrypt-hashed passwords), plus `qodstate_role`, `qodstate_group`, `qodstate_role_permission`, `qodstate_user_role`, `qodstate_user_group`, `qodstate_group_role`, `qodstate_pool_permission`. The old `slkstate_user` and `slkstate_acl_grant` tables were dropped in the RBAC cutover.
 - **Federation** - `qodstate_federated_source`, `qodstate_federated_secret`
+- **Query exports** - `qodstate_export_destination` (the secret in plaintext), `qodstate_export_job`; the files are in the destinations' buckets
 - **DuckLake catalog metadata** - `ducklake_*` tables in each managed tenant-db's own Postgres database (`${tenant}_${suffix}`), separate from the control plane
 - **DuckLake data files** - `defaultMetastore.dataPath` on disk (or s3://, gs://, az://)
 - **Self-signed TLS cert** - `certs/server-{cert,key}.pem` under `qod start`'s state dir (the platform user-data dir), auto-generated on first boot if missing
@@ -3631,7 +3868,7 @@ The audit reads the answering replica's configuration and the shared control pla
 
 - There is no built-in admin password: it is chosen at the first `qod start` / `qod serve` and the admin row is never rewritten on restart. Rotate with `qod auth change-password`; recover a lost or locked password with `qod admin reset-password`, and a disabled superuser with `qod admin reset-password --username <name>`. With the default `QOD_ADMIN_USERNAME` (`admin@localhost.local,admin`) both superusers share that first-boot password: rotate each one (`qod auth change-password --username <name>` per name); `qod admin reset-password` resets every configured admin name by default (`--username` targets one).
 - There is no static API key: people log in (`qod login`, the UI) and automation uses personal access tokens (`qod auth pat create`). Upgrading from a release that had one: mint the PATs first, point MCP clients and SCIM connectors at them, then remove `QOD_API_KEY` from every environment, chart value and Compose file (a set key is ignored, with a warning at boot).
-- `QOD_SESSION_JWT_SECRET` is optional: when it is unset, the first boot generates the session secret and stores it in the control-plane database, so sessions survive restarts and every HA replica shares it (boot prints only where it came from, never the value). Set it only when another service must verify the sessions, as the Starflow pairing does. To rotate the stored one, run `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` against the control-plane database and restart the manager (every replica): every session and password-reset link ends. The stored secret makes a read-only copy of the control-plane database (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) able to forge a superuser session, on top of the credentials it already holds (among them tenant catalog passwords, object-store keys, inline federation secrets, node bearer tokens, tenant OIDC client secrets and OPA tokens): protect those copies like the secret, or, when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store so nothing is persisted.
+- `QOD_SESSION_JWT_SECRET` is optional: when it is unset, the first boot generates the session secret and stores it in the control-plane database, so sessions survive restarts and every HA replica shares it (boot prints only where it came from, never the value). Set it only when another service must verify the sessions, as the Starflow pairing does. To rotate the stored one, run `DELETE FROM qodstate_boot_secret WHERE name = 'session_jwt'` against the control-plane database and restart the manager (every replica): every session and password-reset link ends. The stored secret makes a read-only copy of the control-plane database (a `pg_dump` backup, a snapshot, a read replica, a SELECT-only role) able to forge a superuser session, on top of the credentials it already holds (among them tenant catalog passwords, object-store keys, inline federation secrets, node bearer tokens, tenant OIDC client secrets, OPA tokens and export destination keys): protect those copies like the secret, or, when they are less trusted than the manager, pin `QOD_SESSION_JWT_SECRET` from an external secret store so nothing is persisted.
 - All config scalars have matching `QOD_*` env-var overrides. Prefer env vars over editing `application.conf` (it is bundled into the jar at build time).
 
 ## Common UI URLs
@@ -3644,5 +3881,6 @@ Pages are scoped by tenant in the path: `/ui/t/<tenant>/...` for one tenant, `/u
 - `http://localhost:20900/ui/t/<tenant>/pools` → tenant pools
 - `http://localhost:20900/ui/t/<tenant>/pools/<db>/<pool>` → per-pool nodes + JDBC URLs
 - `http://localhost:20900/ui/t/<tenant>/catalog` → catalog browser
+- `http://localhost:20900/ui/t/<tenant>/export-destinations` → the folders query exports go to, and every export of the tenant
 - `http://localhost:20900/ui/t/<tenant>/access-control` → tenant ACL settings (users, groups and roles under `/users`, `/groups`, `/roles`)
 - `http://localhost:20900/ui/t/<tenant>/audit/statements` → statement history (`/ui/all/audit/statements` across tenants)

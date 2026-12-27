@@ -100,7 +100,8 @@ QoD calls `POST {opaUrl}/v1/data/{policyPath}/connect` and
   when the session was authenticated by a token, `{}` otherwise.
 - `client.edge` is `flightsql`, `quack` (native Quack front door), `mcp` (MCP tools and the REST
   SQL preview), `rest` (branch creation access probe), `rest-data` (the read-only REST data edge's
-  connect check) or `dry-run` (`qod tenant opa-test` without `--sql`).
+  connect check), `export` (a query export's connect check, when it starts and again before its file
+  is published) or `dry-run` (`qod tenant opa-test` without `--sql`).
 
 ### statement input
 

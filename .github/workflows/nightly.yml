@@ -13,13 +13,14 @@
 # CLI, libduckdb in DUCKDB_CACHE_DIR, and the extensions a node cannot install itself, autoinstall
 # being off on nodes), this commit's qod-node in the {bin,lib} layout a manager installs (built by
 # qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
-# Iceberg REST fixture, the duckdb-quack submodule, opa, uv and the PostgreSQL 14 programs that move
-# a `qod serve` data folder (PowerShell is on the runner).
+# Iceberg REST fixture, the duckdb-quack submodule, opa, uv, the PostgreSQL 14 programs that move
+# a `qod serve` data folder, and SeaweedFS (QOD_DEMO_WEED_BIN) for the specs that start a store
+# (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec). PowerShell is on the runner.
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
 # OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
-# provisioned yet: an object store (QOD_S3_*, QOD_DEMO_WEED_BIN) and MySQL (SL_TEST_MYSQL_*, which
-# also needs a DuckDB mysql extension).
+# provisioned yet: an object store named through QOD_S3_* and MySQL (SL_TEST_MYSQL_*, which also
+# needs a DuckDB mysql extension).
 name: nightly
 
 on:
@@ -186,6 +187,16 @@ jobs:
           bin="$(uv run python -c 'import pathlib, sys; from qod_cli import launcher; print(launcher.ensure_postgres14(pathlib.Path(sys.argv[1]), echo=lambda line: None))' "$RUNNER_TEMP")"
           "$bin/postgres" --version
           echo "QOD_PG14_BIN=$bin" >> "$GITHUB_ENV"
+
+      # The version and sha256 `qod serve --demo --s3` uses, through its own code: for the specs that
+      # start a store (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec).
+      - name: Install SeaweedFS
+        run: |
+          set -euo pipefail
+          cd cli
+          bin="$(uv run python -c 'import pathlib, sys; from qod_cli import launcher; print(launcher.ensure_weed(pathlib.Path(sys.argv[1])))' "$RUNNER_TEMP")"
+          "$bin" version
+          echo "QOD_DEMO_WEED_BIN=$bin" >> "$GITHUB_ENV"
 
       - name: Start the Iceberg REST fixture
         run: docker compose -f scripts/fixtures/iceberg-fixture.yml up -d --wait

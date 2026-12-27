@@ -185,6 +185,36 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
     closed.fence(killed) shouldBe false
     closeCommits.get shouldBe 1
 
+  "stoppedAfterEnd" should "keep the first stop let through once the answer was read" in:
+    val node   = new Scripted(batches = 1)
+    val reader = new StoppableReader(node)
+    stopOf(reader) shouldBe None
+    reader.stoppedAfterEnd shouldBe None
+    reader.fence(killed) shouldBe true
+    reader.fence(tooLong) shouldBe true
+    reader.stoppedAfterEnd shouldBe Some(killed)
+    // The end the reading thread saw stands.
+    reader.stoppedWith shouldBe None
+    reader.cutShort shouldBe false
+    reader.loadNextBatch() shouldBe false
+    reader.stop(killed) shouldBe false
+    node.interrupts.get shouldBe 0
+
+  it should "hold nothing for an answer stopped before its end" in:
+    val reader = new StoppableReader(new Scripted(batches = 1))
+    reader.fence(killed) shouldBe true
+    stopOf(reader) shouldBe Some(killed)
+    reader.fence(tooLong) shouldBe true
+    reader.stoppedAfterEnd shouldBe None
+    reader.stoppedWith shouldBe Some(killed)
+
+  it should "hold nothing for a write whose COMMIT was taken" in:
+    val (reader, commits) = stamped()
+    stopOf(reader) shouldBe None
+    reader.fence(killed) shouldBe false
+    reader.stoppedAfterEnd shouldBe None
+    commits.get shouldBe 1
+
   "closeIfIdle" should "close a stopped answer nobody reads" in:
     val node   = new Scripted(batches = 3)
     val reader = new StoppableReader(node)
@@ -211,6 +241,25 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
     t.join(5000)
     reader.closeIfIdle(1.hour, () => { closes.incrementAndGet(); () }) shouldBe false
     closes.get shouldBe 0
+
+  it should "leave an answer its consumer closes alone" in:
+    val reader = new StoppableReader(new Scripted(batches = 3))
+    reader.loadNextBatch() shouldBe true
+    reader.closedByConsumer()
+    reader.stop(killed) shouldBe true
+    val closes = new AtomicInteger(0)
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe false
+    closes.get shouldBe 0
+
+  it should "stop the next read of a consumer that came after it" in:
+    val reader = new StoppableReader(new Scripted(batches = 3))
+    reader.stop(killed) shouldBe true
+    val closes = new AtomicInteger(0)
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe true
+    reader.closedByConsumer()
+    intercept[StatementStopped](reader.loadNextBatch()).failure shouldBe killed
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe false
+    closes.get shouldBe 1
 
   "StatementStopped.in" should "find the stop among an error's causes" in:
     val stop = StatementStopped(killed)

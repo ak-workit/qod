@@ -15,7 +15,7 @@ describe('visibleNav', () => {
   it('shows the full tree to a superuser with every feature on, in order', () => {
     expect(ids(superCtx)).toEqual([
       'dashboard', 'servers',
-      'tenant', 'databases', 'pools', 'maintenance', 'branches', 'auth-provider', 'workload-identities', 'access-control',
+      'tenant', 'databases', 'pools', 'maintenance', 'branches', 'auth-provider', 'workload-identities', 'export-destinations', 'access-control',
       'access', 'users', 'groups', 'roles',
       'audit', 'control-plane', 'statements', 'usage',
       'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-usage',
@@ -53,6 +53,7 @@ describe('visibleNav', () => {
       ['Change password', '/settings/profile/password'],
       ['Access tokens', '/settings/profile/tokens'],
       ['S3 credentials', '/settings/profile/s3'],
+      ['Exports', '/settings/profile/exports'],
       ['Recover tables', '/settings/profile/recover'],
       ['Usage', '/settings/profile/usage'],
       ['Recent statements', '/settings/profile/statements'],
@@ -86,7 +87,7 @@ describe('visibleNav', () => {
   it('reduces a profile-only session to its Profile sections', () => {
     const ctx: NavCtx = { superuser: false, admin: false, telemetry: true, fleet: true, starlake: true, scope: acme };
     expect(ids(ctx)).toEqual([
-      'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-recover',
+      'profile', 'profile-account', 'profile-password', 'profile-tokens', 'profile-s3', 'profile-exports', 'profile-recover',
       'profile-usage', 'profile-statements',
     ]);
   });

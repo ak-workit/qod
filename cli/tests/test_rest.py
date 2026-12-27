@@ -207,3 +207,27 @@ def test_a_refusal_still_names_the_expiring_token(capsys, status):
     err = capsys.readouterr().err
     assert err.count("warning: your access token pat-1 expires 2026-12-20T08:00:00Z") == 1
     assert "qod auth pat replace pat-1" in err
+
+
+SIGN_IN_PAGE = "<html><title>Sign in</title><p>session-of-another-user</p></html>"
+
+
+@respx.mock
+def test_a_success_that_is_not_json_is_an_error_without_its_body():
+    respx.post(f"{BASE}/api/tenant/list").mock(return_value=httpx.Response(200, text=SIGN_IN_PAGE))
+    with pytest.raises(ApiError) as exc:
+        client().request("POST", "/api/tenant/list", body={})
+    # No answer of the manager's: what reads a lost answer reads this one so too.
+    assert (exc.value.status, exc.value.error) == (0, "not_json")
+    assert BASE in exc.value.message and "HTTP 200" in exc.value.message
+    assert "Sign in" not in str(exc.value) and "session-of-another-user" not in str(exc.value)
+    # The decoder's own error holds the whole body.
+    assert exc.value.__context__ is None
+
+
+@respx.mock
+def test_a_text_or_empty_success_needs_no_json():
+    respx.get(f"{BASE}/api/manifest/export").mock(return_value=httpx.Response(200, text="tenants: ["))
+    respx.post(f"{BASE}/api/auth/logout").mock(return_value=httpx.Response(200))
+    assert client().request("GET", "/api/manifest/export", text=True) == "tenants: ["
+    assert client().request("POST", "/api/auth/logout") is None
