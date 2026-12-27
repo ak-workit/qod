@@ -1174,7 +1174,10 @@ formula runs. One row of a CSV holds at most 16 MiB, and at most 500,000 values 
 structs and maps, nested ones counted: export wider ones as Parquet. In Parquet, ENUM, UUID and
 INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an earlier one
 gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580): cast such a
-column to `VARCHAR`.
+column to `VARCHAR`. In a CSV, a UNION value that is a list or a struct comes out empty, and one that
+is a map, a fixed-size array, a decimal, a HUGEINT, a `TIMESTAMPTZ` or another union fails the export:
+cast the column to `VARCHAR`, or export it as Parquet, where a union is a struct with a field for each
+member and `element1`, the number of the one that is set.
 
 **Limits.** One running export for each user; one `SELECT` of at most 100,000 characters; the file
 size above; a token's `maxRows`; and the statement time limit (the pool's, else
