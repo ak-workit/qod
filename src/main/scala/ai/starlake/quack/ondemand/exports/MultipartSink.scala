@@ -12,6 +12,11 @@ trait ExportSink:
 
   def write(bytes: Array[Byte]): Unit = write(bytes, 0, bytes.length)
 
+  /** Ends the sink as a [[write]] of `length` bytes would, and writes nothing: for an encoder that
+    * knows how long a row is at least before it builds it.
+    */
+  def admit(length: Long): Unit
+
 /** An export stopped short of its end by a limit (decisions 14 and 15): nothing is published. */
 final class ExportLimitExceeded(val code: String, message: String)
     extends RuntimeException(message, null, false, false)
@@ -19,6 +24,12 @@ final class ExportLimitExceeded(val code: String, message: String)
 object ExportLimitExceeded:
   def tooLarge(max: Long): ExportLimitExceeded =
     ExportLimitExceeded("too_large", s"the file would pass $max bytes, the export's size limit")
+
+  def rowTooLarge(maxMiB: Long): ExportLimitExceeded =
+    ExportLimitExceeded(
+      "too_large",
+      s"one row holds more than $maxMiB MiB, the most a CSV export takes; export it as Parquet"
+    )
 
   def tooManyRows(max: Long): ExportLimitExceeded =
     ExportLimitExceeded(
@@ -84,7 +95,7 @@ final class MultipartSink(
     ending(checkStopped())
     if finished.isDefined then throw IllegalStateException("the export's file is finished")
     ending {
-      if written + length > maxBytes then throw ExportLimitExceeded.tooLarge(maxBytes)
+      checkRoom(length)
       var off  = offset
       var left = length
       while left > 0 do
@@ -95,6 +106,13 @@ final class MultipartSink(
         left -= n
         if filled == buffer.length then flush()
       written += length
+    }
+
+  def admit(length: Long): Unit =
+    failed.foreach(e => throw e)
+    ending {
+      checkStopped()
+      checkRoom(length)
     }
 
   /** Uploads what is buffered as the last part and answers every part in order. A result that never
@@ -116,6 +134,9 @@ final class MultipartSink(
     }
 
   private def checkStopped(): Unit = stoppedWith.foreach(e => throw e)
+
+  private def checkRoom(length: Long): Unit =
+    if written + length > maxBytes then throw ExportLimitExceeded.tooLarge(maxBytes)
 
   private def flush(): Unit =
     checkStopped()

@@ -284,9 +284,9 @@ object RestResultEncoder:
     * only add to them), binary its base64 length, a nested value the sum of its members, and
     * anything else (fixed width, dictionary indices, NULL) nothing. The page loop cuts on it before
     * rendering a row, so a cell far past the cap is never decoded, held as a `String` and encoded
-    * again.
+    * again; an export's CSV refuses a row by it (`exports.CsvExportEncoder`).
     */
-  private[rest] def floorOf(v: ValueVector): Int => Long =
+  private[quack] def floorOf(v: ValueVector): Int => Long =
     val f: Int => Long =
       if v.getField.getDictionary != null then _ => 0L
       else

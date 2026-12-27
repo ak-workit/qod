@@ -2,11 +2,14 @@ package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.edge.adapter.TestArrow
 import ai.starlake.quack.edge.rest.RestResultEncoder
+import org.apache.arrow.vector.ipc.{ArrowReader, ArrowStreamReader, ArrowStreamWriter}
+import org.apache.arrow.vector.{TimeMicroVector, VarCharVector, VectorSchemaRoot}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.io.ByteArrayOutputStream
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.DateTimeException
 import scala.util.Using
 
 class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
@@ -14,6 +17,7 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
   private final class Collect extends ExportSink:
     val out                                                       = new ByteArrayOutputStream()
     def write(bytes: Array[Byte], offset: Int, length: Int): Unit = out.write(bytes, offset, length)
+    def admit(length: Long): Unit                                 = ()
     def text: String = new String(out.toByteArray, UTF_8)
 
   private def into(
@@ -140,6 +144,58 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     val first = new Collect
     intercept[ExportLimitExceeded](into(first, sql, maxRows = Some(1023L)))
     first.text shouldBe "i\r\n"
+  }
+
+  /** One row: a TIME no clock has, which throws once it is decoded, then a text of `length` bytes.
+    */
+  private def undecodable(length: Int): ArrowReader =
+    val at   = new TimeMicroVector("at", TestArrow.sharedAllocator)
+    val text = new VarCharVector("s", TestArrow.sharedAllocator)
+    at.setSafe(0, -1L)
+    text.setSafe(0, Array.fill(length)('x'.toByte))
+    val out = new ByteArrayOutputStream()
+    Using.resource(VectorSchemaRoot.of(at, text)) { root =>
+      root.setRowCount(1)
+      Using.resource(new ArrowStreamWriter(root, null, out)) { w =>
+        w.start()
+        w.writeBatch()
+        w.end()
+      }
+    }
+    new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray), TestArrow.sharedAllocator)
+
+  /** What writing [[undecodable]] ends with, and the bytes the sink held by then. */
+  private def ending(length: Int, maxBytes: Long): (Throwable, Long) =
+    val store = new FakeExportObjectStore
+    val id    = store.start("k").getOrElse(fail("no upload"))
+    val sink  = new MultipartSink(store, "k", id, maxBytes)
+    Using.resource(undecodable(length)) { reader =>
+      val t = intercept[RuntimeException](new CsvExportEncoder(false, None).write(reader, sink))
+      (t, sink.bytes)
+    }
+
+  private val Header = "at,s\r\n".length.toLong
+
+  it should "refuse a row past the file's size limit before it decodes a cell of it" in {
+    // The control: a row within the limit is decoded, and its first cell throws.
+    ending(94, maxBytes = 100)._1 shouldBe a[DateTimeException]
+    val (t, held) = ending(95, maxBytes = 100)
+    t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
+    t.getMessage shouldBe ExportLimitExceeded.tooLarge(100).getMessage
+    held shouldBe Header
+  }
+
+  it should "refuse a row of more than 16 MiB before it decodes a cell of it" in {
+    val most = 16 << 20
+    ending(most, maxBytes = 1L << 30)._1 shouldBe a[DateTimeException]
+    val (t, held) = ending(most + 1, maxBytes = 1L << 30)
+    t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
+    t.getMessage shouldBe
+      "one row holds more than 16 MiB, the most a CSV export takes; export it as Parquet"
+    held shouldBe Header
+    // The file's own limit says so first when the row passes both.
+    ending(most + 1, maxBytes = 100)._1.getMessage shouldBe
+      ExportLimitExceeded.tooLarge(100).getMessage
   }
 
   it should "write exactly the data edge's CSV" in {

@@ -121,6 +121,19 @@ class MultipartSinkSpec extends AnyFlatSpec with Matchers:
     store.parts(id) shouldBe empty
   }
 
+  it should "end as a write past its size limit does when it admits no more, writing nothing" in {
+    val store = new FakeExportObjectStore
+    val id    = store.start("k").toOption.get
+    val sink  = new MultipartSink(store, "k", id, maxBytes = 5, partBytes = 4)
+    sink.write(bytes("abc"))
+    sink.admit(2)
+    sink.bytes shouldBe 3
+    intercept[ExportLimitExceeded](sink.admit(3)).code shouldBe "too_large"
+    intercept[ExportLimitExceeded](sink.write(bytes("d"))).code shouldBe "too_large"
+    intercept[ExportLimitExceeded](sink.finish()).code shouldBe "too_large"
+    store.parts(id) shouldBe empty
+  }
+
   it should "refuse a write once finished, and answer the same parts again" in {
     val store = new FakeExportObjectStore
     val id    = store.start("k").toOption.get

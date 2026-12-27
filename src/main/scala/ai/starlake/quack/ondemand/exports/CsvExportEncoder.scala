@@ -19,6 +19,11 @@ import scala.jdk.CollectionConverters.*
   * `sum()` of an integer column is one), is never prefixed. A floating column's NaN and infinities
   * are text, so `-Infinity` is. Past `maxRows` rows it throws [[ExportLimitExceeded]] (decision 15)
   * before writing the batch that passes them.
+  *
+  * A row is text on the heap, several times over, before the sink counts it. So its floor
+  * (`RestResultEncoder.floorOf`: what its values take at least, read from their lengths) is judged
+  * first, before any cell is decoded: against the file's size limit, then against [[MaxRowMiB]],
+  * whatever that limit.
   */
 final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
   import CsvExportEncoder.*
@@ -34,13 +39,16 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
     val root = reader.getVectorSchemaRoot
     var rows = 0L
     while reader.loadNextBatch() do
-      val columns = RestResultEncoder
-        .batchCells(reader)
-        .zip(root.getFieldVectors.asScala.toVector.map(numeric))
-      val n = root.getRowCount
+      val vectors = root.getFieldVectors.asScala.toVector
+      val columns = RestResultEncoder.batchCells(reader).zip(vectors.map(numeric))
+      val floors  = vectors.map(RestResultEncoder.floorOf)
+      val n       = root.getRowCount
       maxRows.foreach(m => if rows + n > m then throw ExportLimitExceeded.tooManyRows(m))
       var i = 0
       while i < n do
+        val floor = floors.foldLeft(0L)((acc, f) => acc + f(i))
+        sink.admit(floor)
+        if floor > (MaxRowMiB << 20) then throw ExportLimitExceeded.rowTooLarge(MaxRowMiB)
         sink.write(line(columns.map((encode, number) => cell(encode(i), number))))
         i += 1
       rows += n
@@ -60,6 +68,10 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
       case _ => RestResultEncoder.csvCell(j)
 
 object CsvExportEncoder:
+
+  /** The largest row a CSV export takes, in MiB of its values: Parquet has no such limit. */
+  private val MaxRowMiB: Long = 16
+
   private val Bom: Array[Byte]   = Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte)
   private val Formula: Set[Char] = Set('=', '+', '-', '@', '\t', '\r')
 
