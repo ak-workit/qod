@@ -358,7 +358,8 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     ok(roomy.start(carol, HeldSql))
     code(roomy.start(carol)) shouldBe "export_running"
     val described = descriptionOf(w, alice, "export_query")
-    ("export_running" :: refusals.map(_._1)).foreach(c => described should include(c))
+    ("export_running" :: "destination_not_allowed" :: refusals.map(_._1))
+      .foreach(c => described should include(c))
   }
 
   // ---------------------------------------------------------------- arguments
@@ -480,8 +481,9 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     w.exports.objects.completed.clear()
     linkError(None) shouldBe "file_gone"
     val said = descriptionOf(w, alice, "get_export")
-    said should include("file_gone: the file is no longer at location")
+    said should include("file_gone: the file is not at location")
     said should include("file_unreadable: ")
+    said should include("destination_not_allowed: ")
   }
 
   it should "give a tenant admin another user's job with neither a link nor an error (M2)" in {

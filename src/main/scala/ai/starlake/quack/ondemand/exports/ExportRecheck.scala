@@ -141,7 +141,8 @@ object ExportRecheck:
   )
   val AccountDisabled: ExportOutcome = ExportOutcome.failed(
     "account_disabled",
-    "the account that started the export is disabled; nothing was published"
+    "the account that started the export, or its tenant, is disabled or removed; nothing was " +
+      "published"
   )
   val PoolAccessLost: ExportOutcome = ExportOutcome.failed(
     "pool_access_lost",

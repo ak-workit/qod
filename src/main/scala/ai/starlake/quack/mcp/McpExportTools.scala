@@ -36,8 +36,10 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         "(you already have one: wait for its end or cancel_export it; if list_exports shows none " +
         "running, it was started elsewhere: try again later), too_many_exports (the server runs " +
         "as many as it may: try again later), destination_not_found (take a name from " +
-        "list_export_destinations), select_required (send one SELECT: no write, no batch, no " +
-        "COPY).",
+        "list_export_destinations), destination_not_allowed (the server's operator no longer " +
+        "allows that destination's store: take another), select_required (send one SELECT: no " +
+        "write, no batch, no COPY), store_unavailable (the export may have started all the " +
+        "same: look at list_exports before you start another).",
     inputSchema = objectSchema(
       required = List("database", "sql", "destination"),
       props = "database" -> strProp("Database (tenant-db) to query."),
@@ -84,9 +86,12 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         s"export normally publishes nothing, but $MayHaveFile Your own succeeded export carries " +
         "a download link (link, good until linkExpiresAt) when its destination gives them: " +
         "anyone holding the link can download the file, so hand it only to the user. linkError " +
-        "is the code of a link that could not be made. file_gone: the file is no longer at " +
-        "location. file_unreadable: the destination's keys could not read the file, or it is " +
-        "gone; give the user the location, as a tenant admin must check the keys. For any other, " +
+        "is the code of a link that could not be made. file_gone: the file is not at location: " +
+        "it was deleted, or the destination was pointed at another store. file_unreadable: the " +
+        "destination's keys could not read the file, or it is " +
+        "gone; give the user the location, as a tenant admin must check the keys. " +
+        "destination_not_allowed: the server's operator no longer allows the destination's " +
+        "store; give the user the location. For any other, " +
         "try once or twice more, then give the user the location. With neither link nor " +
         "linkError there is no link for you: the destination gives none or has changed, or this " +
         "token did not start the export; the file is at location. A tenant admin reads the " +
@@ -155,8 +160,9 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
     name = "list_export_destinations",
     description =
       "The export destinations of your tenant: each one's name (what export_query takes), its " +
-        "folder, its size limit in bytes when it has one, and how many seconds its download " +
-        "links last (linkSeconds, 0: no links). A tenant admin sets them up in the console or " +
+        "folder, the largest file it takes in bytes (maxBytes), and how many seconds its " +
+        "download links last (linkSeconds, 0: no links). A tenant admin sets them up in the " +
+        "console or " +
         "with the qod CLI, never here.",
     inputSchema = objectSchema(required = Nil),
     adminOnly = false,

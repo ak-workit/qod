@@ -150,7 +150,7 @@ final class ExportService(
     * [[prepare]], then a slot, then the user's one running export.
     */
   def submit(r: ExportRequester, req: ExportRequest): IO[Either[ExportError, ExportJob]] =
-    guarded("submit") {
+    guarded("submit", MaybeStarted) {
       IO.blocking(prepare(r, req)).flatMap {
         case Left(e)     => IO.pure(Left(e))
         case Right(task) =>
@@ -690,7 +690,7 @@ final class ExportService(
       write: => Either[ExportError, ExportDestination]
   ): IO[Either[ExportError, ExportDestination]] =
     IO.uncancelable { _ =>
-      guarded(action)(IO.blocking(write)).flatTap { r =>
+      guarded(action, MaybeWritten)(IO.blocking(write)).flatTap { r =>
         val (outcome, detail) = r match
           case Right(_)                              => ("ok", Map.empty[String, String])
           case Left(e) if e.kind == Kind.Unavailable => ("error", Map("reason" -> e.code))
@@ -704,14 +704,14 @@ final class ExportService(
     IO.blocking(record)
       .handleErrorWith(t => IO(log.error(s"an export was not audited: ${t.getClass.getName}")))
 
-  /** `io`, a failure of the control plane answered as [[StoreDown]]. Its text can name the server
-    * or quote a row, so the log has its class only.
+  /** `io`, a failure of the control plane answered as `down`. Its text can name the server or quote
+    * a row, so the log has its class only.
     */
-  private def guarded[A](what: String)(
+  private def guarded[A](what: String, down: ExportError = StoreDown)(
       io: IO[Either[ExportError, A]]
   ): IO[Either[ExportError, A]] =
     io.handleErrorWith(t =>
-      IO(log.error(s"export $what failed: ${t.getClass.getName}")).as(Left(StoreDown))
+      IO(log.error(s"export $what failed: ${t.getClass.getName}")).as(Left(down))
     )
 
 object ExportService:
@@ -779,8 +779,11 @@ object ExportService:
     "you already run an export: wait for its end or cancel it"
   )
   private val Finished = ExportError.conflict("export_finished", "the export has already ended")
-  private val FileGone =
-    ExportError.conflict("file_gone", "the file is no longer at the export's location")
+  private val FileGone = ExportError.conflict(
+    "file_gone",
+    "the file is not at the export's location: it was deleted, or the destination was pointed at " +
+      "another store"
+  )
   private val JobNotFound         = ExportError.notFound("export_not_found", "no such export")
   private val DestinationNotFound = ExportError.notFound(
     "destination_not_found",
@@ -789,6 +792,16 @@ object ExportService:
   private val StoreDown = ExportError.unavailable(
     "store_unavailable",
     "the control plane could not be read or written; try again"
+  )
+
+  /** [[StoreDown]] of a write: its commit may have landed though its answer was lost. */
+  private val MaybeStarted = StoreDown.copy(message =
+    "the control plane could not be read or written, and the export may have started all the " +
+      "same: look at your exports before you try again"
+  )
+  private val MaybeWritten = StoreDown.copy(message =
+    "the control plane could not be read or written, and the change may be done all the same: " +
+      "look at the destinations before you try again"
   )
 
   private val StoreClientFailed = ExportError.unavailable(

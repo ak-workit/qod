@@ -1130,11 +1130,23 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       "removeDestination" -> s.removeDestination(actor, "acme", "finance")
     )
     val (answers, lines) = LogCapture.logged(classOf[ExportService].getName)(
-      calls.map((what, io) => what -> ended(io).left.toOption.map(e => (e.kind, e.code)))
+      calls.map((what, io) => what -> ended(io).left.getOrElse(fail(s"$what answered")))
     )
-    answers shouldBe calls.map((what, _) =>
-      what -> Some((ExportError.Kind.Unavailable, "store_unavailable"))
+    // The commit of a write can be lost after it landed.
+    val lookAt = Map(
+      "submit"            -> "your exports",
+      "addDestination"    -> "the destinations",
+      "updateDestination" -> "the destinations",
+      "removeDestination" -> "the destinations"
     )
+    answers.foreach { (what, e) =>
+      withClue(s"$what: $e: ") {
+        (e.kind, e.code) shouldBe ((ExportError.Kind.Unavailable, "store_unavailable"))
+        lookAt.get(what) match
+          case Some(list) => e.message should endWith(s"look at $list before you try again")
+          case None       => e.message should endWith("; try again")
+      }
+    }
     lines.size shouldBe calls.size
     all(lines.map(_.getFormattedMessage)) should (include("java.sql.SQLException") and
       not include "pg.internal")

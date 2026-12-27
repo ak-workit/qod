@@ -44,9 +44,11 @@ object ExportEndpoints:
           "tenant_user_required: only a user of a tenant exports. 403 not_permitted: your token " +
           "does not reach the database or the pool, or its tools do not list export_query. 403 " +
           "no_pool_access: you may not use the pool. 404 pool_not_found. 404 " +
-          "destination_not_found. 409 export_running: you already run one, wait for its end or " +
-          "cancel it. 429 too_many_exports, 503 authz_unavailable, 503 store_unavailable and " +
-          "503 manager_stopping: nothing was started, try again."
+          "destination_not_found. 409 destination_not_allowed: the operator no longer allows " +
+          "that destination's store. 409 export_running: you already run one, wait for its end " +
+          "or cancel it. 429 too_many_exports, 503 authz_unavailable and 503 manager_stopping: " +
+          "nothing was started, try again. 503 store_unavailable: the export may have started " +
+          "all the same, look at your exports before you try again."
       )
       .in(jsonBody[ExportStartRequest])
       .in(authToken)
@@ -60,7 +62,9 @@ object ExportEndpoints:
           "or one of a tenant you administer. `status` is running, succeeded, failed, cancelled " +
           "or killed, and `errorCode` and `error` say why one did not succeed. A failed or " +
           "cancelled export normally publishes nothing, but with `errorCode` publish_unknown or " +
-          "replica_lost the file may be at `location`: check there before you export again. A " +
+          "replica_lost the file may be at `location`: check there before you export again. " +
+          "`errorCode` too_large: the file would pass its size limit, or one row of a CSV " +
+          "export holds more than 16 MiB, the most it takes: export it as Parquet. A " +
           "token limited to some data reads only the exports it started itself. 404 " +
           "export_not_found: there is none, or it is not yours to read. 503 store_unavailable: " +
           "try again."
@@ -109,8 +113,11 @@ object ExportEndpoints:
           "the user who started an export gets one. 404 export_not_found. 409 " +
           "export_not_published: the export did not succeed, or not yet. 409 links_off: the " +
           "destination gives no links; read the file at the export's `location`. 409 " +
-          "destination_changed: the destination was removed or moved since. 409 file_gone: the " +
-          "file is no longer at the export's location. 409 file_unreadable: the destination's " +
+          "destination_changed: the destination was removed or moved since. 409 " +
+          "destination_not_allowed: the operator no longer allows the destination's store; read " +
+          "the file at the export's `location`. 409 file_gone: the file is not at the export's " +
+          "location: it was deleted, or the destination was pointed at another store. 409 " +
+          "file_unreadable: the destination's " +
           "keys could not read the file, or it is gone. 503 store_failed or store_unavailable: " +
           "try again."
       )
@@ -127,7 +134,9 @@ object ExportEndpoints:
     base.post
       .in("export" / "destinations")
       .description(
-        "The export destinations of your own tenant, by name. `accessKeyId` and `createdBy` are " +
+        "The export destinations of your own tenant, by name. `maxBytes` and `linkSeconds` are " +
+          "the limits as they apply now: the destination's own, or the manager's where they are " +
+          "lower. `accessKeyId` and `createdBy` are " +
           "always left empty here: they are for the tenant's administrators, on " +
           "/api/tenant/export-destination/list. 503 store_unavailable: try again."
       )
@@ -145,7 +154,9 @@ object ExportEndpoints:
       .in("tenant" / "export-destination" / "list")
       .description(
         "The export destinations of a tenant you administer, with their key ids. The secret is " +
-          "never answered: `secretSet` says that one is stored. 403 tenant_forbidden: you do not " +
+          "never answered: `secretSet` says that one is stored. `maxBytes` and `linkSeconds` " +
+          "are the destination's own, as stored; the manager's limits apply on top. 403 " +
+          "tenant_forbidden: you do not " +
           "administer that tenant. 404 tenant_not_found. 503 store_unavailable: try again."
       )
       .in(jsonBody[TenantExportDestinationListRequest])
@@ -169,8 +180,9 @@ object ExportEndpoints:
           "folder. 400 managed_bucket: the folder lies in the server's own storage. 403 " +
           "tenant_forbidden: you do not administer that tenant. 404 tenant_not_found. 409 " +
           "destination_exists. 409 too_many_destinations. 409 data_path_taken: the folder lies " +
-          "at, under or above a database's data folder. 503 deny_set_unavailable, store_failed " +
-          "and store_unavailable: nothing was added, try again."
+          "at, under or above a database's data folder. 503 deny_set_unavailable and " +
+          "store_failed: nothing was added, try again. 503 store_unavailable: the destination " +
+          "may have been added all the same, look at the list before you try again."
       )
       .in(jsonBody[TenantExportDestinationAddRequest])
       .in(authToken)
@@ -195,8 +207,9 @@ object ExportEndpoints:
           "403 tenant_forbidden: you do not administer that tenant. 404 " +
           "tenant_not_found. 404 destination_not_found. 409 destination_changed: someone else " +
           "changed it meanwhile, read it again and retry. 409 data_path_taken: the folder lies " +
-          "at, under or above a database's data folder. 503 deny_set_unavailable, store_failed " +
-          "and store_unavailable: nothing was changed, try again."
+          "at, under or above a database's data folder. 503 deny_set_unavailable and " +
+          "store_failed: nothing was changed, try again. 503 store_unavailable: the change may " +
+          "be done all the same, look at the list before you try again."
       )
       .in(jsonBody[TenantExportDestinationUpdateRequest])
       .in(authToken)
@@ -215,7 +228,8 @@ object ExportEndpoints:
           "already written stay in the bucket, and get no download link any more; an export still " +
           "running there publishes nothing, unless it was already completing. 403 " +
           "tenant_forbidden: you do not administer that tenant. 404 tenant_not_found. 404 " +
-          "destination_not_found. 503 store_unavailable: try again."
+          "destination_not_found. 503 store_unavailable: the destination may be removed all the " +
+          "same, look at the list before you try again."
       )
       .in(jsonBody[TenantExportDestinationRemoveRequest])
       .in(authToken)
