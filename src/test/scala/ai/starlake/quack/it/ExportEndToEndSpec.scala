@@ -159,6 +159,22 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     )
     Token(field(made, "id"), field(made, "token"))
 
+  /** A destination of acme's, the folder `folder` of the bucket. */
+  private def destination(name: String, folder: String): Unit =
+    stack.post(
+      "/api/tenant/export-destination/add",
+      obj(
+        "tenant"          -> s(Acme),
+        "name"            -> s(name),
+        "location"        -> s(s"s3://$Bucket/$folder/"),
+        "accessKeyId"     -> s(WeedStore.Key),
+        "secretAccessKey" -> s(WeedStore.Secret),
+        "endpoint"        -> s(weed.endpoint),
+        "region"          -> s("us-east-1"),
+        "urlStyle"        -> s("path")
+      )
+    )
+
   private def provision(): Unit =
     stack.post(
       "/api/tenant/create",
@@ -223,19 +239,7 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         "groups"   -> Json.arr(s("qod_all_pools"))
       )
     )
-    stack.post(
-      "/api/tenant/export-destination/add",
-      obj(
-        "tenant"          -> s(Acme),
-        "name"            -> s("out"),
-        "location"        -> s(s"s3://$Bucket/$Acme/"),
-        "accessKeyId"     -> s(WeedStore.Key),
-        "secretAccessKey" -> s(WeedStore.Secret),
-        "endpoint"        -> s(weed.endpoint),
-        "region"          -> s("us-east-1"),
-        "urlStyle"        -> s("path")
-      )
-    )
+    destination("out", Acme)
     session = stack.login(Some(Acme), "alice", Pw)
     token = mint("export-ro")
 
@@ -245,24 +249,38 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       sql: String,
       as: String = token.value,
       database: String = lakeDb,
-      format: String = "csv"
+      format: String = "csv",
+      destination: String = "out"
   ): (Int, Json) =
     val (status, body) = stack.postStatus(
       "/api/export/start",
       obj(
         "database"    -> s(database),
         "sql"         -> s(sql),
-        "destination" -> s("out"),
+        "destination" -> s(destination),
         "format"      -> s(format)
       ),
       token = as
     )
     (status, parse(body).getOrElse(Json.Null))
 
-  private def started(sql: String, as: String = token.value, format: String = "csv"): String =
-    val (status, body) = start(sql, as, format = format)
+  private def started(
+      sql: String,
+      as: String = token.value,
+      format: String = "csv",
+      destination: String = "out"
+  ): String =
+    val (status, body) = start(sql, as, format = format, destination = destination)
     withClue(s"$body: ")(status shouldBe 200)
     field(body, "job", "id")
+
+  /** Runs `act` while export `id` runs, which it still does after. */
+  private def whileRunning(id: String)(act: => Unit): Unit =
+    def status =
+      field(stack.post("/api/export/get", obj("id" -> s(id)), token = session), "job", "status")
+    status shouldBe "running"
+    act
+    status shouldBe "running"
 
   private def awaitEnd(id: String, as: String = session): Json =
     stack.await(s"export $id ended", 120.seconds) {
@@ -418,6 +436,43 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     // Published, so the last checks passed on the session the cookie stood for.
     withClue(s"$job: ")(field(job, "status") shouldBe "succeeded")
     job.hcursor.get[Long]("rows") shouldBe Right(5L)
+  }
+
+  it should "publish nothing once its session was logged out while it ran" in {
+    val before = published
+    val own    = stack.login(Some(Acme), "alice", Pw)
+    val id     = started(Outlasting, as = own)
+    whileRunning(id) {
+      stack.postStatus("/api/auth/logout", "{}", token = own)._1 shouldBe 200
+    }
+    val job = awaitEnd(id)
+    (field(job, "status"), field(job, "errorCode")) shouldBe (("failed", "credential_ended"))
+    nothingSince(before)
+  }
+
+  it should "publish nothing once its destination was moved while it ran" in {
+    val (from, to) = (s"$Acme-from", s"$Acme-to")
+    destination("moving", from)
+    val id = started(Outlasting, destination = "moving")
+    whileRunning(id) {
+      stack.post(
+        "/api/tenant/export-destination/update",
+        obj(
+          "tenant"          -> s(Acme),
+          "name"            -> s("moving"),
+          "location"        -> s(s"s3://$Bucket/$to/"),
+          "secretAccessKey" -> s(WeedStore.Secret)
+        )
+      )
+    }
+    val job = awaitEnd(id)
+    (field(job, "status"), field(job, "errorCode")) shouldBe (("failed", "destination_changed"))
+    List(from, to).foreach { folder =>
+      withClue(s"$folder: ") {
+        weed.keys(Bucket, s"$folder/") shouldBe Nil
+        weed.uploads(Bucket, s"$folder/") shouldBe Nil
+      }
+    }
   }
 
   it should "be out of reach of its owner's token of another database" in {
