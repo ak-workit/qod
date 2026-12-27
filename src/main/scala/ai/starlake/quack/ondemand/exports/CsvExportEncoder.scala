@@ -10,8 +10,15 @@ import org.apache.arrow.vector.complex.{
   StructVector,
   UnionVector
 }
+import org.apache.arrow.vector.dictionary.DictionaryProvider
 import org.apache.arrow.vector.ipc.ArrowReader
-import org.apache.arrow.vector.{Decimal256Vector, DecimalVector, FieldVector, ValueVector}
+import org.apache.arrow.vector.{
+  BaseIntVector,
+  Decimal256Vector,
+  DecimalVector,
+  FieldVector,
+  ValueVector
+}
 
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.CollectionConverters.*
@@ -29,11 +36,12 @@ import scala.jdk.CollectionConverters.*
   * before writing the batch that passes them.
   *
   * A row is text on the heap, several times over, before the sink counts it, and a nested value is
-  * a JSON value for each value it holds before it is text. So two measures of it, read from the
-  * vectors' lengths and offsets, are judged first, before any cell is decoded: how many nested
-  * values it holds, against [[MaxNestedValues]], then its floor (`RestResultEncoder.floorOf`: the
-  * bytes its text and binary values take at least), against the file's size limit and against
-  * [[MaxRowMiB]], whatever that limit.
+  * a JSON value for each value it holds before it is text. So two measures of it are judged first,
+  * before any cell is decoded: how many nested values it holds, against [[MaxNestedValues]], then
+  * the bytes it takes at least, against the file's size limit and against [[MaxRowMiB]], whatever
+  * that limit. Those are what its text and binary values take (`RestResultEncoder.floorOf`) and
+  * what it repeats: a struct's member names, a map's `key` and `value`, an ENUM's labels. What
+  * escaping and punctuation add is not counted.
   */
 final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
   import CsvExportEncoder.*
@@ -51,18 +59,18 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
     while reader.loadNextBatch() do
       val vectors = root.getFieldVectors.asScala.toVector
       val columns = RestResultEncoder.batchCells(reader).zip(vectors.map(numeric))
-      val nested  = vectors.flatMap(nestedOf)
-      val floors  = vectors.map(RestResultEncoder.floorOf)
+      val nested  = vectors.flatMap(NestedValues.of)
+      val bytes   = vectors.map(RestResultEncoder.floorOf) ++ vectors.flatMap(repeated(reader).of)
       val n       = root.getRowCount
       maxRows.foreach(m => if rows + n > m then throw ExportLimitExceeded.tooManyRows(m))
       var i = 0
       while i < n do
-        // Ahead of the floor, which walks every element of a list.
-        if nested.foldLeft(0L)((acc, f) => acc + f(i)) > MaxNestedValues then
+        // Ahead of the bytes, whose count can walk every nested value.
+        if sum(nested, i) > MaxNestedValues then
           throw ExportLimitExceeded.tooManyNested(MaxNestedValues)
-        val floor = floors.foldLeft(0L)((acc, f) => acc + f(i))
-        sink.admit(floor)
-        if floor > (MaxRowMiB << 20) then throw ExportLimitExceeded.rowTooLarge(MaxRowMiB)
+        val least = sum(bytes, i)
+        sink.admit(least)
+        if least > MaxRowBytes then throw ExportLimitExceeded.rowTooLarge(MaxRowMiB)
         sink.write(line(columns.map((encode, number) => cell(encode(i), number))))
         i += 1
       rows += n
@@ -84,7 +92,8 @@ final class CsvExportEncoder(spreadsheet: Boolean, maxRows: Option[Long]):
 object CsvExportEncoder:
 
   /** The largest row a CSV export takes, in MiB of its values: Parquet has no such limit. */
-  private val MaxRowMiB: Long = 16
+  private val MaxRowMiB: Long   = 16
+  private val MaxRowBytes: Long = MaxRowMiB << 20
 
   /** The most values the lists, structs and maps of a CSV export's row hold together, at any depth.
     */
@@ -102,52 +111,85 @@ object CsvExportEncoder:
       case _: DecimalVector | _: Decimal256Vector => true
       case _                                      => false)
 
-  /** How many values each row of `v` holds: a list its elements and theirs, a struct its members
-    * and theirs, a union, which is written as the member it holds, what that member does, a NULL
-    * none. None for a type that holds no other value.
+  /** A count over the values a row holds, from the vectors' offsets and types, before any value is
+    * decoded: `element` for each element of a list, `struct` of its members for each struct,
+    * `label` for each value of a dictionary column, which is how an ENUM arrives. A union counts
+    * what the member it holds does, as it is written as that member, and a NULL nothing. A list
+    * past `most` is counted no further.
     */
-  private def nestedOf(v: ValueVector): Option[Int => Long] =
-    val count: Option[Int => Long] =
-      if v.getField.getDictionary != null then None
-      else
-        v match
-          // MapVector is a ListVector of key/value structs.
-          case x: ListVector =>
-            val held = elementsOf(x.getDataVector)
-            Some(i => held(x.getElementStartIndex(i).toLong, x.getElementEndIndex(i).toLong))
-          case x: LargeListVector =>
-            val held = elementsOf(x.getDataVector)
-            Some(i => held(x.getElementStartIndex(i), x.getElementEndIndex(i)))
-          case x: FixedSizeListVector =>
-            val held = elementsOf(x.getDataVector)
-            val size = x.getListSize.toLong
-            Some(i => held(i * size, (i + 1) * size))
-          case x: StructVector =>
-            val members = x.getChildrenFromFields.asScala.toVector
-            val theirs  = members.flatMap(nestedOf)
-            Some(i => theirs.foldLeft(members.size.toLong)((acc, f) => acc + f(i)))
-          case x: UnionVector      => Some(i => nestedOf(x.getVector(i)).fold(0L)(_(i)))
-          case x: DenseUnionVector =>
-            Some(i =>
-              nestedOf(x.getVectorByType(x.getTypeId(i))).fold(0L)(count => count(x.getOffset(i)))
-            )
-          case _ => None
-    count.map(f => i => if v.isNull(i) then 0L else f(i))
+  private final class Count(
+      most: Long,
+      element: Long,
+      struct: Vector[FieldVector] => Long,
+      label: ValueVector => Option[Int => Long]
+  ):
+    /** The count of each row of `v`; None when it is always 0. */
+    def of(v: ValueVector): Option[Int => Long] =
+      val count: Option[Int => Long] =
+        if v.getField.getDictionary != null then label(v)
+        else
+          v match
+            // MapVector is a ListVector of structs, whose members DuckDB names `key` and `value`.
+            case x: ListVector =>
+              elements(x.getDataVector).map(in =>
+                i => in(x.getElementStartIndex(i).toLong, x.getElementEndIndex(i).toLong)
+              )
+            case x: LargeListVector =>
+              elements(x.getDataVector).map(in =>
+                i => in(x.getElementStartIndex(i), x.getElementEndIndex(i))
+              )
+            case x: FixedSizeListVector =>
+              val size = x.getListSize.toLong
+              elements(x.getDataVector).map(in => i => in(i * size, (i + 1) * size))
+            case x: StructVector =>
+              val members = x.getChildrenFromFields.asScala.toVector
+              val own     = struct(members)
+              val theirs  = members.flatMap(of)
+              Some(i => own + sum(theirs, i))
+            case x: UnionVector      => Some(i => of(x.getVector(i)).fold(0L)(_(i)))
+            case x: DenseUnionVector =>
+              Some(i => of(x.getVectorByType(x.getTypeId(i))).fold(0L)(_(x.getOffset(i))))
+            case _ => None
+      count.map(f => i => if v.isNull(i) then 0L else f(i))
 
-  /** The values the elements of `child` from one index until another are and hold. One subtraction
-    * when they hold no other; else each is asked, until the count passes [[MaxNestedValues]].
-    */
-  private def elementsOf(child: ValueVector): (Long, Long) => Long =
-    nestedOf(child) match
-      case None         => (from, until) => until - from
-      case Some(theirs) =>
-        (from, until) =>
-          var n = until - from
-          var j = from
-          while j < until && n <= MaxNestedValues do
-            n += theirs(j.toInt)
-            j += 1
-          n
+    /** The count of the elements of `child` from one index until another: one multiplication when
+      * they hold nothing that counts.
+      */
+    private def elements(child: ValueVector): Option[(Long, Long) => Long] =
+      of(child) match
+        case None         => Option.when(element > 0)((from, until) => (until - from) * element)
+        case Some(theirs) =>
+          Some { (from, until) =>
+            var n = (until - from) * element
+            var j = from
+            while j < until && n <= most do
+              n += theirs(j.toInt)
+              j += 1
+            n
+          }
+
+  /** How many values a row's lists, structs and maps hold. */
+  private val NestedValues =
+    new Count(MaxNestedValues, element = 1, struct = _.size.toLong, label = _ => None)
+
+  /** The bytes of what a row writes again for each value: member names and ENUM labels. */
+  private def repeated(dictionaries: DictionaryProvider) =
+    new Count(
+      MaxRowBytes,
+      element = 0,
+      struct = _.map(_.getField.getName.getBytes(UTF_8).length.toLong).sum,
+      label = {
+        case v: BaseIntVector =>
+          val length = RestResultEncoder.floorOf(
+            dictionaries.lookup(v.getField.getDictionary.getId).getVector
+          )
+          Some(i => length(v.getValueAsLong(i).toInt))
+        case _ => None
+      }
+    )
+
+  private def sum(counts: Vector[Int => Long], i: Int): Long =
+    counts.foldLeft(0L)((acc, f) => acc + f(i))
 
   private def line(cells: Seq[String]): Array[Byte] =
     cells.mkString("", ",", "\r\n").getBytes(UTF_8)

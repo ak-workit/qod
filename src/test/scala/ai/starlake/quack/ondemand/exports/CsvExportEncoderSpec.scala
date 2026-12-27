@@ -3,15 +3,18 @@ package ai.starlake.quack.ondemand.exports
 import ai.starlake.quack.edge.adapter.TestArrow
 import ai.starlake.quack.edge.rest.RestResultEncoder
 import org.apache.arrow.vector.complex.ListVector
+import org.apache.arrow.vector.dictionary.{Dictionary, DictionaryProvider}
+import org.apache.arrow.vector.dictionary.DictionaryProvider.MapDictionaryProvider
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType, Schema}
-import org.apache.arrow.vector.{FieldVector, TimeMicroVector, VarCharVector, VectorSchemaRoot}
+import org.apache.arrow.vector.{FieldVector, TimeMicroVector, VectorSchemaRoot}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.DateTimeException
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
@@ -148,11 +151,12 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     first.text shouldBe "i\r\n"
   }
 
-  /** `root` as a reader's one batch. */
-  private final class OneBatch(root: VectorSchemaRoot)
+  /** `root` as a reader's one batch, its ENUM labels in `dictionaries`. */
+  private final class OneBatch(root: VectorSchemaRoot, dictionaries: DictionaryProvider)
       extends ArrowReader(TestArrow.sharedAllocator):
     private var loaded                                 = false
     override def getVectorSchemaRoot: VectorSchemaRoot = root
+    override def lookup(id: Long): Dictionary          = dictionaries.lookup(id)
     override def loadNextBatch(): Boolean              =
       val first = !loaded
       loaded = true
@@ -162,29 +166,41 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     override protected def readSchema(): Schema    = root.getSchema
 
   /** What writing one row ends with, and the bytes the sink held by then: a TIME no clock has,
-    * which throws once it is decoded, then `cell`.
+    * which throws once it is decoded, then `cells`.
     */
-  private def ending(cell: FieldVector, maxBytes: Long): (Throwable, Long) =
+  private def ending(
+      cells: Seq[FieldVector],
+      maxBytes: Long,
+      dictionaries: DictionaryProvider = new MapDictionaryProvider()
+  ): (Throwable, Long) =
     val at = new TimeMicroVector("at", TestArrow.sharedAllocator)
     at.setSafe(0, -1L)
     at.setValueCount(1)
     val store = new FakeExportObjectStore
     val id    = store.start("k").getOrElse(fail("no upload"))
     val sink  = new MultipartSink(store, "k", id, maxBytes)
-    // One row, as `at` says: a root told its row count would fill `cell` up to it.
-    Using.resource(new VectorSchemaRoot(java.util.List.of(at, cell))) { root =>
+    // One row, as `at` says: a root told its row count would fill a cell up to it.
+    Using.resource(new VectorSchemaRoot((at +: cells).asJava)) { root =>
       val t = intercept[RuntimeException](
-        new CsvExportEncoder(false, None).write(new OneBatch(root), sink)
+        new CsvExportEncoder(false, None).write(new OneBatch(root, dictionaries), sink)
       )
       (t, sink.bytes)
     }
 
+  /** [[ending]] of the one row `sql` answers. */
+  private def ending(sql: String, maxBytes: Long): (Throwable, Long) =
+    Using.resource(TestArrow.readerFor(sql)) { reader =>
+      reader.loadNextBatch() shouldBe true
+      ending(reader.getVectorSchemaRoot.getFieldVectors.asScala.toSeq, maxBytes, reader)
+    }
+
   private def ending(length: Int, maxBytes: Long): (Throwable, Long) =
-    val text = new VarCharVector("s", TestArrow.sharedAllocator)
-    text.setSafe(0, Array.fill(length)('x'.toByte))
-    ending(text, maxBytes)
+    ending(s"SELECT repeat('x', $length) AS s", maxBytes)
 
   private val Header = "at,s\r\n".length.toLong
+
+  private val TooManyBytes =
+    "one row holds more than 16 MiB, the most a CSV export takes; export it as Parquet"
 
   it should "refuse a row past the file's size limit before it decodes a cell of it" in {
     // The control: a row within the limit is decoded, and its first cell throws.
@@ -200,8 +216,7 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     ending(most, maxBytes = 1L << 30)._1 shouldBe a[DateTimeException]
     val (t, held) = ending(most + 1, maxBytes = 1L << 30)
     t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
-    t.getMessage shouldBe
-      "one row holds more than 16 MiB, the most a CSV export takes; export it as Parquet"
+    t.getMessage shouldBe TooManyBytes
     held shouldBe Header
     // The file's own limit says so first when the row passes both.
     ending(most + 1, maxBytes = 100)._1.getMessage shouldBe
@@ -225,13 +240,13 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
 
   it should "refuse a row of more than 500,000 nested values, counted from the lists' offsets" in {
     List(500001, Int.MaxValue).foreach { length =>
-      val (t, held) = ending(integers(length, held = 0), maxBytes = 1L << 30)
+      val (t, held) = ending(Seq(integers(length, held = 0)), maxBytes = 1L << 30)
       t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
       t.getMessage shouldBe TooManyNested
       held shouldBe Header
     }
     // The control: a row at the limit is decoded, and its first cell throws.
-    ending(integers(500000, held = 500000), maxBytes = 1L << 30)._1 shouldBe
+    ending(Seq(integers(500000, held = 500000)), maxBytes = 1L << 30)._1 shouldBe
       a[DateTimeException]
   }
 
@@ -260,7 +275,38 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     rows.zipWithIndex.foreach { (sql, k) =>
       withClue(s"row $k: ") {
         csv(sql(500000))._1 shouldBe 1
-        intercept[ExportLimitExceeded](csv(sql(500001))).getMessage shouldBe TooManyNested
+        ending(sql(500001), maxBytes = 1L << 30)._1.getMessage shouldBe TooManyNested
+      }
+    }
+  }
+
+  it should "count in a row's 16 MiB what the row repeats" in {
+    val most = 16 << 20
+    val long = "n" * 1024
+    // Each row holds `n` bytes, and one more is refused before a cell of it is decoded.
+    val rows = List[(Int, Int => String)](
+      // A struct's member names, for each struct.
+      1024 -> (n => s"SELECT list({'$long': i}) AS a FROM range(${n / 1024}) t(i)"),
+      // An ENUM's label, for each value that shows it.
+      1024 -> (n => s"SELECT list('$long'::ENUM('$long')) AS a FROM range(${n / 1024})"),
+      1    -> (n => s"SELECT '$long'::ENUM('$long') AS a, repeat('x', ${n - 1024}) AS b"),
+      // A map's key and value, for each entry.
+      1 -> (n => s"SELECT map(range(1000), range(1000)) AS a, repeat('x', ${n - 8000}) AS b"),
+      // Names at any depth, in UTF-8. A NULL struct writes none.
+      1 -> (n =>
+        s"SELECT [{'ab': {'cd\u00e9': 1}}, {'ab': NULL}, NULL] AS a, repeat('x', ${n - 8}) AS b"
+      )
+    )
+    rows.zipWithIndex.foreach { case ((step, sql), k) =>
+      withClue(s"row $k: ") {
+        csv(sql(most))._1 shouldBe 1
+        ending(sql(most), maxBytes = 1L << 30)._1 shouldBe a[DateTimeException]
+        val t = ending(sql(most + step), maxBytes = 1L << 30)._1
+        t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
+        t.getMessage shouldBe TooManyBytes
+        // The file's own limit counts them too.
+        ending(sql(most), maxBytes = most)._1.getMessage shouldBe
+          ExportLimitExceeded.tooLarge(most).getMessage
       }
     }
   }
