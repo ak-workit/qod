@@ -2,6 +2,8 @@ package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.model.{FederatedSecret, UserS3CredentialRules}
 
+import java.nio.charset.StandardCharsets
+
 /** What a tenant's export destination may be (issue 495, decision 6), checked on every write.
   * Location, keys, region, URL style and the endpoint allowlist are a user S3 credential's rules
   * ([[UserS3CredentialRules]]); a destination is also never a bucket's root, never QoD's managed
@@ -17,6 +19,11 @@ object ExportDestinationRules:
   private val LocationRefusal =
     "invalid_location" -> ("a destination is s3://<bucket>/<folder>/: a lowercase bucket, whole " +
       "path segments, no empty, '.' or '..' segment, and no '%', '?', '#', '\\' or glob character")
+
+  /** The longest folder under which every key an export can make fits the 1024 bytes S3 takes. */
+  private val MaxFolderBytes = 1024 - ExportNaming.MaxKeyUnderFolder
+
+  private def utf8Length(s: String): Int = s.getBytes(StandardCharsets.UTF_8).length
 
   final case class Input(
       name: String,
@@ -100,6 +107,12 @@ object ExportDestinationRules:
         (),
         "invalid_location" -> ("a destination is a folder of a bucket, never the bucket's root: " +
           "s3://<bucket>/<folder>/")
+      )
+      _ <- Either.cond(
+        utf8Length(s3.scope.stripPrefix("s3://").dropWhile(_ != '/').drop(1)) <= MaxFolderBytes,
+        (),
+        "invalid_location" -> (s"a destination's folder holds at most $MaxFolderBytes bytes: " +
+          "with an export's own folder and file name, S3 takes no longer key")
       )
       _ <- Either.cond(
         !inManagedBucket(s3.scope, limits),

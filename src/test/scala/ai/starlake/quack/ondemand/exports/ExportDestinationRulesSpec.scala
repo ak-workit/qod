@@ -3,6 +3,8 @@ package ai.starlake.quack.ondemand.exports
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.time.Instant
+
 class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
   import ExportDestinationRules.*
 
@@ -56,6 +58,24 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
     ).foreach(l =>
       validate(in(location = l), limits).left.map(_._1) shouldBe Left("invalid_location")
     )
+
+  it should "refuse a folder too long for an export's key to fit under it" in {
+    // The longest key: the folder, the most a user's folder takes, and the file's name.
+    def keyUnder(folder: String): String =
+      val a = validate(in(location = s"s3://exports/$folder/"), limits).toOption.get
+      val d = destinationOf(a)
+      ExportNaming
+        .location(d, "u" * 2000, Instant.EPOCH, ExportJob.newId(), ExportFormat.Parquet)
+        .stripPrefix("s3://exports/")
+    def bytes(s: String) = s.getBytes("UTF-8").length
+    bytes(keyUnder("x")) should be < 1024
+    // S3 counts bytes: two per letter here.
+    val longest = "é" * ((1024 - bytes(keyUnder("x")) + 1) / 2)
+    bytes(keyUnder(longest)) should (be <= 1024 and be >= 1023)
+    val refused = validate(in(location = s"s3://exports/${longest}é/"), limits)
+    refused.left.map(_._1) shouldBe Left("invalid_location")
+    refused.left.toOption.get._2 should include("bytes")
+  }
 
   it should "refuse the managed storage bucket" in {
     validate(in(location = "s3://qod-managed/exports/"), limits).left.map(_._1) shouldBe

@@ -175,14 +175,22 @@ object ExportOutcome:
 
 /** Object names (decision 8): `<prefix><user>/<UTC time>-<id8>.<extension>`. The caller never
   * chooses the key. A user name keeps ASCII letters, digits, `.`, `_`, `@` and `-`; anything else
-  * reads `_`, and a name that would read as `.` or `..` is `_`.
+  * reads `_`, a name that would read as `.` or `..` is `_`, and a longer one than `MaxUserSegment`
+  * is cut: a user name has no limit of its own, and a key has.
   */
 object ExportNaming:
   private val Stamp =
     DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
 
+  private val MaxUserSegment = 255
+
+  /** The most characters, ASCII all of them, that a key holds after its destination's folder. */
+  val MaxKeyUnderFolder: Int =
+    MaxUserSegment + "/20260101T000000Z-01234567.".length +
+      ExportFormat.values.map(_.extension.length).max
+
   def userSegment(username: String): String =
-    val kept = username.map { c =>
+    val kept = username.take(MaxUserSegment).map { c =>
       if (c < 128 && c.isLetterOrDigit) || "._@-".indexOf(c) >= 0 then c else '_'
     }
     if kept.isEmpty || kept == "." || kept == ".." then "_" else kept
