@@ -62,6 +62,11 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/database/create"              -> "create_database",
     "POST /api/database/delete"              -> "delete_database",
     "POST /api/database/update"              -> "update_database",
+    "POST /api/export/cancel"                -> "cancel_export",
+    "POST /api/export/destinations"          -> "list_export_destinations",
+    "POST /api/export/get"                   -> "get_export",
+    "POST /api/export/list"                  -> "list_exports",
+    "POST /api/export/start"                 -> "export_query",
     "POST /api/group/create"                 -> "create_group",
     "POST /api/group/delete"                 -> "delete_group",
     "POST /api/maintenance/policy/delete"    -> "delete_maintenance_policy",
@@ -147,11 +152,13 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     "POST /api/tenant/setPatMaxTtl", // token lifetime policy: REST, CLI and the console only
     "POST /api/tenant/workload/", // workload identity: REST, CLI and console only (spec 2026-12-15)
     "POST /api/fleet/",           // fleet servers are operator infrastructure, no agent tool
-    "POST /api/internal/",      // node-to-manager calls (CredentialsRoute, DecideRoute), never REST
-    "POST /api/platform/",      // platform staff roles: REST, CLI and the console only (issue #274)
-    "POST /api/profile/s3/add", // a secret must not pass through an agent (decision 23)
-    "POST /api/user/s3/",       // an admin's view of a user's S3 credentials: REST, CLI and UI
-    "POST /api/profile/apps/",  // OAuth grants of MCP: REST, CLI and the console only (Q16)
+    "POST /api/internal/",   // node-to-manager calls (CredentialsRoute, DecideRoute), never REST
+    "POST /api/platform/",   // platform staff roles: REST, CLI and the console only (issue #274)
+    "POST /api/export/link", // get_export carries the owner's link; a separate tool adds nothing
+    "POST /api/tenant/export-destination/", // a destination's keys never pass through an agent
+    "POST /api/profile/s3/add",             // a secret must not pass through an agent (decision 23)
+    "POST /api/user/s3/",      // an admin's view of a user's S3 credentials: REST, CLI and UI
+    "POST /api/profile/apps/", // OAuth grants of MCP: REST, CLI and the console only (Q16)
     "POST /api/user/apps/",
     "POST /api/user/pat/", // an admin's view of a user's tokens: REST, CLI and console only
     "POST /api/tenant/setMcpOAuth",

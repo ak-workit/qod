@@ -182,7 +182,7 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
       }
     }
 
-  it should "be refused its S3 credentials, profile pools, usage, statements and undrop" in
+  it should "be refused its S3 credentials, profile pools, usage, statements, undrop and exports" in
     withHarness() { h =>
       val staff   = h.staffSession(StaffName, StaffPerms)
       val refused = ManagerServer.ProfileApiPaths -- ManagerServer.StaffProfilePaths
@@ -197,7 +197,13 @@ class StaffGuardSpec extends AnyFlatSpec with Matchers with SecurityHttpHelpers:
         "/api/profile/recoverable",
         "/api/profile/undrop",
         "/api/profile/apps/list",
-        "/api/profile/apps/revoke"
+        "/api/profile/apps/revoke",
+        "/api/export/start",
+        "/api/export/get",
+        "/api/export/list",
+        "/api/export/cancel",
+        "/api/export/link",
+        "/api/export/destinations"
       )
       for path <- refused do
         val r = call(h, path, Some(staff))

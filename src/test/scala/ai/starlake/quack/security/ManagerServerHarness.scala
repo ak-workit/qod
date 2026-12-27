@@ -482,7 +482,11 @@ object ManagerServerHarness:
       managedStore: Option[ManagedObjectStoreConfig] = None,
       // Builds the workload identity handlers (tenant/workload/*) from this harness's own
       // supervisor, the way Main builds them. None leaves those routes unmounted.
-      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None
+      workloadIdentityOf: Option[PoolSupervisor => WorkloadIdentityHandlers] = None,
+      // Builds the query export handlers (export/*, tenant/export-destination/*) from this harness's
+      // own supervisor, credential resolver and audit recorder, the way Main builds them. None
+      // leaves those routes unmounted.
+      exportsOf: Option[(PoolSupervisor, RestCaller, AuditRecorder) => ExportHandlers] = None
   ): Harness =
     // MCP admits an OAuth access token through McpCredentials.live, which needs the PAT
     // authenticator too: an authenticator without one would be dropped without a word.
@@ -1048,6 +1052,7 @@ object ManagerServerHarness:
       tenantLocations = Some(tenantLocationHandlers),
       workloadIdentity = workloadIdentityOf.map(_(sup)),
       s3Credentials = Some(s3CredentialHandlers),
+      exports = exportsOf.map(_(sup, restCaller, audit)),
       oauthGrants = oauthGrantHandlers,
       mcpOAuthIssuer = mcpOAuth.map(_.issuer),
       staffPrincipal = sup.staffPrincipal,

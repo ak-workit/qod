@@ -5,7 +5,7 @@ import ai.starlake.quack.RestLimitsConfig
 import ai.starlake.quack.edge.{BoundedBody, ConnectionBudget}
 import ai.starlake.quack.model.{Pool, RoleDistribution, TenantDb, TenantDbKind}
 import ai.starlake.quack.observability.metrics.MetricsEndpoint
-import ai.starlake.quack.ondemand.api.{BranchHandlers, ExecCaller}
+import ai.starlake.quack.ondemand.api.{BranchHandlers, ExecCaller, ExportHandlers}
 import ai.starlake.quack.ondemand.branch.{
   BranchService,
   ChangeCounter,
@@ -14,7 +14,9 @@ import ai.starlake.quack.ondemand.branch.{
   ZeroRowsMergeExecutor
 }
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
+import ai.starlake.quack.ondemand.exports.{ExportAudit, TestExports}
 import ai.starlake.quack.ondemand.state.PoolPermission
+import ai.starlake.quack.ondemand.telemetry.AuditRecorder
 import cats.effect.IO
 import io.circe.parser._
 import io.micrometer.prometheusmetrics.{PrometheusConfig, PrometheusMeterRegistry}
@@ -359,6 +361,88 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
       su.body() should not include "bob-sekr3t"
       post(h.httpClient, s"${h.baseUrl}/api/profile/s3/list", "{}").statusCode() shouldBe 401
     finally h.shutdown()
+  }
+
+  it should "let a profile session run its own exports, and keep a tenant's destinations to admins" in {
+    val fix     = SecurityFixtures.freshStore()
+    val exports = new TestExports(ExportAudit.over(AuditRecorder.noop))
+    val h       = ManagerServerHarness.boot(
+      fix.store,
+      exportsOf = Some((sup, callers, audit) =>
+        new ExportHandlers(exports.service, callers, sup, identity, audit)
+      )
+    )
+    def call(path: String, body: String, session: Option[String]) =
+      post(h.httpClient, s"${h.baseUrl}$path", body, apiKey = session)
+    def answered(path: String, body: String, session: String): io.circe.Json =
+      val r = call(path, body, Some(session))
+      withClue(s"$path body: ${r.body()}")(r.statusCode() shouldBe 200)
+      parse(r.body()).toOption.get
+    try
+      val tenant = Some(SecurityFixtures.TenantId)
+      val bob    =
+        h.mintToken(SecurityFixtures.BobUsername, SecurityFixtures.BobPassword, tenant = tenant)
+      val admin =
+        h.mintToken(SecurityFixtures.AliceUsername, SecurityFixtures.AlicePassword, tenant = tenant)
+      val named = s"""{"tenant":"${SecurityFixtures.TenantId}","name":"finance"}"""
+      // The add comes first and the remove last, as the admin below calls them in this order.
+      val managed = List(
+        "/api/tenant/export-destination/add" ->
+          s"""{"tenant":"${SecurityFixtures.TenantId}","name":"finance","""
+            .concat(
+              """"location":"s3://exports/finance/","accessKeyId":"AKIAEXP","""
+            )
+            .concat(""""secretAccessKey":"exp-sekr3t"}"""),
+        "/api/tenant/export-destination/list"   -> s"""{"tenant":"${SecurityFixtures.TenantId}"}""",
+        "/api/tenant/export-destination/update" -> named,
+        "/api/tenant/export-destination/remove" -> named
+      )
+      for (path, body) <- managed do
+        val denied = call(path, body, Some(bob))
+        withClue(s"$path (tenant user) body: ${denied.body()}") {
+          denied.statusCode() shouldBe 403
+          errorCode(denied.body()) should contain("admin_required")
+        }
+        call(path, body, None).statusCode() shouldBe 401
+      for (path, body) <- managed.init do
+        answered(path, body, admin).noSpaces should not include "exp-sekr3t"
+
+      val offered = answered("/api/export/destinations", "{}", bob).hcursor
+        .downField("destinations")
+        .downArray
+      offered.get[String]("name") shouldBe Right("finance")
+      offered.get[Option[String]]("accessKeyId") shouldBe Right(None)
+      val id = answered(
+        "/api/export/start",
+        """{"database":"acme_main","sql":"SELECT 1 AS x","destination":"finance"}""",
+        bob
+      ).hcursor.downField("job").get[String]("id").toOption.get
+      val key  = exports.awaitEnd(id).key
+      val byId = s"""{"id":"$id"}"""
+      answered("/api/export/get", byId, bob).hcursor
+        .downField("job")
+        .get[String]("status") shouldBe Right("succeeded")
+      answered("/api/export/list", "{}", bob).hcursor
+        .downField("exports")
+        .downArray
+        .get[String]("id") shouldBe Right(id)
+      answered("/api/export/link", byId, bob).hcursor.get[String]("url") shouldBe
+        Right(s"https://fake.invalid/$key?expires=900")
+      val cancelled = call("/api/export/cancel", byId, Some(bob))
+      (cancelled.statusCode(), errorCode(cancelled.body())) shouldBe ((
+        409,
+        Some("export_finished")
+      ))
+      for route <- List("start", "get", "list", "cancel", "link", "destinations") do
+        call(s"/api/export/$route", byId, None).statusCode() shouldBe 401
+        // Whole segments: the router would see one, which no route of the core is.
+        errorCode(call(s"/api/export%2F$route", byId, Some(bob)).body()) should
+          contain("admin_required")
+      val (last, body) = managed.last
+      answered(last, body, admin)
+    finally
+      h.shutdown()
+      exports.close()
   }
 
   it should "refuse a call to /api/internal/ on the REST port" in {

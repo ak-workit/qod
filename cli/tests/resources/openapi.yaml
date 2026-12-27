@@ -5848,6 +5848,288 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/export/cancel:
+    post:
+      description: 'Ask for the end of your own running export. It answers the export
+        as it stands, which may still be running for a few seconds; a cancelled export
+        publishes no file. `sqlTruncated` is always false here. 403 owner_only: another
+        user started it. 404 export_not_found: there is none, or it is not yours to
+        read. 409 export_finished: it has already ended. 503 store_unavailable: try
+        again.'
+      operationId: postApiExportCancel
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportIdRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJobResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/destinations:
+    post:
+      description: 'The export destinations of your own tenant, by name. No key is
+        shown: `accessKeyId` is left empty. 503 store_unavailable: try again.'
+      operationId: postApiExportDestinations
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportDestinationsRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportDestinationListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/get:
+    post:
+      description: 'One export, with its whole statement (`sqlTruncated` is always
+        false here): your own, or one of a tenant you administer. `status` is running,
+        succeeded, failed, cancelled or killed, and `errorCode` and `error` say why
+        one did not succeed. A token limited to some data reads only the exports it
+        started itself. 404 export_not_found: there is none, or it is not yours to
+        read. 503 store_unavailable: try again.'
+      operationId: postApiExportGet
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportIdRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJobResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/link:
+    post:
+      description: 'A download link to the file of your own export that succeeded.
+        Anyone holding the link downloads the file until `expiresAt`, so treat it
+        as a password. 403 owner_only: only the user who started an export gets one.
+        404 export_not_found. 409 export_not_published: the export did not succeed,
+        or not yet. 409 links_off: the destination gives no links; read the file at
+        the export''s `location`. 409 destination_changed: the destination was removed
+        or moved since. 503 store_failed or store_unavailable: try again.'
+      operationId: postApiExportLink
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportIdRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportLinkResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/list:
+    post:
+      description: 'Your own exports, newest first; with `tenant` (its id), every
+        export of a tenant you administer. `limit` is 1 to 200, 50 by default. A long
+        statement is cut to its start and marked with `sqlTruncated`: /api/export/get
+        answers it whole. A token limited to some data lists only the exports it started
+        itself. `enabled` says whether exports are on. 403 tenant_forbidden: you do
+        not administer that tenant. 404 tenant_not_found. 503 store_unavailable: try
+        again.'
+      operationId: postApiExportList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/export/start:
+    post:
+      description: 'Run one SELECT as yourself, with your grants, column masks and
+        row policies, and write its result as one CSV or Parquet file to one of your
+        tenant''s export destinations. Answers at once with the running export; read
+        how it ended with /api/export/get. The statement holds at most 100,000 characters,
+        and you run one export at a time. `pool` may be left out. `spreadsheet` applies
+        to CSV: the file then opens in a spreadsheet as text that runs no formula.
+        400 select_required: the statement is not one SELECT. 400 sql_too_long. 400
+        invalid_format. 400 export_disabled: exports are off. 403 tenant_user_required:
+        only a user of a tenant exports. 403 not_permitted: your token does not reach
+        the database or the pool, or its tools do not list export_query. 403 no_pool_access:
+        you may not use the pool. 404 pool_not_found. 404 destination_not_found. 409
+        export_running: you already run one, wait for its end or cancel it. 429 too_many_exports,
+        503 authz_unavailable, 503 store_unavailable and 503 manager_stopping: nothing
+        was started, try again.'
+      operationId: postApiExportStart
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportStartRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJobResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/fleet/heartbeat:
     post:
       operationId: postApiFleetHeartbeat
@@ -8064,6 +8346,196 @@ paths:
       responses:
         '200':
           description: ''
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/export-destination/add:
+    post:
+      description: 'Add an export destination to a tenant you administer: a folder
+        s3://<bucket>/<folder>/ and keys that may write there, and read there for
+        download links. The keys are tried at once by starting an upload and dropping
+        it. `linkSeconds` is how long a download link lives, 0 for no links; `maxBytes`
+        is the largest file. The secret is write-only. 400 destination_unreachable:
+        the keys could not write under the folder. 400 managed_bucket: the folder
+        lies in the server''s own storage. 403 tenant_forbidden: you do not administer
+        that tenant. 404 tenant_not_found. 409 destination_exists. 409 too_many_destinations.
+        409 data_path_taken: the folder lies at, under or above a database''s data
+        folder. 503 deny_set_unavailable, store_failed and store_unavailable: nothing
+        was added, try again.'
+      operationId: postApiTenantExport-destinationAdd
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantExportDestinationAddRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportDestinationDto'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/export-destination/list:
+    post:
+      description: 'The export destinations of a tenant you administer, with their
+        key ids. The secret is never answered: `secretSet` says that one is stored.
+        403 tenant_forbidden: you do not administer that tenant. 404 tenant_not_found.
+        503 store_unavailable: try again.'
+      operationId: postApiTenantExport-destinationList
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantExportDestinationListRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportDestinationListResponse'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/export-destination/remove:
+    post:
+      description: 'Remove an export destination of a tenant you administer, and answer
+        what it was. Files already written stay in the bucket, and get no download
+        link any more; an export still running there publishes nothing. 403 tenant_forbidden:
+        you do not administer that tenant. 404 tenant_not_found. 404 destination_not_found.
+        503 store_unavailable: try again.'
+      operationId: postApiTenantExport-destinationRemove
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantExportDestinationRemoveRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportDestinationDto'
+        '400':
+          description: 'Invalid value for: body, Invalid value for: header X-API-Key,
+            Invalid value for: cookie qod_session'
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/tenant/export-destination/update:
+    post:
+      description: 'Change an export destination of a tenant you administer; a field
+        left out stays as it is. An empty `region`, `endpoint` or `urlStyle` clears
+        it, and so does a `maxBytes` of 0. 400 secret_required: a change of the location,
+        endpoint, region, URL style or key id sends the secret again. 400 destination_unreachable:
+        the keys could not write under the folder. 403 tenant_forbidden: you do not
+        administer that tenant. 404 tenant_not_found. 404 destination_not_found. 409
+        destination_changed: someone else changed it meanwhile, read it again and
+        retry. 409 data_path_taken: the folder lies at, under or above a database''s
+        data folder. 503 deny_set_unavailable, store_failed and store_unavailable:
+        nothing was changed, try again.'
+      operationId: postApiTenantExport-destinationUpdate
+      parameters:
+      - name: X-API-Key
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: qod_session
+        in: cookie
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantExportDestinationUpdateRequest'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportDestinationDto'
         '400':
           description: 'Invalid value for: body, Invalid value for: header X-API-Key,
             Invalid value for: cookie qod_session'
@@ -10378,6 +10850,194 @@ components:
           items:
             $ref: '#/components/schemas/ErrorAction'
         retryable:
+          type: boolean
+    ExportDestinationDto:
+      title: ExportDestinationDto
+      type: object
+      required:
+      - tenant
+      - name
+      - location
+      - linkSeconds
+      - secretSet
+      - createdAt
+      - updatedAt
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+        location:
+          type: string
+        endpoint:
+          type: string
+        region:
+          type: string
+        urlStyle:
+          type: string
+        maxBytes:
+          type: integer
+          format: int64
+        linkSeconds:
+          type: integer
+          format: int32
+        accessKeyId:
+          type: string
+        secretSet:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        createdBy:
+          type: string
+    ExportDestinationListResponse:
+      title: ExportDestinationListResponse
+      type: object
+      properties:
+        destinations:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExportDestinationDto'
+    ExportDestinationsRequest:
+      title: ExportDestinationsRequest
+      type: object
+    ExportIdRequest:
+      title: ExportIdRequest
+      type: object
+      required:
+      - id
+      properties:
+        id:
+          type: string
+    ExportJobDto:
+      title: ExportJobDto
+      type: object
+      required:
+      - id
+      - tenant
+      - user
+      - destination
+      - database
+      - pool
+      - sql
+      - sqlTruncated
+      - format
+      - spreadsheet
+      - status
+      - tries
+      - location
+      - createdAt
+      properties:
+        id:
+          type: string
+        tenant:
+          type: string
+        user:
+          type: string
+        destination:
+          type: string
+        database:
+          type: string
+        pool:
+          type: string
+        sql:
+          type: string
+        sqlTruncated:
+          type: boolean
+        format:
+          type: string
+        spreadsheet:
+          type: boolean
+        status:
+          type: string
+        tries:
+          type: integer
+          format: int32
+        location:
+          type: string
+        rows:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        errorCode:
+          type: string
+        error:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+    ExportJobResponse:
+      title: ExportJobResponse
+      type: object
+      required:
+      - job
+      properties:
+        job:
+          $ref: '#/components/schemas/ExportJobDto'
+    ExportLinkResponse:
+      title: ExportLinkResponse
+      type: object
+      required:
+      - url
+      - expiresAt
+      properties:
+        url:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    ExportListRequest:
+      title: ExportListRequest
+      type: object
+      required:
+      - limit
+      properties:
+        tenant:
+          type: string
+        limit:
+          type: integer
+          format: int32
+    ExportListResponse:
+      title: ExportListResponse
+      type: object
+      required:
+      - enabled
+      properties:
+        enabled:
+          type: boolean
+        exports:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExportJobDto'
+    ExportStartRequest:
+      title: ExportStartRequest
+      type: object
+      required:
+      - database
+      - sql
+      - destination
+      - format
+      - spreadsheet
+      properties:
+        database:
+          type: string
+        pool:
+          type: string
+        sql:
+          type: string
+        destination:
+          type: string
+        format:
+          type: string
+        spreadsheet:
           type: boolean
     FailedRestart:
       title: FailedRestart
@@ -13351,6 +14011,86 @@ components:
           type: boolean
         initSqlWarning:
           type: string
+    TenantExportDestinationAddRequest:
+      title: TenantExportDestinationAddRequest
+      type: object
+      required:
+      - tenant
+      - name
+      - location
+      - accessKeyId
+      - secretAccessKey
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+        location:
+          type: string
+        accessKeyId:
+          type: string
+        secretAccessKey:
+          type: string
+        region:
+          type: string
+        endpoint:
+          type: string
+        urlStyle:
+          type: string
+        maxBytes:
+          type: integer
+          format: int64
+        linkSeconds:
+          type: integer
+          format: int32
+    TenantExportDestinationListRequest:
+      title: TenantExportDestinationListRequest
+      type: object
+      required:
+      - tenant
+      properties:
+        tenant:
+          type: string
+    TenantExportDestinationRemoveRequest:
+      title: TenantExportDestinationRemoveRequest
+      type: object
+      required:
+      - tenant
+      - name
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+    TenantExportDestinationUpdateRequest:
+      title: TenantExportDestinationUpdateRequest
+      type: object
+      required:
+      - tenant
+      - name
+      properties:
+        tenant:
+          type: string
+        name:
+          type: string
+        location:
+          type: string
+        accessKeyId:
+          type: string
+        secretAccessKey:
+          type: string
+        region:
+          type: string
+        endpoint:
+          type: string
+        urlStyle:
+          type: string
+        maxBytes:
+          type: integer
+          format: int64
+        linkSeconds:
+          type: integer
+          format: int32
     TenantListResponse:
       title: TenantListResponse
       type: object
