@@ -793,6 +793,7 @@ def test_the_help_says_what_the_manager_does(runner):
     cancel = _help(runner, "export", "cancel")
     assert "publishes nothing" in cancel and "ends succeeded, with its file" in cancel
     assert "qod export get" in _help(runner, "export", "list")
+    assert "manager's own limits apply" in _help(runner, "tenant", "export-destination", "list")
     assert "one byte" in _help(runner, "tenant", "export-destination", "add")
     update = _help(runner, "tenant", "export-destination", "update")
     assert "After any change, exports running there publish nothing, unless already completing" in update

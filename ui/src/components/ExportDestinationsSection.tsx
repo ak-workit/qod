@@ -31,45 +31,48 @@ export function DestinationsTable({ rows, busy, onEdit, onRemove }: {
     return <p className="subtle">No destination yet: this tenant's users cannot export.</p>;
   }
   return (
-    <div style={{ overflowX: 'auto' }}>
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Folder</th>
-            <th>Access key id</th>
-            <th>Endpoint</th>
-            <th>Region</th>
-            <th>Largest file</th>
-            <th>Download links</th>
-            <th>Added by</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(d => (
-            <tr key={d.name}>
-              <td>{d.name}</td>
-              <td><code>{d.location}</code></td>
-              <td><code>{d.accessKeyId ?? '-'}</code></td>
-              <td className="subtle">{describeEndpoint(d.endpoint)}</td>
-              <td className="subtle">{d.region ?? '-'}</td>
-              <td className="subtle">{d.maxBytes === null ? "the manager's limit" : fmtBytes(d.maxBytes)}</td>
-              <td className="subtle">{d.linkSeconds === 0 ? 'no links' : `${d.linkSeconds} s`}</td>
-              <td>{d.createdBy ?? <span className="subtle">-</span>}</td>
-              <td>
-                <div className="cred-actions">
-                  <button type="button" className="secondary" disabled={busy} onClick={() => onEdit(d)}>Edit</button>
-                  <button type="button" className="icon-btn" title="Remove" aria-label={`Remove ${d.name}`} disabled={busy} onClick={() => onRemove(d)}>
-                    <DeleteIcon />
-                  </button>
-                </div>
-              </td>
+    <>
+      <div style={{ overflowX: 'auto' }}>
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Folder</th>
+              <th>Access key id</th>
+              <th>Endpoint</th>
+              <th>Region</th>
+              <th>Largest file</th>
+              <th>Download links</th>
+              <th>Added by</th>
+              <th />
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {rows.map(d => (
+              <tr key={d.name}>
+                <td>{d.name}</td>
+                <td><code>{d.location}</code></td>
+                <td><code>{d.accessKeyId ?? '-'}</code></td>
+                <td className="subtle">{describeEndpoint(d.endpoint)}</td>
+                <td className="subtle">{d.region ?? '-'}</td>
+                <td className="subtle">{d.maxBytes === null ? "the manager's limit" : fmtBytes(d.maxBytes)}</td>
+                <td className="subtle">{d.linkSeconds === 0 ? 'no links' : `${d.linkSeconds} s`}</td>
+                <td>{d.createdBy ?? <span className="subtle">-</span>}</td>
+                <td>
+                  <div className="cred-actions">
+                    <button type="button" className="secondary" disabled={busy} onClick={() => onEdit(d)}>Edit</button>
+                    <button type="button" className="icon-btn" title="Remove" aria-label={`Remove ${d.name}`} disabled={busy} onClick={() => onRemove(d)}>
+                      <DeleteIcon />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="subtle">The manager's own limits apply on top of the ones shown: the lower counts.</p>
+    </>
   );
 }
 

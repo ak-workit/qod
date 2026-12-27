@@ -81,7 +81,8 @@ def _write(
 @app.command("list")
 @covers("POST", "/api/tenant/export-destination/list", {"tenant": "TENANT"})
 def list_destinations(ctx: typer.Context, tenant: str = _TENANT):
-    """The tenant's destinations, with their key ids and never a secret."""
+    """The tenant's destinations, with their key ids and never a secret. The manager's own limits
+    apply on top of the ones shown: the lower counts."""
     answer = call(ctx, "POST", "/api/tenant/export-destination/list", body={"tenant": tenant}, quiet=True)
     show(answer, ctx.obj.json_output, lambda found: print_rows(found["destinations"], _COLUMNS))
 

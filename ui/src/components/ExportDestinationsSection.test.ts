@@ -29,6 +29,11 @@ describe('DestinationsTable', () => {
     expect(text).toContain("the manager's");
     expect(text).toContain('no links');
   });
+  it("says that the manager's own limits apply too", () => {
+    const said = "The manager's own limits apply on top of the ones shown: the lower counts.";
+    expect(seen(table([dest]))).toContain(said);
+    expect(seen(table([]))).not.toContain(said);
+  });
   it('says what a tenant without one cannot do', () => {
     expect(seen(table([]))).toContain("No destination yet: this tenant's users cannot export.");
   });
