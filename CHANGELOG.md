@@ -83,10 +83,14 @@
     runs one export at a time, a manager `QOD_EXPORT_MAX_CONCURRENT` (4). The statement time limit
     covers the export up to the end of the upload. A Parquet file is written to
     `QOD_EXPORT_TEMP_DIR` first.
+  - One row of a CSV holds at most 16 MiB, and at most 500,000 values inside lists, structs and
+    maps. Export a larger row as Parquet.
   - An export that ends `publish_unknown` or `replica_lost` may have left its file: look at its
     location before you run it again. After any other failure or a cancel nothing is published.
   - A download link works for anyone who holds it until it expires (15 minutes by default, at most
     `QOD_EXPORT_MAX_LINK_SEC`). A destination can turn links off.
+  - A destination whose endpoint leaves `QOD_USER_S3_ALLOWED_ENDPOINTS` stops working, for exports
+    and for links, until the endpoint is listed again.
   - Each export and each change of a destination is audited. An export stays listed for 30 days.
   - QoD never deletes a published file: set lifecycle rules on the bucket, one of them for
     incomplete multipart uploads.
@@ -254,7 +258,8 @@
   statement is now stopped on its own.
 - **The `qod` CLI prints square brackets as they are in its tables.** A name such as `ci [/x]` made
   the command fail, and `laptop [prod]` lost its `[prod]`. `--json` was not affected.
-- **`qod` listings of exports show control characters as escapes.**
+- **Most `qod` commands show the control characters of an error as escapes**, and also the
+  characters that change the order of the letters after them.
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
   others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
   message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left
