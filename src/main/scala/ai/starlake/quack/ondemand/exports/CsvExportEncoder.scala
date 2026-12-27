@@ -146,7 +146,8 @@ object CsvExportEncoder:
               val own     = struct(members)
               val theirs  = members.flatMap(of)
               Some(i => own + sum(theirs, i))
-            case x: UnionVector      => Some(i => of(x.getVector(i)).fold(0L)(_(i)))
+            case x: UnionVector =>
+              Some(RestResultEncoder.byMember(x)(m => of(m).getOrElse(_ => 0L)))
             case x: DenseUnionVector =>
               Some(i => of(x.getVectorByType(x.getTypeId(i))).fold(0L)(_(x.getOffset(i))))
             case _ => None

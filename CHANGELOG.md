@@ -55,6 +55,10 @@
 
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
+- **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST
+  data edge and in a CSV export, a list or a struct came out as `null` or an empty cell, with no
+  error. A map, a fixed-size array, a decimal, a HUGEINT, a `TIMESTAMPTZ` or another union failed the
+  request. The limits on a CSV export's rows now count what such a value holds (#583).
 - **A bootstrap file is imported once.** A file with only users left no tenant behind, so every
   start imported it again: a changed password went back to the file's, and a superuser who was
   disabled or deleted came back. The same happened to a whole file once every tenant was deleted.
