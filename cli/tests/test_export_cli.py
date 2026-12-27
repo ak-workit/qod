@@ -13,6 +13,7 @@ BASE = "http://localhost:20900"
 ID = "exp-" + "a" * 32
 LOCATION = "s3://exports/finance/alice/2026-12-27-" + ID + ".csv"
 SECRET = "s3cr3t-export-key"
+SIGN_IN_PAGE = "<html><title>Sign in</title></html>"
 START = ["export", "start", "acme_sales", "SELECT 1", "--destination", "finance"]
 ADD = [
     "tenant", "export-destination", "add", "acme", "finance", "s3://exports/finance/",
@@ -206,8 +207,9 @@ def test_start_refused_by_the_manager_says_why_and_nothing_else(runner):
         httpx.Response(502, text="bad gateway"),
         httpx.Response(503, text="no healthy upstream"),
         httpx.Response(500, json={"error": "internal", "message": "x"}),
+        httpx.Response(200, text=SIGN_IN_PAGE),
     ],
-    ids=["read timeout", "disconnected", "proxy 502", "proxy 503", "500"],
+    ids=["read timeout", "disconnected", "proxy 502", "proxy 503", "500", "sign-in page"],
 )
 @respx.mock
 def test_start_whose_answer_is_lost_is_not_sent_again(runner, lost):
@@ -305,13 +307,14 @@ def test_wait_reads_again_after_a_lost_connection_and_a_503(runner, clock):
         httpx.ReadTimeout("timed out"),
         _refused(503, "store_unavailable"),
         httpx.Response(502, text="bad gateway"),
+        httpx.Response(200, text=SIGN_IN_PAGE),
         _ok(_job()),
         _refused(503, "auth_unavailable"),
         _ok(_job("succeeded")),
     )
     result = runner.invoke(app, [*START, "--wait"])
     assert result.exit_code == 0, result.output
-    assert get.call_count == 7
+    assert get.call_count == 8
     # Said once per run of failures, never at each poll.
     assert result.stderr.count("trying again") == 2
 
@@ -573,6 +576,7 @@ def test_a_destinations_secret_is_in_no_output_of_a_refusal(runner):
         for answer in (
             _refused(400, "destination_unreachable", "the keys could not write under the folder: HTTP 403"),
             httpx.Response(502, text="bad gateway"),
+            httpx.Response(200, text=SIGN_IN_PAGE),
             httpx.ReadTimeout("timed out"),
         ):
             for mode in ([], ["--json"]):

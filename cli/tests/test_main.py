@@ -126,3 +126,20 @@ def test_morse_signal_with_a_closed_pipe_exits_silently(tmp_path):
     assert b"BrokenPipeError" not in err
     assert err == b""
     assert proc.returncode == 1
+
+
+def test_a_traceback_never_prints_the_locals_of_a_frame():
+    """A frame can hold a secret or a token, and some Typer versions pyproject allows print the
+    locals of each by default: the root app says no, whatever the installed version's default."""
+    import ast
+    from pathlib import Path
+
+    from qod_cli import main
+
+    root = next(
+        node.value
+        for node in ast.parse(Path(main.__file__).read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "app"
+    )
+    given = {k.arg: ast.unparse(k.value) for k in root.keywords}
+    assert given.get("pretty_exceptions_show_locals") == "False"
