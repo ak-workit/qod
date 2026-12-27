@@ -198,9 +198,11 @@ object ShutdownCoordinator extends LazyLogging:
   private val StopMargin = 1.second
 
   /** How long the exports get to end: they never hold a shutdown longer than its drain may. A run
-    * whose node or store no longer answers can take 6 minutes (`ExportRunner.StopBound`), so it can
-    * still be going when the process ends. Its job then reads as running until the sweep of the
-    * leading manager, or of the next boot, ends it as `replica_lost` and aborts its upload.
+    * whose node, store or control plane no longer answers takes far longer: its writer 6 minutes
+    * (`ExportRunner.StopBound`), then the abort of its upload 5 more, or its upload's completion,
+    * an abort and a look 5 each, then up to 10 to record its end. So it can still be going when the
+    * process ends. Its job then reads as running until the sweep of the leading manager, or of the
+    * next boot, ends it as `replica_lost` and aborts its upload.
     */
   private[boot] def exportStopTime(drainTimeoutSec: Int): FiniteDuration =
     drainTimeoutSec.seconds.min(ExportStop)

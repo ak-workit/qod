@@ -176,6 +176,9 @@ final class InMemoryExportStore(tenants: Set[String] = Set("acme", "globex")) ex
     gone.size
   }
 
+  /** Test hook: what a deletion of the job's user or tenant does to its row. */
+  def drop(id: String): Unit = synchronized { jobs.remove(id); () }
+
   /** Test hook: sets a running job's heartbeat back by `ms`, so the sweep finds it silent. */
   def age(id: String, ms: Long): Unit = synchronized {
     jobs.get(id).foreach(j => jobs.put(id, j.copy(heartbeatAt = j.heartbeatAt - ms)))

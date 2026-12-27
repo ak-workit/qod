@@ -293,7 +293,8 @@ final class ExportService(
             stop <- Deferred[IO, ExportOutcome]
             _    <- IO(stops.put(id, stop))
             _    <- IO.defer(IO.whenA(stopping)(stop.complete(ExportOutcome.ManagerStopped).void))
-            _    <- (audit(deps.audit.started(task.job)) >> runner.run(task, stop.get))
+            _    <- runner
+              .run(task, stop.get)
               .guarantee(IO {
                 stops.remove(id)
                 slots.release()

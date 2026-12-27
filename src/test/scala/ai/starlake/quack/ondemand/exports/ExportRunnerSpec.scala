@@ -14,7 +14,7 @@ import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.api.ExecCaller
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.runtime.testkit.LogCapture
-import ai.starlake.quack.ondemand.telemetry.AuditRecorder
+import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditRecorder}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import cats.effect.unsafe.implicits.global
 import cats.effect.{Deferred, IO}
@@ -116,6 +116,9 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       touch: PoolKey => Unit = _ => (),
       opened: ExportObjectStore => ExportObjectStore = identity
   ):
+    /** Runs as an audit row is written, before it is. */
+    @volatile var onAudit: ExportAudit.Event => Unit = _ => ()
+
     val store         = new InMemoryExportStore
     val stored        = new HookedStore(store)
     val objects       = new FakeExportObjectStore
@@ -162,13 +165,14 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
         new ManagerExportWriter(ExportWorkspace.open(Files.createTempDirectory("qod-runner")))
       ),
       recheck = recheck,
-      audit = new ExportAudit(e => events.synchronized { events += e; () }),
+      audit = new ExportAudit(e => { onAudit(e); events.synchronized { events += e; () } }),
       poolAdmits = (_, _) => admits(),
       touch = touch,
       heartbeat = heartbeat,
       retryPause = retryPause,
       checkBound = checkBound,
-      stopBound = stopBound
+      stopBound = stopBound,
+      endBound = endBound
     )
     def task(
         limit: Option[FiniteDuration] = None,
@@ -189,8 +193,11 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       ExportWriter.Plan(format, false, maxBytes, maxRows),
       limit
     )
-    def row: ExportJob            = store.job(job.id).get
-    def actions: List[String]     = events.synchronized(events.map(_.action).toList)
+    def row: ExportJob        = store.job(job.id).get
+    def audited: List[String] = events.synchronized(events.map(_.action).toList)
+
+    /** The ends audited; the start of every run comes before them (`audited`). */
+    def actions: List[String]     = audited.filterNot(_ == AuditActions.ExportStart)
     def order: List[String]       = objects.synchronized(objects.calls.toList)
     def called(name: String): Int = order.count(_ == name)
 
@@ -1062,17 +1069,31 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
 
   private def logged[A](body: => A) = LogCapture.logged(classOf[ExportRunner].getName)(body)
 
-  it should "record the end over a short outage of the control plane" in {
-    val w     = new World(List(rows("SELECT 1 AS x")))
+  it should "record the end over an outage of the control plane, saying so once" in {
+    val w     = new World(List(rows("SELECT 1 AS x")), retryPause = 2.millis)
     val tries = new AtomicInteger(0)
     w.stored.onFinish =
-      () => if tries.incrementAndGet() < 3 then throw new IllegalStateException("down")
+      () => if tries.incrementAndGet() < 12 then throw new IllegalStateException("down")
     val (o, lines) = logged(w.run())
     o.status shouldBe ExportStatus.Succeeded
-    tries.get shouldBe 3
+    tries.get shouldBe 12
     w.row.status shouldBe ExportStatus.Succeeded
     w.actions shouldBe List("export.finish")
-    lines.filter(_.getLevel == Level.ERROR) shouldBe empty
+    errorsOf(lines) shouldBe Nil
+    lines
+      .filter(_.getLevel == Level.WARN)
+      .count(_.getFormattedMessage.contains(w.job.id)) shouldBe 1
+  }
+
+  it should "beat on while its end is not recorded" in {
+    val w     = new World(List(rows("SELECT 1 AS x")), heartbeat = 5.millis)
+    val beats = new AtomicInteger(-1)
+    w.stored.onFinish = () => {
+      if beats.get < 0 then beats.set(w.stored.beats.get)
+      if w.stored.beats.get < beats.get + 5 then throw new IllegalStateException("down")
+    }
+    logged(w.run())._1.status shouldBe ExportStatus.Succeeded
+    w.row.status shouldBe ExportStatus.Succeeded
   }
 
   /** Makes the first write of `w`'s end fail for its writer, `before` it lands or after. */
@@ -1097,6 +1118,22 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     failFirstEnd(failed)
     logged(failed.run())._1.errorCode shouldBe Some("failed")
     failed.actions shouldBe List("export.fail")
+  }
+
+  it should "audit once the end of a run whose user or tenant was deleted, as such" in {
+    // Told by the last checks' own beat: whoever deleted the row, no replica was lost.
+    val told = new World(List(rows("SELECT 1 AS x")), heartbeat = 1.hour)
+    told.hooks.onPart = () => told.store.drop(told.job.id)
+    logged(told.run())._1 shouldBe ExportRecheck.AccountDisabled
+    told.actions shouldBe List("export.fail")
+    told.events.last.detail("reason") shouldBe "account_disabled"
+    told.objects.completed shouldBe empty
+
+    // Deleted while the store completes the upload: the file is there, and the audit says so.
+    val late = new World(List(rows("SELECT 1 AS x")), heartbeat = 1.hour)
+    late.hooks.onComplete = () => late.store.drop(late.job.id)
+    logged(late.run())._1 shouldBe ExportOutcome.published(1, 6)
+    late.actions shouldBe List("export.finish")
   }
 
   it should "not audit an end the sweep wrote after a write that failed" in {
@@ -1125,15 +1162,16 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "say in the log that a published export's end could not be recorded" in {
-    val w     = new World(List(rows("SELECT 1 AS x")))
+    val w     = new World(List(rows("SELECT 1 AS x")), endBound = 500.millis)
     val tries = new AtomicInteger(0)
     w.stored.onFinish = () => { tries.incrementAndGet(); throw new IllegalStateException("down") }
-    val (o, lines) = logged(w.run())
+    val (o, lines) = logged(ended(w.runner.run(w.task(), IO.never), within = 20.seconds))
     o.status shouldBe ExportStatus.Succeeded
-    tries.get shouldBe 3
-    val errors = lines.filter(_.getLevel == Level.ERROR).map(_.getFormattedMessage)
+    tries.get should be > 5
+    val errors = errorsOf(lines)
     errors.size shouldBe 1
     errors.head should include(w.job.id)
+    errors.head should include("was published")
     w.actions shouldBe empty
   }
 
@@ -1147,6 +1185,80 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     val errors = lines.filter(_.getLevel == Level.ERROR).map(_.getFormattedMessage)
     errors.size shouldBe 1
     errors.head should include(w.job.id)
+  }
+
+  it should "log a failure of its own by its class, never its text" in {
+    val w          = new World(Nil)
+    val (o, lines) = logged(w.run())
+    val line       = lines.filter(_.getLevel == Level.ERROR).head
+    o.errorCode shouldBe Some("failed")
+    line.getFormattedMessage shouldBe
+      s"export ${w.job.id} failed: java.util.NoSuchElementException"
+    line.getThrowableProxy shouldBe null
+  }
+
+  // A2, A5: what a run does beside its statement.
+
+  it should "keep its pool in use while it reads, whatever the control plane answers" in {
+    val touched = new java.util.concurrent.ConcurrentLinkedQueue[PoolKey]()
+    val reading = new CountDownLatch(1)
+    val w       = new World(
+      List(endless(reading).io),
+      heartbeat = 10.millis,
+      // One that fails is no end of the export either.
+      touch = k => { touched.add(k); throw new IllegalStateException("no") }
+    )
+    w.stored.onHeartbeat = () => throw new IllegalStateException("down")
+    val (o, _) = logged(
+      w.stoppedBy()(stop =>
+        awaiting(reading, "the first batch") >>
+          IO.blocking(eventually(20.seconds)(touched.size >= 3)) >>
+          stop.complete(ExportOutcome.Cancelled).void
+      )
+    )
+    o shouldBe ExportOutcome.Cancelled
+    touched.size should be >= 3
+    touched.toArray.toSet shouldBe Set(PoolKey("acme", "sales", "bi"))
+  }
+
+  it should "beat while its start is audited, and audit it before its statement and its end" in {
+    val w              = new World(List(rows("SELECT 1 AS x")), heartbeat = 5.millis)
+    @volatile var seen = (0, 0)
+    w.onAudit = e =>
+      if e.action == "export.start" then
+        eventually(20.seconds)(w.stored.beats.get >= 3)
+        seen = (w.stored.beats.get, w.calls.get)
+    w.run().status shouldBe ExportStatus.Succeeded
+    seen._1 should be >= 3
+    seen._2 shouldBe 0
+    w.audited shouldBe List("export.start", "export.finish")
+  }
+
+  it should "run all the same when its start cannot be audited" in {
+    val w = new World(List(rows("SELECT 1 AS x")))
+    w.onAudit =
+      e => if e.action == "export.start" then throw new IllegalStateException("audit down")
+    logged(w.run())._1.status shouldBe ExportStatus.Succeeded
+    w.audited shouldBe List("export.finish")
+  }
+
+  // A4: whoever closes the answer.
+
+  it should "close by itself the answer it writes, however long it works between two reads" in {
+    val statement = new Registered(TestArrow.readerFor("SELECT 1 AS x"))
+    val w         = new World(List(statement.answer.io))
+    val closes    = new AtomicInteger(0)
+    val taken     = new AtomicReference(Option.empty[Boolean])
+    w.hooks.onPart = () => {
+      statement.kill()
+      val closed =
+        statement.answer.rows.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () })
+      taken.set(Some(closed))
+    }
+    logged(w.run())._1 shouldBe ExportOutcome.Killed
+    taken.get shouldBe Some(false)
+    closes.get shouldBe 0
+    statement.answer.ends shouldBe List("close")
   }
 
   // C9, C10, C12: the last checks.

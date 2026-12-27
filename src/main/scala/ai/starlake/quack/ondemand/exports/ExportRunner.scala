@@ -51,7 +51,9 @@ final case class ExportTask(
   *   - A completion the store did not confirm is settled by an abort, then a look at the object
   *     (`publish`).
   *   - A failure that may not repeat runs the whole export once more; nothing else is retried.
-  *   - The job's end is recorded once, then audited by whoever recorded it.
+  *   - The job's start is audited first, its heartbeat running: an audit write that waits must not
+  *     read as a silent job to the sweep. Its end is recorded once, then audited by whoever
+  *     recorded it, or by the run when its row went with the user or the tenant.
   *
   * A run's outcome says that nothing was published only where the store was never asked to complete
   * the upload, or showed afterwards that no object came of it and none can.
@@ -77,7 +79,8 @@ final class ExportRunner(
     heartbeat: FiniteDuration = 10.seconds,
     retryPause: FiniteDuration = 1.second,
     checkBound: FiniteDuration = ExportRunner.CheckBound,
-    stopBound: FiniteDuration = ExportRunner.StopBound
+    stopBound: FiniteDuration = ExportRunner.StopBound,
+    endBound: FiniteDuration = ExportRunner.EndBound
 ):
   import ExportRunner.*
 
@@ -97,11 +100,12 @@ final class ExportRunner(
           val work = IO
             .race(attempts(task, settled), IO.race(ended.get, stop).map(_.merge))
             .map(_.merge)
-            .handleErrorWith(t => IO(log.error(s"export $id failed", t)).as(Failed))
+            .handleErrorWith(t =>
+              IO(log.error(s"export $id failed: ${t.getClass.getName}")).as(Failed)
+            )
           def end(o: ExportOutcome) = settled.get.map(_.getOrElse(o)).flatMap(record(task, _))
-          poll(work)
-            .onCancel(end(ExportOutcome.ManagerStopped).void)
-            .flatMap(end)
+          (audited(id, "start")(audit.started(task.job)) >>
+            poll(work).onCancel(end(ExportOutcome.ManagerStopped).void).flatMap(end))
             // Not waited for: a heartbeat the control plane never answers would hold the job here.
             .guarantee(beating.cancel.start.void)
         }
@@ -125,44 +129,72 @@ final class ExportRunner(
             beats(task, ended)
       }
 
-  /** Records the job's end, over a short outage of the control plane ([[EndTries]]), then audits
-    * it, unless the row had already ended: the sweep that ended it audited it. A write that failed
-    * may have landed all the same, its answer lost, and the next then finds the row ended: the row
-    * is read back, and one that holds this very end is this run's.
+  /** An audit write, which ends nothing when it fails. */
+  private def audited(id: String, what: String)(write: => Unit): IO[Unit] =
+    IO.blocking(write)
+      .handleErrorWith(t =>
+        IO(log.error(s"export $id: its $what could not be audited: ${t.getClass.getName}"))
+      )
+
+  /** Records the job's end, however long the control plane fails the write (`endBound` at most: the
+    * file may be there while the row still says running), then audits it, unless the row had
+    * already ended: the sweep that ended it audited it. A write that failed may have landed all the
+    * same, its answer lost, and the next then finds the row ended: one that holds this very end is
+    * this run's.
+    *
+    * A row that is gone went with its user or its tenant, so nobody else audits this end. The beat
+    * that found no row reads as a lost replica's, which it was not.
     */
   private def record(task: ExportTask, o: ExportOutcome): IO[ExportOutcome] =
     val id = task.job.id
     // The sweep wrote, and audited, an end that reads as the outcome of a run it reaped.
-    def landed(): Boolean = o != ExportOutcome.ReplicaLost && store.job(id).exists { j =>
+    def holdsThisEnd(j: ExportJob): Boolean = o != ExportOutcome.ReplicaLost &&
       (j.status, j.errorCode, j.rowCount, j.byteCount) ==
-        (o.status, o.errorCode, o.rowCount, o.byteCount)
-    }
-    def recorded(tries: Int): IO[Either[Throwable, Boolean]] =
-      IO.blocking(store.finishJob(id, o) || (tries < EndTries && landed())).attempt.flatMap {
-        case Left(_) if tries > 1 => IO.sleep(retryPause) >> recorded(tries - 1)
-        case r                    => IO.pure(r)
+      (o.status, o.errorCode, o.rowCount, o.byteCount)
+    def write(tried: Int): Recorded =
+      if store.finishJob(id, o) then Recorded.Here
+      else
+        store.job(id) match
+          case None                                    => Recorded.RowGone
+          case Some(j) if tried > 0 && holdsThisEnd(j) => Recorded.Here
+          case Some(_)                                 => Recorded.Elsewhere
+    def recorded(until: FiniteDuration, tried: Int): IO[Either[Throwable, Recorded]] =
+      IO.blocking(write(tried)).attempt.flatMap {
+        case Left(t) =>
+          val pause = if tried < QuickEndTries then retryPause else retryPause * SlowEndPause
+          IO.whenA(tried == 0)(
+            IO(
+              log.warn(
+                s"export $id: its end is not recorded yet, tried again for up to $endBound: " +
+                  t.getClass.getName
+              )
+            )
+          ) >> IO.monotonic.flatMap { now =>
+            if now + pause > until then IO.pure(Left(t))
+            else IO.sleep(pause) >> recorded(until, tried + 1)
+          }
+        case r => IO.pure(r)
       }
     // The file is there, or may be, and the job's row will not say so.
     val mayBeThere =
       if o.status == ExportStatus.Succeeded then Some("was published")
       else if o == ExportFailures.PublishUnknown then Some("may have been published")
       else None
-    recorded(EndTries)
-      .flatMap {
-        case Right(true) =>
-          IO.blocking(audit.finished(task.job, o))
-            .handleErrorWith(t =>
-              IO(log.error(s"export $id: its end could not be audited: ${t.getClass.getName}"))
-            )
-        case Right(false) =>
-          IO(
-            mayBeThere.foreach(was => log.error(s"export $id $was, but its job had already ended"))
-          )
-        case Left(t) =>
-          val was = mayBeThere.fold(s"ended ${o.errorCode.getOrElse(o.status.wire)}")(identity)
-          IO(log.error(s"export $id $was, but recording its end failed: ${t.getClass.getName}"))
-      }
-      .as(o)
+    def finished(end: ExportOutcome) =
+      audited(id, "end")(audit.finished(task.job, end)).as(end)
+    IO.monotonic.flatMap(now => recorded(now + endBound, tried = 0)).flatMap {
+      case Right(Recorded.Here)    => finished(o)
+      case Right(Recorded.RowGone) =>
+        IO(mayBeThere.foreach(was => log.error(s"export $id $was, but its job is gone"))) >>
+          finished(if o == ExportOutcome.ReplicaLost then ExportRecheck.AccountDisabled else o)
+      case Right(Recorded.Elsewhere) =>
+        IO(
+          mayBeThere.foreach(was => log.error(s"export $id $was, but its job had already ended"))
+        ).as(o)
+      case Left(t) =>
+        val was = mayBeThere.fold(s"ended ${o.errorCode.getOrElse(o.status.wire)}")(identity)
+        IO(log.error(s"export $id $was, but recording its end failed: ${t.getClass.getName}")).as(o)
+    }
 
   private def attempts(
       task: ExportTask,
@@ -513,12 +545,25 @@ object ExportRunner:
   val CheckBound: FiniteDuration = 30.seconds
 
   /** The longest a run waits for its writer once it is stopped: longer than one call on the object
-    * store may take ([[ExportObjectStore.CallBound]]), so that a part in flight is waited for.
+    * store may take ([[ExportObjectStore.CallBound]], 5 minutes), so that a part in flight is
+    * waited for. Not the longest a stop takes: the abort that follows is one more such call, and a
+    * stop that comes during the last step waits for the completion, its abort and its look, one
+    * call each. Recording the end may then take [[EndBound]].
     */
   val StopBound: FiniteDuration = 6.minutes
 
-  /** How many times a job's end is written while the control plane fails the write. */
-  private val EndTries = 3
+  /** The longest a run writes its job's end while the control plane fails the write. */
+  val EndBound: FiniteDuration = 10.minutes
+
+  /** The tries of that write `retryPause` apart, before those [[SlowEndPause]] times that apart. */
+  private val QuickEndTries = 5
+  private val SlowEndPause  = 5L
+
+  /** What writing a job's end came to: the row holds it (`Here`), the row holds another
+    * (`Elsewhere`), or there is no row.
+    */
+  private enum Recorded:
+    case Here, Elsewhere, RowGone
 
   private val Failed = ExportOutcome.failed("failed", "the export failed; nothing was published")
 
