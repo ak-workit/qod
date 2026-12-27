@@ -232,6 +232,8 @@ export interface DestinationEdit {
   form: DestinationForm;
   /** Whether the tenant no longer has that destination. */
   gone: boolean;
+  /** The fields left as they were that took a value stored meanwhile, at the last save that failed. */
+  taken: (keyof DestinationForm)[];
 }
 
 /** The open form after a save that failed, `rows` being the list read after it (null when it could
@@ -241,14 +243,14 @@ export function editAfterFailedSave(edit: DestinationEdit, rows: ExportDestinati
   const { before, form } = edit;
   if (before === null || rows === null) return edit;
   const now = rows.find(d => d.name === before.name);
-  if (now === undefined) return { ...edit, gone: true };
+  if (now === undefined) return { ...edit, gone: true, taken: [] };
   const opened = destinationForm(before);
   const stored = destinationForm(now);
+  const taken = (Object.keys(form) as (keyof DestinationForm)[])
+    .filter(field => form[field] === opened[field] && stored[field] !== opened[field]);
   const next = { ...form };
-  for (const field of Object.keys(form) as (keyof DestinationForm)[]) {
-    if (form[field] === opened[field]) next[field] = stored[field];
-  }
-  return { before: now, form: next, gone: false };
+  for (const field of taken) next[field] = stored[field];
+  return { before: now, form: next, gone: false, taken };
 }
 
 export function removalWarning(name: string): string {

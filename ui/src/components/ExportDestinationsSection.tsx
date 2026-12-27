@@ -13,6 +13,13 @@ import { Modal } from './Modal';
 
 const LOST = 'The change may have been made: look at the list before you try again.';
 
+/** What a field is called in a sentence. */
+const FIELD_NAMES: Record<keyof DestinationForm, string> = {
+  name: 'name', location: 'folder', accessKeyId: 'access key id', secretAccessKey: 'secret access key',
+  region: 'region', endpoint: 'endpoint', urlStyle: 'URL style', maxBytes: 'largest file',
+  linkSeconds: 'life of a download link',
+};
+
 /** The destinations, without state (the tests render it). */
 export function DestinationsTable({ rows, busy, onEdit, onRemove }: {
   rows: ExportDestination[];
@@ -96,7 +103,7 @@ export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClo
   onSubmit: () => void;
   onClose: () => void;
 }) {
-  const { before, form, gone } = edit;
+  const { before, form, gone, taken } = edit;
   const field = (name: keyof DestinationForm) => ({
     value: form[name],
     onChange: (ev: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => onChange({ ...form, [name]: ev.target.value }),
@@ -171,6 +178,11 @@ export function DestinationEditor({ edit, busy, error, onChange, onSubmit, onClo
           </p>
         )}
         {error && <div className="login-err">Error: {error}</div>}
+        {before && taken.length > 0 && (
+          <p className="subtle">
+            {before.name} was changed meanwhile, and these fields took its new values: {taken.map(f => FIELD_NAMES[f]).join(', ')}.
+          </p>
+        )}
         <div className="cred-form-actions" style={{ alignItems: 'center' }}>
           <button type="submit" style={{ flexShrink: 0 }} disabled={busy || gone || !destinationReady(before, form)}>
             {busy ? 'Saving...' : before ? 'Save changes' : 'Add destination'}
@@ -218,7 +230,7 @@ export function ExportDestinationsSection({ tenant }: { tenant: string }) {
   useEffect(() => { void reload(); }, [reload]);
 
   function edit(before: ExportDestination | null) {
-    setEditing({ before, form: before ? destinationForm(before) : EMPTY_DESTINATION_FORM, gone: false });
+    setEditing({ before, form: before ? destinationForm(before) : EMPTY_DESTINATION_FORM, gone: false, taken: [] });
     setFormError(null);
     setNotice('');
   }

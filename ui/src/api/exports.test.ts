@@ -3,7 +3,7 @@ import { ApiError, errorMessage } from './client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
   downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, isRunning, leavesFiles, movesKeys, oneCall,
-  probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError,
+  probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError, type DestinationEdit,
 } from './exports';
 import type { ExportDestination, ExportJob } from './types';
 
@@ -239,12 +239,12 @@ describe('an edit of a destination', () => {
 
 describe('the open form after a save that failed', () => {
   const typed = edited({ location: 's3://b/g/', secretAccessKey: 's', linkSeconds: '60' });
-  const open = { before: dest, form: typed, gone: false };
+  const open: DestinationEdit = { before: dest, form: typed, gone: false, taken: [] };
   const other = { ...dest, name: 'other' };
   it('compares with the row as it is now, and keeps what was typed', () => {
     const now = { ...dest, linkSeconds: 60, updatedAt: 'later' };
     const after = editAfterFailedSave(open, [other, now]);
-    expect(after).toEqual({ before: now, form: typed, gone: false });
+    expect(after).toEqual({ before: now, form: typed, gone: false, taken: [] });
     expect(destinationUpdate(dest, after.form)).toHaveProperty('linkSeconds');
     expect(destinationUpdate(now, after.form)).toEqual({
       tenant: 'acme', name: 'finance', location: 's3://b/g/', secretAccessKey: 's',
@@ -254,6 +254,7 @@ describe('the open form after a save that failed', () => {
     const now = { ...dest, region: 'us-west-2', maxBytes: 10 };
     const after = editAfterFailedSave(open, [now]);
     expect(after.form).toEqual({ ...typed, region: 'us-west-2', maxBytes: '10' });
+    expect(after.taken).toEqual(['region', 'maxBytes']);
     expect(Object.keys(destinationUpdate(now, after.form)!)).toEqual(['tenant', 'name', 'location', 'linkSeconds', 'secretAccessKey']);
   });
   it('changes nothing once the save turns out to be done', () => {
@@ -262,11 +263,11 @@ describe('the open form after a save that failed', () => {
     expect(destinationReady(before, form)).toBe(false);
   });
   it('knows that the destination is gone', () => {
-    expect(editAfterFailedSave(open, [other])).toEqual({ ...open, gone: true });
+    expect(editAfterFailedSave(open, [other])).toEqual({ ...open, gone: true, taken: [] });
   });
   it('stays as it is when the list could not be read, and for a new destination', () => {
     expect(editAfterFailedSave(open, null)).toBe(open);
-    const adding = { before: null, form: typed, gone: false };
+    const adding = { ...open, before: null };
     expect(editAfterFailedSave(adding, [dest])).toBe(adding);
   });
 });

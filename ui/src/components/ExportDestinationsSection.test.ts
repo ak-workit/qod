@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { EMPTY_DESTINATION_FORM, destinationForm, type DestinationForm } from '../api/exports';
+import { EMPTY_DESTINATION_FORM, destinationForm, type DestinationEdit, type DestinationForm } from '../api/exports';
 import type { ExportDestination } from '../api/types';
 import { DestinationEditor, DestinationsBody, DestinationsTable } from './ExportDestinationsSection';
 
@@ -59,9 +59,10 @@ describe('DestinationsBody', () => {
 describe('DestinationEditor', () => {
   const editor = (
     before: ExportDestination | null, form: DestinationForm, busy = false, error: string | null = null, gone = false,
+    taken: DestinationEdit['taken'] = [],
   ) =>
     renderToStaticMarkup(createElement(DestinationEditor, {
-      edit: { before, form, gone }, busy, error, onChange: noop, onSubmit: noop, onClose: noop,
+      edit: { before, form, gone, taken }, busy, error, onChange: noop, onSubmit: noop, onClose: noop,
     }));
   const canSave = (html: string) => !/<button type="submit"[^>]* disabled=""/.test(html);
   const ends = 'After any change, exports running there publish nothing, unless already completing.';
@@ -105,6 +106,13 @@ describe('DestinationEditor', () => {
     expect(seen(html)).toContain('finance was removed meanwhile, so there is nothing to save.');
     expect(seen(html)).not.toContain('checks the keys');
     expect(seen(html)).not.toContain(ends);
+  });
+  it('names the fields that took a value stored meanwhile', () => {
+    const now = { ...dest, region: 'us-west-2', maxBytes: 10 };
+    const meanwhile = 'was changed meanwhile';
+    expect(seen(editor(now, destinationForm(now), false, 'refused', false, ['region', 'maxBytes'])))
+      .toContain('finance was changed meanwhile, and these fields took its new values: region, largest file.');
+    expect(seen(editor(now, destinationForm(now), false, 'refused'))).not.toContain(meanwhile);
   });
   it('never fills in the secret of a stored destination', () => {
     const html = editor(dest, destinationForm(dest));
