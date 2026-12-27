@@ -776,7 +776,9 @@ def _help(runner, *argv) -> str:
 
 
 def test_the_help_says_what_the_manager_does(runner):
-    assert "<tenant>_<name>" in _help(runner, "export", "start")
+    start = _help(runner, "export", "start")
+    assert "<tenant>_<name>" in start
+    assert "1 when it did not, or when the wait stopped before its end" in start
     cancel = _help(runner, "export", "cancel")
     assert "publishes nothing" in cancel and "ends succeeded, with its file" in cancel
     assert "qod export get" in _help(runner, "export", "list")

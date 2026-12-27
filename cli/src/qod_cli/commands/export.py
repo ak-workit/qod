@@ -102,7 +102,10 @@ def start(
         None, "--pool", help="One of the database's pools; without it the manager picks one."
     ),
     wait: bool = typer.Option(
-        False, "--wait", help="Wait for the export's end: exit 0 when it succeeded, 1 when it did not."
+        False,
+        "--wait",
+        help="Wait for the export's end: exit 0 when it succeeded, 1 when it did not, or when the wait "
+        "stopped before its end.",
     ),
     wait_timeout: int = typer.Option(
         3600, "--wait-timeout", min=1, help="Seconds --wait waits at most; past it the export goes on."
