@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.quack
 
 import ai.starlake.quack.edge.adapter.{
   EngineRows,
+  NestedTypes,
   NodeHold,
   NodeLoadTracker,
   QuackArrowImport,
@@ -100,17 +101,22 @@ final class QuackEngineNodes(
   private def decoded(
       messages: List[Array[Byte]]
   ): Option[List[List[ai.starlake.quack.edge.adapter.EngineCell]]] =
-    val readers = scala.collection.mutable.ListBuffer.empty[ArrowReader]
-    try
-      messages.foreach { m =>
-        readers += QuackArrowImport.importStream(allocator, QuackNativeBridge.extractArrowStream(m))
-      }
-      EngineRows.readAll(readers.toList).toOption
-    catch
-      case scala.util.control.NonFatal(e) =>
-        failureLog("engine_task_answer", e)
-        None
-    finally readers.foreach(r => scala.util.Try(r.close()))
+    NestedTypes.decoding(messages*) {
+      val readers = scala.collection.mutable.ListBuffer.empty[ArrowReader]
+      try
+        messages.foreach { m =>
+          readers += QuackArrowImport.importStream(
+            allocator,
+            QuackNativeBridge.extractArrowStream(m)
+          )
+        }
+        EngineRows.readAll(readers.toList).toOption
+      catch
+        case scala.util.control.NonFatal(e) =>
+          failureLog("engine_task_answer", e)
+          None
+      finally readers.foreach(r => scala.util.Try(r.close()))
+    }
 
   /** A cancelable link to `node`, its handles `principal`'s. The open is bounded by the lease; the
     * close by [[QuackEngineNodes.EndWithin]].

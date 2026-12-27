@@ -29,9 +29,11 @@ class ReaderDictionarySpec extends AnyFlatSpec with Matchers:
         fetchSync = () => fail("no FETCH expected"),
         closeSync = () => (),
         interruptSync = () => (),
-        initialNeedsMoreFetch = false
+        initialNeedsMoreFetch = false,
+        initialNested = false
       )
-    )
+    ),
+    "ExcerptWithheldReader" -> (r => new ExcerptWithheldReader(r))
   )
 
   for (name, wrap) <- wrappers do

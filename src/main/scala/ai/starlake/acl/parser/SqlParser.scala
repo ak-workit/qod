@@ -109,7 +109,7 @@ object SqlParser:
     * trailing semicolon. A comment, a modifier (`READ ONLY`) or any second statement leaves the
     * input to the parser, whose fail-closed arms are unchanged.
     */
-  private val ClientBeginTransaction = "(?i)\\A\\s*BEGIN\\s+TRANSACTION\\s*;?\\s*\\z".r
+  private val ClientBeginTransaction = "(?i)\\A\\s*BEGIN\\s+TRANSACTION\\s*+;?+\\s*+\\z".r
 
   private def isClientBeginTransaction(sql: String): Boolean =
     sql != null && ClientBeginTransaction.matches(sql)

@@ -295,6 +295,7 @@ private[quack] object MaskForms:
       case t: TrimFunction =>
         if t.getTrimSpecification != null || t.isUsingFromKeyword then
           refuse("TRIM(BOTH | LEADING | TRAILING ... FROM ...)")
+        else if t.getExpression == null then refuse("trim() without a value")
         else
           kindOf(t.getExpression, found): Unit
           Option(t.getFromExpression).foreach(f =>

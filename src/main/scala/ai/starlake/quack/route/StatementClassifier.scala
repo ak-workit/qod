@@ -2,7 +2,7 @@ package ai.starlake.quack.route
 
 import java.util.Locale
 import ai.starlake.quack.model.StatementKind
-import ai.starlake.sql.{SqlCommentStripper, SqlLexer, SqlTrivia}
+import ai.starlake.sql.{SqlLexer, SqlTrivia}
 
 /** Per-bucket keyword sets used to classify a statement by its first non-blank token. Sets are
   * uppercased on construction so matching is case-insensitive without per-call allocation.
@@ -126,20 +126,8 @@ final class StatementClassifier(
 
   private val cfg = config.normalized
 
-  // Leading trivia/comments are stripped BEFORE stripComments, not after: `SqlTrivia.stripLeading`
-  // tracks comment-nesting depth correctly, `SqlCommentStripper.stripComments` does not (it closes
-  // on the FIRST `*/` it sees, however deep). DuckDB nests block comments to arbitrary depth
-  // (verified against a real DuckDB 1.5.4: a leading `/* a /* b */ c */ INSERT INTO t VALUES (1)`
-  // executes and writes the row), so stripping comments before leading trivia on a nested leading
-  // comment exposes the literal text between the inner and outer close (`c` above) as if it were
-  // the real first token -- a misclassification to `Other`, the same bucket `RoleMatcher` treats as
-  // read-shaped, not merely a missed normalization. See `SqlTrivia.firstToken`'s scaladoc for the
-  // identical reasoning; this entry point needs its own copy because `classifyStripped` below
-  // receives already-comment-stripped text and reuses it for more than just the first token (the
-  // `WITH`/`EXPLAIN` arms slice into it directly).
-  //
-  // `original` rides along untouched for the WITH and EXPLAIN arms, which lex the WHOLE statement
-  // as DuckDB does instead of the comment-stripped, trivia-normalized copy: `SqlTrivia.normalize`
+  // The WITH and EXPLAIN arms lex the WHOLE original statement as DuckDB does instead of a
+  // comment-stripped, trivia-normalized copy: `SqlTrivia.normalize`
   // turns a NBSP inside a dollar tag into a space (`$<NBSP>$` stops being a tag) and stripping a
   // comment changes what DuckDB's unicode-space pre-pass keeps (see `SqlLexer`), so either copy can
   // open a literal DuckDB does not and hide a DML verb (or an EXPLAIN's ANALYZE) behind it.
@@ -147,15 +135,10 @@ final class StatementClassifier(
 
   /** `explained`: `sql` is the statement an EXPLAIN runs. */
   private def classified(sql: String, explained: Boolean): StatementKind =
-    classifyStripped(
-      SqlCommentStripper.stripComments(SqlTrivia.stripLeading(sql)),
-      sql,
-      explained
-    )
-
-  private def classifyStripped(raw: String, original: String, explained: Boolean): StatementKind =
-    val sql = SqlTrivia.normalize(raw)
-    firstToken(sql).map(_.toUpperCase(Locale.ROOT)) match
+    // The one shared reader of a statement's first word: a sibling reader is exactly how this class
+    // of bug regenerates.
+    val verb = SqlTrivia.verb(sql)
+    Some(verb.text).filter(_.nonEmpty).map(_.toUpperCase(Locale.ROOT)) match
       // A WITH prefix says nothing about what the statement DOES: the verb after the
       // CTE list decides. First-token classification put WITH ... INSERT in the select
       // bucket, which routed the write to a reader node and let it skip
@@ -165,7 +148,7 @@ final class StatementClassifier(
       case Some("WITH") if cfg.select.contains("WITH") =>
         // DuckDB 2.0 allows DML inside a CTE body (WITH w AS (DELETE ... RETURNING *) SELECT ...),
         // so the verb after the list alone would misroute it as a read.
-        val toks = wordTokens(original)
+        val toks = wordTokens(sql)
         if hasDmlKeyword(toks) then StatementKind.Dml
         else
           verbAfterWithClause(toks) match
@@ -182,16 +165,23 @@ final class StatementClassifier(
       case Some("EXPLAIN") if cfg.select.contains("EXPLAIN") =>
         if explained then StatementKind.Dml
         else
-          executedByExplain(original) match
+          executedByExplain(sql) match
             case Some(stmt) => classified(stmt, explained = true)
             case None       => StatementKind.Select
       // FORCE CHECKPOINT and CALL checkpoint(...) run a checkpoint like CHECKPOINT does (see the
       // `ddl` bucket's doc); only while CHECKPOINT sits in that bucket, so an operator who moves it
       // keeps control.
-      case Some("FORCE" | "CALL") if cfg.ddl.contains("CHECKPOINT") && checkpoints(original) =>
+      case Some("FORCE" | "CALL") if cfg.ddl.contains("CHECKPOINT") && checkpoints(sql) =>
         StatementKind.Ddl
-      case Some(tok) => kindOf(tok)
-      case None      => StatementKind.Other
+      case Some(tok) =>
+        kindOf(tok) match
+          // DuckDB takes no transaction statement in parentheses: `( commit )` names a table, and
+          // must not end the client's transaction here.
+          case StatementKind.Begin | StatementKind.Commit | StatementKind.Rollback
+              if verb.enclosed =>
+            StatementKind.Other
+          case k => k
+      case None => StatementKind.Other
 
   /** `FORCE CHECKPOINT ...`, or `CALL <name>(...)` naming `checkpoint` / `force_checkpoint` (bare,
     * quoted with either delimiter or qualified: DuckDB 2.0 runs `CALL system.main."checkpoint"()`),
@@ -199,7 +189,7 @@ final class StatementClassifier(
     */
   private def checkpoints(original: String): Boolean =
     val view                         = SqlLexer.engineView(original)
-    val toks                         = SqlLexer.tokens(view).filterNot(_.isTrivia)
+    val toks                         = StatementClassifier.statementTokens(view)
     def text(t: SqlLexer.Token)      = view.substring(t.start, t.end)
     def word(k: Int): Option[String] =
       toks.lift(k).filter(_.kind == SqlLexer.Kind.Word).map(text(_).toUpperCase(Locale.ROOT))
@@ -223,18 +213,6 @@ final class StatementClassifier(
     else if cfg.rollback.contains(tok) then StatementKind.Rollback
     else StatementKind.Other
 
-  // Routes through the one shared reader (`SqlTrivia.firstToken`) rather than a hand-rolled
-  // takeWhile of its own -- see that method's scaladoc for why a sibling reader is exactly how
-  // this class of bug regenerates. `sql` here is already comment-stripped and whole-string
-  // normalized by `classifyStripped`, so `firstToken`'s own stripComments/stripLeading/normalize
-  // passes are idempotent no-ops on it; kept anyway so this method stays correct even if a future
-  // caller passes it raw SQL directly. `.takeWhile(_ != ';')` and `.dropWhile(_ == '(')` are this
-  // call site's own extras (a bare `COMMIT;` or a WITH-list's opening paren), not universal to the
-  // shared primitive.
-  private def firstToken(sql: String): Option[String] =
-    val tok = SqlTrivia.firstToken(sql).takeWhile(_ != ';').dropWhile(_ == '(')
-    Option.when(tok.nonEmpty)(tok)
-
   /** The statement an EXPLAIN EXECUTES, or None when it only plans it. DuckDB 2.0's grammar is
     * `'EXPLAIN' AnalyzeKeyword? ExplainOptionList? ExplainableStatements` with `AnalyzeKeyword <-
     * 'ANALYZE' / 'ANALYSE'` and `ExplainOptionList <- Parens(List(ExplainOptionName Expression?))`,
@@ -257,7 +235,7 @@ final class StatementClassifier(
     */
   private def executedByExplain(sql: String): Option[String] =
     val view                                         = SqlLexer.engineView(sql)
-    val toks                                         = SqlLexer.tokens(view).filterNot(_.isTrivia)
+    val toks                                         = StatementClassifier.statementTokens(view)
     def text(t: SqlLexer.Token): String              = view.substring(t.start, t.end)
     def upper(t: SqlLexer.Token): String             = text(t).toUpperCase(Locale.ROOT)
     def isPunct(t: SqlLexer.Token, c: Char): Boolean =
@@ -395,6 +373,15 @@ object StatementClassifier:
     * non-blank character is `(`.
     */
   private final case class WordToken(upper: String, depth: Int, beforeParen: Boolean)
+
+  /** The tokens of `view` from its first statement on: no blank, no comment, and none of the `;`
+    * before it, which are empty statements DuckDB runs nothing for.
+    */
+  private def statementTokens(view: String): Vector[SqlLexer.Token] =
+    SqlLexer
+      .tokens(view)
+      .filterNot(_.isTrivia)
+      .dropWhile(t => t.kind == SqlLexer.Kind.Punct && view.charAt(t.start) == ';')
 
   /** The table functions that run a checkpoint, as `CALL` names them. */
   private val CheckpointCalls: Set[String] = Set("checkpoint", "force_checkpoint")

@@ -144,9 +144,11 @@ object RoutedExecutor:
             }
         else false
       // branchOnly (Epic 1): writes are admitted only on a branch pool. Classified here on
-      // the raw statement, the same classifier the router applies downstream.
+      // the raw statement, the same classifier the router applies downstream. An early answer for
+      // a tenant user's token, which the node holds to it; a superuser's is the router's to hold
+      // (SuperuserToken), and to record.
       val writeOnMain =
-        caller.restriction.branchOnly &&
+        !caller.superuserAdmissible && caller.restriction.branchOnly &&
           !ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(poolKey.pool) && {
             val k = classifier.classify(sql)
             k == ai.starlake.quack.model.StatementKind.Dml ||

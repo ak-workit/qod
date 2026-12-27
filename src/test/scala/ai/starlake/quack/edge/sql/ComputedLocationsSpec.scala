@@ -1,9 +1,12 @@
 package ai.starlake.quack.edge.sql
 
+import ai.starlake.quack.BoundedRun
 import ai.starlake.quack.edge.{NodeRows, NodeValue}
 import ai.starlake.quack.edge.sql.ComputedLocations.Location
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** Task 19 part D: the computed file locations the gateway finds on DuckDB's own tokens, the value
   * it accepts back from the node, and the statement with each one replaced by its literal; nothing
@@ -76,6 +79,33 @@ class ComputedLocationsSpec extends AnyFlatSpec with Matchers:
       .map(i => s"SELECT * FROM read_csv('a' || '$i.csv')")
       .mkString(" UNION ALL ")
     ComputedLocations.find(many) shouldBe Nil
+  }
+
+  it should "be found at any depth of nested calls, the statement read once" in {
+    val n                  = 40_000
+    def found(sql: String) =
+      BoundedRun(5.seconds)(ComputedLocations.find(sql)).map(_.expression)
+    // only the innermost call holds no other reader
+    found("SELECT " + "glob(a || " * n + "'b'" + ")" * n) shouldBe List("a || 'b'")
+    found("SELECT " + "glob([a, " * n + "'b'" + "], x)" * n) shouldBe List("[a, 'b']")
+    found("SELECT " + "glob(a || " * n) shouldBe Nil
+  }
+
+  it should "not be found in a long list of literals, each read on its own" in {
+    // a no-break space DuckDB keeps, as it stands in a literal
+    val files = List.fill(60_000)("'a\u00A0b'").mkString(", ")
+    BoundedRun(5.seconds)(ComputedLocations.find(s"SELECT glob([$files])")) shouldBe Nil
+  }
+
+  it should "end at its own bracket and its own comma, whatever stands around them" in {
+    expressions("SELECT glob(f(a, b) || {'k': [1, 2]}, c), d") shouldBe List(
+      "f(a, b) || {'k': [1, 2]}"
+    )
+    expressions("SELECT ) glob(a || b)") shouldBe List("a || b")
+    expressions("SELECT glob(a || b") shouldBe Nil
+    expressions("SELECT glob(a || (b)") shouldBe Nil
+    expressions("SELECT glob(, a || b)") shouldBe Nil
+    expressions("SELECT glob()") shouldBe Nil
   }
 
   "a statement that stores its text to run later" should "never have its location computed" in

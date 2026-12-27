@@ -17,6 +17,16 @@ public:
 	}
 };
 
+class FirstAnswerSize : public duckdb::ExtensionCallback {
+public:
+	void OnExtensionLoaded(duckdb::DatabaseInstance &db, const std::string &name) override {
+		if (duckdb::StringUtil::CIEquals(name, "quack")) {
+			duckdb::DBConfig::GetConfig(db).SetOptionByName("quack_prepare_inline_rows",
+			                                                duckdb::Value::UBIGINT(kFirstAnswerRows));
+		}
+	}
+};
+
 } // namespace
 
 const char *const kS3EnvironmentSettings[] = {"s3_region",     "s3_access_key_id", "s3_secret_access_key",
@@ -61,6 +71,10 @@ void ResetS3EnvironmentDefaults(duckdb::DatabaseInstance &db) {
 			config.ResetOption(option);
 		}
 	}
+}
+
+void RegisterFirstAnswerPolicy(duckdb::DBConfig &config) {
+	duckdb::ExtensionCallback::Register(config, duckdb::make_shared_ptr<FirstAnswerSize>());
 }
 
 void RegisterS3EnvironmentGuard(duckdb::DBConfig &config) {

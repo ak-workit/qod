@@ -536,8 +536,17 @@ final case class McpConfig(
       description = "Hard cap on rows returned by the run_sql MCP tool."
     )
     maxRows: Int = 500,
+    @field @ConfigField(
+      envVar = "QOD_MCP_MAX_RESULT_BYTES",
+      description =
+        "Most bytes of rows the run_sql MCP tool returns, past which the answer is cut at a row and marked truncated. The describe_table sample, the catalog preview and the data diff pages take it too. At least 1024."
+    )
+    maxResultBytes: Long = McpConfig.DefaultMaxResultBytes,
     oauth: McpOAuthConfig = McpOAuthConfig()
 )
+
+object McpConfig:
+  val DefaultMaxResultBytes: Long = 16L * 1024 * 1024
 
 final case class TelemetryConfig(
     @field

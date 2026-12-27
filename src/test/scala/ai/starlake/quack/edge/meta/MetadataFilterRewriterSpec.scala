@@ -1,10 +1,13 @@
 package ai.starlake.quack.edge.meta
 
+import ai.starlake.quack.BoundedRun
 import ai.starlake.quack.edge.cls.SchemaContext
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 import ai.starlake.quack.ondemand.state.{RbacUser, RolePermission}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
 
@@ -1458,4 +1461,16 @@ class MetadataFilterRewriterSpec extends AnyFlatSpec with Matchers:
       comments(rewritten(isTabs, opa, rwOpa), "table_name", "TABLE_COMMENT") shouldBe
         Map("customer" -> None)
     finally conn.close()
+  }
+
+  it should "answer at once on a SHOW TABLES and on dollar signs, however long the text" in {
+    val e      = eff(tenantUser, grant("acme_tpch", "tpch1", "customer"))
+    val blanks = " " * 300000
+    BoundedRun(5.seconds)(go(s"SHOW TABLES${blanks}x", e)) shouldBe a[Denied]
+    BoundedRun(5.seconds)(go(s"SHOW TABLES$blanks;$blanks", e)) shouldBe a[Rewritten]
+
+    def literals(text: String) =
+      BoundedRun(5.seconds)(MetadataFilterRewriter.Literals.of(text, backslashEscapes = false))
+    literals("$1 " * 500000) shouldBe Nil
+    literals("$a$x$a$" * 200000) should have size 200000
   }

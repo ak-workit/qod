@@ -44,6 +44,17 @@ void ApplyOptimizerPolicy(duckdb::DBConfig &config);
 //! missing; empty when it is there already.
 std::string WithDisabledOptimizer(const std::string &current);
 
+//! quack_prepare_inline_rows on every node: one vector of rows. quack gathers the first answer to a
+//! statement until it holds this many rows, however wide they are (24,576 by default: 240 MB of 10 KB
+//! rows), and the manager holds each answer in memory. Every later answer is one part, which quack
+//! closes at quack_target_batch_bytes (32 MiB).
+constexpr uint64_t kFirstAnswerRows = 2048;
+
+//! Registers on `config`, before the database opens, the callback that sets quack_prepare_inline_rows to
+//! kFirstAnswerRows as quack loads, whether qod-node or a trusted init statement loads it. What a
+//! trusted init statement sets after that stays.
+void RegisterFirstAnswerPolicy(duckdb::DBConfig &config);
+
 //! The settings httpfs fills from the environment (AWS_*, DUCKDB_S3_*) when it loads, null-terminated.
 extern const char *const kS3EnvironmentSettings[];
 

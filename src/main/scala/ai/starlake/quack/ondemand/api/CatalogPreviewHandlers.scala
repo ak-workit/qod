@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.CatalogConfig
+import ai.starlake.quack.{CatalogConfig, McpConfig}
 import ai.starlake.quack.edge.{QueryResult, RouterFailure}
 import ai.starlake.quack.model.PoolKey
 import ai.starlake.quack.ondemand.PoolSupervisor
@@ -76,7 +76,9 @@ final class CatalogPreviewHandlers(
     resolveReader: (String, String) => DuckLakeCatalogReader,
     cfg: CatalogConfig,
     catalogAlias: (String, String) => String = (_, td) => td,
-    audit: AuditRecorder = AuditRecorder.noop
+    audit: AuditRecorder = AuditRecorder.noop,
+    /** The size limit on a preview or a page of a diff ([[ArrowRowsDecoder.page]]). */
+    maxResultBytes: Long = McpConfig.DefaultMaxResultBytes
 ):
   private type Out[T] = IO[Either[(StatusCode, ErrorResponse), T]]
 
@@ -439,8 +441,7 @@ final class CatalogPreviewHandlers(
           err(StatusCode.BadGateway, "preview_failed", failure.reason)
         case Right(Right(result)) =>
           try
-            val (columns, rows, truncated) =
-              ArrowRowsDecoder.decode(result.rows, effectiveLimit)
+            val page = ArrowRowsDecoder.page(result.rows, effectiveLimit, maxResultBytes)
             audit.rest(
               apiKey,
               "control-plane",
@@ -448,9 +449,9 @@ final class CatalogPreviewHandlers(
               "ok",
               tenant = Some(tid),
               target = Some(s"$db/$schema/$table"),
-              detail = Map("rowsReturned" -> rows.size.toString)
+              detail = Map("rowsReturned" -> page.rows.size.toString)
             )
-            Right(PreviewResponse(columns, rows, snapshotId, truncated))
+            Right(PreviewResponse(page.columns, page.rows, snapshotId, page.truncated))
           finally result.close()
       }
 
@@ -724,13 +725,14 @@ final class CatalogPreviewHandlers(
               case None    =>
                 val pageResult = pageOutcome.toOption.get.toOption.get
                 try
-                  // The decoder's truncation flag is structurally always false here (the SQL
-                  // LIMIT equals the decode cap, unlike preview's limit + 1 fetch), so hasMore
-                  // is decided purely by whether the entry loop consumed every decoded row: a
-                  // full fetch always renders more than `limit` entries (2 source rows max per
-                  // entry), so the loop stopping early implies unconsumed rows iff more exist.
-                  val (cols, rawRows, _) =
-                    ArrowRowsDecoder.decode(pageResult.rows, fetch)
+                  // The row limit never truncates here (the SQL LIMIT equals the decode cap,
+                  // unlike preview's limit + 1 fetch), so hasMore is decided by the size limit
+                  // and by whether the entry loop consumed every decoded row: a full fetch
+                  // always renders more than `limit` entries (2 source rows max per entry), so
+                  // the loop stopping early implies unconsumed rows iff more exist.
+                  val page    = ArrowRowsDecoder.page(pageResult.rows, fetch, maxResultBytes)
+                  val cols    = page.columns
+                  val rawRows = page.rows
                   val snapIdx = cols.indexWhere(_.name.equalsIgnoreCase("snapshot_id"))
                   val rowIdx  = cols.indexWhere(_.name.equalsIgnoreCase("rowid"))
                   val ctIdx   = cols.indexWhere(_.name.equalsIgnoreCase("change_type"))
@@ -758,7 +760,10 @@ final class CatalogPreviewHandlers(
                     val entries = scala.collection.mutable.ListBuffer.empty[DataDiffEntry]
                     var lastKey: Option[(Long, Long)] = None
                     var i                             = 0
-                    while i < src.length && entries.length < effectiveLimit do
+                    // The size limit can fall between an update's two rows: the next page has both.
+                    def halfCut =
+                      page.cut && i == src.length - 1 && DataDiffSql.UpdateTypes(src(i)._3)
+                    while i < src.length && entries.length < effectiveLimit && !halfCut do
                       val (snap, rid, ct, data) = src(i)
                       val paired                =
                         if DataDiffSql.UpdateTypes(ct) && i + 1 < src.length then
@@ -789,7 +794,7 @@ final class CatalogPreviewHandlers(
                           entries += DataDiffEntry(rendered, snap, row = Some(data))
                           lastKey = Some((snap, rid))
                           i += 1
-                    val hasMore    = i < src.length
+                    val hasMore    = page.cut || i < src.length
                     val nextCursor = if hasMore then lastKey.map((s, r) => s"$s:$r") else None
                     audit.rest(
                       apiKey,

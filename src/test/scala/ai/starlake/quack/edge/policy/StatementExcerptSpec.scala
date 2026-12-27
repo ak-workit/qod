@@ -1,9 +1,12 @@
 package ai.starlake.quack.edge.policy
 
+import ai.starlake.quack.BoundedRun
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 import ai.starlake.quack.ondemand.state.{RbacUser, RoleColumnPolicy, RoleRowPolicy}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** DuckDB's excerpt of a failed statement, as `QueryErrorContext::Format` writes it, is withheld
   * from principals with column or row policies, whose statement the gateway rewrote.
@@ -89,6 +92,46 @@ class StatementExcerptSpec extends AnyFlatSpec with Matchers:
     StatementExcerpt.strip(inString) shouldBe inString
     val plain = "Binder Error: no position 97 at location [97,8]"
     StatementExcerpt.strip(plain) shouldBe plain
+  }
+
+  it should "drop any number of offsets, however many open the object" in {
+    val n       = 200_000
+    val members =
+      List.tabulate(6)(i => if i % 2 == 0 then "\"position\":1" else "\"location\":\"[1,2]\"")
+    val many = members.mkString(",").concat(",") * (n / members.size)
+    BoundedRun(5.seconds)(StatementExcerpt.strip(s"{$many}")) shouldBe "{}"
+    BoundedRun(5.seconds)(StatementExcerpt.strip(s"{$many\"name\":\"x\"}")) shouldBe
+      "{\"name\":\"x\"}"
+    BoundedRun(5.seconds)(StatementExcerpt.strip(s"{\"name\":\"x\",$many}")) shouldBe
+      "{\"name\":\"x\",}"
+    // with no comma between them
+    val glued = "\"position\":1 " * n
+    BoundedRun(5.seconds)(StatementExcerpt.strip(s"{$glued}")) shouldBe "{}"
+  }
+
+  it should "read a long run of blanks once" in {
+    val blanks = " " * 1_000_000
+    val mixed  = " \t\n\r\f\u000b" * 100_000
+    List(blanks, mixed).foreach { run =>
+      BoundedRun(1.second)(StatementExcerpt.strip(s"a${run}b")) shouldBe s"a${run}b"
+      BoundedRun(1.second)(StatementExcerpt.strip(run)) shouldBe run
+      BoundedRun(1.second)(StatementExcerpt.strip(s"a$run$excerpt\n$carets")) shouldBe "a"
+      BoundedRun(1.second)(
+        StatementExcerpt.strip(s"{\"a\":1$run,$run\"position\"$run:${run}1}")
+      ) shouldBe
+        "{\"a\":1}"
+    }
+  }
+
+  it should "read a long line, a long number and many near excerpts once" in {
+    val line = "x" * 1_000_000
+    BoundedRun(1.second)(StatementExcerpt.strip(s"a LINE 1: $line")) shouldBe "a"
+    val digits = "LINE " + "1" * 1_000_000
+    BoundedRun(1.second)(StatementExcerpt.strip(digits)) shouldBe digits
+    val near = "LINE 1 " * 100_000
+    BoundedRun(1.second)(StatementExcerpt.strip(near)) shouldBe near
+    val many = "\n\nLINE 1: SECRETPRED\n  ^" * 100_000
+    BoundedRun(1.second)(StatementExcerpt.strip(s"a$many")) shouldBe "a"
   }
 
   "withheldFor" should "hold for a column or row policy holder only" in {

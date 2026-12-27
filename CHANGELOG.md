@@ -148,6 +148,8 @@
   front door, a request that carries both `Content-Length` and `Transfer-Encoding`, two different
   lengths, or one that cannot be read is now answered `400` and its connection closed. HTTP clients
   and proxies normally never send one: check only those that write their headers themselves.
+- **A query on wide rows takes less memory in the manager.** A node sends the first rows of an answer
+  sooner and in a smaller part, once it has been restarted.
 - **A long statement spends less time in the manager.** It compared every character of a statement
   with a list of Unicode spaces, each time it read the text, and it reads the text many times. ASCII
   characters now skip that list.
@@ -163,6 +165,10 @@
   (`QOD_SPLIT_DEFAULT_SEC_PER_GIB`) and a fixed exchange speed. If your nodes read much faster than
   that setting, a query may be split for little gain: lower it. `QOD_SPLIT_LEARN=true` brings the
   previous behaviour back. The row counts that runs measure are still learned.
+- **MCP's `run_sql` returns at most 16 MiB of rows.** Past it the answer is cut at a row and says
+  `truncated: true`, as past the row limit; when a single row is larger, it has no row and a `note`
+  says so. `QOD_MCP_MAX_RESULT_BYTES` sets the limit, which also bounds the `describe_table` sample and
+  the catalog's table preview and data diff pages.
 - **DuckDB's catalog listings no longer show comments a user may not read.** In `duckdb_columns()`
   and `information_schema.columns`, a column that one of the user's column policies covers now
   reads `comment` NULL and `tags` empty, `COLUMN_COMMENT` NULL. In a tenant whose access OPA
@@ -340,6 +346,14 @@
   token's last use two to four times or more, once per database in a database list, and the requests
   of one token waited for each other. It is now written at most once a minute, so "last used" is
   true to the minute. A revoked or expired token is refused on the next request, as before.
+- **A query in parentheses returns its rows however it is spaced.** Over JDBC, `( SELECT 2 )`, with a
+  blank or a comment after the parenthesis, returned no result.
+- **A write whose returned rows MCP cuts runs to its end.** `run_sql` closed the answer of an
+  `INSERT ... RETURNING` once it had enough rows, which could undo a write that was still running while
+  the answer said it had worked. It now reads that answer to its end, and an error there is the answer.
+- **A user with a column or row policy can write a long text.** An `INSERT` or an `UPDATE` on a table
+  under their policies was refused as nested too deeply when it held a text of some 4,000 to 8,000
+  characters or more.
 
 ### Upgrading
 
@@ -372,6 +386,16 @@
 
 ### Security
 
+- **A crafted query can no longer end the manager** (GHSA-5623-4vh3-fj5v). A user with a login, and no
+  right on any table, could stop it for every tenant with one statement, by a result whose types nest
+  very deeply. A user under a column or row policy could too, by a failed statement's error text (0.15.0
+  to 0.19.0). The manager now reads such a result on a thread with the stack it needs, and an error's
+  text in one pass. No statement is newly refused.
+- **A superuser's token keeps to its verb ceiling and to its branches in SQL**
+  (GHSA-5623-4vh3-fj5v). Through MCP `run_sql`, a superuser's token with a ceiling of `RO` could
+  write, and a branch-only one could write outside a branch in some spellings. Such a token now runs
+  one read per call: no write, no batch, no `CALL` or `SET`, and no function kept to superusers. A
+  ceiling of `RW` refuses DDL. Tokens of tenant users were held to both already.
 - **A crafted Flight SQL update can no longer end the manager** (GHSA-vv24-h74r-f527). The edge
   trusted the sizes that the data sent with an update gives of itself. A user with a login, and no
   right on any table, could make it ask for far more memory than the message held. The published

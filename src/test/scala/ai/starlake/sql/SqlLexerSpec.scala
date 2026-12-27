@@ -1,7 +1,10 @@
 package ai.starlake.sql
 
+import ai.starlake.quack.BoundedRun
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** Invariants of the shared lexer that its three consumers (stripper, splitter, classifier) rely
   * on. Behaviour against DuckDB is pinned through those consumers' own specs; non-ASCII is written
@@ -24,6 +27,34 @@ class SqlLexerSpec extends AnyFlatSpec with Matchers:
       toks.last.end shouldBe s.length
       toks.foreach(t => t.end should be > t.start)
     }
+
+  it should "read a dollar quote only where its own tag closes it" in:
+    def literals(s: String) =
+      SqlLexer
+        .tokens(s)
+        .filter(_.kind == SqlLexer.Kind.Literal)
+        .map(t => s.substring(t.start, t.end))
+    literals("$$a$$") shouldBe Vector("$$a$$")
+    literals("$t$ $u$ $$ $t$ $u$") shouldBe Vector("$t$ $u$ $$ $t$")
+    literals("$t$ $u$ x $u$") shouldBe Vector("$u$ x $u$")
+    literals("$t$") shouldBe Vector()
+    literals("$t$ $T$") shouldBe Vector()
+    literals("$t$t$") shouldBe Vector()
+    literals("$t$$t$") shouldBe Vector("$t$$t$")
+    literals("$t$ a$t$") shouldBe Vector("$t$ a$t$")
+    literals("$1$ x $1$") shouldBe Vector()
+    literals("$t$ x '$t$'") shouldBe Vector("$t$ x '$t$", "'")
+    literals("$t$ x $t$ y $t$") shouldBe Vector("$t$ x $t$")
+    literals("$t$ x $t$ y $t$ z $t$") shouldBe Vector("$t$ x $t$", "$t$ z $t$")
+
+  it should "read a long text of dollar tags nothing closes once" in:
+    val tags = List.tabulate(200_000)(i => s"$$t$i$$").mkString(" ")
+    val out  = BoundedRun(2.seconds)(SqlLexer.tokens(tags))
+    out.exists(_.kind == SqlLexer.Kind.Literal) shouldBe false
+    out.last.end shouldBe tags.length
+    // the last one closed
+    BoundedRun(2.seconds)(SqlLexer.tokens(s"$tags $$z$$ $$z$$"))
+      .count(_.kind == SqlLexer.Kind.Literal) shouldBe 1
 
   "engineView" should "turn a unicode space into a space only where DuckDB's pre-pass does" in:
     // Outside any quote the pre-pass converts it; after the `'` in the comment it believes it is

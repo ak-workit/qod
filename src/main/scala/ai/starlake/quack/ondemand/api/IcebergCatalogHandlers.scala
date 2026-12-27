@@ -1,6 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
-import ai.starlake.quack.CatalogConfig
+import ai.starlake.quack.{CatalogConfig, McpConfig}
 import ai.starlake.quack.edge.RouterFailure
 import ai.starlake.quack.model.{FederatedAlias, FederatedSource, FederatedSourceType, PoolKey}
 import ai.starlake.quack.ondemand.PoolSupervisor
@@ -57,7 +57,9 @@ final class IcebergCatalogHandlers(
     executor: CatalogPreviewHandlers.PreviewExecutor,
     callerOf: RestCaller,
     cfg: CatalogConfig,
-    audit: AuditRecorder = AuditRecorder.noop
+    audit: AuditRecorder = AuditRecorder.noop,
+    /** The size limit on a preview or a diff ([[ArrowRowsDecoder.page]]). */
+    maxResultBytes: Long = McpConfig.DefaultMaxResultBytes
 ):
   import IcebergCatalogHandlers.*
 
@@ -360,8 +362,8 @@ final class IcebergCatalogHandlers(
             denied(err(StatusCode.BadGateway, "preview_failed", failure.reason))
           case Right(Right(result)) =>
             try
-              val (columns, rows, truncated) = ArrowRowsDecoder.decode(result.rows, cap)
-              build(columns, rows, truncated) match
+              val page = ArrowRowsDecoder.page(result.rows, cap, maxResultBytes)
+              build(page.columns, page.rows, page.truncated) match
                 case Left(e)             => denied(e)
                 case Right((out, count)) =>
                   audit.rest(

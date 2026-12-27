@@ -14,8 +14,8 @@ import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.ExecCaller
 import ai.starlake.quack.ondemand.auth.TokenRestriction
 import ai.starlake.quack.ondemand.runtime.QuackBackend
-import ai.starlake.quack.ondemand.state.InMemoryControlPlaneStore
-import ai.starlake.quack.ondemand.telemetry.EventJournal
+import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser}
+import ai.starlake.quack.ondemand.telemetry.{EventJournal, StatementQuery}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.route.StatementClassifier
 import cats.effect.IO
@@ -52,7 +52,8 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
 
   private def setup(
       nodeCount: Int = 1,
-      respond: () => IO[QuackResponse] = () => IO.pure(TestArrow.okResponse())
+      respond: () => IO[QuackResponse] = () => IO.pure(TestArrow.okResponse()),
+      controlPlane: InMemoryControlPlaneStore = new InMemoryControlPlaneStore()
   ): Fixture =
     val backend = new QuackBackend:
       def allowsLocalFiles   = true
@@ -77,7 +78,7 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
-    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+    val sup     = new PoolSupervisor(backend, tracker, controlPlane)
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
@@ -161,7 +162,52 @@ class RoutedExecutorRouterLegSpec extends AnyFlatSpec with Matchers:
     fx.journal.drainNow()
     fx.store.events.map(_.origin) shouldBe List("flightsql")
 
-  "the routed executor" should "answer within the token's limit and close a late result" in:
+  "the routed executor" should "hold a superuser's token to its reads, and record the refusal" in:
+    val rows = new InMemoryControlPlaneStore()
+    rows.upsertUserIdentity(
+      RbacUser(id = "u-root", tenant = None, username = "root", kind = "admin")
+    )
+    val sent = new java.util.concurrent.atomic.AtomicInteger(0)
+    val fx   = setup(
+      respond = () => IO { sent.incrementAndGet(); TestArrow.okResponse() },
+      controlPlane = rows
+    )
+    def run(r: TokenRestriction, sql: String) = fx
+      .executor(
+        ExecCaller("mcp-pat-1", "root", r, superuserAdmissible = true, patId = Some("pat-1")),
+        poolKey,
+        sql
+      )
+      .unsafeRunSync()
+    val readOnly   = TokenRestriction.Unrestricted.copy(verbCeiling = Some("RO"))
+    val branchOnly = TokenRestriction.Unrestricted.copy(branchOnly = true)
+    val branchText =
+      "access denied: write_requires_branch: this token may only write on a branch " +
+        "(create_branch, then pass branch=<name>)"
+    val refused = List(
+      (readOnly, "DROP TABLE t", "access denied: this token may only read"),
+      (branchOnly, "SELECT 1; DELETE FROM t", branchText),
+      (branchOnly, "DELETE FROM t", branchText)
+    )
+    refused.foreach { (r, sql, text) =>
+      run(r, sql).left.toOption.collect { case RouterFailure.AccessDenied(t, _) => t } shouldBe
+        Some(text)
+    }
+    sent.get shouldBe 0
+    fx.journal.drainNow()
+    fx.store
+      .searchStatements(StatementQuery(limit = 10))
+      .map(row => (row.event.sql, row.event.status, row.event.patId))
+      .reverse shouldBe refused.map((_, sql, _) => (sql, "denied", Some("pat-1")))
+    fx.store.events.map(_.family) shouldBe List.fill(3)("data-denial")
+    List(readOnly, branchOnly).foreach { r =>
+      val out = run(r, "SELECT 1")
+      out.isRight shouldBe true
+      out.foreach(_.close())
+    }
+    run(TokenRestriction.Unrestricted, "DROP TABLE t").map(_.close()) shouldBe Right(())
+
+  it should "answer within the token's limit and close a late result" in:
     // The node call blocks like the real one (IO.blocking, not interruptible by cancellation) and
     // answers after 1.5s whatever happens, so a wait that is not bounded shows up as elapsed time
     // rather than as a hung suite.

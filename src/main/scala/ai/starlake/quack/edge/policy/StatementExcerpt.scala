@@ -2,6 +2,8 @@ package ai.starlake.quack.edge.policy
 
 import ai.starlake.quack.ondemand.rbac.EffectiveSet
 
+import java.util.regex.{Matcher, Pattern}
+
 /** DuckDB's excerpt of a failed statement, withheld from principals with column or row policies.
   *
   * DuckDB appends to a parse, bind or execution error the line of the statement around the error
@@ -29,10 +31,18 @@ object StatementExcerpt:
     * line, and the caret line after it when there is one. A JSON error (`errors_as_json`, which
     * DuckDB writes as `{"exception_type":...,"position":"<n>","location":"[<n>,<m>]",...}`) also
     * loses its `position` and `location` members, offsets into the statement the node ran. Text
-    * before and after is kept as is.
+    * before and after is kept as is. Read forward once.
     */
   def strip(message: String): String =
-    JsonOffsets.replaceAllIn(Excerpt.replaceAllIn(message, ""), "")
+    val shown = without(message, Excerpt.matcher(message))((_, end) => end)
+    val more  = NextOffset.matcher(shown)
+    without(shown, Offset.matcher(shown)) { (from, end) =>
+      var until = end
+      // a run of members opens the object
+      if shown.charAt(from) != ',' then
+        while more.region(until, shown.length).lookingAt() do until = more.end
+      until
+    }
 
   /** The keys of an error's extra info that hold offsets into the statement the node ran
     * (`Exception::SetQueryLocation`), left out of what a policy holder is answered, as [[strip]]
@@ -49,12 +59,33 @@ object StatementExcerpt:
   def shownTo(withheld: Boolean, message: String): String =
     if withheld then strip(message) else message
 
-  private val Excerpt = """\s*(?<!\S)LINE \d+:[^\n]*(?:\n[ \t]*\^+[^\n]*)?""".r
+  /** `text` without each part `found` finds and the blanks before it; `endOf` gives where a part
+    * ends from where the match starts and ends. The blanks are walked back from the part, not read
+    * by the pattern, which would try every blank of a run as the start of one.
+    */
+  private def without(text: String, found: Matcher)(endOf: (Int, Int) => Int): String =
+    val out  = new java.lang.StringBuilder(text.length)
+    var kept = 0
+    while found.find(kept) do
+      var from = found.start
+      while from > kept && Blanks.indexOf(text.charAt(from - 1).toInt) >= 0 do from -= 1
+      out.append(text, kept, from)
+      kept = endOf(found.start, found.end)
+    out.append(text, kept, text.length).toString
 
-  /** A JSON error's `position` or `location` member with the comma before it, or the run of them
-    * that opens the object, each with the comma after it. Inside a JSON string every quote is
+  /** What `\s` matches. */
+  private val Blanks = " \t\n\u000b\f\r"
+
+  private val Excerpt = Pattern.compile("""(?<!\S)LINE \d+:[^\n]*(?:\n[ \t]*\^+[^\n]*)?""")
+
+  private val Member =
+    """"(?:position|location)"\s*:\s*(?:"\d+"|\d+|"\[\d+,\s*\d+\]"|\[\d+,\s*\d+\])"""
+
+  /** A JSON error's `position` or `location` member with the comma before it, or the first of a run
+    * of them that opens the object, with the comma after it. Inside a JSON string every quote is
     * escaped, so a member can only start after an unescaped `{` or `,`.
     */
-  private val JsonOffsets =
-    val member = """"(?:position|location)"\s*:\s*(?:"\d+"|\d+|"\[\d+,\s*\d+\]"|\[\d+,\s*\d+\])"""
-    raw"""\s*,\s*$member|(?<=\{)(?:\s*$member\s*,?)+""".r
+  private val Offset = Pattern.compile(raw""",\s*$Member|(?<=\{)\s*$Member\s*,?""")
+
+  /** The next member of a run that opens the object, with the comma after it. */
+  private val NextOffset = Pattern.compile(raw"""\s*$Member\s*,?""")

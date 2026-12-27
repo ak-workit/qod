@@ -908,9 +908,10 @@ object MetadataFilterRewriter:
     */
   private[meta] object Literals:
     def of(text: String, backslashEscapes: Boolean): List[String] =
-      val out = List.newBuilder[String]
-      val n   = text.length
-      var i   = 0
+      val out  = List.newBuilder[String]
+      val n    = text.length
+      val tags = DollarTag.pattern.matcher(text)
+      var i    = 0
       while i < n do
         val c = text.charAt(i)
         if c == '-' && text.startsWith("--", i) then
@@ -951,17 +952,17 @@ object MetadataFilterRewriter:
           out += sb.toString
           i = j
         else if c == '$' then
-          DollarTag.findPrefixOf(text.substring(i)) match
-            case Some(tag) =>
-              val end = text.indexOf(tag, i + tag.length)
-              out += (if end < 0 then text.substring(i + tag.length)
-                      else text.substring(i + tag.length, end))
-              i = if end < 0 then n else end + tag.length
-            case None => i += 1
+          if tags.region(i, n).lookingAt() then
+            val tag = tags.group()
+            val end = text.indexOf(tag, i + tag.length)
+            out += (if end < 0 then text.substring(i + tag.length)
+                    else text.substring(i + tag.length, end))
+            i = if end < 0 then n else end + tag.length
+          else i += 1
         else i += 1
       out.result()
 
-    private val DollarTag = """^\$[A-Za-z_]*\$""".r
+    private val DollarTag = """\$[A-Za-z_]*\$""".r
 
     /** One level of backslash escapes decoded as DuckDB's E-strings read them: `\xHH`, `\uHHHH`,
       * `\UHHHHHHHH`, octal, and any other character as itself.
@@ -1109,7 +1110,7 @@ object MetadataFilterRewriter:
     * agreement or the unrecognised spelling becomes an unfiltered bypass.
     */
   private[meta] object ShowTables:
-    private val ShowTablesPlainRe = """(?is)^\s*SHOW\s+TABLES\s*;?\s*$""".r
+    private val ShowTablesPlainRe = """(?is)^\s*SHOW\s+TABLES\s*+;?+\s*+$""".r
     private val ShowTablesAnyRe   = """(?is)^\s*SHOW\s+(?:ALL\s+)?TABLES\b.*""".r
 
     def replace(

@@ -32,6 +32,91 @@ class StatementClassifierSpec extends AnyFlatSpec with Matchers:
     StatementClassifier.classify("from acme.public.financials") shouldBe StatementKind.Select
     StatementClassifier.classify("  FROM t JOIN u ON t.id = u.id") shouldBe StatementKind.Select
 
+  it should "read the verb past opening parentheses, blanks and comments in any order" in:
+    // each runs on DuckDB 2.0.1 as it does with nothing between the parenthesis and the verb
+    val opens =
+      List("(", "( ", "(\n", "((", "( (", "( /* c */ ", "(/* a /* b */ c */", "(-- c\n", "(\u00A0")
+    opens.foreach { open =>
+      val close              = ")" * open.count(_ == '(')
+      def kind(body: String) =
+        withClue(open + body + close)(StatementClassifier.classify(open + body + close))
+      kind(
+        "WITH x AS (DELETE FROM t RETURNING a) SELECT count(*) FROM x"
+      ) shouldBe StatementKind.Dml
+      kind("WITH x AS (SELECT 1) SELECT * FROM x") shouldBe StatementKind.Select
+      kind("SELECT 1") shouldBe StatementKind.Select
+      kind("FROM t") shouldBe StatementKind.Select
+      withClue(open)(
+        StatementClassifier.classify(
+          s"EXPLAIN ANALYZE ${open}WITH x AS (DELETE FROM t RETURNING a) FROM x$close"
+        ) shouldBe StatementKind.Dml
+      )
+    }
+    List("(", "( ", "( ;", "( ) SELECT 1").foreach(sql =>
+      withClue(sql)(StatementClassifier.classify(sql) shouldBe StatementKind.Other)
+    )
+
+  it should "end the verb where DuckDB ends it, at a quote, a parenthesis or an operator" in:
+    // each runs on DuckDB 2.0.1 as its spaced form does
+    val kinds = List(
+      "UPDATE\"t\"SET a=9"                                    -> StatementKind.Dml,
+      "DELETE/**/FROM t"                                      -> StatementKind.Dml,
+      "WITH\"x\"AS(SELECT 1)DELETE FROM t"                    -> StatementKind.Dml,
+      "(WITH\"x\"AS(DELETE FROM t RETURNING *)SELECT*FROM x)" -> StatementKind.Dml,
+      "COPY\"t\"FROM 'f'"                                     -> StatementKind.Dml,
+      "COPY(SELECT 1)TO 'f'"                                  -> StatementKind.Dml,
+      "EXPLAIN(ANALYZE)DELETE FROM t"                         -> StatementKind.Dml,
+      "EXPLAIN(FORMAT json)DELETE FROM t"                     -> StatementKind.Select,
+      "TRUNCATE\"t\""                                         -> StatementKind.Ddl,
+      "CHECKPOINT\"memory\""                                  -> StatementKind.Ddl,
+      "CALL\"checkpoint\"()"                                  -> StatementKind.Ddl,
+      "CALL\"pragma_version\"()"                              -> StatementKind.Other,
+      "SELECT*FROM t"                                         -> StatementKind.Select,
+      "SELECT(1)"                                             -> StatementKind.Select,
+      "SELECT'a'"                                             -> StatementKind.Select,
+      "SELECT-1"                                              -> StatementKind.Select,
+      "SELECT[1]"                                             -> StatementKind.Select,
+      "(SELECT*FROM t)"                                       -> StatementKind.Select,
+      "WITH\"x\"AS(SELECT 1)SELECT*FROM x"                    -> StatementKind.Select,
+      "VALUES(1)"                                             -> StatementKind.Select,
+      "FROM\"t\""                                             -> StatementKind.Select
+    )
+    kinds.foreach((sql, kind) => withClue(sql)(StatementClassifier.classify(sql) shouldBe kind))
+
+  it should "read one name where DuckDB does, whatever verb it begins with" in:
+    // each names a table to DuckDB 2.0.1, alone, or is a syntax error before FROM
+    List("DELETE5", "DELETE$1", "DELETE$$t$$", "UPDATE$1", "DELETE_x FROM t", "COMMIT_x").foreach(
+      sql => withClue(sql)(StatementClassifier.classify(sql) shouldBe StatementKind.Other)
+    )
+
+  it should "skip the empty statements before the first one, as DuckDB runs nothing for them" in:
+    List(
+      "DELETE FROM t"                                           -> StatementKind.Dml,
+      "(WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x)" -> StatementKind.Dml,
+      "EXPLAIN ANALYZE DELETE FROM t"                           -> StatementKind.Dml,
+      "EXPLAIN DELETE FROM t"                                   -> StatementKind.Select,
+      "CALL checkpoint()"                                       -> StatementKind.Ddl,
+      "FORCE CHECKPOINT"                                        -> StatementKind.Ddl,
+      "SELECT 1"                                                -> StatementKind.Select,
+      "BEGIN"                                                   -> StatementKind.Begin,
+      "COMMIT"                                                  -> StatementKind.Commit,
+      "ROLLBACK"                                                -> StatementKind.Rollback
+    ).foreach { (sql, kind) =>
+      List(";", "; ; ", ";/* ; */;", "-- c\n;", ";\u00A0").foreach(lead =>
+        withClue(lead + sql)(StatementClassifier.classify(lead + sql) shouldBe kind)
+      )
+    }
+
+  it should "read no transaction statement in parentheses, as DuckDB takes none there" in:
+    // `( commit )` names a table to DuckDB 2.0.1
+    List("( commit )", "(BEGIN)", "((rollback))", "; ( END )", "(abort)", "(start)").foreach(sql =>
+      withClue(sql)(StatementClassifier.classify(sql) shouldBe StatementKind.Other)
+    )
+
+  it should "read a lone name in parentheses that spells a write as a write (the careful side)" in:
+    // `( update )` reads a table named update on DuckDB 2.0.1: it goes to a writer all the same
+    StatementClassifier.classify("( update )") shouldBe StatementKind.Dml
+
   it should "classify INSERT/UPDATE/DELETE as DML" in:
     StatementClassifier.classify("INSERT INTO t VALUES (1)") shouldBe StatementKind.Dml
     StatementClassifier.classify("UPDATE t SET x = 1") shouldBe StatementKind.Dml

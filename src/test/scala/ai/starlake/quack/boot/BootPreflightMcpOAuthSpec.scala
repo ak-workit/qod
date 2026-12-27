@@ -23,6 +23,13 @@ class BootPreflightMcpOAuthSpec extends AnyFlatSpec with Matchers with EitherVal
     )
   }
 
+  "checkMcpMaxResultBytes" should "refuse a limit under 1024, naming the setting" in {
+    BootPreflight.checkMcpMaxResultBytes(McpConfig().maxResultBytes) shouldBe Right(())
+    BootPreflight.checkMcpMaxResultBytes(1024) shouldBe Right(())
+    for v <- List(-1L, 0L, 1023L) do
+      BootPreflight.checkMcpMaxResultBytes(v).left.value should include("QOD_MCP_MAX_RESULT_BYTES")
+  }
+
   "mcpOAuthLine" should "name the issuer, the URL chat clients add and the allow-list" in {
     val open = ai.starlake.quack.mcp.oauth.McpOAuthSettings("https://qod.example.com", Nil)
     BootPreflight.mcpOAuthLine(open) shouldBe

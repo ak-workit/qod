@@ -1,7 +1,10 @@
 package ai.starlake.quack.edge.cls
 
+import ai.starlake.quack.BoundedRun
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 class TransformSqlValidatorSpec extends AnyFlatSpec with Matchers:
   import TransformSqlValidator._
@@ -59,8 +62,40 @@ class TransformSqlValidatorSpec extends AnyFlatSpec with Matchers:
     validate(long, "c_email") shouldBe a[Invalid]
   }
 
+  it should "refuse a mask past its length limit before it is parsed" in
+    List("c_email" + "||'a'" * 100_000, "(" * 100_000 + "c_email" + ")" * 100_000).foreach { long =>
+      BoundedRun(1.second)(validate(long, "c_email")) match
+        case Invalid(reason) => reason should include("exceeds 1024 chars")
+        case other           => fail(s"accepted: $other")
+      BoundedRun(1.second)(TransformSqlValidator.refusedParts(long, "c_email")) shouldBe Some(Nil)
+    }
+
+  it should "hold a mask to its canonical length, its blanks left out" in {
+    val laidOut = "concat(\n" + " " * 2000 + "c_email,\n" + " " * 2000 + "'x')"
+    validate(laidOut, "c_email") shouldBe Valid("concat(c_email, 'x')")
+    // blanks a literal holds are its own
+    validate("concat(c_email, '" + " " * 1100 + "')", "c_email") match
+      case Invalid(reason) => reason should include("exceeds 1024 chars")
+      case other           => fail(s"accepted: $other")
+  }
+
+  it should "answer for any mask within the limit, however small the stack" in
+    // valid or too deep, as the stack goes; never an overflow
+    List("(" * 500 + "c" + ")" * 500, "c" + "||c" * 250, "upper(" * 140 + "c" + ")" * 140).foreach {
+      mask =>
+        BoundedRun(5.seconds)(validate(mask, "c"))
+        BoundedRun(5.seconds)(TransformSqlValidator.refusedParts(mask, "c"))
+    }
+
   // ---- comment/semicolon splice safety (jsqlparser accepts and silently truncates at these
   // rather than failing the parse, so they must be rejected explicitly before parsing) ----
+
+  it should "refuse a trim that names no value" in {
+    validate("trim(, 'x')", "c") match
+      case Invalid(reason) => reason should include("trim() without a value")
+      case other           => fail(s"accepted: $other")
+    validate("trim(c, 'x')", "c") shouldBe a[Valid]
+  }
 
   it should "reject a trailing line comment" in {
     val r = validate("md5(c_email) -- x", "c_email")

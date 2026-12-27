@@ -1,7 +1,10 @@
 package ai.starlake.quack.edge.rls
 
+import ai.starlake.quack.BoundedRun
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 class RowPredicateValidatorSpec extends AnyFlatSpec with Matchers:
   import RowPredicateValidator._
@@ -49,6 +52,20 @@ class RowPredicateValidatorSpec extends AnyFlatSpec with Matchers:
 
   // ---- comment/semicolon splice safety (jsqlparser accepts and silently truncates at these
   // rather than failing the parse, so they must be rejected explicitly before parsing) ----
+
+  it should "refuse a predicate past its length limit before anything reads it" in
+    List("${" * 100_000, "${user}," * 50_000, "a AND " * 50_000 + "a", "(" * 100_000).foreach { p =>
+      BoundedRun(1.second)(validate(p)) match
+        case Invalid(reason) => reason should include("exceeds 1024 chars")
+        case other           => fail(s"accepted: $other")
+    }
+
+  it should "answer for any predicate within the limit, however small the stack" in
+    // valid or too deep, as the stack goes; never an overflow
+    List("(" * 500 + "c" + ")" * 500, "c" + "+c" * 511, "[" * 500 + "c" + "]" * 500).foreach { p =>
+      BoundedRun(5.seconds)(validate(p))
+      BoundedRun(5.seconds)(RowPredicateAnalysis.predicateColumns(p, "db", "main", "t"))
+    }
 
   it should "reject a trailing line comment" in {
     invalid("region = 'eu' -- x") should include("comments")

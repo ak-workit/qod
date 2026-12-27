@@ -16,7 +16,8 @@ private[edge] object PositionalReferences:
 
   /** `#n` outside single-quoted literals and quoted identifiers (`'#1'` is text, `"#1"` a name). */
   private val TextualRe = """(?<!["\w])#\d+""".r
-  private val LiteralRe = """'(?:[^']|'')*'""".r
+  // Possessive: no frame per character, and a literal ends at its one closing quote.
+  private val LiteralRe = """'[^']*+(?:''[^']*+)*+'""".r
 
   def textualCount(sql: String): Int =
     TextualRe.findAllMatchIn(LiteralRe.replaceAllIn(sql, "''")).size

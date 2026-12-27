@@ -2,6 +2,7 @@ package ai.starlake.quack.edge.cls
 
 import java.util.Locale
 import ai.starlake.quack.edge.rls.{SqlCommentScan, WholeExpression}
+import ai.starlake.sql.TooDeep
 import net.sf.jsqlparser.expression.Expression
 import net.sf.jsqlparser.expression.{Function => SqlFunction}
 import net.sf.jsqlparser.statement.select.Select
@@ -19,7 +20,8 @@ import scala.util.{Failure, Success, Try}
   *      node), names compared as DuckDB folds them.
   *   3. Contains no subqueries (parenthesed SELECTs).
   *   4. Calls no side-effect or escape functions (denylist + `pragma_*` prefix).
-  *   5. Is bounded in size (<= 1024 chars in canonical form).
+  *   5. Is bounded in size (<= 1024 chars in canonical form), which a text longer than that without
+  *      its blanks is refused for before anything reads it.
   *   6. Holds only allowed mask forms ([[MaskForms]]), as written and as the validator reads the
   *      stored text: none can answer with an error quoting the unmasked value.
   */
@@ -52,8 +54,28 @@ object TransformSqlValidator:
 
   private def unquote(s: String): String = ai.starlake.sql.QuotedIdentifier.unquote(s)
 
+  /** Some(refusal) for a text whose canonical form is past the limit whatever it holds: the form
+    * keeps every character but the blanks between tokens.
+    */
+  private def tooLong(text: String): Option[String] =
+    val solid = text.count(c => !c.isWhitespace)
+    Option.when(solid > MaxLen)(
+      s"transformSql exceeds $MaxLen chars (got $solid without its blanks)"
+    )
+
+  /** The verdict on a mask. One within the limit can still nest deeper than the thread's stack
+    * holds: it is refused like any other that cannot be judged.
+    */
   def validate(transformSql: String, protectedColumn: String): Result =
     val trimmed = Option(transformSql).map(_.trim).getOrElse("")
+    tooLong(trimmed) match
+      case Some(reason) => Invalid(reason)
+      case None         =>
+        TooDeep.orElse(Invalid("transformSql is nested too deeply"))(
+          judged(trimmed, protectedColumn)
+        )
+
+  private def judged(trimmed: String, protectedColumn: String): Result =
     if trimmed.isEmpty then return Invalid("transformSql is empty")
 
     // Reject splice-unsafe constructs BEFORE parsing: jsqlparser accepts a `--`/`/*` comment or a
@@ -150,9 +172,13 @@ object TransformSqlValidator:
       case Invalid(_) =>
         val trimmed = Option(transformSql).map(_.trim).getOrElse("")
         Some(
-          WholeExpression.parse(trimmed, cond = false) match
-            case Right(e)     => MaskForms.refusals(e)
-            case Left(reason) => List(reason)
+          if tooLong(trimmed).isDefined then Nil
+          else
+            TooDeep.orElse(List.empty[String])(
+              WholeExpression.parse(trimmed, cond = false) match
+                case Right(e)     => MaskForms.refusals(e)
+                case Left(reason) => List(reason)
+            )
         )
 
   /** Visits every node of `start`, at any depth: every child JSqlParser keeps ([[PolicyAst.nodes]],

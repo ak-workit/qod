@@ -138,6 +138,8 @@ int Serve(const NodeOptions &options) {
 	// so summary(<name>) cannot bind as an endless source.
 	ApplyIdentifierConversionPolicy(config);
 	RegisterS3EnvironmentGuard(config);
+	// The first answer to a statement in a smaller part than quack's: the manager holds each in memory.
+	RegisterFirstAnswerPolicy(config);
 	duckdb::DuckDB db(nullptr, &config);
 	// Before any SQL: a "." or ".." segment in a remote path is refused whatever reads it, a catalog's
 	// file list included.

@@ -1,7 +1,10 @@
 package ai.starlake.quack.edge
 
+import ai.starlake.quack.BoundedRun
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.concurrent.duration.*
 
 /** A bare one-part `USE x` must be qualified with the tenant-db name: the node session's current
   * catalog is the transient memory db, so the raw statement fails with "No catalog + schema named x
@@ -41,4 +44,12 @@ class QualifyBareUseSpec extends AnyFlatSpec with Matchers:
   it should "not touch statements that merely start with use-like text" in {
     val sql = "USE star1 EXTRA"
     FlightSqlRouter.qualifyBareUse(db, sql) shouldBe sql
+  }
+
+  it should "answer at once, however long the blanks" in {
+    val blanks = " " * 300000
+    val two    = s"USE x${blanks}y"
+    BoundedRun(5.seconds)(FlightSqlRouter.qualifyBareUse(db, two)) shouldBe two
+    BoundedRun(5.seconds)(FlightSqlRouter.qualifyBareUse(db, s"USE x$blanks;$blanks")) shouldBe
+      "USE saleh_default.x"
   }

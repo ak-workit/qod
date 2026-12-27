@@ -19,6 +19,9 @@ import ai.starlake.quack.ondemand.api.{
 import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.SessionScope
 import ai.starlake.quack.ondemand.catalog.iceberg.IcebergCatalogSql
+import ai.starlake.quack.model.StatementKind
+import ai.starlake.quack.route.StatementClassifier
+import ai.starlake.sql.SqlCommentStripper
 import cats.effect.IO
 import io.circe.{Json, JsonObject}
 import io.circe.syntax._
@@ -121,7 +124,9 @@ final class McpDataTools(
         patId = Some(p.patId)
       )
 
-  /** Execute `sql` through the routed executor and decode at most `maxRows` rows. */
+  /** Execute `sql` through the routed executor and decode at most `maxRows` rows and
+    * `cfg.maxResultBytes` of them.
+    */
   private def execute(
       caller: ExecCaller,
       poolKey: ai.starlake.quack.model.PoolKey,
@@ -133,24 +138,44 @@ final class McpDataTools(
       case Right(qr) =>
         IO.blocking {
           val decoded =
-            try Right(ArrowRowsDecoder.decode(qr.rows, maxRows))
+            try
+              val page = ArrowRowsDecoder.page(qr.rows, maxRows, cfg.maxResultBytes)
+              // A write may still be running while its rows arrive, and closing it early undoes it:
+              // it is read to its end, and a failure there is its answer.
+              if page.truncated && !endsInRead(sql) then while qr.rows.loadNextBatch() do ()
+              Right(page)
             catch
               // A kill or the statement's limit stopped it while its rows were read
               // (GHSA-5px6-7m8w-p99q): its failure, never the rows read so far.
               case t: Throwable if ai.starlake.quack.edge.StatementStopped.in(t).isDefined =>
                 Left(routerFailureText(ai.starlake.quack.edge.StatementStopped.in(t).get.failure))
             finally qr.close()
-          decoded.map { (columns, rows, truncated) =>
+          decoded.map { page =>
+            val note = Option.when(page.rowTooLarge)(
+              "note" -> Json.fromString(
+                s"a single row is larger than the limit of ${cfg.maxResultBytes} bytes on a result; " +
+                  "select fewer columns or a part of the value"
+              )
+            )
             Json.obj(
-              "columns"    -> columns.asJson,
-              "rows"       -> Json.arr(rows.map(r => Json.arr(r*))*),
-              "truncated"  -> Json.fromBoolean(truncated),
-              "nodeId"     -> Json.fromString(qr.nodeId),
-              "durationMs" -> Json.fromLong(qr.durationMs)
+              List(
+                "columns"    -> page.columns.asJson,
+                "rows"       -> Json.arr(page.rows.map(r => Json.arr(r*))*),
+                "truncated"  -> Json.fromBoolean(page.truncated),
+                "nodeId"     -> Json.fromString(qr.nodeId),
+                "durationMs" -> Json.fromLong(qr.durationMs)
+              ) ++ note*
             )
           }
         }
     }
+
+  /** Whether the rows `sql` answers with are a read's: its last statement's. */
+  private def endsInRead(sql: String): Boolean =
+    SqlCommentStripper
+      .splitStatements(sql)
+      .lastOption
+      .forall(StatementClassifier.default.classify(_) == StatementKind.Select)
 
   /** Database axis of the token restriction, checked ahead of `poolKeyFor` so a refusal never
     * depends on whether the pool exists -- guards `run_sql` and every metadata tool that takes a
@@ -214,9 +239,10 @@ final class McpDataTools(
     description =
       "Execute SQL against a database. Call describe_table first so you know the columns, and " +
         "prefer aggregation (GROUP BY, COUNT, LIMIT) over dumping rows: results are capped at " +
-        s"${cfg.maxRows} rows and carry truncated=true when the cap cut them off. Writes are " +
-        "allowed exactly as far as your grants go (RO/RW/DDL); RLS/CLS policies apply. Time " +
-        "travel: SELECT ... FROM t AT (VERSION => n) with a snapshot id from list_snapshots.",
+        s"${cfg.maxRows} rows and ${cfg.maxResultBytes} bytes, and carry truncated=true when " +
+        "either cap cut them off. Writes are allowed exactly as far as your grants go " +
+        "(RO/RW/DDL); RLS/CLS policies apply. Time travel: SELECT ... FROM t AT " +
+        "(VERSION => n) with a snapshot id from list_snapshots.",
     inputSchema = objectSchema(
       required = List("sql", "database"),
       props = "sql" -> strProp("The SQL statement to execute."),

@@ -452,6 +452,31 @@ else
   cat "$work/optimizers.out"
 fi
 
+# --- serve: the first answer to a statement holds 2,048 rows, unless the init SQL says otherwise ------
+new_node_dirs first-answer
+{ nonce_line; cat <<SQL
+INSTALL quack;
+LOAD quack;
+COPY (SELECT current_setting('quack_prepare_inline_rows') AS r) TO '$work/first-answer.csv' (HEADER false);
+SET GLOBAL quack_prepare_inline_rows = 500;
+LOAD quack;
+COPY (SELECT current_setting('quack_prepare_inline_rows') AS r) TO '$work/first-answer-set.csv' (HEADER false);
+SQL
+} |
+  "$node_bin" --port "$(port)" --bind 127.0.0.1 --secrets-dir "$(new_secrets token-first-answer)" \
+    --secret-directory "$work/secret-dir" "${node_dirs[@]}" --node-id "$node_id" --init - > "$work/first-answer.out" 2>&1 &
+first_answer_node=$!
+pids+=("$first_answer_node")
+if wait_for '\[qod-node\] ready' "$work/first-answer.out"; then
+  grep -qx 2048 "$work/first-answer.csv" || fail "first answer: quack_prepare_inline_rows is not 2048 once quack loaded"
+  grep -qx 500 "$work/first-answer-set.csv" || fail "first answer: the init SQL's quack_prepare_inline_rows did not stay"
+  kill -TERM "$first_answer_node"
+  wait_exit "$first_answer_node" || fail "first answer: the node did not stop"
+else
+  fail "first answer: the node never became ready"
+  cat "$work/first-answer.out"
+fi
+
 # --- serve: quack installs where the trusted init SQL says extensions come from -------------------
 # A trusted init statement that points the extension directory and repository elsewhere applies to the
 # quack install (an air-gapped mirror): here an empty directory and a repository no one serves, so

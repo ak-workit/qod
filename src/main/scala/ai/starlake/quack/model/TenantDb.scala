@@ -338,26 +338,58 @@ object TenantDb {
   /** `text`, or [[ServerTextWithheld]] when it names the host, the port or the user of QoD's
     * Postgres server as a connection's error does (`host=`, `host name "`, `server at "`,
     * `connection to `, `user "`, `role "`, and the port only beside that host, `<host>:<port>` or
-    * `"<host>" (<address>), port <port>`). The whole text goes, as a client library's wording
-    * around them says more than the values. A bare value is left: a refusal can quote a name the
-    * caller sent, and a tenant's own source on the usual port names nothing of QoD's.
+    * `"<host>" (<address>), port <port>`), its quotes escaped or not, as a JSON error escapes them.
+    * The whole text goes, as a client library's wording around them says more than the values. A
+    * bare value is left: a refusal can quote a name the caller sent, and a tenant's own source on
+    * the usual port names nothing of QoD's. Read forward once.
     */
   def textShownToTenant(text: String, defaults: Map[String, String]): String =
     def value(key: String) = defaults.get(key).map(_.trim).filter(_.nonEmpty)
     def quoted(v: String)  = java.util.regex.Pattern.quote(v)
     val named              = List(
       value("pgHost").map(h =>
-        "(?i)(host[a-z ]*[=:\" ]+|server at \"?|connection to \"?|//|@)" +
-          s"${quoted(h)}(?![A-Za-z0-9_-])"
+        """(?i)((server at |connection to )(\\*")?|//|@)""" + s"${quoted(h)}(?![A-Za-z0-9_-])"
       ),
       for
         h <- value("pgHost")
         p <- value("pgPort")
-      yield "(?i)(?<![A-Za-z0-9_.-])" + quoted(h) + "\"?( *\\([^)]*\\))?(,? *port[= ]+|:)" +
-        quoted(p) + "(?![0-9])",
-      value("pgUser").map(u => s"(?i)((user|role)[= ]+\"|user=|//)${quoted(u)}(?![A-Za-z0-9_-])")
+      // The address between brackets: an IPv6 one with its zone fits in 100 characters.
+      yield "(?i)(?<![A-Za-z0-9_.-])" + quoted(h) +
+        """(\\*")?( *\([^)]{0,100}\))?(,? *port[= ]+|:)""" + quoted(p) + "(?![0-9])",
+      value("pgUser").map(u =>
+        """(?i)((user|role)[= ]+\\*"|user=|//)""" + s"${quoted(u)}(?![A-Za-z0-9_-])"
+      )
     ).flatten
-    if named.exists(_.r.findFirstIn(text).isDefined) then ServerTextWithheld else text
+    if value("pgHost").exists(namedAsHost(text, _)) ||
+      named.exists(_.r.findFirstIn(text).isDefined)
+    then ServerTextWithheld
+    else text
+
+  /** Whether `text` names `host` after the word "host" (`host=h`, `host name "h"`,
+    * `UnknownHostException: h`): "host" in any case, any letters and blanks, then at least one of
+    * `=`, `:`, `"`, a backslash or a blank, then `host` as a whole name. One pass that keeps how
+    * far along that form the text before each character is.
+    */
+  private def namedAsHost(text: String, host: String): Boolean =
+    var words     = false // "host", then letters and blanks only
+    var separated = false // and then at least one separator
+    var found     = false
+    var i         = 0
+    while !found && i < text.length do
+      val end = i + host.length
+      found = separated && text.regionMatches(true, i, host, 0, host.length) &&
+        (end >= text.length || !isNameChar(text.charAt(end)))
+      val c = text.charAt(i)
+      separated = (words || separated) && "=:\"\\ ".indexOf(c) >= 0
+      words = (words && (isAsciiLetter(c) || c == ' ')) ||
+        text.regionMatches(true, i - 3, "host", 0, 4)
+      i += 1
+    found
+
+  private def isAsciiLetter(c: Char): Boolean = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+  private def isNameChar(c: Char): Boolean =
+    isAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
   /** The one place a row's blanks are filled from the manager's defaults. */
   def withDefaults(

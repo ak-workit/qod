@@ -1,5 +1,6 @@
 package ai.starlake.quack.ondemand.api
 
+import ai.starlake.quack.edge.rest.RestResultEncoder
 import io.circe.Json
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.{BitVector, FieldVector, FloatingPointVector}
@@ -28,6 +29,24 @@ object ArrowRowsDecoder:
     * same root's vectors per batch), so the schema is read once before the loop.
     */
   def decode(reader: ArrowReader, maxRows: Int): (List[PreviewColumn], List[List[Json]], Boolean) =
+    val all = page(reader, maxRows, Long.MaxValue)
+    (all.columns, all.rows, all.truncated)
+
+  /** At most `maxRows` rows. `cut`: the size limit, not the row limit, ended them. */
+  final case class Page(
+      columns: List[PreviewColumn],
+      rows: List[List[Json]],
+      truncated: Boolean,
+      cut: Boolean
+  ):
+    /** The first row alone is past the size limit, so there is none to show. */
+    def rowTooLarge: Boolean = cut && rows.isEmpty
+
+  /** [[decode]], holding at most about `maxBytes` of rendered values too: what the rows of a user's
+    * statement are read with. A row that cannot fit is left out before any value of it is decoded
+    * ([[RestResultEncoder.leastOf]]), so the answer ends at a row, with `truncated` set.
+    */
+  def page(reader: ArrowReader, maxRows: Int, maxBytes: Long): Page =
     val root    = reader.getVectorSchemaRoot
     val columns = root.getSchema.getFields.asScala.toList.map { f =>
       PreviewColumn(f.getName, f.getType.toString)
@@ -36,24 +55,42 @@ object ArrowRowsDecoder:
     val rows      = List.newBuilder[List[Json]]
     var collected = 0
     var truncated = false
+    var used      = 0L
+    var cut       = false
+    val bounded   = maxBytes < Long.MaxValue
     var hasMore   = reader.loadNextBatch()
 
     while hasMore && collected < maxRows do
       val vecs     = root.getFieldVectors.asScala.toList
+      val least    = if bounded then vecs.map(RestResultEncoder.leastOf(_, reader)) else Nil
       val rowCount = root.getRowCount
       var i        = 0
-      while i < rowCount && collected < maxRows do
-        rows += vecs.map(v => renderCell(v, i))
-        collected += 1
-        i += 1
-      if collected >= maxRows then
+      while !cut && i < rowCount && collected < maxRows do
+        val floor = least.foldLeft(0L)((acc, bytes) => acc + bytes(i))
+        if used + floor > maxBytes then cut = true
+        else
+          val row = vecs.map(v => renderCell(v, i))
+          if bounded then used += math.max(floor, row.foldLeft(0L)((acc, c) => acc + sizeOf(c)))
+          if used > maxBytes then cut = true
+          else
+            rows += row
+            collected += 1
+            i += 1
+      if cut then
+        truncated = true
+        hasMore = false
+      else if collected >= maxRows then
         // Either this batch had more rows left (i < rowCount), or a further batch is
         // still pending: either way the cap -- not exhaustion of the reader -- stopped us.
         truncated = i < rowCount || reader.loadNextBatch()
         hasMore = false
       else hasMore = reader.loadNextBatch()
 
-    (columns, rows.result(), truncated)
+    Page(columns, rows.result(), truncated, cut)
+
+  /** What a rendered cell takes in the answer, a text without its escapes. */
+  private def sizeOf(cell: Json): Long =
+    cell.asString.fold(cell.noSpaces.length.toLong)(_.length + 2L)
 
   private def renderCell(vector: FieldVector, i: Int): Json =
     if vector.isNull(i) then Json.Null

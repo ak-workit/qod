@@ -402,6 +402,7 @@ object Main extends IOApp with LazyLogging:
     // The global token-lifetime ceiling: 0 or at least one hour, named on stdout.
     BootPreflight.checkPatMaxTtl(mgrCfg0.pat.maxTtlSec).left.foreach(sys.error)
     BootPreflight.checkStatementTimeout(mgrCfg0.statementTimeoutSec).left.foreach(sys.error)
+    BootPreflight.checkMcpMaxResultBytes(mgrCfg0.mcp.maxResultBytes).left.foreach(sys.error)
     BootPreflight.checkExport(mgrCfg0.queryExport).left.foreach(sys.error)
     // OAuth sign-in on MCP: an https:// origin to be its issuer and well-formed client IDs.
     BootPreflight
@@ -2607,7 +2608,8 @@ object Main extends IOApp with LazyLogging:
           catalogReader,
           mgrCfg.catalog,
           catalogAlias = (t, td) => TenantDb.catalogAlias(sup.effectiveMetastoreFor(t, td), td),
-          audit = auditRecorder
+          audit = auditRecorder,
+          maxResultBytes = mgrCfg.mcp.maxResultBytes
         )
       )
 
@@ -2649,7 +2651,8 @@ object Main extends IOApp with LazyLogging:
             executor = previewExecutor,
             callerOf = restCaller,
             cfg = mgrCfg.catalog,
-            audit = auditRecorder
+            audit = auditRecorder,
+            maxResultBytes = mgrCfg.mcp.maxResultBytes
           )
         }
 
