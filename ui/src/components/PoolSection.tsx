@@ -230,6 +230,11 @@ export default function PoolSection({ tenant }: { tenant: string }) {
                   </a>
                   {p.disabled && <span className="subtle"> (disabled)</span>}
                   {p.suspended && <span className="subtle"> (hibernated)</span>}
+                  {p.exports && (
+                    <span className="subtle" title="Every query export of this database runs on this pool">
+                      {' '}(exports)
+                    </span>
+                  )}
                   {p.status === 'blocked' && (
                     <span
                       className="badge bad"

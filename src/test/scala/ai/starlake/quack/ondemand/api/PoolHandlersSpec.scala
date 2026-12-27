@@ -13,6 +13,8 @@ import ai.starlake.quack.ondemand.state.{
   InMemoryFleetServerStore,
   NodeReport
 }
+import ai.starlake.quack.ondemand.telemetry.AuditRecorder
+import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.spi.StructureMutation
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -29,14 +31,16 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
   /** Supervisor with tenant `acme` + tenant-db `acme_default` already in place, so handler tests
     * can call `createPool` directly.
     */
-  private def freshHandlers =
+  private def freshHandlers = handlersWith(AuditRecorder.noop)
+
+  private def handlersWith(audit: AuditRecorder) =
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
     val sup     = new PoolSupervisor(stubBackend, tracker, new InMemoryControlPlaneStore())
     sup.createTenant(Tenant("acme")).unsafeRunSync()
     sup
       .createTenantDb("acme", "default", TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
       .unsafeRunSync()
-    new PoolHandlers(sup, tracker)
+    new PoolHandlers(sup, tracker, audit = audit)
 
   /** Variant without any tenant/tenant-db -- for the missing-tenant test. */
   private def handlersWithoutTenant =
@@ -838,6 +842,48 @@ class PoolHandlersSpec extends AnyFlatSpec with Matchers:
       )(_ => SessionScope(superuser = false, manageableTenants = Set("other")))
       .unsafeRunSync()
     out.left.toOption.map(_._2.error) shouldBe Some("tenant_forbidden")
+
+  "setPoolExports" should "move the switch between the pools of a database, as both show" in:
+    val telemetry = new RecordingTelemetryStore
+    val h         = handlersWith(new AuditRecorder(telemetry, _ => None))
+    List("sales", "exports").foreach(p =>
+      h.createPool(req(pool = p, size = 1, dist = RoleDistribution(0, 1, 0)), None)(_ =>
+        SessionScope.Superuser
+      ).unsafeRunSync()
+        .toOption
+        .map(_.exports) shouldBe Some(false)
+    )
+    def set(pool: String, enabled: Boolean, scope: SessionScope = tenantAdmin) = h
+      .setPoolExports(SetPoolExportsRequest("acme", "acme_default", pool, enabled), None)(_ =>
+        scope
+      )
+      .unsafeRunSync()
+    def on = h
+      .listPools(None)(_ => SessionScope.Superuser)
+      .unsafeRunSync()
+      .toOption
+      .get
+      .pools
+      .filter(_.exports)
+      .map(_.pool)
+    set("sales", enabled = true).toOption.map(_.exports) shouldBe Some(true)
+    on shouldBe List("sales")
+    set("exports", enabled = true).toOption.map(_.exports) shouldBe Some(true)
+    on shouldBe List("exports")
+    set("exports", enabled = false).toOption.map(_.exports) shouldBe Some(false)
+    on shouldBe Nil
+    def refusal(r: Either[(StatusCode, ErrorResponse), PoolResponse]) =
+      r.left.toOption.map((status, e) => (status, e.error))
+    refusal(set("nope", enabled = true)) shouldBe Some((StatusCode.NotFound, "not_found"))
+    refusal(set("__br_0123abcd", enabled = true)) shouldBe
+      Some((StatusCode.BadRequest, "branch_pool"))
+    val elsewhere = SessionScope(superuser = false, manageableTenants = Set("other"))
+    refusal(set("sales", enabled = true, elsewhere)) shouldBe
+      Some((StatusCode.Forbidden, "tenant_forbidden"))
+    on shouldBe Nil
+    val rows = telemetry.events.filter(_.action == "pool.setExports")
+    rows.map(e => (e.outcome, e.detail.get("enabled"))).toList shouldBe
+      List(("ok", Some("true")), ("ok", Some("true")), ("ok", Some("false")), ("denied", None))
 
   // GHSA-5px6-7m8w-p99q: the pool's own statement time limit.
   private def timeoutHandlers(managerSec: Int) = timeoutWorld(managerSec)._1

@@ -242,6 +242,11 @@ final class PoolSupervisor(
   }
   private val poolRows = TrieMap.empty[String, Pool] // id -> Pool
 
+  // Tenant-db id -> the id of the pool its query exports run on ([[setPoolExports]]). Apart from
+  // [[poolRows]], whose rows the other setters copy and put back: moving the switch is one put here,
+  // and no setter of another pool can undo it.
+  private val exportsPools = TrieMap.empty[String, String]
+
   // Runtime cache keyed by the natural PoolKey for fast routing.
   private val pools = TrieMap.empty[PoolKey, PoolState]
   // PoolKey -> pool.id, so per-node mutations know the FK to qodstate_pool.
@@ -1707,6 +1712,9 @@ final class PoolSupervisor(
     snap.tenants.foreach(t => tenants.put(t.id, t))
     snap.tenantDbs.foreach(td => putTenantDbRow(td))
     snap.pools.foreach(p => poolRows.put(p.id, p))
+    val exportsNow = snap.pools.filter(_.exports).map(p => p.tenantDbId -> p.id).toMap
+    exportsNow.foreach((db, pool) => exportsPools.put(db, pool))
+    exportsPools.keys.toList.filterNot(exportsNow.contains).foreach(exportsPools.remove)
     // Federation blob resolution, per tenant-db and cached for the duration of this restore()
     // call: createPool resolves it via federationBlobOf and stores it on PoolState.extraSetupSql,
     // but restore() used to skip that call entirely, so any pool respawned after a manager
@@ -5217,6 +5225,50 @@ final class PoolSupervisor(
       }
     }
 
+  /** Whether every query export of the pool's database runs on this pool ([[setPoolExports]]). */
+  def isExportsPool(key: PoolKey): Boolean =
+    poolIdByKey
+      .get(key)
+      .flatMap(poolRows.get)
+      .exists(p => exportsPools.get(p.tenantDbId).contains(p.id))
+
+  /** The pool every query export of `(tenant, tenantDb)` runs on; None when no pool of the database
+    * has the switch.
+    */
+  def exportsPool(tenant: String, tenantDb: String): Option[PoolKey] =
+    pools.keys.find(k => k.tenant == tenant && k.tenantDb == tenantDb && isExportsPool(k))
+
+  /** Makes every query export of the pool's database run on this pool, or ends that. On, it moves
+    * the switch from the pool that had it: the store does both in one transaction, and here the
+    * switch is one entry per database. One call at a time on this replica, so that its cache keeps
+    * the last one the store took; a peer reads the store on the topology change. Refused on a
+    * branch's pool, as a branch goes with its pool. An export that runs stays on its pool.
+    */
+  def setPoolExports(key: PoolKey, enabled: Boolean): IO[Either[SupervisorError, Unit]] =
+    IO.blocking {
+      withCacheRecovery("setPoolExports") {
+        exportsPools.synchronized {
+          if ai.starlake.quack.ondemand.branch.BranchNames.isBranchPool(key.pool) then
+            Left(SupervisorError.InvalidArgument("a branch's pool cannot be the pool for exports"))
+          else
+            poolIdByKey.get(key).flatMap(poolRows.get) match
+              case None    => Left(SupervisorError.NotFound(s"pool not found: $key"))
+              case Some(p) =>
+                if !store.setPoolExports(p.id, enabled) then
+                  Left(
+                    SupervisorError.Internal(
+                      s"pool entity missing for $key (control-plane out of sync)"
+                    )
+                  )
+                else
+                  if enabled then exportsPools.put(p.tenantDbId, p.id)
+                  else exportsPools.remove(p.tenantDbId, p.id)
+                  publish.topologyChanged()
+                  Right(())
+        }
+      }
+    }
+
   /** The pool's hibernation override, resolved from the persisted row (stays out of PoolState on
     * purpose, like the band). None = pool unknown OR no override; 0 = explicit opt-out; a positive
     * value is the pool's idle window in seconds (see HibernationWiringSupport.idleFor).
@@ -5868,7 +5920,7 @@ final class PoolSupervisor(
           // reaps its node.
           store.deleteNodesForPool(pid)
           store.deletePool(pid)
-          poolRows.remove(pid)
+          poolRows.remove(pid).foreach(p => exportsPools.remove(p.tenantDbId, pid))
         }
         pools.remove(key)
         pendingReasons.remove(key)

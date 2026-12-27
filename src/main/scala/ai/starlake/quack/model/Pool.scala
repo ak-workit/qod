@@ -59,7 +59,14 @@ final case class Pool(
       * when the statement runs, so lowering the manager's limit lowers it too; a superuser's stands
       * as set, longer or none ([[ai.starlake.quack.edge.FlightSqlRouter.statementLimit]]).
       */
-    statementTimeoutBySuperuser: Boolean = false
+    statementTimeoutBySuperuser: Boolean = false,
+    /** Whether every query export of the pool's database runs on this pool; at most one pool of a
+      * database has it. As the row was read from the store: `ControlPlaneStore.setPoolExports` is
+      * its only writer, an INSERT included, and the manager reads it through
+      * `PoolSupervisor.exportsPool` / `isExportsPool`, never from a cached row, which a move of the
+      * switch to another pool does not touch.
+      */
+    exports: Boolean = false
 ):
   /** Effective scheduling plan: either the explicit cohorts, or one synthesized placement-less
     * cohort carrying the flat distribution.

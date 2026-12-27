@@ -21,6 +21,7 @@ import ai.starlake.quack.model.{
 }
 import ai.starlake.quack.ondemand.EncryptionKeyGen
 import ai.starlake.quack.ondemand.auth.{PatLifetime, TenantSignInWrite}
+import ai.starlake.quack.ondemand.branch.BranchNames
 import ai.starlake.quack.ondemand.federation.FederatedSourceRules
 import ai.starlake.quack.ondemand.rbac.PolicyScope
 import ai.starlake.quack.ondemand.state.{
@@ -374,6 +375,9 @@ object ManifestImporter extends LazyLogging:
           errs += s"tenant '${t.name}' pool '${p.name}': statementTimeoutSec $v is negative " +
             "(seconds, 0 for no limit, or absent for the manager's)"
         }
+        if p.exports && BranchNames.isBranchPool(p.name) then
+          errs += s"tenant '${t.name}' pool '${p.name}': a branch's pool cannot be the pool for " +
+            "exports"
         // Per-cohort sums must match the pool's roleDistribution and total.
         if p.cohorts.nonEmpty then
           val sumW = p.cohorts.map(_.distribution.writeonly).sum
@@ -384,6 +388,13 @@ object ManifestImporter extends LazyLogging:
             errs += s"tenant '${t.name}' pool '${p.name}': cohort distributions " +
               s"sum to (wo=$sumW, ro=$sumR, dual=$sumD) but pool roleDistribution is " +
               s"(wo=${rd.writeonly}, ro=${rd.readonly}, dual=${rd.dual})"
+      }
+      // One pool of a database takes its exports.
+      t.pools.filter(_.exports).groupBy(_.tenantDb).foreach { (db, ps) =>
+        if ps.sizeIs > 1 then
+          errs += s"tenant '${t.name}' tenant-db '$db': exports is true on " +
+            s"${ps.map(p => s"'${p.name}'").sorted.mkString(", ")}; at most one pool of a database " +
+            "has it"
       }
     }
 
@@ -1335,17 +1346,19 @@ object ManifestImporter extends LazyLogging:
                 mp.statementTimeoutSec,
                 mp.statementTimeoutBySuperuser,
                 existing.map(e => (e.statementTimeoutSec, e.statementTimeoutBySuperuser))
-              )
+              ),
+              exports = mp.exports
             )
             store.upsertPool(upserted)
             // upsertPool leaves the split columns and the statement time limit of an existing
-            // pool alone.
+            // pool alone, and never writes `exports`.
             store.setPoolSplit(upserted.id, upserted.split)
             store.setPoolStatementTimeout(
               upserted.id,
               upserted.statementTimeoutSec,
               upserted.statementTimeoutBySuperuser
             )
+            store.setPoolExports(upserted.id, upserted.exports)
             localPools.put(mp.name, upserted)
         }
       }

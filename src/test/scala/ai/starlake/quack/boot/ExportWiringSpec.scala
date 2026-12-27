@@ -107,6 +107,37 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
     misses.head.message should not include "acme_sales"
   }
 
+  it should "pick the database's pool for exports, whatever pool was named" in {
+    val sup = supervisor()
+    List("sales", "spare").foreach(db =>
+      sup
+        .createTenantDb("acme", db, TenantDbKind.InMemory, Map.empty, "", writerTrusted = true)
+        .unsafeRunSync()
+    )
+    val forExports = PoolKey("acme", "acme_sales", "exports")
+    val elsewhere  = PoolKey("acme", "acme_spare", "hr")
+    List(pool, forExports, elsewhere).foreach(k =>
+      sup.createPool(k, RoleDistribution(0, 0, 1)).unsafeRunSync()
+    )
+    val pick  = ExportWiring.pickPool(sup)
+    val named = List(None, Some("exports"), Some("bi"), Some("none"))
+    sup.setPoolExports(forExports, true).unsafeRunSync() shouldBe Right(())
+    // Disabled or stopped, it is still the one: an export fails there and never goes elsewhere.
+    List[() => Any](
+      () => (),
+      () => sup.setPoolDisabled(forExports, disabled = true).unsafeRunSync(),
+      () => sup.stopPool(forExports, force = true).unsafeRunSync()
+    ).foreach { change =>
+      change()
+      named.map(pick("acme", "acme_sales", _)).distinct shouldBe List(Right(forExports))
+    }
+    pick("acme", "acme_spare", None) shouldBe Right(elsewhere)
+    // Gone, the database picks as before.
+    sup.deletePool(forExports, force = true).unsafeRunSync()
+    named.take(3).map(p => pick("acme", "acme_sales", p).toOption) shouldBe
+      List(Some(pool), None, Some(pool))
+  }
+
   "The exports" should "withhold an error that names the manager's own Postgres server" in {
     val controlPlane = new InMemoryControlPlaneStore()
     val sup          = supervisor(controlPlane)

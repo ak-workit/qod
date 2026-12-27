@@ -127,6 +127,9 @@ export interface PoolResponse {
   statementTimeoutBySuperuser?: boolean;
   /** The limit the pool's statements run under (the pool's, else the manager's); null: none. */
   effectiveStatementTimeoutSec?: number | null;
+  /** Whether every query export of the pool's database runs on this pool. Absent from an older
+    * manager. */
+  exports?: boolean;
 }
 
 // ----- Fleet backend: bare-metal / VM servers (QOD_RUNTIME_TYPE=fleet) -----
@@ -249,6 +252,14 @@ export interface SetPoolSplitRequest {
   tenantDb: string;
   pool: string;
   split: boolean;
+}
+
+/** On, it turns the switch off for the database's other pools. */
+export interface SetPoolExportsRequest {
+  tenant: string;
+  tenantDb: string;
+  pool: string;
+  enabled: boolean;
 }
 
 /** Leave statementTimeoutSec out to take the manager's limit; 0 is none (superusers only). */

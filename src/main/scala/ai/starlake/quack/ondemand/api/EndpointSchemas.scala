@@ -23,6 +23,7 @@ object EndpointSchemas:
   given Schema[SetPoolTemplateRequest]         = Schema.derived
   given Schema[SetPoolAutoscaleRequest]        = Schema.derived
   given Schema[SetPoolSplitRequest]            = Schema.derived
+  given Schema[SetPoolExportsRequest]          = Schema.derived
   given Schema[SetPoolStatementTimeoutRequest] = Schema.derived
   given Schema[ActiveStatementInfo]            = Schema.derived
   given Schema[ActiveStatementsResponse]       = Schema.derived

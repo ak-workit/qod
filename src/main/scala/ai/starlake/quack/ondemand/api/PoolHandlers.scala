@@ -174,7 +174,8 @@ final class PoolHandlers(
             caller = None,
             poolSetBySuperuser = sup.statementTimeoutBySuperuser(key)
           )
-          .map(_.toSeconds.toInt)
+          .map(_.toSeconds.toInt),
+        exports = sup.isExportsPool(key)
       )
     }
 
@@ -1105,6 +1106,50 @@ final class PoolHandlers(
                     )
                   )
           }
+
+  /** Makes every query export of the pool's database run on this pool, or ends that; on, the
+    * database's other pool that had it loses it. A tenant admin of the pool's tenant or a
+    * superuser.
+    */
+  def setPoolExports(req: SetPoolExportsRequest, apiKey: Option[String])(
+      scopeOf: SessionScope.Resolver
+  ): Out[PoolResponse] =
+    TenantScopeCheck.reject(apiKey, req.tenant)(scopeOf) match
+      case Some(err) =>
+        audit.rest(
+          apiKey,
+          "control-plane",
+          AuditActions.PoolSetExports,
+          "denied",
+          tenant = Some(req.tenant)
+        )
+        IO.pure(Left(err))
+      case None =>
+        val key = PoolKey(req.tenant, req.tenantDb, req.pool)
+        sup.setPoolExports(key, req.enabled).map {
+          case Left(err: SupervisorError.NotFound) =>
+            Left((StatusCode.NotFound, ErrorResponse("not_found", err.message)))
+          case Left(err: SupervisorError.InvalidArgument) =>
+            Left((StatusCode.BadRequest, ErrorResponse("branch_pool", err.message)))
+          case Left(err) =>
+            Left((StatusCode.Conflict, ErrorResponse("update_failed", err.message)))
+          case Right(()) =>
+            audit.rest(
+              apiKey,
+              "control-plane",
+              AuditActions.PoolSetExports,
+              "ok",
+              tenant = Some(req.tenant),
+              target = Some(key.toString),
+              detail = Map("enabled" -> req.enabled.toString)
+            )
+            respond(key, Map.empty, scopeOf(apiKey)).toRight(
+              (
+                StatusCode.NotFound,
+                ErrorResponse("not_found", s"pool $key disappeared after update")
+              )
+            )
+        }
 
   /** Sets a pool's statement time limit (GHSA-5px6-7m8w-p99q), under the pool's lock. A tenant
     * admin of the pool's tenant may set from 1 second up to the manager's limit, or clear the

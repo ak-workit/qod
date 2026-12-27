@@ -135,6 +135,7 @@ object McpToolCatalog:
     admin("set_pool_pod_template", "Set a pool's Kubernetes pod template (superuser only)."),
     admin("set_pool_autoscale", "Set or clear a pool's autoscale band."),
     admin("set_pool_split", "Turn a pool's distributed queries on or off."),
+    admin("set_pool_exports", "Use a pool for every query export of its database, or stop."),
     admin(
       "set_pool_statement_timeout",
       "Set how long a pool's statements may run, or take the manager's limit."

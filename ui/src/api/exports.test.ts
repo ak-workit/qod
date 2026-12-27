@@ -75,8 +75,10 @@ describe('exportAgain', () => {
     })).rejects.toThrow(/^no such export$/);
     expect(start).not.toHaveBeenCalled();
   });
-  it('starts without its pool when that pool is gone: nothing started the first time', async () => {
-    const gone = new ApiError(404, "database 'sales' has no pool 'bi'", 'pool_not_found');
+  it.each([
+    new ApiError(404, "database 'sales' has no pool 'bi'", 'pool_not_found'),
+    new ApiError(400, "exports of database 'sales' run on pool 'exports'", 'exports_pool_only'),
+  ])('starts without its pool when that pool cannot take it, as nothing started: $code', async gone => {
     const start = vi.fn(async () => ({ job: job('running') })).mockRejectedValueOnce(gone);
     await exportAgain(cut.id, { getExport: async () => ({ job: whole }), startExport: start });
     const { pool, ...anyPool } = runAgain(whole);

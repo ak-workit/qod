@@ -65,8 +65,11 @@ export function writeError(e: unknown, unknown: string): unknown {
   return mayBeDone(e) ? withMore(e, unknown) : e;
 }
 
-/** Runs the export `id` again: reads it whole first, then starts it once. When its pool is gone,
-  * nothing started, and the manager picks another one of the database's pools. */
+/** The refusals of an export's pool: it is gone, or the exports of its database now run on another. */
+const OTHER_POOL = ['pool_not_found', 'exports_pool_only'];
+
+/** Runs the export `id` again: reads it whole first, then starts it once. When its pool can no
+  * longer take it, nothing started, and the manager picks the pool. */
 export async function exportAgain(id: string, calls: {
   getExport: (id: string) => Promise<ExportJobResponse>;
   startExport: (req: ExportStartRequest) => Promise<ExportJobResponse>;
@@ -75,7 +78,7 @@ export async function exportAgain(id: string, calls: {
   const { pool, ...anyPool } = runAgain(job);
   try {
     await calls.startExport({ ...anyPool, pool }).catch((e: unknown) => {
-      if (e instanceof ApiError && e.code === 'pool_not_found') return calls.startExport(anyPool);
+      if (e instanceof ApiError && OTHER_POOL.includes(e.code ?? '')) return calls.startExport(anyPool);
       throw e;
     });
   } catch (e) {

@@ -204,7 +204,9 @@ final case class PoolResponse(
     // Whether a superuser set it: one a tenant admin set never runs past the manager's limit.
     statementTimeoutBySuperuser: Boolean = false,
     // The limit its statements run under: the pool's, else the manager's. Null: no limit.
-    effectiveStatementTimeoutSec: Option[Int] = None
+    effectiveStatementTimeoutSec: Option[Int] = None,
+    // Whether every query export of the pool's database runs on this pool.
+    exports: Boolean = false
 )
 
 /** POST /api/pool/setInitSql: replace a pool's initSql (CONTRACT Addendum 4 item 27). A tenant
@@ -249,6 +251,17 @@ final case class SetPoolAutoscaleRequest(
   * next statement, on every replica.
   */
 final case class SetPoolSplitRequest(tenant: String, tenantDb: String, pool: String, split: Boolean)
+
+/** POST /api/pool/setExports: every query export of the pool's database runs on this pool, or, with
+  * `enabled` false, it no longer does. On, it turns the switch off for the database's other pools.
+  * Applies to the exports started next, on every replica; one that runs stays on its pool.
+  */
+final case class SetPoolExportsRequest(
+    tenant: String,
+    tenantDb: String,
+    pool: String,
+    enabled: Boolean
+)
 
 /** POST /api/pool/setStatementTimeout: the pool's own statement time limit, in seconds
   * (GHSA-5px6-7m8w-p99q). Absent (null) takes the manager's `QOD_STATEMENT_TIMEOUT_SEC`; 0 is no
@@ -2499,6 +2512,7 @@ object Dtos:
   given Codec[SetPoolTemplateRequest]               = deriveCodec
   given Codec[SetPoolAutoscaleRequest]              = ConfiguredCodec.derived
   given Codec[SetPoolSplitRequest]                  = ConfiguredCodec.derived
+  given Codec[SetPoolExportsRequest]                = ConfiguredCodec.derived
   given Codec[SetPoolStatementTimeoutRequest]       = ConfiguredCodec.derived
   given Codec[PoolListResponse]                     = deriveCodec
   given Codec[ProfilePool]                          = deriveCodec

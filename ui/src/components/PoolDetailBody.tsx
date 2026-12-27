@@ -74,6 +74,7 @@ export default function PoolDetailBody({
   const [initSqlSaving, setInitSqlSaving] = useState(false);
   const [initSqlNote, setInitSqlNote]     = useState<string | null>(null);
   const [splitSaving, setSplitSaving]     = useState(false);
+  const [exportsSaving, setExportsSaving] = useState(false);
   // Statement time limit edit (pool/setStatementTimeout). null = untouched.
   const [stmtDraft, setStmtDraft]         = useState<string | null>(null);
   const [stmtSaving, setStmtSaving]       = useState(false);
@@ -201,6 +202,20 @@ export default function PoolDetailBody({
       setActionErr(errorMessage(e));
     } finally {
       setSplitSaving(false);
+    }
+  }
+
+  /** Makes every export of the database run on this pool, or ends that. The box shows the stored
+    * state, as the one above does. */
+  async function saveExports(enabled: boolean) {
+    setExportsSaving(true);
+    setActionErr(null);
+    try {
+      setData(await api.setPoolExports({ tenant, tenantDb, pool, enabled }));
+    } catch (e) {
+      setActionErr(errorMessage(e));
+    } finally {
+      setExportsSaving(false);
     }
   }
 
@@ -483,6 +498,26 @@ export default function PoolDetailBody({
           Distributed queries
         </label>
       </div>
+      {/* A branch's pool goes with its branch, and never takes this. */}
+      {!pool.startsWith('__br_') && (
+        <div style={{ marginBottom: '0.75rem' }}>
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>Exports</div>
+          <p className="subtle" style={{ marginTop: 0, marginBottom: 4 }}>
+            When on, every query export of <code>{tenantDb}</code> runs on this pool, and the people
+            who export need access to it. Turning it on takes it from the pool of the database that
+            had it. The pool still takes ordinary queries.
+          </p>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={data.exports ?? false}
+              disabled={exportsSaving}
+              onChange={e => void saveExports(e.target.checked)}
+            />
+            Use this pool for exports
+          </label>
+        </div>
+      )}
       <div style={{ marginBottom: '0.75rem' }}>
         <div style={{ fontWeight: 600, marginBottom: 4 }}>Statement time limit</div>
         <p className="subtle" style={{ marginTop: 0, marginBottom: 4 }}>

@@ -40,10 +40,13 @@ object ExportEndpoints:
           "statement holds at most 100,000 characters, and you run one export at a time. `pool` may " +
           "be left out. `spreadsheet` applies to CSV: the file then opens in a spreadsheet as " +
           "text that runs no formula. 400 select_required: the statement is not one SELECT. 400 " +
-          "sql_too_long. 400 invalid_format. 400 export_disabled: exports are off. 403 " +
+          "sql_too_long. 400 invalid_format. 400 exports_pool_only: every export of that " +
+          "database runs on one pool, and `pool` names another. 400 export_disabled: exports are " +
+          "off. 403 " +
           "tenant_user_required: only a user of a tenant exports. 403 not_permitted: your token " +
           "does not reach the database or the pool, or its tools do not list export_query. 403 " +
-          "no_pool_access: you may not use the pool. 404 pool_not_found. 404 " +
+          "no_pool_access: you may not use the pool the export runs on, or it is disabled. 404 " +
+          "pool_not_found. 404 " +
           "destination_not_found. 409 destination_not_allowed: the operator no longer allows " +
           "that destination's store. 409 export_running: you already run one, wait for its end " +
           "or cancel it. 429 too_many_exports, 503 authz_unavailable and 503 manager_stopping: " +

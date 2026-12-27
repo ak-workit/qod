@@ -122,10 +122,16 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     def events: List[ExportAudit.Event] = recorded.asScala.toList
     def denials: List[(String, String)] =
       events.filter(_.outcome != "ok").map(e => (e.outcome, e.detail.getOrElse("reason", "")))
-    private def admits(c: ExecCaller): Boolean =
+
+    /** The database's pool for exports, which the manager's pick answers first. */
+    @volatile var exportsPool: Option[String] = None
+
+    /** The pools that admit everyone but mallory, whom none does. */
+    @volatile var open: String => Boolean                  = _ => true
+    private def admits(c: ExecCaller, p: PoolKey): Boolean =
       if c.identity == "olga" then
         throw new IllegalStateException("OPA unreachable at opa.internal")
-      else c.identity != "mallory"
+      else c.identity != "mallory" && open(p.pool)
     // The runner writes to the store itself: `faults` fails or holds the service's calls alone.
     private val runner = new ExportRunner(
       store,
@@ -134,7 +140,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       new ManagerExportWriter(ExportWorkspace.open(temp)),
       new ExportRecheck(_ => true, _ => Some(true), _ => true, _ => true, store.destinationById),
       audit,
-      (c, _) => admits(c),
+      admits,
       _ => (),
       identity,
       heartbeat = 50.millis,
@@ -150,9 +156,10 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
           isLoneRead(sql)
         },
         pickPool = (t, db, p) =>
-          if db == "sales" && p.forall(_ == "bi") then Right(PoolKey(t, db, "bi"))
+          if db == "sales" && (exportsPool.isDefined || p.forall(_ == "bi")) then
+            Right(PoolKey(t, db, exportsPool.getOrElse("bi")))
           else Left(ExportError(ExportError.Kind.NotFound, "pool_not_found", "no such pool")),
-        poolAdmits = (c, _) => admits(c),
+        poolAdmits = admits,
         limitFor = (_, _) => Some(60.seconds),
         dataFolders = () => folders,
         objectStore = _ => {
@@ -237,6 +244,51 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     code(ended(w.service.submit(requester(alice), pool))) shouldBe Some("pool_not_found")
     code(w.submit(mallory)) shouldBe Some("no_pool_access")
     w.store.listJobs(None, None, None, 10) shouldBe Nil
+  }
+
+  it should "run on the database's pool for exports, and refuse another one by its name" in {
+    val w = new World()
+    w.add()
+    w.exportsPool = Some("exports")
+    def ask(pool: Option[String], u: RbacUser = alice, pools: Option[Set[String]] = None) =
+      val r = TokenRestriction.Unrestricted.copy(pools = pools)
+      ended(w.service.submit(requester(u, r), w.request().copy(pool = pool)))
+    // Left out, or named: it runs there.
+    List(None, Some("exports")).foreach { p =>
+      val job = ask(p).fold(e => fail(e.toString), identity)
+      job.pool shouldBe "exports"
+      w.awaitEnd(job.id).status shouldBe ExportStatus.Succeeded
+    }
+    // Another one, whether it exists or not.
+    List("bi", "none").foreach { p =>
+      val refused = ask(Some(p)).left.toOption.get
+      (refused.kind, refused.code) shouldBe ((ExportError.Kind.BadRequest, "exports_pool_only"))
+      refused.message shouldBe
+        "exports of database 'sales' run on pool 'exports': leave the pool out, or name that one"
+    }
+    // Who may not use it reads one refusal, whatever pool they named, and never its name.
+    val named   = List(None, Some("exports"), Some("bi"), Some("none"))
+    val grants  = named.map(p => ask(p, mallory).left.toOption.get)
+    val byToken =
+      List(None, Some("bi")).map(p => ask(p, pools = Some(Set("bi"))).left.toOption.get)
+    grants.map(e => (e.code, e.message)).distinct.map(_._1) shouldBe List("no_pool_access")
+    byToken.map(e => (e.code, e.message)).distinct.map(_._1) shouldBe List("not_permitted")
+    (grants ++ byToken).foreach(_.message should not include "exports'")
+    w.store.listJobs(None, None, None, 10).map(_.pool).distinct shouldBe List("exports")
+  }
+
+  // The recheck asks for the pool of the export's own row.
+  it should "let an export end on its pool when the pool for exports changes meanwhile" in {
+    val go = new CountDownLatch(1)
+    val w  = new World(answer = sql => IO.blocking(await(go, "go")) *> rowsOf(sql))
+    w.add()
+    w.open = _ == "bi"
+    val job = w.submitted(requester(alice))
+    w.exportsPool = Some("exports")
+    go.countDown()
+    val done = w.awaitEnd(job.id)
+    (done.status, done.pool) shouldBe ((ExportStatus.Succeeded, "bi"))
+    code(w.submit(alice)) shouldBe Some("no_pool_access")
   }
 
   it should "say that a pool decision is unavailable, never that the pool is refused" in {

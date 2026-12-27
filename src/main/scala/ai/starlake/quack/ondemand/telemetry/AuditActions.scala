@@ -80,6 +80,7 @@ object AuditActions:
   val PoolSetAutoscale     = "pool.setAutoscale"
   val PoolSetSplit         = "pool.setSplit"
   val PoolSetStmtTimeout   = "pool.setStatementTimeout"
+  val PoolSetExports       = "pool.setExports"
   val PoolPermissionGrant  = "pool.permission.grant"
   val PoolPermissionRevoke = "pool.permission.revoke"
   // users, roles, groups
@@ -232,6 +233,7 @@ object AuditActions:
     PoolSetAutoscale,
     PoolSetSplit,
     PoolSetStmtTimeout,
+    PoolSetExports,
     PoolPermissionGrant,
     PoolPermissionRevoke,
     UserCreate,

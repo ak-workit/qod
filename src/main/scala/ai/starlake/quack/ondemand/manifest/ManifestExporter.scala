@@ -249,6 +249,7 @@ object ManifestExporter extends LazyLogging:
           statementTimeoutSec = p.statementTimeoutSec,
           statementTimeoutBySuperuser =
             p.statementTimeoutSec.map(_ => p.statementTimeoutBySuperuser),
+          exports = p.exports,
           initSqlTrusted = Some(p.initSqlTrusted)
         )
       }

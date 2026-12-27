@@ -153,15 +153,20 @@ object ExportWiring:
     case PatRecheck.Stopped     => Some(false)
     case PatRecheck.Unavailable => None
 
-  /** The pool an export runs on, picked as `run_sql` picks one. Every miss reads alike: a pool that
-    * serves another database, or a database without a pool, is not told from one that is not there.
+  /** The pool an export runs on: the database's pool for exports when it has one, whatever pool the
+    * caller named ([[ExportService]] refuses the other name once it has judged the caller's
+    * access), else as `run_sql` picks one. Every miss reads alike: a pool that serves another
+    * database, or a database without a pool, is not told from one that is not there.
     */
   private[boot] def pickPool(sup: PoolSupervisor)(
       tenant: String,
       database: String,
       pool: Option[String]
   ): Either[ExportError, PoolKey] =
-    PoolPicks.forDatabase(sup, tenant, database, pool).left.map { _ =>
-      val which = pool.fold("no pool")(p => s"no pool '$p'")
-      ExportError.notFound("pool_not_found", s"database '$database' has $which")
-    }
+    sup.exportsPool(tenant, database) match
+      case Some(key) => Right(key)
+      case None      =>
+        PoolPicks.forDatabase(sup, tenant, database, pool).left.map { _ =>
+          val which = pool.fold("no pool")(p => s"no pool '$p'")
+          ExportError.notFound("pool_not_found", s"database '$database' has $which")
+        }
