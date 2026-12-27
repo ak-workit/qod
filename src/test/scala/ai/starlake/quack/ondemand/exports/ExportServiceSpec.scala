@@ -108,6 +108,8 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val faults                          = new FaultyStore(store)
     val objects                         = new FakeExportObjectStore
     val parsed                          = new AtomicInteger(0)
+    private val ran                     = new ConcurrentLinkedQueue[ExecCaller]()
+    def callers: List[ExecCaller]       = ran.asScala.toList
     private val recorded                = new ConcurrentLinkedQueue[ExportAudit.Event]()
     val audit                           = new ExportAudit(e => { recorded.add(e); () })
     def events: List[ExportAudit.Event] = recorded.asScala.toList
@@ -120,7 +122,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     // The runner writes to the store itself: `faults` fails or holds the service's calls alone.
     private val runner = new ExportRunner(
       store,
-      (_, _, sql) => answer(sql),
+      (c, _, sql) => { ran.add(c); answer(sql) },
       _ => objects,
       new ManagerExportWriter(ExportWorkspace.open(temp)),
       new ExportRecheck(_ => true, _ => Some(true), _ => true, _ => true, store.destinationById),
@@ -414,6 +416,15 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       saved.updatedAt
     )
     w.awaitEnd(w.submitted(requester(alice)).id).error.exists(_.contains("3 bytes")) shouldBe true
+  }
+
+  it should "run a user's exports under one connection id, and no other user's under it" in {
+    val w = new World()
+    w.add()
+    // A session's and a token's alike: the router keeps one session per id until the manager stops.
+    List(requester(alice), bySession(alice), requester(bob)).foreach(w.published)
+    w.callers.map(_.connectionId) shouldBe
+      List(s"export-${alice.id}", s"export-${alice.id}", s"export-${bob.id}")
   }
 
   "stopAll" should "let no export start once it began" in {

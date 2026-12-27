@@ -207,7 +207,9 @@ final class ExportService(
       _    <- Either.cond(r.restriction.allowsPool(pool.pool), (), NotPermitted)
       // No `arrivedAt`: each try of the export has a statement limit of its own.
       caller = ExecCaller(
-        connectionId = s"export-$id",
+        // One per user: the router keeps a session per id until the manager stops, and nothing
+        // else tells statements apart by it.
+        connectionId = s"export-${r.user.id}",
         identity = r.user.username,
         restriction = r.restriction,
         superuserAdmissible = false,
