@@ -763,14 +763,19 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     ok(w.update("carol-tok", moved)).location shouldBe "s3://exports/moved/"
     code(w.link("alice-tok", id)) shouldBe ((409, "destination_changed"))
 
-    def unavailable(r: Either[(StatusCode, ErrorResponse), Any], expected: String) =
+    def unavailable(
+        r: Either[(StatusCode, ErrorResponse), Any],
+        expected: String,
+        retryable: Option[Boolean] = Some(true)
+    ) =
       code(r) shouldBe ((503, expected))
-      r.left.map(_._2.retryable) shouldBe Left(Some(true))
+      r.left.map(_._2.retryable) shouldBe Left(retryable)
     w.exports.opening = () => throw new IllegalStateException("bad endpoint at minio.internal")
     unavailable(w.update("carol-tok", moved), "store_failed")
     w.exports.opening = () => ()
     w.exports.picking = () => throw new java.sql.SQLException("no route to pg.internal")
-    unavailable(w.start("alice-tok"), "store_unavailable")
+    // It may have started all the same: the answer says to look first.
+    unavailable(w.start("alice-tok"), "store_unavailable", retryable = None)
     w.exports.picking = () => ()
     w.exports.admits = _ => throw new IllegalStateException("OPA unreachable")
     unavailable(w.start("alice-tok"), "authz_unavailable")
@@ -792,6 +797,9 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       val (s, e) = ExportHandlers.errorOf(ExportError(kind, "c", "m"))
       (s.code, e.error, e.message, e.retryable) shouldBe ((status, "c", "m", retryable))
     }
+    val look = ExportError.unavailable("c", "look first").copy(lookFirst = true)
+    ExportHandlers.errorOf(look) shouldBe
+      ((StatusCode.ServiceUnavailable, ErrorResponse("c", "look first")))
     ExportError.Kind.values.length shouldBe 6
   }
 

@@ -1135,6 +1135,8 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
         lookAt.get(what) match
           case Some(list) => e.message should endWith(s"look at $list before you try again")
           case None       => e.message should endWith("; try again")
+        // Only where trying again repeats nothing.
+        e.retryable shouldBe !lookAt.contains(what)
       }
     }
     lines.size shouldBe calls.size

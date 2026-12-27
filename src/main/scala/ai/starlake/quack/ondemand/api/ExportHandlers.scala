@@ -283,11 +283,7 @@ object ExportHandlers:
       case Conflict    => StatusCode.Conflict
       case Busy        => StatusCode.TooManyRequests
       case Unavailable => StatusCode.ServiceUnavailable
-    status -> ErrorResponse(
-      e.code,
-      e.message,
-      retryable = Option.when(e.kind == Busy || e.kind == Unavailable)(true)
-    )
+    status -> ErrorResponse(e.code, e.message, retryable = Option.when(e.retryable)(true))
 
   private def answered[A, B](r: Either[ExportError, A])(
       f: A => B

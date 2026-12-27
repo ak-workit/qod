@@ -20,9 +20,18 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Why a call of [[ExportService]] did nothing: `kind` picks the HTTP status, `code` is stable, and
-  * `message` names no key, no secret and nothing a store said but its HTTP status.
+  * `message` names no key, no secret and nothing a store said but its HTTP status. `lookFirst`: the
+  * call may have done its work all the same, so a client must look before it asks again.
   */
-final case class ExportError(kind: ExportError.Kind, code: String, message: String)
+final case class ExportError(
+    kind: ExportError.Kind,
+    code: String,
+    message: String,
+    lookFirst: Boolean = false
+):
+  /** Whether a client may ask the same again as it stands. */
+  def retryable: Boolean =
+    !lookFirst && (kind == ExportError.Kind.Busy || kind == ExportError.Kind.Unavailable)
 
 object ExportError:
   enum Kind:
@@ -795,13 +804,15 @@ object ExportService:
   )
 
   /** [[StoreDown]] of a write: its commit may have landed though its answer was lost. */
-  private val MaybeStarted = StoreDown.copy(message =
-    "the control plane could not be read or written, and the export may have started all the " +
-      "same: look at your exports before you try again"
+  private val MaybeStarted = StoreDown.copy(
+    message = "the control plane could not be read or written, and the export may have started " +
+      "all the same: look at your exports before you try again",
+    lookFirst = true
   )
-  private val MaybeWritten = StoreDown.copy(message =
-    "the control plane could not be read or written, and the change may be done all the same: " +
-      "look at the destinations before you try again"
+  private val MaybeWritten = StoreDown.copy(
+    message = "the control plane could not be read or written, and the change may be done all " +
+      "the same: look at the destinations before you try again",
+    lookFirst = true
   )
 
   private val StoreClientFailed = ExportError.unavailable(
