@@ -15,7 +15,12 @@ import ai.starlake.quack.ondemand.branch.{
   ZeroRowsMergeExecutor
 }
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
-import ai.starlake.quack.ondemand.exports.{ExportAudit, ExportJob, TestExports}
+import ai.starlake.quack.ondemand.exports.{
+  ExportAudit,
+  ExportJob,
+  FakeExportObjectStore,
+  TestExports
+}
 import ai.starlake.quack.ondemand.state.PoolPermission
 import ai.starlake.quack.ondemand.telemetry.AuditRecorder
 import cats.effect.IO
@@ -429,7 +434,7 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
         .downArray
         .get[String]("id") shouldBe Right(id)
       answered("/api/export/link", byId, bob).hcursor.get[String]("url") shouldBe
-        Right(s"https://fake.invalid/$key?expires=900")
+        Right(s"https://fake.invalid/$key?${FakeExportObjectStore.Credential}&expires=900")
       val cancelled = call("/api/export/cancel", byId, Some(bob))
       (cancelled.statusCode(), errorCode(cancelled.body())) shouldBe ((
         409,
@@ -488,7 +493,7 @@ class ManagerRestSecuritySpec extends AnyFlatSpec with Matchers with SecurityHtt
       ).downField("job").get[String]("id").toOption.get
       val job = exports.awaitEnd(id)
       answered("/api/export/link", s"""{"id":"$id"}""", bob).get[String]("url") shouldBe
-        Right(s"https://fake.invalid/${job.key}?expires=900")
+        Right(s"https://fake.invalid/${job.key}?${FakeExportObjectStore.Credential}&expires=900")
       // The masking is on for these very answers: a location in the operator's bucket is rewritten.
       val inside =
         job.copy(id = ExportJob.newId(), location = "s3://qod-managed/acme_main-0123abcd/x.csv")
