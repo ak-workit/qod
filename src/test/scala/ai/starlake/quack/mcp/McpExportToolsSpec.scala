@@ -141,12 +141,17 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     /** The control plane fails to read an export's destination again. */
     @volatile var destinationsDown = false
 
+    /** Runs once the cancel of an export is written, with its id. */
+    @volatile var onCancel: String => Unit = _ => ()
+
     /** `inner`, whose read of a destination by its id fails while [[destinationsDown]]. */
     private def failing(inner: ExportStore): ExportStore =
       val call: InvocationHandler = (_, method, args) =>
         if destinationsDown && method.getName == "destinationById" then
           throw new IllegalStateException("no route to pg.internal")
-        method.invoke(inner, args*)
+        val answer = method.invoke(inner, args*)
+        if method.getName == "requestCancel" then onCancel(args(0).asInstanceOf[String])
+        answer
       Proxy
         .newProxyInstance(getClass.getClassLoader, Array(classOf[ExportStore]), call)
         .asInstanceOf[ExportStore]
@@ -473,6 +478,20 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     code(w.get(w.token("bob", "pat-bob"), id)) shouldBe "export_not_found"
   }
 
+  it should "give an admin's token limited to it no link to what it did not start (P5)" in {
+    val w     = world()
+    val whole = w.published(w.token("carol", "pat-carol"))
+    val other = w.published(w.token("alice", "pat-alice"))
+    val only  = TokenRestriction.Unrestricted.copy(tools = Some(Set("get_export")))
+    val carol = w.token("carol", "pat-only", only)
+    // On MCP it keeps its owner's reads of the tenant, her own export among them.
+    for (id, user) <- List(whole -> "carol", other -> "alice") do
+      val job = ok(w.get(carol, id))
+      (str(job, "user"), str(job, "status")) shouldBe ((user, "succeeded"))
+      keys(job) intersect LinkKeys shouldBe empty
+    descriptionOf(w, carol, "get_export") should include("this token did not start the export")
+  }
+
   // ---------------------------------------------------------------- list, cancel, destinations
 
   "list_exports" should "answer the caller's own, or a tenant's to its admins, up to the limit" in {
@@ -585,37 +604,99 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
 
   // ---------------------------------------------------------------- answers
 
-  "every answer that carries a job" should "hold the first 500 characters of its statement (M6)" in {
+  "every answer that carries a job" should "hold the start of its statement (P2)" in {
     val w     = world()
     val alice = w.token("alice", "pat-alice")
     // One character, two Java chars: the cut counts characters and splits none.
-    val wide    = "\ud835\udd38"
-    val long    = s"SELECT ${TestExports.Held} || '${wide * 600}' AS x"
-    val start   = "SELECT 'held' || '"
-    val shown   = start + wide * (500 - start.length)
-    val begun   = ok(w.start(alice, long))
-    val id      = str(begun, "id")
-    val read    = ok(w.get(alice, id))
-    val listed  = ok(w.ask(alice, "list_exports")).hcursor.downField("exports").downArray.focus.get
-    val stopped = ok(w.ask(alice, "cancel_export", idOf(id)))
+    val wide   = "\ud835\udd38"
+    val long   = s"SELECT ${TestExports.Held} || '${wide * 600}' AS x"
+    val start  = "SELECT 'held' || '"
+    val shown  = start + wide * (ExportJob.ListedSqlChars - start.length)
+    val begun  = ok(w.start(alice, long))
+    val id     = str(begun, "id")
+    val read   = ok(w.get(alice, id))
+    val listed = ok(w.ask(alice, "list_exports")).hcursor.downField("exports").downArray.focus.get
+    ok(w.ask(alice, "cancel_export", idOf(id)))
+    w.exports.awaitEnd(id).sql shouldBe long
+    // One that another replica runs still runs as the cancel is answered.
+    val stopped = ok(w.ask(alice, "cancel_export", idOf(w.exports.elsewhere(id, long))))
+    str(stopped, "status") shouldBe "running"
     for (name, job) <- List("export" -> begun, "get" -> read, "list" -> listed, "cancel" -> stopped)
     do
       withClue(s"$name: ") {
         str(job, "sql") shouldBe shown
         job.hcursor.get[Boolean]("sqlTruncated") shouldBe Right(true)
       }
-    w.exports.awaitEnd(id)
-    // The job keeps the whole statement, and one that fits is answered whole.
-    w.exports.store.job(id).get.sql shouldBe long
-    val fits  = "SELECT 1 AS x --".padTo(500, '-')
-    val whole = ok(w.get(alice, w.published(alice, fits)))
+    // A statement that fits is answered whole.
+    val bob   = w.token("bob", "pat-bob")
+    val fits  = "SELECT 1 AS x --".padTo(ExportJob.ListedSqlChars, '-')
+    val whole = ok(w.get(bob, w.published(bob, fits)))
     (str(whole, "sql"), whole.hcursor.get[Boolean]("sqlTruncated")) shouldBe
       ((fits, Right(false)))
     // The answer with a link is cut like the others.
-    val linked = ok(w.get(alice, w.published(alice, fits + "-")))
+    val linked = ok(w.get(bob, w.published(bob, fits + "-")))
     (str(linked, "sql"), linked.hcursor.get[Boolean]("sqlTruncated")) shouldBe
       ((fits, Right(true)))
     keys(linked) should contain("link")
+  }
+
+  it should "hold the whole of it beside an error's text, which a listing leaves out (P2)" in {
+    val w           = world()
+    val alice       = w.token("alice", "pat-alice")
+    val long        = "SELECT 1 AS x --".padTo(ExportJob.ListedSqlChars + 1, '-')
+    val like        = w.published(alice)
+    val id          = w.exports.failedLike(like, long, "refused", "no such table")
+    def of(j: Json) = (str(j, "sql"), j.hcursor.get[Boolean]("sqlTruncated"), str(j, "errorCode"))
+    val got         = ok(w.get(alice, id))
+    of(got) shouldBe ((long, Right(false), "refused"))
+    str(got, "error") shouldBe "no such table"
+    val listed = ok(w.ask(alice, "list_exports")).hcursor
+      .downField("exports")
+      .values
+      .get
+      .find(str(_, "id") == id)
+      .get
+    of(listed) shouldBe ((long.dropRight(1), Right(true), "refused"))
+    listed.hcursor.get[Option[String]]("error") shouldBe Right(None)
+    // The export ends between the cancel's request and its answer.
+    w.onCancel = w.exports.store.finishJob(_, ExportOutcome.Cancelled)
+    val stopped = ok(w.ask(alice, "cancel_export", idOf(w.exports.elsewhere(like, long))))
+    of(stopped) shouldBe ((long, Right(false), "cancelled"))
+    str(stopped, "error") should include("cancelled")
+  }
+
+  it should "read a right guess of the managed bucket as a wrong one (P2)" in {
+    val w     = world()
+    val alice = w.token("alice", "pat-alice")
+    val like  = w.published(alice)
+    val mask  = ManagedBucketMask("qod-managed", "https://minio.internal:9000", "managed-storage")
+
+    /** `sql`, `sqlTruncated`, `errorCode` and `error` of a failed export, listed and got, whose
+      * statement names a file of `bucket` past its cut and whose error quotes that name.
+      */
+    def reads(bucket: String): List[(String, Boolean, String, Option[String])] =
+      val file = s"s3://$bucket/acme/x.parquet"
+      val sql  = s"SELECT * /* ${"x" * ExportJob.ListedSqlChars} */ FROM '$file'"
+      val id   = w.exports.failedLike(like, sql, "refused", s"cannot read '$file'")
+      val all  = ok(w.ask(alice, "list_exports", mask = mask)).hcursor.downField("exports")
+      List(
+        all.values.get.find(str(_, "id") == id).get,
+        ok(w.ask(alice, "get_export", idOf(id), mask))
+      ).map { j =>
+        (
+          str(j, "sql").replace(bucket, "<guess>"),
+          j.hcursor.get[Boolean]("sqlTruncated").toOption.get,
+          str(j, "errorCode"),
+          j.hcursor.get[Option[String]]("error").toOption.get.map(_.replace(bucket, "<guess>"))
+        )
+      }
+
+    val right = reads("qod-managed")
+    right shouldBe reads("qod-guessed")
+    right.map((_, cut, code, error) => (cut, code, error)) shouldBe List(
+      (true, "refused", None),
+      (false, "refused", Some("cannot read 's3://<guess>/acme/x.parquet'"))
+    )
   }
 
   "a link" should "reach the caller whole through the masking, and no log or audit row" in {
@@ -633,6 +714,8 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
       job
     val plain = read(ManagedBucketMask.Noop)
     str(plain, "link") shouldBe link
+    // As a real one, it names the key it was signed with, which the mask hides in error text.
+    link should include("X-Amz-Credential=AKIAEXAMPLE")
     // The managed bucket on the very endpoint the link is on: nothing here names it.
     val beside = read(ManagedBucketMask("qod-managed", "https://fake.invalid", "managed-storage"))
     str(beside, "link") shouldBe link
@@ -661,10 +744,33 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     query should include("statement time limit")
     query should include("one running export")
     query should include("wait a few seconds between two calls")
+    query should include("if list_exports shows none running, it was started elsewhere")
     val get = descriptionOf(w, alice, "get_export")
     get should include("wait a few seconds between two calls")
     get should include("hand it only to the user")
-    get should include("linkError")
+    get should include("try once or twice more, then give the user the location")
+    for tool <- List("get_export", "list_exports") do
+      descriptionOf(w, alice, tool) should include("only the exports it started")
+    toolsOf(w, alice).find(str(_, "name") == "export_query").get.noSpaces should include(
+      "byte order mark"
+    )
+  }
+
+  it should "say when an export that did not succeed may have a file (P1)" in {
+    val w     = world()
+    val alice = w.token("alice", "pat-alice")
+    val codes = List(ExportFailures.PublishUnknown, ExportOutcome.ReplicaLost).flatMap(_.errorCode)
+    codes shouldBe List("publish_unknown", "replica_lost")
+    for tool <- List("export_query", "get_export") do
+      val said = descriptionOf(w, alice, tool)
+      withClue(s"$tool: ") {
+        codes.foreach(c => said should include(c))
+        said should include("tell the user to check there before exporting again")
+        said should not include "Nothing is published"
+      }
+    val cancel = descriptionOf(w, alice, "cancel_export")
+    cancel should include("cancelled in time publishes nothing")
+    cancel should include("already completing ends succeeded, with its file")
   }
 
   private def toolsOf(w: World, bearer: String): List[Json] =
@@ -681,4 +787,5 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
 
   /** The link the store signs for export `id`, at the destination's default life. */
   private def linkOf(w: World, id: String): String =
-    s"https://fake.invalid/${w.exports.store.job(id).get.key}?expires=900"
+    s"https://fake.invalid/${w.exports.store.job(id).get.key}?" +
+      s"${FakeExportObjectStore.Credential}&expires=900"

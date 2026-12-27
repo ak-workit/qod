@@ -3,7 +3,7 @@ package ai.starlake.quack.ondemand.api
 import ai.starlake.quack.edge.adapter.NodeLoadTracker
 import ai.starlake.quack.edge.auth.AuthenticatedProfile
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.{ManagerServer, PoolSupervisor}
 import ai.starlake.quack.ondemand.api.Dtos.given
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
 import ai.starlake.quack.ondemand.exports.*
@@ -14,7 +14,11 @@ import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.ondemand.telemetry.{AuditActions, AuditEvent, AuditRecorder}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import io.circe.Json
+import io.circe.parser.parse
 import io.circe.syntax.*
+import org.http4s.headers.`Content-Type`
+import org.http4s.{MediaType, Method, Request, Response, Uri}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -529,6 +533,74 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     val cancelled = ok(w.cancel("alice-tok", held.id)).job
     (cancelled.sql, cancelled.sqlTruncated) shouldBe ((held.sql, false))
     held.sql.length should be > ExportJob.ListedSqlChars
+  }
+
+  it should "read a right guess of the managed bucket as a wrong one, listed and got (P2)" in {
+    val w = world()
+    ok(w.add("carol-tok"))
+    val like = w.published("alice-tok")
+    val mask = ManagedBucketMask("qod-managed", "https://minio.internal:9000", "managed-storage")
+
+    /** `body` as `ManagerServer` answers it to a tenant user. */
+    def shown(path: String, sent: Json, body: Json): Json =
+      val said = ManagerServer.requestText(
+        Request[IO](Method.POST, Uri.unsafeFromString(path)),
+        sent.noSpaces.getBytes("UTF-8")
+      )
+      val answer = Response[IO]()
+        .withEntity(body.noSpaces)
+        .withContentType(`Content-Type`(MediaType.application.json))
+      parse(
+        run(
+          ManagerServer
+            .withManagedBucketMasked(mask, Method.POST, said)(answer)
+            .flatMap(_.as[String])
+        )
+      ).fold(e => fail(e.message), identity)
+
+    /** What a failed export reads as, listed and got, whose statement names a file of `bucket`
+      * after `pad` and whose error quotes that name, beside a location of the system's own.
+      */
+    def reads(bucket: String, pad: String): List[(String, Boolean, String, Option[String])] =
+      val file = s"s3://$bucket/acme/x.parquet"
+      val id   = w.exports.failedLike(
+        like,
+        s"SELECT * /* $pad */ FROM '$file'",
+        "refused",
+        s"cannot read '$file' beside 's3://qod-managed/acme_sales-0123abcd/a.parquet'"
+      )
+      val listed = shown(
+        "/api/export/list",
+        ExportListRequest(None).asJson,
+        ok(w.list("alice-tok")).asJson
+      ).hcursor.downField("exports").values.get.find(_.hcursor.get[String]("id") == Right(id)).get
+      val got = shown(
+        "/api/export/get",
+        ExportIdRequest(id).asJson,
+        ok(w.get("alice-tok", id)).asJson
+      ).hcursor.downField("job").focus.get
+      List(listed, got).map { j =>
+        val c = j.hcursor
+        (
+          c.get[String]("sql").toOption.get.replace(bucket, "<guess>"),
+          c.get[Boolean]("sqlTruncated").toOption.get,
+          c.get[String]("errorCode").toOption.get,
+          c.get[Option[String]]("error").toOption.get.map(_.replace(bucket, "<guess>"))
+        )
+      }
+
+    val text = Some(
+      "cannot read 's3://<guess>/acme/x.parquet' beside " +
+        "'s3://managed-storage/acme_sales-0123abcd/a.parquet'"
+    )
+    for pad <- List("short", "x" * ExportJob.ListedSqlChars) do
+      withClue(s"${pad.length} characters before the location: ") {
+        val right = reads("qod-managed", pad)
+        right shouldBe reads("qod-guessed", pad)
+        val cut = pad.length >= ExportJob.ListedSqlChars
+        right.map((_, truncated, code, error) => (truncated, code, error)) shouldBe
+          List((cut, "refused", if cut then None else text), (false, "refused", text))
+      }
   }
 
   it should "give a tenant admin's narrowed token no admin standing (R11)" in {

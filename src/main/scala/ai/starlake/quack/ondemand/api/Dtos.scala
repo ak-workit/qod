@@ -899,7 +899,8 @@ final case class ExportDestinationsRequest()
 /** One export. `status` is `running`, `succeeded`, `failed`, `cancelled` or `killed`; `errorCode`
   * and `error` say why it did not succeed; `rows` and `bytes` are the file's, once it is published.
   * `sql` is the whole statement, except in a listing, which keeps the start of a long one:
-  * `sqlTruncated` is then true, and `/api/export/get` answers it whole.
+  * `sqlTruncated` is then true, `errorCode` alone is given, `error` being left empty, and
+  * `/api/export/get` answers both whole.
   */
 final case class ExportJobDto(
     id: String,

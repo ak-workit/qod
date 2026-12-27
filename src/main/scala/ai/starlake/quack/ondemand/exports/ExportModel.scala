@@ -70,7 +70,8 @@ object ExportStatus:
 
 /** One export (decision 1). `location` is the object's `s3://` URL, fixed when the job is created,
   * so every try writes the same name and nothing is overwritten. `sqlCut` says that `sql` is only
-  * the start of the statement, as a listing carries it ([[ExportJob.listed]]).
+  * the start of the statement and that `error` is left out, as a listing carries a job whose
+  * statement is long ([[ExportJob.listed]]).
   */
 final case class ExportJob(
     id: String,
@@ -114,17 +115,23 @@ object ExportJob:
 
   def isId(id: String): Boolean = IdRe.matches(id)
 
-  /** The first [[ListedSqlChars]] characters of `sql`, or None when it holds no more than that. */
-  def cutSql(sql: String): Option[String] =
-    Option.when(sql.codePointCount(0, sql.length) > ListedSqlChars)(
+  /** The first [[ListedSqlChars]] characters of `sql`, for an answer that also carries `error`, or
+    * None when the statement goes whole: it holds no more than that, or there is an error.
+    *
+    * An answer never carries an error's text beside a cut statement: the managed bucket's mask
+    * (`ManagedBucketMask`) judges the locations of an error against the statement beside it, so it
+    * needs the whole of that statement.
+    */
+  def cutSql(sql: String, error: Option[String]): Option[String] =
+    Option.when(error.isEmpty && sql.codePointCount(0, sql.length) > ListedSqlChars)(
       sql.take(sql.offsetByCodePoints(0, ListedSqlChars))
     )
 
-  /** `j` as a listing carries it: the start of its statement ([[cutSql]]), so that a page of jobs
-    * never holds a page of whole statements.
+  /** `j` as a listing carries it: the start of its statement, so that a page of jobs never holds a
+    * page of whole statements, and then no error text ([[cutSql]]). `errorCode` stays.
     */
   def listed(j: ExportJob): ExportJob =
-    cutSql(j.sql).fold(j)(s => j.copy(sql = s, sqlCut = true))
+    cutSql(j.sql, error = None).fold(j)(s => j.copy(sql = s, sqlCut = true, error = None))
 
 /** How a job ended, as its row records it. */
 final case class ExportOutcome(

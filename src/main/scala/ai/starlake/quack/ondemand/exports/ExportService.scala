@@ -332,7 +332,7 @@ final class ExportService(
     else store.job(id).filter(v.sees).toRight(JobNotFound)
 
   /** The viewer's own jobs, or, naming a tenant, every job of it for one who manages it: newest
-    * first, at most [[MaxList]], each with the start of its statement ([[ExportJob.listed]]).
+    * first, at most [[MaxList]], each as [[ExportJob.listed]] cuts it.
     */
   def list(
       v: ExportViewer,

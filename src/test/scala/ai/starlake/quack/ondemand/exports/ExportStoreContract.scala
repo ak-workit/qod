@@ -286,6 +286,25 @@ trait ExportStoreContract extends AnyFlatSpec with Matchers:
       List((start, false))
   }
 
+  it should "leave an error's text out beside a cut statement, and keep its code" in withStore {
+    s =>
+      val text                                      = "cannot read 's3://a-bucket/x.parquet'"
+      def failed(user: String, sql: String): String =
+        val j = job(user = user, sql = sql)
+        s.insertJob(j) shouldBe true
+        s.finishJob(j.id, ExportOutcome.failed("refused", text)) shouldBe true
+        j.id
+      def listed(user: String) =
+        s.listJobs(None, Some(user), None, 10).map(j => (j.id, j.sqlCut, j.errorCode, j.error))
+      val fits  = "SELECT 1 --".padTo(ExportJob.ListedSqlChars, 'x')
+      val short = failed("u-bob", fits)
+      val long  = failed("u-alice", fits + "x")
+      listed("u-alice") shouldBe List((long, true, Some("refused"), None))
+      listed("u-bob") shouldBe List((short, false, Some("refused"), Some(text)))
+      s.job(long).map(j => (j.sql, j.sqlCut, j.errorCode, j.error)) shouldBe
+        Some((fits + "x", false, Some("refused"), Some(text)))
+  }
+
   "reapSilent" should "fail silent running jobs and answer their uploads" in withStore { s =>
     val j = job()
     s.insertJob(j)

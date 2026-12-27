@@ -12,7 +12,8 @@ import sttp.model.StatusCode
 /** Query exports over MCP (issue 495, decision 24): start one, read it, list them, cancel one, and
   * list the tenant's destinations by name. No tool writes a destination: its keys would pass
   * through the chat. Every tool runs as the token's owner through the REST handlers, so MCP and
-  * REST decide alike; `scopeOf` is MCP's view of a token (`CredentialScopes.mcpScopeOf`).
+  * REST decide alike, but for a token restricted on `tools`: `scopeOf` is MCP's view of a token
+  * (`CredentialScopes.mcpScopeOf`), in which that one keeps its owner's admin reads.
   */
 final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolver):
 
@@ -30,11 +31,13 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         "rows. Grants, masks and row policies apply as for run_sql, and so does the statement " +
         "time limit: an export past it fails. Answers at once with the running export and its " +
         "id: call get_export until its status is no longer running, and wait a few seconds " +
-        "between two calls. Nothing is published when it fails or is cancelled. A user has at " +
-        "most one running export. Errors to act on: export_running (you already have one: wait " +
-        "for its end or cancel_export it), too_many_exports (the server runs as many as it may: " +
-        "try again later), destination_not_found (take a name from list_export_destinations), " +
-        "select_required (send one SELECT: no write, no batch, no COPY).",
+        "between two calls. A failed or cancelled export normally publishes nothing, but " +
+        s"$MayHaveFile A user has at most one running export. Errors to act on: export_running " +
+        "(you already have one: wait for its end or cancel_export it; if list_exports shows none " +
+        "running, it was started elsewhere: try again later), too_many_exports (the server runs " +
+        "as many as it may: try again later), destination_not_found (take a name from " +
+        "list_export_destinations), select_required (send one SELECT: no write, no batch, no " +
+        "COPY).",
     inputSchema = objectSchema(
       required = List("database", "sql", "destination"),
       props = "database" -> strProp("Database (tenant-db) to query."),
@@ -42,8 +45,8 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
       "destination" -> strProp("Name of the destination."),
       "format"      -> strProp("csv (the default) or parquet."),
       "spreadsheet" -> boolProp(
-        "CSV only, for a file a person opens in a spreadsheet: a text cell that would start a " +
-          "formula gets a leading ' (default false)."
+        "CSV only, for a file a person opens in a spreadsheet: it starts with a UTF-8 byte " +
+          "order mark, and a text cell that would start a formula gets a leading ' (default false)."
       ),
       "pool" -> strProp("Pool to run on; left out, one of the database's is picked.")
     ),
@@ -75,15 +78,18 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
   private val getExportTool = McpToolDef(
     name = "get_export",
     description =
-      "An export's state: running, succeeded, failed, cancelled or killed. Only a succeeded one " +
-        "has a file at its location, with its rows and bytes; errorCode and error say why another " +
-        "ended. While it is running, wait a few seconds between two calls. Your own succeeded " +
-        "export carries a download link (link, good until linkExpiresAt) when its destination " +
-        "gives them: anyone holding the link can download the file, so hand it only to the user. " +
-        "With neither link nor linkError the destination gives no links or has changed: the file " +
-        "is at location. linkError is the code of a link that could not be made just now: call " +
-        "get_export again. A tenant admin reads the tenant's exports, without links. sql is the " +
-        "start of the statement, sqlTruncated says there was more.",
+      "An export's state: running, succeeded, failed, cancelled or killed. While it is running, " +
+        "wait a few seconds between two calls. A succeeded one has its file at location, with " +
+        "its rows and bytes; errorCode and error say why another ended. A failed or cancelled " +
+        s"export normally publishes nothing, but $MayHaveFile Your own succeeded export carries " +
+        "a download link (link, good until linkExpiresAt) when its destination gives them: " +
+        "anyone holding the link can download the file, so hand it only to the user. linkError " +
+        "is the code of a link that could not be made just now: try once or twice more, then " +
+        "give the user the location. With neither link nor linkError there is no link for you: " +
+        "the destination gives none or has changed, or this token did not start the export; the " +
+        "file is at location. A tenant admin reads the tenant's exports, without links. A token " +
+        "limited to some data reads only the exports it started. sql is the start of a long " +
+        "statement when sqlTruncated is true, and the whole of it beside an error.",
     inputSchema = objectSchema(required = List("id"), props = "id" -> strProp("Export id.")),
     adminOnly = false,
     run = (principal, args) =>
@@ -102,8 +108,10 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
     name = "list_exports",
     description =
       "Your own exports, newest first. A tenant admin may name tenant to list every export of " +
-        "that tenant. It carries no download link: get_export does. enabled says whether this " +
-        "server runs exports.",
+        "that tenant. A token limited to some data lists only the exports it started. It carries " +
+        "no download link: get_export does. A long statement is cut to its start (sqlTruncated), " +
+        "and errorCode alone then says why the export ended: get_export has the error's text. " +
+        "enabled says whether this server runs exports.",
     inputSchema = objectSchema(
       required = Nil,
       props = "tenant" -> strProp("Id of a tenant you administer; left out, your own exports."),
@@ -127,7 +135,8 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
   private val cancelExportTool = McpToolDef(
     name = "cancel_export",
     description =
-      "Cancel your own running export; nothing is published. Answers the export as it stands, " +
+      "Cancel your own running export. One cancelled in time publishes nothing; one that was " +
+        "already completing ends succeeded, with its file. Answers the export as it stands, " +
         "which may read running for a few seconds more: get_export says how it ended.",
     inputSchema = objectSchema(required = List("id"), props = "id" -> strProp("Export id.")),
     adminOnly = false,
@@ -161,12 +170,23 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
 
 object McpExportTools:
 
+  /** When an export that did not succeed may have a file all the same (`ExportFailures`'
+    * `PublishUnknown`, `ExportStore.ReplicaLost`), as the end of a sentence.
+    */
+  private val MayHaveFile =
+    "with errorCode publish_unknown or replica_lost the file may be at location: tell the user " +
+      "to check there before exporting again."
+
   /** A job as every tool answers it: with the start of its statement alone, whatever the handler
-    * answered. An agent polls `get_export`, a statement holds up to 100,000 characters, and each
-    * answer goes whole into the chat.
+    * answered, as an agent polls `get_export`, a statement holds up to 100,000 characters and each
+    * answer goes whole into the chat. One that carries an error keeps the whole of it
+    * ([[ExportJob.cutSql]]); nothing polls that one.
     */
   private def shown(job: ExportJobDto): Json =
-    ExportJob.cutSql(job.sql).fold(job)(s => job.copy(sql = s, sqlTruncated = true)).asJson
+    ExportJob
+      .cutSql(job.sql, job.error)
+      .fold(job)(s => job.copy(sql = s, sqlTruncated = true))
+      .asJson
 
   /** The refusals of a link that say this export has none for this caller: its destination gives no
     * links, it was removed or moved, or the caller is an admin who reads another user's export.

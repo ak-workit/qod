@@ -84,6 +84,21 @@ final class TestExports(
     )
   )
 
+  /** A running export of `sql`, else like `id`, that another replica runs: nothing here ends it. */
+  def elsewhere(id: String, sql: String): String =
+    val j = store
+      .job(id)
+      .getOrElse(throw new NoSuchElementException(s"no export $id"))
+      .copy(id = ExportJob.newId(), sql = sql)
+    if !store.insertJob(j) then throw new IllegalStateException(s"${j.username} runs an export")
+    j.id
+
+  /** An export of `sql`, else like `id`, that failed with `code` and `error`. */
+  def failedLike(id: String, sql: String, code: String, error: String): String =
+    val failed = elsewhere(id, sql)
+    store.finishJob(failed, ExportOutcome.failed(code, error))
+    failed
+
   /** Export `id` once it ended, failing after 20 s. */
   def awaitEnd(id: String): ExportJob =
     val until = System.nanoTime() + 20.seconds.toNanos

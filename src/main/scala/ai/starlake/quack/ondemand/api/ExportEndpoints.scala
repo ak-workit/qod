@@ -58,9 +58,12 @@ object ExportEndpoints:
       .description(
         "One export, with its whole statement (`sqlTruncated` is always false here): your own, " +
           "or one of a tenant you administer. `status` is running, succeeded, failed, cancelled " +
-          "or killed, and `errorCode` and `error` say why one did not succeed. A token limited " +
-          "to some data reads only the exports it started itself. 404 export_not_found: there is " +
-          "none, or it is not yours to read. 503 store_unavailable: try again."
+          "or killed, and `errorCode` and `error` say why one did not succeed. A failed or " +
+          "cancelled export normally publishes nothing, but with `errorCode` publish_unknown or " +
+          "replica_lost the file may be at `location`: check there before you export again. A " +
+          "token limited to some data reads only the exports it started itself. 404 " +
+          "export_not_found: there is none, or it is not yours to read. 503 store_unavailable: " +
+          "try again."
       )
       .in(jsonBody[ExportIdRequest])
       .in(authToken)
@@ -72,10 +75,11 @@ object ExportEndpoints:
       .description(
         "Your own exports, newest first; with `tenant` (its id), every export of a tenant you " +
           "administer. `limit` is 50 by default, and one outside 1 to 200 is read as the nearest " +
-          "bound. A long statement is cut to its start and marked with `sqlTruncated`: " +
-          "/api/export/get answers it whole. A token limited to some data lists only the exports " +
-          "it started itself. `enabled` says whether exports are on. 403 tenant_forbidden: you do " +
-          "not administer that tenant. 404 tenant_not_found. 503 store_unavailable: try again."
+          "bound. A long statement is cut to its start and marked with `sqlTruncated`; `error` " +
+          "is then left empty and `errorCode` alone is given: /api/export/get answers both " +
+          "whole. A token limited to some data lists only the exports it started itself. " +
+          "`enabled` says whether exports are on. 403 tenant_forbidden: you do not administer " +
+          "that tenant. 404 tenant_not_found. 503 store_unavailable: try again."
       )
       .in(jsonBody[ExportListRequest])
       .in(authToken)
@@ -86,10 +90,11 @@ object ExportEndpoints:
       .in("export" / "cancel")
       .description(
         "Ask for the end of your own running export. It answers the export as it stands, which " +
-          "may still be running for a few seconds; a cancelled export publishes no file. " +
-          "`sqlTruncated` is always false here. 403 owner_only: another user started it. 404 " +
-          "export_not_found: there is none, or it is not yours to read. 409 export_finished: it " +
-          "has already ended. 503 store_unavailable: try again."
+          "may still be running for a few seconds. One cancelled in time publishes no file; one " +
+          "that was already completing ends succeeded, with its file. `sqlTruncated` is always " +
+          "false here. 403 owner_only: another user started it. 404 export_not_found: there is " +
+          "none, or it is not yours to read. 409 export_finished: it has already ended. 503 " +
+          "store_unavailable: try again."
       )
       .in(jsonBody[ExportIdRequest])
       .in(authToken)
@@ -204,9 +209,9 @@ object ExportEndpoints:
       .description(
         "Remove an export destination of a tenant you administer, and answer what it was. Files " +
           "already written stay in the bucket, and get no download link any more; an export still " +
-          "running there publishes nothing. 403 tenant_forbidden: you do not administer that " +
-          "tenant. 404 tenant_not_found. 404 destination_not_found. 503 store_unavailable: try " +
-          "again."
+          "running there publishes nothing, unless it was already completing. 403 " +
+          "tenant_forbidden: you do not administer that tenant. 404 tenant_not_found. 404 " +
+          "destination_not_found. 503 store_unavailable: try again."
       )
       .in(jsonBody[TenantExportDestinationRemoveRequest])
       .in(authToken)

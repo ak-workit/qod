@@ -83,10 +83,15 @@ final class FakeExportObjectStore extends ExportObjectStore:
   def link(key: String, seconds: Int): String = synchronized {
     calls += "link"
     failLink.foreach(throw _)
-    s"https://fake.invalid/$key?expires=$seconds"
+    s"https://fake.invalid/$key?${FakeExportObjectStore.Credential}&expires=$seconds"
   }
 
   def close(): Unit = synchronized { calls += "close"; () }
 
   def text(key: String): String =
     new String(completed(key), java.nio.charset.StandardCharsets.UTF_8)
+
+object FakeExportObjectStore:
+  /** The part of a presigned link that names the key it was signed with. */
+  val Credential: String =
+    "X-Amz-Credential=AKIAEXAMPLE%2F20261227%2Fus-east-1%2Fs3%2Faws4_request"

@@ -38,7 +38,7 @@ trait ExportStore:
   def job(id: String): Option[ExportJob]
 
   /** At most `limit` jobs, newest first, of a tenant, a user and the token or grant that made them
-    * (None: any), each with only the start of its statement ([[ExportJob.listed]]).
+    * (None: any), each as [[ExportJob.listed]] cuts it.
     */
   def listJobs(
       tenantId: Option[String],
