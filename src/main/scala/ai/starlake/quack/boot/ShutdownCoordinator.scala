@@ -130,10 +130,11 @@ final class ShutdownCoordinator(
     * Quack nodes get SIGTERM via `backend.cleanup()`. The native front door still stops at once,
     * closing its sessions' node connections (#221).
     *
-    * The query exports are stopped while the drain runs, not after it: an export is in-flight work
-    * too, and a drain that did not stop them would wait for one to its deadline. The nodes stop
-    * once both have ended ([[ShutdownCoordinator.drainBeside]]). REST still answers meanwhile, so a
-    * new export reads `503 manager_stopping`.
+    * The query exports are stopped while the drain runs, not after it: the drain would wait to its
+    * deadline for one whose statement a node still runs, and does not see one whose node already
+    * answers, which would then lose that node while it reads. The nodes stop once both have ended
+    * ([[ShutdownCoordinator.drainBeside]]). REST still answers meanwhile, so a new export reads
+    * `503 manager_stopping`.
     */
   def gracefulShutdown: IO[Unit] =
     (ShutdownCoordinator
