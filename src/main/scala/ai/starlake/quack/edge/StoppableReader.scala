@@ -59,6 +59,9 @@ final class StoppableReader(underlying: ArrowReader)
 
   @volatile private var lastRead = System.nanoTime()
 
+  /** Set under `reading` by [[closedByConsumer]]. */
+  private var ownClose = false
+
   /** The first stop [[fence]] let through once the answer was read to its end. */
   @volatile private var lateStop: Option[RouterFailure] = None
 
@@ -171,17 +174,26 @@ final class StoppableReader(underlying: ArrowReader)
 
   /** Closes the answer with `close` when no read of it is under way and none ended within `idle`:
     * an answer stopped while its consumer was not reading it, which nobody would otherwise close.
-    * True when it closed it.
+    * Never one whose consumer closes it itself ([[closedByConsumer]]). True when it closed it.
     */
   def closeIfIdle(idle: FiniteDuration, close: () => Unit): Boolean =
     if reading.tryLock() then
       try
-        if System.nanoTime() - lastRead >= idle.toNanos then
+        if !ownClose && System.nanoTime() - lastRead >= idle.toNanos then
           close()
           true
         else false
       finally reading.unlock()
     else false
+
+  /** The consumer closes the answer itself, once it reads it no more: [[closeIfIdle]] leaves it
+    * alone from here on, however long the consumer works on a batch between two reads. One that
+    * [[closeIfIdle]] closed before stays closed, and its next read raises the stop.
+    */
+  def closedByConsumer(): Unit =
+    reading.lock()
+    try ownClose = true
+    finally reading.unlock()
 
   override def getVectorSchemaRoot: VectorSchemaRoot = underlying.getVectorSchemaRoot
 

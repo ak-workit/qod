@@ -406,8 +406,16 @@ final class ExportRunner(
 
     def rows: ArrowReader = qr.rows
 
-    /** A writer gets the answer, and its fiber closes it. */
-    def readUntil(end: IO[Unit], ended: IO[Boolean]): IO[Unit] = IO(reader.set(Some((end, ended))))
+    /** A writer gets the answer, and its fiber closes it: the router then no longer closes a
+      * stopped one by itself, as the writer may be working on a batch, a part in flight, for longer
+      * than it waits.
+      */
+    def readUntil(end: IO[Unit], ended: IO[Boolean]): IO[Unit] = IO.blocking {
+      qr.rows match
+        case s: StoppableReader => s.closedByConsumer()
+        case _                  => ()
+      reader.set(Some((end, ended)))
+    }
 
     /** `io` once no writer reads the answer: now, or, apart, whenever one that outlived its stop
       * ends.

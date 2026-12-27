@@ -242,6 +242,25 @@ class StoppableReaderSpec extends AnyFlatSpec with Matchers:
     reader.closeIfIdle(1.hour, () => { closes.incrementAndGet(); () }) shouldBe false
     closes.get shouldBe 0
 
+  it should "leave an answer its consumer closes alone" in:
+    val reader = new StoppableReader(new Scripted(batches = 3))
+    reader.loadNextBatch() shouldBe true
+    reader.closedByConsumer()
+    reader.stop(killed) shouldBe true
+    val closes = new AtomicInteger(0)
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe false
+    closes.get shouldBe 0
+
+  it should "stop the next read of a consumer that came after it" in:
+    val reader = new StoppableReader(new Scripted(batches = 3))
+    reader.stop(killed) shouldBe true
+    val closes = new AtomicInteger(0)
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe true
+    reader.closedByConsumer()
+    intercept[StatementStopped](reader.loadNextBatch()).failure shouldBe killed
+    reader.closeIfIdle(Duration.Zero, () => { closes.incrementAndGet(); () }) shouldBe false
+    closes.get shouldBe 1
+
   "StatementStopped.in" should "find the stop among an error's causes" in:
     val stop = StatementStopped(killed)
     StatementStopped.in(new RuntimeException("wrapped", stop)) shouldBe Some(stop)
