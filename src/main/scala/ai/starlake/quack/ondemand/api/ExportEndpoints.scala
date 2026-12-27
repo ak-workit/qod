@@ -64,10 +64,10 @@ object ExportEndpoints:
           "cancelled export normally publishes nothing, but with `errorCode` publish_unknown or " +
           "replica_lost the file may be at `location`: check there before you export again. " +
           "`errorCode` too_large: the file would pass its size limit, or one row of a CSV " +
-          "export holds more than 16 MiB, the most it takes: export it as Parquet. A " +
-          "token limited to some data reads only the exports it started itself. 404 " +
-          "export_not_found: there is none, or it is not yours to read. 503 store_unavailable: " +
-          "try again."
+          "export holds more than 16 MiB or 1,000,000 nested values, the most it takes: export " +
+          "it as Parquet. A token limited to some data reads only the exports it started itself. " +
+          "404 export_not_found: there is none, or it is not yours to read. 503 " +
+          "store_unavailable: try again."
       )
       .in(jsonBody[ExportIdRequest])
       .in(authToken)

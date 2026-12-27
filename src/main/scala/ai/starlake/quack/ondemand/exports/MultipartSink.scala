@@ -2,7 +2,7 @@ package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.ExportConfig
 
-import java.util.Objects
+import java.util.{Locale, Objects}
 import java.util.concurrent.atomic.AtomicReference
 import scala.util.control.NonFatal
 
@@ -29,6 +29,13 @@ object ExportLimitExceeded:
     ExportLimitExceeded(
       "too_large",
       s"one row holds more than $maxMiB MiB, the most a CSV export takes; export it as Parquet"
+    )
+
+  def tooManyNested(max: Int): ExportLimitExceeded =
+    ExportLimitExceeded(
+      "too_large",
+      "one row holds more than " + String.format(Locale.ROOT, "%,d", max) +
+        " nested values, the most a CSV export takes; export it as Parquet"
     )
 
   def tooManyRows(max: Long): ExportLimitExceeded =

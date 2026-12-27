@@ -1170,10 +1170,11 @@ qod export cancel exp-...
 **The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
 and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
 text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so no
-formula runs. One row of a CSV holds at most 16 MiB: export wider ones as Parquet. In Parquet, ENUM,
-UUID and INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an
-earlier one gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580):
-cast such a column to `VARCHAR`.
+formula runs. One row of a CSV holds at most 16 MiB, and at most 1,000,000 values in its lists,
+structs and maps, nested ones counted: export wider ones as Parquet. In Parquet, ENUM, UUID and
+INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an earlier one
+gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580): cast such a
+column to `VARCHAR`.
 
 **Limits.** One running export for each user; one `SELECT` of at most 100,000 characters; the file
 size above; a token's `maxRows`; and the statement time limit (the pool's, else
@@ -1210,7 +1211,7 @@ exported, until the export leaves the list or the file is deleted.
 |---|---|
 | `publish_unknown`, `replica_lost` | **Look at `location` before running it again: the file may be there.** `publish_unknown`: the store did not confirm the last step. `replica_lost`: the manager running it stopped answering; this is recorded one to three minutes later. After any other code nothing was published |
 | `unavailable`, `check_unavailable`, `manager_stopped`, `destination_changed` | Run it again. `unavailable`: the node or the store failed twice, or the tenant's OPA did not answer. `check_unavailable`: the last checks before publishing could not be read. `destination_changed`: an admin changed or removed the destination meanwhile |
-| `too_large`, `too_many_rows`, `timeout` | Select less, or have the limit raised: the destination's or the manager's, the token's `maxRows`, or the pool's statement time limit. When the text of `too_large` says that one row holds more than 16 MiB, export it as Parquet |
+| `too_large`, `too_many_rows`, `timeout` | Select less, or have the limit raised: the destination's or the manager's, the token's `maxRows`, or the pool's statement time limit. When the text of `too_large` says that one row holds too much for a CSV, export it as Parquet |
 | `refused`, `failed` | Fix the statement or the grant. When the text of `failed` has no reason, the statement's row in history has it (`qod profile statements`), or the manager's log |
 | `store_failed` | A tenant admin checks the destination's keys and bucket: the text has the store's HTTP status |
 | `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, the user or their tenant was disabled or removed, or the user lost the pool, before the file was published. Sign in again, or restore the access |

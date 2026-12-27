@@ -2,12 +2,14 @@ package ai.starlake.quack.ondemand.exports
 
 import ai.starlake.quack.edge.adapter.TestArrow
 import ai.starlake.quack.edge.rest.RestResultEncoder
-import org.apache.arrow.vector.ipc.{ArrowReader, ArrowStreamReader, ArrowStreamWriter}
-import org.apache.arrow.vector.{TimeMicroVector, VarCharVector, VectorSchemaRoot}
+import org.apache.arrow.vector.complex.ListVector
+import org.apache.arrow.vector.ipc.ArrowReader
+import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType, Schema}
+import org.apache.arrow.vector.{FieldVector, TimeMicroVector, VarCharVector, VectorSchemaRoot}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.DateTimeException
 import scala.util.Using
@@ -146,33 +148,41 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     first.text shouldBe "i\r\n"
   }
 
-  /** One row: a TIME no clock has, which throws once it is decoded, then a text of `length` bytes.
-    */
-  private def undecodable(length: Int): ArrowReader =
-    val at   = new TimeMicroVector("at", TestArrow.sharedAllocator)
-    val text = new VarCharVector("s", TestArrow.sharedAllocator)
-    at.setSafe(0, -1L)
-    text.setSafe(0, Array.fill(length)('x'.toByte))
-    val out = new ByteArrayOutputStream()
-    Using.resource(VectorSchemaRoot.of(at, text)) { root =>
-      root.setRowCount(1)
-      Using.resource(new ArrowStreamWriter(root, null, out)) { w =>
-        w.start()
-        w.writeBatch()
-        w.end()
-      }
-    }
-    new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray), TestArrow.sharedAllocator)
+  /** `root` as a reader's one batch. */
+  private final class OneBatch(root: VectorSchemaRoot)
+      extends ArrowReader(TestArrow.sharedAllocator):
+    private var loaded                                 = false
+    override def getVectorSchemaRoot: VectorSchemaRoot = root
+    override def loadNextBatch(): Boolean              =
+      val first = !loaded
+      loaded = true
+      first
+    override def bytesRead(): Long                 = 0L
+    override protected def closeReadSource(): Unit = ()
+    override protected def readSchema(): Schema    = root.getSchema
 
-  /** What writing [[undecodable]] ends with, and the bytes the sink held by then. */
-  private def ending(length: Int, maxBytes: Long): (Throwable, Long) =
+  /** What writing one row ends with, and the bytes the sink held by then: a TIME no clock has,
+    * which throws once it is decoded, then `cell`.
+    */
+  private def ending(cell: FieldVector, maxBytes: Long): (Throwable, Long) =
+    val at = new TimeMicroVector("at", TestArrow.sharedAllocator)
+    at.setSafe(0, -1L)
+    at.setValueCount(1)
     val store = new FakeExportObjectStore
     val id    = store.start("k").getOrElse(fail("no upload"))
     val sink  = new MultipartSink(store, "k", id, maxBytes)
-    Using.resource(undecodable(length)) { reader =>
-      val t = intercept[RuntimeException](new CsvExportEncoder(false, None).write(reader, sink))
+    // One row, as `at` says: a root told its row count would fill `cell` up to it.
+    Using.resource(new VectorSchemaRoot(java.util.List.of(at, cell))) { root =>
+      val t = intercept[RuntimeException](
+        new CsvExportEncoder(false, None).write(new OneBatch(root), sink)
+      )
       (t, sink.bytes)
     }
+
+  private def ending(length: Int, maxBytes: Long): (Throwable, Long) =
+    val text = new VarCharVector("s", TestArrow.sharedAllocator)
+    text.setSafe(0, Array.fill(length)('x'.toByte))
+    ending(text, maxBytes)
 
   private val Header = "at,s\r\n".length.toLong
 
@@ -196,6 +206,67 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
     // The file's own limit says so first when the row passes both.
     ending(most + 1, maxBytes = 100)._1.getMessage shouldBe
       ExportLimitExceeded.tooLarge(100).getMessage
+  }
+
+  /** A column of one list, of `length` integers by its offsets, whose first `held` alone exist, all
+    * NULL: reading one past them fails.
+    */
+  private def integers(length: Int, held: Int): ListVector =
+    val list = ListVector.empty("s", TestArrow.sharedAllocator)
+    list.addOrGetVector[FieldVector](FieldType.nullable(new ArrowType.Int(32, true)))
+    list.startNewValue(0)
+    list.endValue(0, length)
+    list.getDataVector.setValueCount(held)
+    list
+
+  private val TooManyNested =
+    "one row holds more than 1,000,000 nested values, the most a CSV export takes; export it as " +
+      "Parquet"
+
+  it should "refuse a row of more than 1,000,000 nested values, counted from the lists' offsets" in {
+    List(1000001, Int.MaxValue).foreach { length =>
+      val (t, held) = ending(integers(length, held = 0), maxBytes = 1L << 30)
+      t should matchPattern { case e: ExportLimitExceeded if e.code == "too_large" => }
+      t.getMessage shouldBe TooManyNested
+      held shouldBe Header
+    }
+    // The control: a row at the limit is decoded, and its first cell throws.
+    ending(integers(1000000, held = 1000000), maxBytes = 1L << 30)._1 shouldBe
+      a[DateTimeException]
+  }
+
+  it should "count what every nested type holds, at any depth" in {
+    // Each row holds what its comment says, and one value more is refused. A column that is not
+    // nested counts nothing.
+    val rows = List[Int => String](
+      // A list its elements, NULLs among them.
+      n => s"SELECT range($n)::INTEGER[] AS a",
+      n => s"SELECT list(NULL::BOOLEAN) AS a, 1 AS b, 'x' AS c FROM range($n)",
+      // A thousand lists, and all theirs.
+      n => s"SELECT [range(if(i = 0, $n - 999001, 999)) FOR i IN range(1000)] AS a",
+      // A struct its two members, and the list one of them is.
+      n => s"SELECT {'a': range($n - 2), 'b': 'x'} AS a",
+      // A map its entries, and the key and the value of each.
+      n => s"SELECT map(range(333333), range(333333)) AS a, range($n - 999999) AS b",
+      // An array its elements, and theirs.
+      n =>
+        s"SELECT [range(99999)::INTEGER[99999] FOR i IN range(10)]::INTEGER[99999][10] AS a, " +
+          s"range($n - 1000000) AS b",
+      // A union nothing of its own: it is written as the member it holds.
+      n => s"SELECT [union_value(n := i::INTEGER) FOR i IN range($n)] AS a",
+      // Every column of the row.
+      n => s"SELECT range(400000) AS a, range($n - 400000) AS b, NULL::INTEGER[] AS c"
+    )
+    rows.zipWithIndex.foreach { (sql, k) =>
+      withClue(s"row $k: ") {
+        csv(sql(1000000))._1 shouldBe 1
+        intercept[ExportLimitExceeded](csv(sql(1000001))).getMessage shouldBe TooManyNested
+      }
+    }
+  }
+
+  it should "hold each row to the nested values of its own" in {
+    csv("SELECT range(400000) AS a FROM range(3)")._1 shouldBe 3
   }
 
   it should "write exactly the data edge's CSV" in {
