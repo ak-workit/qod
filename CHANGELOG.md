@@ -157,6 +157,10 @@
 
 ### Fixed
 
+- **A statement of very many nested EXPLAINs is refused by its node like any syntax error.** The
+  manager followed each `EXPLAIN ANALYZE` inside another to see what the statement does, and enough
+  of them could overflow its stack and stop it. DuckDB has no EXPLAIN of an EXPLAIN, so the manager
+  now follows one.
 - **A misspelled table function no longer reads as one reserved to superusers.** `SELECT * FROM
   read_csvv(...)` answered `table function read_csvv is not available to non-superusers`. It now
   answers `function read_csvv is not classified`, as a misspelled function does anywhere else in a
