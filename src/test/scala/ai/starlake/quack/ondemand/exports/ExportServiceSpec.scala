@@ -92,6 +92,12 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       held = cond
     held
 
+  private val classifier = new StatementClassifier()
+
+  /** The router's own rule, which the manager gives the service. */
+  private def loneRead(sql: String): Boolean =
+    FlightSqlRouter.repeatable(classifier.classify(sql), sql)
+
   /** The one endpoint a [[World]]'s manager allows beside AWS's own. */
   private val Minio = "minio.internal:9000"
 
@@ -99,7 +105,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       cfg: ExportConfig = ExportConfig(enabled = true),
       answer: String => IO[Either[RouterFailure, QueryResult]] = rowsOf,
       folders: Either[String, List[String]] = Right(List("s3://lake/acme_sales/")),
-      isLoneRead: String => Boolean = _.trim.toUpperCase.startsWith("SELECT")
+      isLoneRead: String => Boolean = loneRead
   ):
     /** Runs as the service opens a destination's store. */
     @volatile var opening: () => Unit   = () => ()
@@ -208,7 +214,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     val w = new World()
     w.add()
     code(w.submit(root)) shouldBe Some("tenant_user_required")
-    List("DELETE FROM t", "SELECT 'a\u0000b'").foreach(sql =>
+    List("DELETE FROM t", "SELECT 'a\u0000b'", "EXPLAIN ANALYZE EXPLAIN SELECT 1").foreach(sql =>
       code(w.submit(alice, sql = sql)) shouldBe Some("select_required")
     )
     // A name no destination can hold is looked up nowhere (Postgres refuses the NUL).
@@ -271,17 +277,16 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       stopScheduler()
       threads.shutdownNow()
 
-  /** Submits `sql`, whose analysis by `isLoneRead` must overflow the stack, then an ordinary
-    * statement, on one runtime. The second export's statement is refused by its pool, as DuckDB
-    * must not run on such stacks.
-    */
-  private def refusedThenServing(sql: String, isLoneRead: String => Boolean): Unit =
+  // The overflow is fatal to cats-effect: no handler sees it.
+  it should "refuse a statement whose analysis overflows the stack, and go on serving" in {
+    def deep(n: Int): Int = 1 + deep(n + 1)
     onSmallStacks { small =>
       val overflowed = new AtomicInteger(0)
-      val w          = new World(
+      // The second export's statement is refused by its pool: DuckDB must not run on such stacks.
+      val w = new World(
         answer = _ => IO(Left(RouterFailure.BadRequest("no such table"))),
         isLoneRead = sql =>
-          try isLoneRead(sql)
+          try !sql.contains("deep") || deep(0) > 0
           catch
             case e: StackOverflowError =>
               overflowed.incrementAndGet()
@@ -290,28 +295,12 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       w.add()
       def submit(sql: String) =
         ended(w.service.submit(requester(alice), w.request(sql)), 30.seconds)(using small)
-      code(submit(sql)) shouldBe Some("select_required")
+      code(submit("SELECT 'deep'")) shouldBe Some("select_required")
       overflowed.get shouldBe 1
       w.store.listJobs(None, None, None, 10) shouldBe Nil
       val next = submit("SELECT 1 AS x").fold(e => fail(e.toString), identity)
       w.awaitEnd(next.id).errorCode shouldBe Some("failed")
     }
-
-  // The overflow is fatal to cats-effect: no handler sees it.
-  it should "refuse a statement whose analysis overflows the stack, and go on serving" in {
-    def deep(n: Int): Int = 1 + deep(n + 1)
-    refusedThenServing("SELECT 'deep'", sql => !sql.contains("deep") || deep(0) > 0)
-  }
-
-  it should "refuse a deeply nested EXPLAIN ANALYZE, and go on serving" in {
-    val classifier                       = new StatementClassifier()
-    def isLoneRead(sql: String): Boolean =
-      FlightSqlRouter.repeatable(classifier.classify(sql), sql)
-    isLoneRead("EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1") shouldBe true
-    val explain = "EXPLAIN ANALYZE "
-    val sql     = explain * (ExportService.MaxSqlChars / explain.length - 1) + "SELECT 1"
-    sql.length should be <= ExportService.MaxSqlChars
-    refusedThenServing(sql, isLoneRead)
   }
 
   it should "run an export to its end and record it" in {

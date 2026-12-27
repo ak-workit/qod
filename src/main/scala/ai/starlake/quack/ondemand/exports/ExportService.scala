@@ -190,8 +190,8 @@ final class ExportService(
         bad("sql_too_long", s"an export's statement holds at most $MaxSqlChars characters")
       )
       _ <- Either.cond(
-        // No SELECT holds a NUL, and Postgres would refuse the job's row for one. The analysis
-        // recurses into the text, and an overflow that escaped would end the manager.
+        // No SELECT holds a NUL, and Postgres would refuse the job's row for one. A stack overflow
+        // that escaped would end the manager.
         req.sql.indexOf(0) < 0 && TooDeep.orElse(false)(deps.isLoneRead(req.sql)),
         (),
         bad("select_required", "an export runs one SELECT: no write, no batch and no COPY")
