@@ -1097,14 +1097,21 @@ qod tenant export-destination remove acme finance
 ```
 
 - The location is a folder of a bucket, never the bucket's root, never in the managed storage
-  bucket, and never in, under or above a database's data folder. A tenant has at most 16.
+  bucket, and never at, under or above a database's data folder. A tenant has at most 16.
+- **Never place a database at, under or above a destination's folder.** The check above compares
+  bucket and folder names with the data folders known when a destination is added, or changed in
+  more than its limits. Nothing checks the other way: a database created there later, or moved
+  there, is not refused, and its maintenance can then delete the exported Parquet files under its
+  data path, as files its catalog does not know.
 - What the keys need under the folder, in AWS's names: `s3:PutObject` and `s3:AbortMultipartUpload`
   to export, and `s3:GetObject` for download links; without links (`--link-seconds 0`) the first two
-  are enough. `s3:ListBucket` on the bucket is optional: with it, and with read access, QoD can tell
-  a missing file from one it may not look at. Temporary keys, with a session token, are not taken.
+  are enough. Grant `s3:ListBucket` on the bucket too: with it, and with read access, QoD can tell a
+  missing file from one it may not look at. If the keys lack either, an export whose last answer
+  from the store was lost can end `publish_unknown`, and someone must look for the file. A session
+  token is not taken, so temporary keys do not work.
 - The manager checks the keys by uploading one byte in an upload it then aborts, so no file is made.
-- On AWS, name the region of a bucket outside `us-east-1`: without it the check fails with
-  `the object store answered HTTP 301`.
+- On AWS, name the region of a bucket outside `us-east-1`: without it the check fails
+  (`400 destination_unreachable`, with the store's HTTP 400 or 301 in the text).
 - Any change of a destination, or its removal, ends the exports running there with nothing
   published, unless they are already completing. Make it when nothing runs
   (`qod export list --tenant acme`).
@@ -1122,7 +1129,7 @@ key check included, stay in the bucket, unlisted and billed, until such a rule r
 
 ```bash
 qod export destinations
-# --wait returns when the export ends: exit 0 when it succeeded, 1 when it did not
+# --wait waits for the export's end (see below for its exit codes)
 qod export start acme_tpch "SELECT * FROM tpch1.orders" --destination finance --format parquet --wait
 qod export link exp-...
 # A statement in a file, and a CSV to open in a spreadsheet
@@ -1135,6 +1142,10 @@ qod export cancel exp-...
 - The database goes by its full name, `<tenant>_<name>`. The file is
   `<folder><user name>/<UTC time>-<start of the export's id>.<csv or parquet>`, and `qod export get`
   gives its `location`, `rows` and `bytes`.
+- `--wait` waits for the end, at most `--wait-timeout` seconds (3600). Exit 0: the export succeeded.
+  Exit 1: it did not, or it was still running, or could no longer be read, when the wait stopped; a
+  refused start exits 1 too. Read `status` with `qod export get` (`qod export list` when no id was
+  printed), and never start it again on exit 1 alone.
 - From an agent: `list_export_destinations`, `export_query`, then `get_export` every few seconds
   until the status is no longer `running`. Its answer carries the download link. `list_exports` and
   `cancel_export` do the rest.
@@ -1143,8 +1154,15 @@ qod export cancel exp-...
   tenant's destinations and "This tenant's exports", every user's.
 - A superuser cannot export: sign in as a user of the tenant. A tenant admin can, and also reads the
   exports of all the tenant's users (`qod export list --tenant acme`), but only the user who started
-  one cancels it or gets its link. To stop another user's export, kill its statement
-  (`qod node active-statements`, then `qod statement kill <id>`): it ends `killed`.
+  one cancels it or gets its link.
+- A cancel is refused with `409 export_finished` when the export had already ended, and with
+  `403 owner_only` for another user's, an admin's request included. One that comes while the export
+  is completing is taken but changes nothing: the export ends `succeeded`, with its file. Read how
+  it ended with `qod export get`.
+- To stop another user's export, an admin kills its statement (`qod node active-statements`, then
+  `qod statement kill <id>`): it ends `killed`. With several managers the list has only the
+  statements of the manager that answers: ask again until the export's shows. The kill reaches the
+  others.
 - A token with a `--tool` list must name `export_query` to export, over REST and the CLI too. A
   `--verb-ceiling RO` token may export. A token restricted on roles, databases, pools, tools,
   `--max-rows` or branch-only sees, cancels and links only the exports it made itself.
@@ -1222,7 +1240,11 @@ fix.
 **Audit.** `export.start`, `export.finish` and `export.fail` are in the family `data-export`
 (`qod audit list --family data-export`), with the destination, the location, the rows and the bytes,
 and never a link. A change of a destination is `tenant.export-destination.add`, `update` or `remove`
-in the family `control-plane`. For a tenant on OPA, `client.edge` reads `export`.
+in the family `control-plane`.
+
+**OPA.** For a tenant on OPA, `client.edge` reads `export` in the `connect` check, made at the
+start and again before the file is published. The statement's own check reads `node`, as for any
+statement.
 
 ## RBAC grants
 

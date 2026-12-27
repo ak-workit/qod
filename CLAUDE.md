@@ -1189,13 +1189,16 @@ a destination or a job (an import leaves the stored ones alone). A change of the
 region, URL style or key id must send it again, so stored keys go only where they were saved for.
 `ExportDestinationRules` takes the endpoint and key rules of a user's S3 credentials
 (`QOD_USER_S3_ALLOWED_ENDPOINTS`), and wants a folder, never a bucket's root nor the managed bucket;
-one at, under or above any of `LiveLocationRules.dataFolders` is `409 data_path_taken`. The keys are
-proved by a one byte upload that is then aborted. Every update moves `updated_at`, which the last
-checks compare, so any update, one that changes nothing included, ends the exports running there. A
-link is presigned with the destination's current keys, and only once a look with those keys found
-the file: a missing one is `file_gone`, a refused look `file_unreadable`. A refusal quotes the
-store's HTTP status and nothing else it said. Audit: `export.start|finish|fail` in the family
-`data-export`, and `tenant.export-destination.add|update|remove`; no row holds a link.
+one at, under or above any of `LiveLocationRules.dataFolders` is `409 data_path_taken`. That check
+runs when a destination is written, a change of its limits alone excepted, and only that way round:
+no create or move of a database reads the destinations, so the orphan step of one placed over a
+destination's folder can delete the exported Parquet files there. The keys are proved by a one byte
+upload that is then aborted. Every update moves `updated_at`, which the last checks compare, so any
+update, one that changes nothing included, ends the exports running there. A link is presigned with
+the destination's current keys, and only once a look with those keys found the file: a missing one
+is `file_gone`, a refused look `file_unreadable`. A refusal quotes the store's HTTP status and
+nothing else it said. Audit: `export.start|finish|fail` in the family `data-export`, and
+`tenant.export-destination.add|update|remove`; no row holds a link.
 
 ### Encryption at rest (create-time, per tenant-db)
 
