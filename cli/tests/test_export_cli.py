@@ -190,7 +190,6 @@ def test_start_refused_by_the_manager_says_why_and_nothing_else(runner):
         (400, "select_required"),
         (409, "export_running"),
         (429, "too_many_exports"),
-        (503, "store_unavailable"),
         (503, "manager_stopping"),
     ]
     for status, code in refusals:
@@ -211,9 +210,23 @@ def test_start_refused_by_the_manager_says_why_and_nothing_else(runner):
         httpx.Response(502, text="bad gateway"),
         httpx.Response(503, text="no healthy upstream"),
         httpx.Response(500, json={"error": "internal", "message": "x"}),
+        # The manager's own: the write's commit may have landed all the same.
+        httpx.Response(503, json={"error": "store_unavailable", "message": "x"}),
         httpx.Response(200, text=SIGN_IN_PAGE),
+        httpx.Response(200, json=["not an answer of the manager's"]),
+        httpx.Response(200),
     ],
-    ids=["read timeout", "disconnected", "proxy 502", "proxy 503", "500", "sign-in page"],
+    ids=[
+        "read timeout",
+        "disconnected",
+        "proxy 502",
+        "proxy 503",
+        "500",
+        "store unavailable",
+        "sign-in page",
+        "a list",
+        "empty",
+    ],
 )
 @respx.mock
 def test_start_whose_answer_is_lost_is_not_sent_again(runner, lost):
@@ -713,7 +726,9 @@ def test_a_destination_write_without_an_answer_says_where_to_look(runner, path, 
         (httpx.ReadTimeout("timed out"), 1),
         (httpx.Response(502, text="bad gateway"), 1),
         (httpx.Response(200, text=SIGN_IN_PAGE), 1),
+        (httpx.Response(200, json="not an answer of the manager's"), 1),
         (httpx.Response(500, json={"error": "internal", "message": "x"}), 1),
+        (_refused(503, "store_unavailable"), 1),
         (interrupted, 130),
     ]:
         _route(f"/api/tenant/export-destination/{path}", answer)
@@ -724,7 +739,7 @@ def test_a_destination_write_without_an_answer_says_where_to_look(runner, path, 
     for refusal in [
         _refused(400, "invalid_name"),
         _refused(404, "tenant_not_found"),
-        _refused(503, "store_unavailable"),
+        _refused(503, "auth_unavailable"),
         httpx.ConnectError("refused"),
     ]:
         _route(f"/api/tenant/export-destination/{path}", refusal)

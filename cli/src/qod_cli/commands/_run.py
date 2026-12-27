@@ -48,17 +48,27 @@ def _may_be_done(exc: ApiError) -> bool:
     """Whether a write that failed as `exc` may have reached the manager and been done."""
     if exc.status == 0:
         return not isinstance(exc.__context__, _NEVER_SENT)
-    # The manager's own 503 names why nothing was done. A proxy's names nothing, and like any other
-    # 5xx it can come after the manager took the request.
-    return exc.status >= 500 and (exc.status != 503 or exc.error == "error")
+    # The manager's own 503 says that nothing was done, but for the one of a control plane that did
+    # not answer: the write's commit may have landed. A proxy's names nothing, and like any other 5xx
+    # it can come after the manager took the request.
+    return exc.status >= 500 and (exc.status != 503 or exc.error in ("error", "store_unavailable"))
 
 
 def call_once(ctx: typer.Context, path: str, body: dict, unknown: str, timeout: Any = None) -> Any:
-    """POSTs a write once and answers what the manager answered. When its answer is lost, or Ctrl-C
-    ends the wait for it, the last line of stderr is `unknown`: what may be done, where to look."""
+    """POSTs a write once and answers the JSON object the manager answered. When its answer is lost,
+    or Ctrl-C ends the wait for it, the last line of stderr is `unknown`: what may be done, where to
+    look."""
     extra = {} if timeout is None else {"timeout": timeout}
     try:
-        return RestClient(ctx.obj.settings).request("POST", path, body=body, **extra)
+        answer = RestClient(ctx.obj.settings).request("POST", path, body=body, **extra)
+        if not isinstance(answer, dict):
+            raise ApiError(
+                0,
+                "not_json",
+                f"{ctx.obj.settings.manager_url} answered, but with no JSON object: something else than "
+                "the manager may answer there",
+            )
+        return answer
     except ApiError as exc:
         print_error(exc)
         if _may_be_done(exc):
