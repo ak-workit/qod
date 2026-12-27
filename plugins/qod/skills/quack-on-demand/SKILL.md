@@ -1071,9 +1071,9 @@ extraVolumeMounts:
 ```
 
 Each Parquet export has a folder of its own there, removed when it ends, and a manager removes at
-boot those that dead managers left. Managers on several hosts that share one volume need file locks
-that work across those hosts, or a folder each. On Windows an export's folder has the permissions of
-its parent.
+boot those that dead managers left. While exports are off, a dead manager's folders stay. Managers
+on several hosts that share one volume need file locks that work across those hosts, or a folder
+each. On Windows an export's folder has the permissions of its parent.
 
 The manager itself writes to the destinations, so it must reach their endpoints. With the chart's
 `networkPolicy.enabled=true` it reaches no object store: add a NetworkPolicy of your own that lets
@@ -1170,9 +1170,10 @@ qod export cancel exp-...
 **The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
 and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
 text cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so no
-formula runs. In Parquet, ENUM, UUID and INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and
-a column whose name repeats an earlier one gets `_1`. In both formats a UHUGEINT value from 2^127 up
-comes out wrong (issue #580): cast such a column to `VARCHAR`.
+formula runs. One row of a CSV holds at most 16 MiB: export wider ones as Parquet. In Parquet, ENUM,
+UUID and INTERVAL columns are text, HUGEINT is `DECIMAL(38,0)`, and a column whose name repeats an
+earlier one gets `_1`. In both formats a UHUGEINT value from 2^127 up comes out wrong (issue #580):
+cast such a column to `VARCHAR`.
 
 **Limits.** One running export for each user; one `SELECT` of at most 100,000 characters; the file
 size above; a token's `maxRows`; and the statement time limit (the pool's, else
@@ -1187,16 +1188,19 @@ default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloa
 expires, so treat it as a password. It carries the destination's access key id, never its secret.
 It opens in the user's browser, which must reach the destination's endpoint: for a store only the
 manager reaches, or a bucket policy that refuses the users' network, set `--link-seconds 0`. Users
-then read the file at its location.
+then read the file at its location. A user who lost the pool keeps downloading what they had already
+exported, until the export leaves the list or the file is deleted.
 
 **When a start is refused:**
 
 | Code | What to do |
 |---|---|
 | `409 export_running` | Wait for your running export or cancel it. If `qod export list` shows none, your token sees only its own: another session or token of yours started it |
-| `429 too_many_exports`, `503 authz_unavailable`, `503 manager_stopping`, `503 store_unavailable` | Try again shortly. `authz_unavailable`: whether you may use the pool could not be decided. `store_unavailable`: the control-plane database did not answer |
+| `429 too_many_exports`, `503 authz_unavailable`, `503 manager_stopping` | Try again shortly. `authz_unavailable`: whether you may use the pool could not be decided |
+| `503 store_unavailable` | The control-plane database did not answer, and the export may have started all the same: look at `qod export list` before you start it again |
 | `400 select_required`, `400 sql_too_long`, `400 invalid_format` | Send one `SELECT` (no write, batch or `COPY`), within 100,000 characters, as `csv` or `parquet` |
 | `404 destination_not_found`, `404 pool_not_found` | Take a name from `qod export destinations`; give the database's full name, and a pool of that database |
+| `409 destination_not_allowed` | The operator no longer allows the destination: its endpoint left `QOD_USER_S3_ALLOWED_ENDPOINTS`, or its bucket is now the managed storage bucket. Use another one. It works again once its endpoint is listed again |
 | `403 no_pool_access`, `403 not_permitted` | The user needs a grant on the pool; the token must reach the database and the pool, and list `export_query` if it lists tools |
 | `403 tenant_user_required`, `400 export_disabled` | Sign in as a tenant user; turn exports on |
 
@@ -1206,10 +1210,10 @@ then read the file at its location.
 |---|---|
 | `publish_unknown`, `replica_lost` | **Look at `location` before running it again: the file may be there.** `publish_unknown`: the store did not confirm the last step. `replica_lost`: the manager running it stopped answering; this is recorded one to three minutes later. After any other code nothing was published |
 | `unavailable`, `check_unavailable`, `manager_stopped`, `destination_changed` | Run it again. `unavailable`: the node or the store failed twice, or the tenant's OPA did not answer. `check_unavailable`: the last checks before publishing could not be read. `destination_changed`: an admin changed or removed the destination meanwhile |
-| `too_large`, `too_many_rows`, `timeout` | Select less, or have the limit raised: the destination's or the manager's, the token's `maxRows`, or the pool's statement time limit |
+| `too_large`, `too_many_rows`, `timeout` | Select less, or have the limit raised: the destination's or the manager's, the token's `maxRows`, or the pool's statement time limit. When the text of `too_large` says that one row holds more than 16 MiB, export it as Parquet |
 | `refused`, `failed` | Fix the statement or the grant. When the text of `failed` has no reason, the statement's row in history has it (`qod profile statements`), or the manager's log |
 | `store_failed` | A tenant admin checks the destination's keys and bucket: the text has the store's HTTP status |
-| `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, or the user was disabled or lost the pool, before the file was published. Sign in again, or restore the access |
+| `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, the user or their tenant was disabled or removed, or the user lost the pool, before the file was published. Sign in again, or restore the access |
 | `cancelled`, `killed` | Stopped on purpose: by the user, or because its statement was killed (by an admin, or by a revoke of the token that started it) |
 
 **When a link is refused:**
@@ -1218,7 +1222,7 @@ then read the file at its location.
 |---|---|
 | `409 file_gone` | The file is not at the export's location: it was deleted, by a lifecycle rule for example, or the destination was pointed at another store. Export again |
 | `409 file_unreadable` | The destination's keys may not read there, or the file is gone: on AWS, keys that may not list the bucket read 403 for both. A tenant admin adds `s3:GetObject` |
-| `409 links_off`, `409 destination_changed` | The destination gives no links, or was removed or moved to another folder since: read the file at its location |
+| `409 links_off`, `409 destination_changed`, `409 destination_not_allowed` | The destination gives no links, was removed or moved to another folder since, or is one the operator no longer allows: read the file at its location |
 | `503 store_failed` | The store did not say whether the file is there, or its client failed: try again, then check the destination's settings |
 | `409 export_not_published`, `403 owner_only`, `404 export_not_found` | The export has no file, is another user's, or is unknown to you |
 
@@ -1227,12 +1231,13 @@ then read the file at its location.
 | Code | What to do |
 |---|---|
 | `400 destination_unreachable` | The keys could not write there: read the store's HTTP status in the text, then check the keys, the bucket and its region |
-| `400 invalid_location`, `400 managed_bucket`, `409 data_path_taken` | Choose another folder (see the first rule above) |
+| `400 invalid_location`, `400 managed_bucket`, `409 data_path_taken` | Choose another folder (see the first rule above), or a shorter one when the text gives a length |
 | `400 endpoint_not_allowed` | Ask the operator to list the endpoint in `QOD_USER_S3_ALLOWED_ENDPOINTS` |
 | `400 secret_required` | Send the secret again with this change |
 | `409 destination_changed` | Someone changed it meanwhile: list the destinations and make the change again |
 | `409 destination_exists`, `409 too_many_destinations` | Update the one of that name; remove one the tenant no longer uses |
 | `503 store_failed`, `503 deny_set_unavailable` | The store's client failed, or the data folders could not be read: try again |
+| `503 store_unavailable` | The control-plane database did not answer, and the change may be done all the same: look at `qod tenant export-destination list <tenant>` before you try again |
 
 Any other code (`invalid_name`, `invalid_endpoint`, `invalid_max_bytes`, ...) names the value to
 fix.

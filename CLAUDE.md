@@ -1143,9 +1143,10 @@ token's `tools` axis must list `export_query` on every surface, REST and the CLI
 caller carries no `arrivedAt`: each try has a statement limit of its own, which also covers the
 writing and the upload. One running job per user is a partial unique index of `qodstate_export_job`,
 so it holds across replicas; `QOD_EXPORT_MAX_CONCURRENT` is per replica. A CSV streams through
-memory, one 8 MiB part at a time. A Parquet file is written by an in-process DuckDB in a folder of
-its own under `QOD_EXPORT_TEMP_DIR` (`ExportWorkspace`: a lock file held by the live manager tells
-its folders from a dead one's, which boot removes).
+memory, one 8 MiB part at a time, and a row past 16 MiB (`CsvExportEncoder.MaxRowMiB`) is
+`too_large` before any of its cells is decoded. A Parquet file is written by an in-process DuckDB in
+a folder of its own under `QOD_EXPORT_TEMP_DIR` (`ExportWorkspace`: a lock file held by the live
+manager tells its folders from a dead one's, which boot removes).
 
 **What ends an export** (`ExportRunner`). Nothing it runs is ever interrupted, as an interrupted
 store call reads as a refusal: a stop makes the writer's next read or part throw, then waits.
@@ -1161,18 +1162,20 @@ store call reads as a refusal: a stop makes the writer's next read or part throw
   never retried. Any other end aborts the upload once. Only `publish_unknown` and `replica_lost` may
   leave a file at the job's `location`, and their texts say so. Every other end means that nothing
   was published: a new one must keep that true.
-- A node or store failure that may pass reruns the whole export once. The end is recorded once and
-  audited only by whoever recorded it.
+- A node or store failure that may pass reruns the whole export once. The end is written until the
+  control plane takes it, for at most 10 minutes. It is recorded once and audited only by whoever
+  recorded it, or by the runner when the row went with its user or tenant.
 
 **Heartbeat and sweep.** The runner's heartbeat (10 s) also brings it a cancel asked on another
-replica. The leader's `ExportSweep` (every 30 s) ends a job silent for 60 s as `replica_lost`, but
-only once it has itself led and reached the store without a gap for as long, since after an outage
-every live job reads as silent. It cannot know whether the dead replica completed the upload, so
-its text says that the file may be there, and it aborts that upload once, with one WARN when it
-cannot. A pass also deletes the jobs that ended more than 30 days ago. QoD never deletes a published
-file, and an upload nobody could abort stays until the bucket's lifecycle rule. On shutdown
-(`ShutdownCoordinator`) exports are stopped beside the drain, while the nodes still run
-(`manager_stopped`).
+replica, and touches the pool's activity, as an export that reads for long serves its pool no other
+statement and hibernation would stop the node under it. The leader's `ExportSweep` (every 30 s) ends
+a job silent for 60 s as `replica_lost`, but only once it has itself led and reached the store
+without a gap for as long, since after an outage every live job reads as silent. It cannot know
+whether the dead replica completed the upload, so its text says that the file may be there, and it
+aborts that upload once, with one WARN when it cannot. A pass also deletes the jobs that ended more
+than 30 days ago. QoD never deletes a published file, and an upload nobody could abort stays until
+the bucket's lifecycle rule. On shutdown (`ShutdownCoordinator`) exports are stopped beside the
+drain, while the nodes still run (`manager_stopped`).
 
 **Who sees what** (`ExportViewer`). A user sees their own jobs; an admin the record of every job of
 the tenants they manage, never a link, which with the cancel is the owner's alone. A token that
@@ -1192,13 +1195,15 @@ region, URL style or key id must send it again, so stored keys go only where the
 one at, under or above any of `LiveLocationRules.dataFolders` is `409 data_path_taken`. That check
 runs when a destination is written, a change of its limits alone excepted, and only that way round:
 no create or move of a database reads the destinations, so the orphan step of one placed over a
-destination's folder can delete the exported Parquet files there. The keys are proved by a one byte
-upload that is then aborted. Every update moves `updated_at`, which the last checks compare, so any
-update, one that changes nothing included, ends the exports running there. A link is presigned with
-the destination's current keys, and only once a look with those keys found the file: a missing one
-is `file_gone`, a refused look `file_unreadable`. A refusal quotes the store's HTTP status and
-nothing else it said. Audit: `export.start|finish|fail` in the family `data-export`, and
-`tenant.export-destination.add|update|remove`; no row holds a link.
+destination's folder can delete the exported Parquet files there. The endpoint and the managed
+bucket are judged again at each use (`ExportDestinationRules.notAllowed`: a start, a link, the
+sweep's abort), as for a user's own S3 credential: `409 destination_not_allowed`. The keys are
+proved by a one byte upload that is then aborted. Every update moves `updated_at`, which the last
+checks compare, so any update, one that changes nothing included, ends the exports running there. A
+link is presigned with the destination's current keys, and only once a look with those keys found
+the file: a missing one is `file_gone`, a refused look `file_unreadable`. A refusal quotes the
+store's HTTP status and nothing else it said. Audit: `export.start|finish|fail` in the family
+`data-export`, and `tenant.export-destination.add|update|remove`; no row holds a link.
 
 ### Encryption at rest (create-time, per tenant-db)
 

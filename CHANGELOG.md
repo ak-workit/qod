@@ -90,6 +90,9 @@
   - Each export and each change of a destination is audited. An export stays listed for 30 days.
   - QoD never deletes a published file: set lifecycle rules on the bucket, one of them for
     incomplete multipart uploads.
+  - A superuser cannot export: sign in as a user of the tenant. A token with a `tools` list must name
+    `export_query`, over REST and the CLI too.
+  - In a tenant whose access OPA decides, a Rego `connect` rule that lists edges must admit `export`.
 - **MCP shows table and column comments.** `list_tables` gives each table its `COMMENT ON` text,
   and `describe_table` the table's and each column's, as `comment`. The REST catalog routes carry
   the same fields. A comment is cut at 4096 characters, with `commentTruncated` set. A comment is
@@ -247,6 +250,7 @@
   statement is now stopped on its own.
 - **The `qod` CLI prints square brackets as they are in its tables.** A name such as `ci [/x]` made
   the command fail, and `laptop [prod]` lost its `[prod]`. `--json` was not affected.
+- **`qod` listings of exports show control characters as escapes.**
 - **Under HA, every kill and revocation reaches the other replicas.** A replica reads what the
   others send once per tick (`QOD_LEADER_RETRY_SEC`, 3 s by default) and acted only on the last
   message of each kind. Revoking more than 100 tokens at once, or two tokens within one tick, left
