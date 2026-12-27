@@ -54,6 +54,10 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       createdBy = None
     )
 
+  /** A destination on a store of this host that is not there. */
+  private val missing =
+    onAws(None).copy(endpoint = Some("http://127.0.0.1:1"), urlStyle = Some("path"))
+
   "S3ExportObjectStore" should "publish an upload of two parts, readable through its link" taggedAs Weed in {
     val s = new S3ExportObjectStore(weed.destination("exports", "a/"))
     try
@@ -192,24 +196,20 @@ class S3ExportObjectStoreSpec extends AnyFlatSpec with Matchers with BeforeAndAf
       bad.close()
   }
 
-  it should "call a missing store transient" taggedAs Weed in {
-    val s = new S3ExportObjectStore(
-      weed.destination("exports", "d/").copy(endpoint = Some("http://127.0.0.1:1"))
-    )
-    try s.start("d/z.csv").left.map(_.transient) shouldBe Left(true)
+  it should "call a missing store transient" in {
+    val s = new S3ExportObjectStore(missing)
+    try s.start("a/z.csv").left.map(_.transient) shouldBe Left(true)
     finally s.close()
   }
 
-  it should "answer an interrupted call as not transient" taggedAs Weed in {
-    val s = new S3ExportObjectStore(weed.destination("exports", "e/"))
+  it should "answer an interrupted call as not transient, the thread still interrupted" in {
+    val s = new S3ExportObjectStore(missing)
     try
       Thread.currentThread().interrupt()
-      val r        = s.start("e/z.csv")
-      val stillSet = Thread.currentThread().isInterrupted
-      Thread.interrupted()
-      info(s"interrupt flag after the call: ${if stillSet then "still set" else "cleared"}")
+      val r        = s.start("a/z.csv")
+      val stillSet = Thread.interrupted()
       r.left.map(_.transient) shouldBe Left(false)
-      weed.uploads("exports", "e/") shouldBe Nil
+      stillSet shouldBe true
     finally
       Thread.interrupted()
       s.close()

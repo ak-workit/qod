@@ -14,8 +14,8 @@
 # being off on nodes), this commit's qod-node in the {bin,lib} layout a manager installs (built by
 # qod-node.yml in this run and staged like a release's: git tracks no qod-node binary), the
 # Iceberg REST fixture, the duckdb-quack submodule, opa, uv, the PostgreSQL 14 programs that move
-# a `qod serve` data folder, and SeaweedFS (QOD_DEMO_WEED_BIN), the store the Weed-tagged specs
-# start (PowerShell is on the runner).
+# a `qod serve` data folder, and SeaweedFS (QOD_DEMO_WEED_BIN) for the specs that start a store
+# (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec). PowerShell is on the runner.
 # Every cancelled test is listed in the summary with its reason. Expected there: the Windows-only
 # and root-only cases, the opt-in ones (QOD_AUTHZ_LATENCY, QOD_BENCH_*, QOD_E2E_SMOKE),
 # OldProtocolNodeSpec, as the staged qod-node speaks the current protocol, and the fixtures not
@@ -188,8 +188,8 @@ jobs:
           "$bin/postgres" --version
           echo "QOD_PG14_BIN=$bin" >> "$GITHUB_ENV"
 
-      # The version and sha256 `qod serve --demo --s3` uses, through its own code. The Weed-tagged
-      # specs (S3ExportObjectStoreSpec, DemoS3Spec) start their stores with it.
+      # The version and sha256 `qod serve --demo --s3` uses, through its own code: for the specs that
+      # start a store (S3ExportObjectStoreSpec, ExportEndToEndSpec, DemoS3Spec).
       - name: Install SeaweedFS
         run: |
           set -euo pipefail
