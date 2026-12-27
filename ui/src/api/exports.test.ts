@@ -75,6 +75,17 @@ describe('exportAgain', () => {
     })).rejects.toThrow(/^no such export$/);
     expect(start).not.toHaveBeenCalled();
   });
+  it('starts without its pool when that pool is gone: nothing started the first time', async () => {
+    const gone = new ApiError(404, "database 'sales' has no pool 'bi'", 'pool_not_found');
+    const start = vi.fn(async () => ({ job: job('running') })).mockRejectedValueOnce(gone);
+    await exportAgain(cut.id, { getExport: async () => ({ job: whole }), startExport: start });
+    const { pool, ...anyPool } = runAgain(whole);
+    expect(pool).toBe('bi');
+    expect(start.mock.calls).toEqual([[runAgain(whole)], [anyPool]]);
+    const never = vi.fn(async () => { throw gone; });
+    await expect(exportAgain(cut.id, { getExport: async () => ({ job: whole }), startExport: never })).rejects.toBe(gone);
+    expect(never).toHaveBeenCalledTimes(2);
+  });
   const refused = (e: unknown) =>
     exportAgain(cut.id, { getExport: async () => ({ job: whole }), startExport: async () => { throw e; } });
   it('keeps a refusal as the manager worded it', async () => {

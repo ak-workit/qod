@@ -64,14 +64,19 @@ export function writeError(e: unknown, unknown: string): unknown {
   return mayBeDone(e) ? withMore(e, unknown) : e;
 }
 
-/** Runs the export `id` again: reads it whole first, then starts it once. */
+/** Runs the export `id` again: reads it whole first, then starts it once. When its pool is gone,
+  * nothing started, and the manager picks another one of the database's pools. */
 export async function exportAgain(id: string, calls: {
   getExport: (id: string) => Promise<ExportJobResponse>;
   startExport: (req: ExportStartRequest) => Promise<ExportJobResponse>;
 }): Promise<void> {
   const { job } = await calls.getExport(id);
+  const { pool, ...anyPool } = runAgain(job);
   try {
-    await calls.startExport(runAgain(job));
+    await calls.startExport({ ...anyPool, pool }).catch((e: unknown) => {
+      if (e instanceof ApiError && e.code === 'pool_not_found') return calls.startExport(anyPool);
+      throw e;
+    });
   } catch (e) {
     throw writeError(e, 'The manager did not say whether the export started: look at this list before you run it again.');
   }
