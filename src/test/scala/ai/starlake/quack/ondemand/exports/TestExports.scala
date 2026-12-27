@@ -53,7 +53,7 @@ final class TestExports(
       served,
       (_, _, sql) => if sql.contains(TestExports.Held) then IO.never else TestExports.rowsOf(sql),
       _ => objects,
-      new ManagerExportWriter(temp),
+      new ManagerExportWriter(ExportWorkspace.open(temp)),
       new ExportRecheck(
         t => rechecked.add(t),
         _ => Some(true),

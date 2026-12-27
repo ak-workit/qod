@@ -51,7 +51,9 @@ final class ShutdownCoordinator(
       */
     stopExports: FiniteDuration => IO[Unit],
     exportStore: PostgresExportStore,
-    /** The folder of the exports' temporary files; None while exports are off. */
+    /** The folders of the exports' temporary files; None while exports are off. Closed by the JVM
+      * hook, for a run that outlasts its stop.
+      */
     exportWorkspace: Option[ExportWorkspace],
     catalogReaders: CatalogReaders,
     tracker: NodeLoadTracker,

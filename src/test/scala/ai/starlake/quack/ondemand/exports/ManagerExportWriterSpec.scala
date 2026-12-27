@@ -17,7 +17,7 @@ import java.sql.DriverManager
 import java.util.Comparator
 import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
+import scala.util.{Try, Using}
 
 class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
 
@@ -57,10 +57,10 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
     try s.iterator().asScala.map(_.getFileName.toString).toList.sorted
     finally s.close()
 
-  /** The one export folder under `root`, while a write runs. */
+  /** The folder the one export under `root` writes in, while it runs. */
   private def exportFolder(root: Path): Path =
     entries(root) match
-      case List(name) => root.resolve(name)
+      case List(name) => root.resolve(name).resolve("files")
       case other      => throw new IllegalStateException(s"export folders under the root: $other")
 
   /** `reader` written under `root` into `store` through a sink of `plan`'s size limit, then the
@@ -76,7 +76,7 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
     val id   = store.start("k").toOption.get
     val sink = new MultipartSink(store, "k", id, plan.maxBytes, partBytes = PartBytes)
     try
-      val w = new ManagerExportWriter(root).write(plan, reader, sink)
+      val w = new ManagerExportWriter(ExportWorkspace.open(root)).write(plan, reader, sink)
       store.complete("k", id, w.parts) shouldBe Right(())
       (w, store.completed("k"))
     finally reader.close()
@@ -103,13 +103,14 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
 
   /** `inner` with every call delegated, counting the calls to `close`: the routed reader, which its
     * owner closes. With `failAt`, the read of that batch (from 1) runs `beforeFailing`, then throws
-    * `failure`, as a node lost mid-answer.
+    * `failure`, as a node lost mid-answer. `onBatch` runs before each read, with its number.
     */
   private final class Recording(
       inner: ArrowReader,
       failAt: Int = Int.MaxValue,
       failure: Throwable = null,
-      beforeFailing: () => Unit = () => ()
+      beforeFailing: () => Unit = () => (),
+      onBatch: Int => Unit = _ => ()
   ) extends ArrowReader(TestArrow.sharedAllocator):
     val closes                                         = new AtomicInteger()
     private val loads                                  = new AtomicInteger()
@@ -119,7 +120,9 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
     override def lookup(id: Long): Dictionary                    = inner.lookup(id)
     override def getDictionaryIds: java.util.Set[java.lang.Long] = inner.getDictionaryIds
     override def loadNextBatch(): Boolean                        =
-      if loads.incrementAndGet() < failAt then inner.loadNextBatch()
+      val batch = loads.incrementAndGet()
+      onBatch(batch)
+      if batch < failAt then inner.loadNextBatch()
       else
         beforeFailing()
         throw failure
@@ -269,6 +272,50 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
       if refuses then entries(root).size shouldBe 1
   }
 
+  it should "write Parquet after everything under its temporary folder was removed" in withRoot {
+    root =>
+      val writer        = new ManagerExportWriter(ExportWorkspace.open(root))
+      def write(): Long =
+        val store = new FakeExportObjectStore
+        val id    = store.start("k").toOption.get
+        val sink  = new MultipartSink(store, "k", id, 16 * Mib, partBytes = PartBytes)
+        Using.resource(TestArrow.readerFor("SELECT i FROM range(0, 100) t(i)"))(
+          writer.write(plan(ExportFormat.Parquet), _, sink).rows
+        )
+      write() shouldBe 100L
+      // As an operating system's cleaner does to a folder nobody touched for days.
+      entries(root).foreach { name =>
+        Using.resource(Files.walk(root.resolve(name)))(
+          _.sorted(Comparator.reverseOrder[Path]()).forEach(p => Files.delete(p))
+        )
+      }
+      write() shouldBe 100L
+  }
+
+  it should "leave nothing of a Parquet write that the workspace's close cuts" in withRoot { root =>
+    val workspace = ExportWorkspace.open(root)
+    val store     = new FakeExportObjectStore
+    val id        = store.start("k").toOption.get
+    val sink      = new MultipartSink(store, "k", id, 16 * Mib, partBytes = PartBytes)
+    var running   = 0
+    val reader    = new Recording(
+      TestArrow.readerFor("SELECT i FROM range(0, 100000) t(i)"),
+      onBatch = n =>
+        if n == 2 then
+          running = entries(root).size
+          workspace.close()
+          entries(root) shouldBe Nil
+    )
+    // The rows go on coming, as they do for a run that outlasts its stop.
+    val cut = Using.resource(reader)(r =>
+      Try(new ManagerExportWriter(workspace).write(plan(ExportFormat.Parquet), r, sink))
+    )
+    running shouldBe 1
+    cut.isFailure shouldBe true
+    store.calls.toList shouldBe List("start")
+    entries(root) shouldBe Nil
+  }
+
   it should "never close the routed reader, whatever the outcome" in withRoot { root =>
     val cases = for
       format  <- List(ExportFormat.Csv, ExportFormat.Parquet)
@@ -281,7 +328,8 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
         val id      = store.start("k").toOption.get
         val sink    = new MultipartSink(store, "k", id, 16 * Mib, partBytes = PartBytes)
         val outcome = Try(
-          new ManagerExportWriter(root).write(plan(format, maxRows = maxRows), reader, sink)
+          new ManagerExportWriter(ExportWorkspace.open(root))
+            .write(plan(format, maxRows = maxRows), reader, sink)
         )
         withClue(s"$format with the row limit $maxRows: ") {
           outcome.isSuccess shouldBe maxRows.isEmpty
@@ -290,9 +338,4 @@ class ManagerExportWriterSpec extends AnyFlatSpec with Matchers:
       finally reader.close()
     }
     entries(root) shouldBe Nil
-  }
-
-  "ManagerExportWriter.deleteTree" should "say nothing of a folder it cannot read" in withRoot {
-    root =>
-      noException should be thrownBy ManagerExportWriter.deleteTree(root.resolve("missing"))
   }

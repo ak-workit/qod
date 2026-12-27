@@ -114,7 +114,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       store,
       (_, _, sql) => answer(sql),
       _ => objects,
-      new ManagerExportWriter(temp),
+      new ManagerExportWriter(ExportWorkspace.open(temp)),
       new ExportRecheck(_ => true, _ => Some(true), _ => true, _ => true, store.destinationById),
       audit,
       (c, _) => admits(c),

@@ -156,7 +156,9 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
       // Not deferred here: with no answer left it throws in the runner's own call.
       execute = (_, _, _) => { calls.incrementAndGet(); queue.dequeue() },
       objectStore = _ => opened(hooks),
-      writer = writer.getOrElse(new ManagerExportWriter(Files.createTempDirectory("qod-runner"))),
+      writer = writer.getOrElse(
+        new ManagerExportWriter(ExportWorkspace.open(Files.createTempDirectory("qod-runner")))
+      ),
       recheck = recheck,
       audit = new ExportAudit(e => events.synchronized { events += e; () }),
       poolAdmits = (_, _) => admits(),
@@ -861,7 +863,7 @@ class ExportRunnerSpec extends AnyFlatSpec with Matchers:
     val go      = new CountDownLatch(1)
     val root    = Files.createTempDirectory("qod-runner")
     val answer  = new Served(new VanishedNode(TestArrow.readerFor("SELECT 1 AS x"), reading, go))
-    val writer  = Some(new ManagerExportWriter(root))
+    val writer  = Some(new ManagerExportWriter(ExportWorkspace.open(root)))
     var held    = 0
     endsWithoutItsWriter(answer, writer, go, format = ExportFormat.Parquet)(stop =>
       awaiting(reading, "the read") >> IO { held = root.toFile.list().length } >>

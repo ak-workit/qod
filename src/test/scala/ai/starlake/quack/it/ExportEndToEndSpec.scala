@@ -369,10 +369,9 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         .toList
     }.get
     rows shouldBe Visible.map(_ -> "INTEGER")
-    val left = Using.resource(Files.walk(temp))(
-      _.iterator().asScala.filter(Files.isRegularFile(_)).map(_.getFileName.toString).toList
-    )
-    left shouldBe List("manager.lock")
+    Using.resource(Files.list(temp))(
+      _.iterator().asScala.map(_.getFileName.toString).toList
+    ) shouldBe Nil
   }
 
   it should "fail past the token's row limit and publish nothing" in {

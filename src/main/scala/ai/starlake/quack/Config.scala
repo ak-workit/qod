@@ -1016,7 +1016,9 @@ final case class ExportConfig(
       description = "Folder for the temporary files of Parquet exports; it must exist, and the " +
         "manager must be able to write in it. Empty: the JVM's own temporary folder " +
         "(java.io.tmpdir). It takes up to QOD_EXPORT_MAX_CONCURRENT x QOD_EXPORT_MAX_BYTES, plus " +
-        "what DuckDB spills while it writes. A CSV export streams and uses none of it."
+        "what DuckDB spills while it writes. A CSV export streams and uses none of it. Managers " +
+        "on several hosts that share a volume need file locks that work across those hosts, or a " +
+        "folder each."
     )
     tempDir: String = ""
 ):

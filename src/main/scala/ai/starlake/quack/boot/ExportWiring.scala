@@ -54,7 +54,7 @@ final class ExportWiring(
     ExportWiring.poolAdmits(sup.authorizeHandshakeDetailed)
 
   private val writer: ExportWriter = workspace match
-    case Some(w) => new ManagerExportWriter(w.root)
+    case Some(w) => new ManagerExportWriter(w)
     case None    => (_, _, _) => throw new IllegalStateException("query exports are off")
 
   val service: ExportService = new ExportService(

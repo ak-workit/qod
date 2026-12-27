@@ -2552,8 +2552,8 @@ object Main extends IOApp with LazyLogging:
         auditRecorder
       )
       // Query exports (issue 495). A new one runs through the same routed executor as MCP's
-      // run_sql, as the caller, recorded in history and audit. The folder of their temporary files
-      // is made, and those of dead managers removed, only while exports are on.
+      // run_sql, as the caller, recorded in history and audit. The temporary folder is tried, and
+      // what dead managers left in it removed, only while exports are on.
       val exportStore = ai.starlake.quack.ondemand.exports.PostgresExportStore
         .fromDefaultMetastore(mgrCfg.defaultMetastore.asMap, pgTls)
       val exportWorkspace = Option.when(mgrCfg.queryExport.enabled)(
