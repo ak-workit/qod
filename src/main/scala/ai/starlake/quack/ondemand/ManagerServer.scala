@@ -1284,6 +1284,7 @@ final class ManagerServer(
       TenantEndpoints.metastoreDefaults.scoped(tenantDbs.metastoreDefaults(_)),
       Endpoints.health.serverLogic(_ => health.health),
       Endpoints.ready.serverLogic(_ => health.ready),
+      Endpoints.readyNodes.serverLogic(_ => health.readyNodes),
       Endpoints.clientConfig.serverLogic(_ =>
         IO.pure(
           Right(

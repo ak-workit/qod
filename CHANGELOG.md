@@ -18,6 +18,13 @@
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
   this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
+- **`GET /ready/nodes` answers 503 while no pool can take a query.** `/ready` checks only Postgres,
+  so a load balancer kept sending callers to a manager whose nodes were all down. The new path also
+  needs one pool that can take a query: one with a node that queries can be routed to, a suspended
+  one, or one that just woke. Pools that are disabled or of size 0 are left out, and with no other
+  pool it answers 200. A node that dies is noticed at the next health check
+  (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
+  rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
 
 ## 0.20.0
 
