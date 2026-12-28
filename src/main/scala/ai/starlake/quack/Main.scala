@@ -3023,7 +3023,8 @@ object Main extends IOApp with LazyLogging:
       // coordinator, refresh and gated reconcile loops once the listeners are up.
       val haRuntime =
         val bootstrap = DemoBootstrapHook.run(
-          env = k => sys.env.get(k).orElse(sys.props.get(k)),
+          // A blank variable, as Docker Compose passes, does not hide the demo's property.
+          env = k => sys.env.get(k).filter(_.trim.nonEmpty).orElse(sys.props.get(k)),
           readFile = path =>
             if path.startsWith("classpath:") then
               val resource = path.stripPrefix("classpath:")
@@ -3045,7 +3046,9 @@ object Main extends IOApp with LazyLogging:
           ,
           store = store,
           fedStore = manifestFedStore,
-          requireEncryption = mgrCfg.requireEncryption
+          requireEncryption = mgrCfg.requireEncryption,
+          tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
+          patCeilingSec = mgrCfg.pat.maxTtlSec
         )
         haWiring.prepare(
           bootstrap = bootstrap,

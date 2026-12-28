@@ -53,6 +53,8 @@ class DemoBootstrapHookPostgresSpec extends AnyFlatSpec with Matchers:
         readFile = _ => Success(Manifest),
         store = store,
         requireEncryption = false,
+        tenantFilesRoot = None,
+        patCeilingSec = 0L,
         lockTimeout = lockTimeout
       )
       .unsafeRunSync()

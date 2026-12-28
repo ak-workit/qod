@@ -36,6 +36,22 @@
   (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
   rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
 
+### Changed
+
+- **A `QOD_BOOTSTRAP_YAML` file that cannot be loaded stops the start.** The manager used to start
+  empty and answer `/ready` with 200, and the default log said nothing. While the control plane has
+  no tenants, a file that is missing, is not valid, is refused by the import or holds nothing (a
+  misspelt `tenants:`, for example) now ends a single manager with exit code 1, with the reason in
+  the log at ERROR. With HA on, the manager stays up and tries again at each refresh. A control
+  plane that already has tenants starts as before, and no longer opens the file. A blank value
+  counts as unset. With `QOD_REQUIRE_ENCRYPTION=true` the demo manifest is refused, so asking for
+  the demo data now stops the start.
+
+### Fixed
+
+- **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
+  even with `QOD_TENANT_FILES_ROOT` set.
+
 ## 0.20.0
 
 ### Added
