@@ -56,7 +56,8 @@ final class PostgresControlPlaneStore(
     jdbcUrl: String,
     user: String,
     password: String,
-    poolSize: Int = 20
+    poolSize: Int = 20,
+    patCeilingSec: Long = PatStore.NoCeiling
 ) extends ControlPlaneStore
     with FleetServerStore
     with LazyLogging:
@@ -258,6 +259,7 @@ final class PostgresControlPlaneStore(
     // tenant that still has tenant-dbs fails on their FK and rolls the users back with it.
     c.setAutoCommit(false)
     try
+      PatStore.retireDeadIn(c, "tenant", id, patCeilingSec)
       deleteById(c, "qodstate_user", "tenant", id)
       deleteById(c, "qodstate_tenant", "id", id)
       c.commit()
@@ -1286,8 +1288,10 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
-  def deleteUser(id: String): Unit =
-    withConn(c => deleteById(c, "qodstate_user", "id", id))
+  def deleteUser(id: String): Unit = withConn { c =>
+    PatStore.retireDeadIn(c, "id", id, patCeilingSec)
+    deleteById(c, "qodstate_user", "id", id)
+  }
 
   private def readRbacUser(rs: ResultSet): RbacUser =
     RbacUser(
@@ -1318,6 +1322,12 @@ final class PostgresControlPlaneStore(
       ()
     finally ps.close()
   }
+
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared =
+    withConn(PatStore.declareIn(_, userId, pat, ceilingSec))
+
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)] =
+    withConn(PatStore.liveWithHashIn(_, ceilingSec))
 
   def setUserExternalId(id: String, externalId: Option[String]): Unit = withConn { c =>
     val ps = c.prepareStatement("UPDATE qodstate_user SET external_id = ? WHERE id = ?")
@@ -4410,7 +4420,8 @@ object PostgresControlPlaneStore:
 
   def fromDefaultMetastore(
       meta: Map[String, String],
-      tls: PgTls = PgTls.fromEnv()
+      tls: PgTls = PgTls.fromEnv(),
+      patCeilingSec: Long = PatStore.NoCeiling
   ): PostgresControlPlaneStore =
     def required(k: String): String =
       meta
@@ -4424,7 +4435,12 @@ object PostgresControlPlaneStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    new PostgresControlPlaneStore(PgJdbcUrl.build(host, port, db, tls), user, pass)
+    new PostgresControlPlaneStore(
+      PgJdbcUrl.build(host, port, db, tls),
+      user,
+      pass,
+      patCeilingSec = patCeilingSec
+    )
 
   // ---------------- PoolCohort JSON ----------------
   // Stored as a JSON array in `qodstate_pool.cohorts`. We keep the on-disk

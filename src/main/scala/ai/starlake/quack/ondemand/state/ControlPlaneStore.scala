@@ -415,6 +415,14 @@ trait ControlPlaneStore:
     */
   def setUserPatMaxTtl(userId: String, sec: Option[Long]): Unit
 
+  /** Adds the token a manifest declares for `userId`, or says why not ([[PatDeclared]]). A token
+    * that was revoked is never made live again.
+    */
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared
+
+  /** Every live token with its hash, oldest first; `ceilingSec` is QOD_PAT_MAX_TTL_SEC. */
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)]
+
   // ---------------- RBAC: roles ------------------------------------------
 
   def upsertRole(r: RbacRole): Unit

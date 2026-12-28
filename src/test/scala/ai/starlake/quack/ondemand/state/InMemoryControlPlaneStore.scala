@@ -581,6 +581,13 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     })
     ()
 
+  // Tokens are rows of PatStore's table, on Postgres only (ManifestTokensPostgresSpec): a test sets
+  // what an export reads.
+  @volatile var livePats: List[(PatRecord, String)]                               = Nil
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)]               = livePats
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared =
+    throw new UnsupportedOperationException("no token table in memory")
+
   def deleteUser(id: String): Unit =
     users.remove(id)
     workloadMappings.values.filter(_.userId == id).foreach(m => workloadMappings.remove(m.id))

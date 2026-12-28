@@ -76,7 +76,7 @@ object Endpoints:
       .out(jsonBody[ConfigListResponse])
 
   val manifestExport: PublicEndpoint[
-    (Option[String], Option[String], Option[String]),
+    (Option[String], Option[String], Option[Boolean], Option[String]),
     (sttp.model.StatusCode, ErrorResponse),
     String,
     Any
@@ -85,6 +85,13 @@ object Endpoints:
       .in("manifest" / "export")
       .in(query[Option[String]]("mode"))
       .in(query[Option[String]]("tenant"))
+      .in(
+        query[Option[Boolean]]("tokens").description(
+          "true: write the hashes of the users' live personal access tokens too. The tokens then " +
+            "work wherever the manifest is imported. Tokens that never expire and tokens made " +
+            "from another token are left out."
+        )
+      )
       .in(authToken)
       .out(stringBody)
       .out(header("Content-Type", "application/yaml"))

@@ -157,3 +157,5 @@ databaseChangeLog:
       file: db/changelog/0075-pool-exports.yaml
   - include:
       file: db/changelog/0076-tenant-db-read-only.yaml
+  - include:
+      file: db/changelog/0077-pat-retired.yaml
