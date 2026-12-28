@@ -36,8 +36,9 @@ object DemoBootstrapHook extends LazyLogging:
     */
   val LockTimeout: FiniteDuration = 5.seconds
 
-  /** The manifest could not be loaded. Its message reaches the log at ERROR, so it quotes no value
-    * of the file, which holds passwords, and it carries no cause, as the parsers' own messages do.
+  /** The manifest could not be loaded. Its message reaches the log at ERROR and the file holds
+    * passwords, so it carries none of the parsers' own messages, which quote the file, and no
+    * cause. A refusal by the importer is carried as written, the names it quotes included.
     */
   final case class BootstrapFailed(path: String, reason: String)
       extends RuntimeException(

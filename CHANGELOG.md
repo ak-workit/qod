@@ -61,6 +61,11 @@
   The control plane now records the import, and later starts leave it alone. To apply a changed
   file, use `qod manifest import`. A control plane set up by an earlier release has no such record:
   while it holds no tenants, its first start on this release imports the file one last time.
+- **A refused federated source no longer shows its password.** With a `config` that cannot be read,
+  the error quoted the value it stopped at: a password written there as a number, where a
+  `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field
+  and what it expected. This applies to Iceberg, Postgres and MySQL sources, over REST and in a
+  manifest.
 
 ## 0.20.0
 

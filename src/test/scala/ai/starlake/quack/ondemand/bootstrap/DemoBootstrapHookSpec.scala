@@ -2,7 +2,11 @@
 package ai.starlake.quack.ondemand.bootstrap
 
 import ai.starlake.quack.model.Tenant
-import ai.starlake.quack.ondemand.state.{BuiltinRbac, InMemoryControlPlaneStore}
+import ai.starlake.quack.ondemand.state.{
+  BuiltinRbac,
+  InMemoryControlPlaneStore,
+  InMemoryFederatedSourceStore
+}
 import cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -46,6 +50,7 @@ class DemoBootstrapHookSpec extends AnyFlatSpec with Matchers:
         envWith("QOD_BOOTSTRAP_YAML", path),
         readFile,
         store,
+        fedStore = Some(new InMemoryFederatedSourceStore()),
         requireEncryption = requireEncryption,
         tenantFilesRoot = tenantFilesRoot,
         patCeilingSec = 0L
@@ -128,6 +133,25 @@ class DemoBootstrapHookSpec extends AnyFlatSpec with Matchers:
       }
     }
   }
+
+  it should "not show the password of a federated source it refuses" in
+    List("postgres", "mysql").foreach { kind =>
+      val yaml =
+        s"""$Head
+           |tenants:
+           |  - name: acme
+           |    tenantDbs:
+           |      - name: acme_db
+           |        kind: memory
+           |        federatedSources:
+           |          - alias: crm
+           |            sourceType: $kind
+           |            config: '{"host":"h","database":"d","user":"u","password":82002777}'
+           |""".stripMargin
+      val msg = refusal(new InMemoryControlPlaneStore(), _ => Success(yaml))
+      msg should (include("'crm'") and include("password"))
+      msg should not include "82002777"
+    }
 
   it should "fail when the import refuses the manifest, naming every reason" in {
     val store = new InMemoryControlPlaneStore()
