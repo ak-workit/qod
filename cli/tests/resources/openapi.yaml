@@ -4860,6 +4860,18 @@ paths:
                 $ref: '#/components/schemas/HealthResponse'
         default:
           description: ''
+  /ready/nodes:
+    get:
+      operationId: getReadyNodes
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        default:
+          description: ''
   /api/auth/change-password:
     post:
       operationId: postApiAuthChange-password
