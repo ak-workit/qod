@@ -171,6 +171,12 @@ class DemoBootstrapHookSpec extends AnyFlatSpec with Matchers:
     )
   }
 
+  it should "not open the file again once it was imported" in {
+    val store = new InMemoryControlPlaneStore()
+    run(store, _ => Success(s"$Head\nusers:\n  - { username: root, password: x, kind: admin }\n"))
+    run(store, _ => fail("opened a file"))
+  }
+
   it should "not open the file on a store that holds a tenant" in {
     val store = new InMemoryControlPlaneStore()
     store.upsertTenant(Tenant(id = "wonka", displayName = "Wonka Industries"))

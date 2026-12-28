@@ -52,6 +52,7 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
         tables.toList shouldBe List(
           "qodstate_audit",
           "qodstate_boot_secret",
+          "qodstate_bootstrap",
           "qodstate_branch",
           "qodstate_branch_merge",
           "qodstate_export_destination",
@@ -146,8 +147,9 @@ class LiquibaseRunnerSpec extends AnyFlatSpec with Matchers:
       // 1 scheduled-job table (scheduled_run, Liquibase 0069) +
       // 3 MCP OAuth tables (oauth_grant, oauth_token, oauth_code, Liquibase 0071) +
       // 2 query export tables (export_destination + export_job, Liquibase 0074) +
-      // 1 retired-token table (pat_retired, Liquibase 0077).
+      // 1 retired-token table (pat_retired, Liquibase 0077) +
+      // 1 bootstrap-import table (bootstrap, Liquibase 0078).
       // qodstate_tenant_identity is gone -- auth provider is a tenant attribute now.
-      rs.getInt(1) shouldBe 50
+      rs.getInt(1) shouldBe 51
     finally c.close()
   }

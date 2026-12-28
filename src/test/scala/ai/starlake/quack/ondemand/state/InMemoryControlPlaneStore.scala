@@ -1276,8 +1276,16 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     */
   def atomically[A](f: => A): A = f
 
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
-    synchronized(Option.when(tenants.isEmpty)(f))
+  private var bootstrapped = false
+
+  def awaitsBootstrap(): Boolean = synchronized(tenants.isEmpty && !bootstrapped)
+
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    synchronized(Option.when(awaitsBootstrap()) {
+      val done = f
+      bootstrapped = true
+      done
+    })
 
   // A semaphore, not a lock: the holder may release it from another thread (an IO Resource).
   private val pinLocks = TrieMap.empty[(String, String), java.util.concurrent.Semaphore]

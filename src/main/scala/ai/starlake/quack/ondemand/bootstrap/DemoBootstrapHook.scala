@@ -18,10 +18,11 @@ import scala.util.Try
 import scala.util.control.NoStackTrace
 
 /** Reads the manifest `QOD_BOOTSTRAP_YAML` points at (the bundled demo's, or an operator's) and
-  * imports it via [[ai.starlake.quack.ondemand.manifest.ManifestImporter ManifestImporter]], into a
-  * control plane that holds no tenant. A manifest that cannot be loaded there is a failure: the
-  * manager would otherwise come up empty and answer `/ready` (#607). A control plane that holds a
-  * tenant needs no manifest, so it starts whatever became of the file.
+  * imports it via [[ai.starlake.quack.ondemand.manifest.ManifestImporter ManifestImporter]], once,
+  * into a control plane that holds no tenant. A manifest that cannot be loaded there is a failure:
+  * the manager would otherwise come up empty and answer `/ready` (#607). A control plane that holds
+  * a tenant, or that a manifest already set up (#610), needs none, so it starts whatever became of
+  * the file.
   *
   * Dependencies are injected so the hook is unit-testable without touching the filesystem or the
   * real process environment.
@@ -84,21 +85,21 @@ object DemoBootstrapHook extends LazyLogging:
       case None =>
         logger.info(s"bootstrap: no manifest configured ($EnvKey unset)")
       // Before the file is opened: this control plane is already set up.
-      case Some(path) if store.listTenants().nonEmpty => skipped(store, path)
-      case Some(path)                                 =>
+      case Some(path) if !store.awaitsBootstrap() => skipped(path)
+      case Some(path)                             =>
         val manifest = load(path, readFile)
         // Checked again under the lock. The check and the import are one transaction that keeps
         // other tenants from being created meanwhile, so a leader that runs this on promotion
         // while another replica serves REST never imports over its writes: the importer's
         // delete-then-upsert semantics would wipe rows a tenant got since.
-        store.whenNoTenants(lockTimeout) {
+        store.bootstrapOnce(lockTimeout) {
           // Thrown out of the import's transaction, to roll back every row it wrote.
           ManifestImporter
             .apply(manifest, store, fedStore, requireEncryption, tenantFilesRoot, patCeilingSec)
             .left
             .foreach(errs => throw BootstrapFailed(path, errs.mkString("; ")))
         } match
-          case None     => skipped(store, path)
+          case None     => skipped(path)
           case Some(()) =>
             val fedCount = manifest.tenants.flatMap(_.tenantDbs).map(_.federatedSources.size).sum
             logger.info(
@@ -109,10 +110,9 @@ object DemoBootstrapHook extends LazyLogging:
             )
   }
 
-  private def skipped(store: ControlPlaneStore, path: String): Unit =
+  private def skipped(path: String): Unit =
     logger.info(
-      s"bootstrap: ${store.listTenants().size} tenant(s) already present in store, " +
-        s"skipping bootstrap import of '$path'"
+      s"bootstrap: this control plane is already set up, skipping bootstrap import of '$path'"
     )
 
   private def load(path: String, readFile: String => Try[String]): ConfigManifest =

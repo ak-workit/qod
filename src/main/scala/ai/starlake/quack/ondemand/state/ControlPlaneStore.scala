@@ -619,13 +619,20 @@ trait ControlPlaneStore:
     */
   def atomically[A](f: => A): A
 
-  /** Runs `f` as one [[atomically]] transaction only while the store holds no tenant, and answers
-    * None without running it otherwise. No other transaction can create a tenant until `f` commits,
-    * so the emptiness `f` relies on still holds when its writes land. A store that already holds a
-    * tenant answers None without taking that lock; waits for the lock and inside `f` are bounded by
-    * `lockTimeout`, past which it throws.
+  /** Whether a bootstrap manifest may still be imported: the store holds no tenant, and no
+    * [[bootstrapOnce]] has committed on it. Tenants alone do not tell, as a manifest can hold only
+    * users.
     */
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
+  def awaitsBootstrap(): Boolean
+
+  /** Runs `f`, the import of a bootstrap manifest, as one [[atomically]] transaction that also
+    * records it, only while the store [[awaitsBootstrap]], and answers None without running it
+    * otherwise. No other transaction can create a tenant, or bootstrap, until `f` commits, so the
+    * emptiness `f` relies on still holds when its writes land. A store that does not await a
+    * bootstrap answers None without taking that lock; waits for the lock and inside `f` are bounded
+    * by `lockTimeout`, past which it throws.
+    */
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A]
 
   /** Takes the snapshot-pin lock of (tenant, tenantDb), blocking while another holder has it, until
     * the returned handle is closed. Maintenance's expiry holds it from reading the pinned snapshots
