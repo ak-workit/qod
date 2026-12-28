@@ -1270,7 +1270,9 @@ travels as `encrypted` does: stamped into the effective metastore (`ReadOnlyKey`
 spawn scripts. They add `READ_ONLY` to the ATTACH and skip `CREATE SCHEMA`, which DuckDB refuses on
 a read-only file even when the schema is there. `HealthProbe.schemaSql` checks that the file is
 attached and has the schema instead of creating it, and its two fixed texts become the
-`file_not_attached` and `schema_missing` causes in `ProbeVerdict.cause`. The database's own alias
+`file_not_attached` and `schema_missing` causes in `ProbeVerdict.cause`. The check runs again
+whenever the node is not healthy, not once per node id as the `CREATE SCHEMA` does: a restart keeps
+the id and may open a replaced file. The database's own alias
 joins the read-only catalogs in the session handle (`FederatedReadOnlyCatalogs.wire`), so a
 superuser cannot detach the file and attach it as writable.
 

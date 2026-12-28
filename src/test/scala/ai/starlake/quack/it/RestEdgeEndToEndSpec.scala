@@ -79,7 +79,8 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
           quackPort = 29491,
           relayPort = 20992,
           minNodePort = 23300,
-          maxNodePort = 23309,
+          // A node that serves the exchange takes two ports.
+          maxNodePort = 23329,
           filesRoot = work,
           relayed = false,
           stackPrefixes = List("acmerestx", "globexrestx"),
@@ -747,6 +748,48 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       readers.foreach(_.join())
     answers.asScala.toSet shouldBe Set(Right(List("1")), Right(List("2")))
     admin("published", "SELECT v FROM t") shouldBe List("2")
+  }
+
+  it should "check the file again when its node restarts" in {
+    val file = publishFile("republished.duckdb")
+    readOnlyPool("republished", file.toString, 1)
+    def node              = nodesOf("republished").headOption
+    def restarted(): Unit =
+      val body = obj(
+        "tenant"   -> s(Acme),
+        "tenantDb" -> s(s"${Acme}_republished"),
+        "pool"     -> s("republished"),
+        "nodeId"   -> s(node.flatMap(_.get[String]("nodeId").toOption).getOrElse(""))
+      )
+      stack.post("/api/node/restart", body, timeoutSec = 90)
+      ()
+    def healthy(): Unit =
+      stack.await("the node healthy", 60.seconds)(
+        node.filter(_.get[Boolean]("healthy").contains(true))
+      )
+      ()
+    def refused(why: String): Unit =
+      stack.await(s"the node unhealthy for $why", 60.seconds)(
+        node.filter(_.get[String]("unhealthyReason").contains(why))
+      )
+      ()
+    healthy()
+
+    // A build that lost its schema, put in place with a rename as a good one is.
+    val noSchema = work.resolve("no-schema.duckdb")
+    List(s"ATTACH '$noSchema' AS building", "DETACH building").foreach(admin("mem", _))
+    Files.move(noSchema, file, StandardCopyOption.ATOMIC_MOVE)
+    restarted()
+    refused("schema_missing")
+
+    Files.delete(file)
+    restarted()
+    refused("file_not_attached")
+
+    Files.move(publishFile("repaired.duckdb", value = 3), file, StandardCopyOption.ATOMIC_MOVE)
+    restarted()
+    healthy()
+    admin("republished", "SELECT v FROM t") shouldBe List("3")
   }
 
   it should "be served by two nodes from S3" in {

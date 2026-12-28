@@ -12,8 +12,8 @@
   `schema_missing`. The file must be at the same path on every machine that runs a node, or on S3.
   The option is set at create and off by default. Restart the pool's nodes after you replace the
   file: until then a node keeps reading the old one on a local disk, and its queries fail on S3.
-  Upgrade every manager replica before you use it: an older one ignores the option and opens the
-  file for writing.
+  Upgrade every manager replica, `qod fleet join` server and node image before you use it: an older
+  one ignores the option and opens the file for writing.
 
 ## 0.20.0
 

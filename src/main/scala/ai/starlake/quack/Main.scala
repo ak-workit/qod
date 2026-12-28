@@ -1608,19 +1608,21 @@ object Main extends IOApp with LazyLogging:
       tracker,
       recordsPids = backend.recordsPids,
       pingFn = n => {
+        val before  = tracker.snapshot(n)
         val initSql =
-          if schemaInited.done(n.nodeId) then None
-          else
-            sup.get(n.poolKey).flatMap { st =>
-              HealthProbe.schemaSql(st.metastore)
-            }
+          sup.get(n.poolKey).flatMap { st =>
+            // A restart keeps the node's id but opens the file again, which may have been replaced:
+            // a read-only file is checked until the node's current process has passed.
+            val readOnly = st.metastore.get(TenantDb.ReadOnlyKey).contains("true")
+            if schemaInited.done(n.nodeId) && (before.healthy || !readOnly) then None
+            else HealthProbe.schemaSql(st.metastore)
+          }
         val probeSql = initSql.map(s => s"$s; SELECT 1").getOrElse("SELECT 1")
         // tracker still holds the PREVIOUS tick's healthy flag here: HealthProbe.start only
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
         // to expose one itself. A node never checked counts as healthy: its first probe failing is
         // the transition (an encrypted database's key mismatch fails the node's first probe).
-        val before     = tracker.snapshot(n)
         val wasHealthy = before.healthy || before.awaitsCheck
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
