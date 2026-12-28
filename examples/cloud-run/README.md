@@ -29,8 +29,8 @@ It needs QoD 0.20.1 or later, for the image and for the `qod` command.
   only. Cloud Run sends a client back to the same copy by cookie, on a best effort basis.
 - **Flight SQL clients must be ready to reconnect.** When their copy stops, at each deploy for one, the
   next query fails with `UNAUTHENTICATED`. A new connection works.
-- **To revoke a token, take it out of `bootstrap.yaml` and deploy.** The old copies accept it until
-  they stop.
+- **To revoke a token, take it out of `bootstrap.yaml` and deploy.** It works until the new version
+  takes the traffic.
 - **DuckDB clients cannot `ATTACH` to it.** DuckDB's own protocol takes no access token, so it is off.
 - **Every start copies the whole file.** It must fit on the disk, and be copied before the startup
   probe gives up. Both are set in `service.yaml`.
@@ -91,8 +91,9 @@ SERVICE_ACCOUNT=qod-run@$PROJECT_ID.iam.gserviceaccount.com
    ```
 
 A copy takes traffic once its node can answer a query (`/ready/nodes`). If `bootstrap.yaml` cannot
-be loaded, QoD does not start, the deploy fails and the previous version keeps serving. The reason is
-in the logs of the `qod` container.
+be loaded, QoD does not start, the deploy fails and the previous version keeps serving. `gcloud` then
+says only that the container did not listen on its port: the reason is in the logs of the `qod`
+container.
 
 ## Query
 
@@ -147,6 +148,9 @@ Cloud Run starts the new copies, moves the traffic to them, then stops the old o
   ```bash
   gcloud secrets versions add qod-bootstrap --data-file=bootstrap.yaml --project "$PROJECT_ID"
   ```
+
+  To replace a token, first add the new one next to the old one and deploy. Take the old one out once
+  every client uses the new one: it stops working as soon as that deploy takes the traffic.
 
 - **QoD itself:** change the image's tag in `service.yaml`, and deploy.
 
