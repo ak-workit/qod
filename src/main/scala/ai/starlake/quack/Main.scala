@@ -1128,8 +1128,13 @@ object Main extends IOApp with LazyLogging:
     def catalogReader(tenant: String, tenantDb: String): DuckLakeCatalogReader =
       catalogReaders.get(tenant, tenantDb)
 
-    val dbHealth = new CachedDbHealth(() => store.ping())
-    val health   = new HealthHandler(sup, () => dbHealth.healthy())
+    val dbHealth   = new CachedDbHealth(() => store.ping())
+    val nodesReady = new NodeReadiness(
+      sup,
+      tracker.snapshot,
+      scala.concurrent.duration.DurationLong(edgeCfg.resumeHoldTimeoutSec).seconds
+    )
+    val health = new HealthHandler(sup, () => dbHealth.healthy(), () => nodesReady.servesPool())
 
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,

@@ -43,6 +43,15 @@ object Endpoints:
       .errorOut(statusCode)
       .out(jsonBody[HealthResponse])
 
+  /** [[ready]], and 503 also while no pool can take a query. Apart from `/ready` because start
+    * order, rollouts and fleet heartbeats wait for that one, and a node can need them first.
+    */
+  val readyNodes: PublicEndpoint[Unit, sttp.model.StatusCode, HealthResponse, Any] =
+    endpoint.get
+      .in("ready" / "nodes")
+      .errorOut(statusCode)
+      .out(jsonBody[HealthResponse])
+
   /** Static client-connection info the UI needs to build JDBC/ODBC/ADBC URLs. Uses bare `endpoint`
     * (no /api prefix, no error envelope) to match `/health`.
     */
