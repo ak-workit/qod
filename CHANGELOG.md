@@ -35,6 +35,10 @@
   pool it answers 200. A node that dies is noticed at the next health check
   (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
   rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
+- **QoD can serve a DuckDB file read-only on Cloud Run** (#596). `examples/cloud-run` holds the deploy
+  files. Each copy starts with a control plane of its own, built from one bootstrap file, so Cloud Run
+  can run several at once and the same access token works on all of them. Data, users and tokens change
+  with a new deploy.
 
 ### Changed
 
