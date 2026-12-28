@@ -1318,8 +1318,8 @@ final class ManagerServer(
       ),
       Endpoints.serverConfig.scoped(serverConfig.list(_)),
       SecurityAuditEndpoints.audit.scoped(securityAudit.run(_)),
-      Endpoints.manifestExport.serverLogic { case (mode, tenant, token) =>
-        manifest.exportYaml(token, mode, tenant)(scopeOfToken)
+      Endpoints.manifestExport.serverLogic { case (mode, tenant, withTokens, token) =>
+        manifest.exportYaml(token, mode, tenant, withTokens.contains(true))(scopeOfToken)
       },
       Endpoints.manifestImport.serverLogic { case (body, mode, tenant, token) =>
         manifest.importYaml(body, token, mode, tenant)(scopeOfToken)

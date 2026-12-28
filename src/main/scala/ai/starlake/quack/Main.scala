@@ -757,7 +757,8 @@ object Main extends IOApp with LazyLogging:
     val store: PostgresControlPlaneStore =
       PostgresControlPlaneStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
-        tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+        tls = PgTls.fromConfig(mgrCfg.defaultMetastore),
+        patCeilingSec = mgrCfg.pat.maxTtlSec
       )
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).

@@ -3078,6 +3078,13 @@ paths:
         required: false
         schema:
           type: string
+      - name: tokens
+        in: query
+        description: 'true: write the hashes of the users'' live personal access tokens
+          too. The tokens then work wherever the manifest is imported.'
+        required: false
+        schema:
+          type: boolean
       - name: X-API-Key
         in: header
         required: false
@@ -3102,8 +3109,8 @@ paths:
                 type: string
         '400':
           description: 'Invalid value for: query parameter mode, Invalid value for:
-            query parameter tenant, Invalid value for: header X-API-Key, Invalid value
-            for: cookie qod_session'
+            query parameter tenant, Invalid value for: query parameter tokens, Invalid
+            value for: header X-API-Key, Invalid value for: cookie qod_session'
           content:
             text/plain:
               schema:
