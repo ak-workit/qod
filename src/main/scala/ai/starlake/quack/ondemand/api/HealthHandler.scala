@@ -13,7 +13,7 @@ import scala.concurrent.duration.FiniteDuration
 final class HealthHandler(
     sup: PoolSupervisor,
     dbHealthy: () => Boolean,
-    servesPool: () => Boolean = () => true
+    servesPool: () => Boolean
 ):
 
   private def snapshot: HealthResponse =
