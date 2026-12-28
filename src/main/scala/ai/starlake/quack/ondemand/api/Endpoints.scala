@@ -88,7 +88,8 @@ object Endpoints:
       .in(
         query[Option[Boolean]]("tokens").description(
           "true: write the hashes of the users' live personal access tokens too. The tokens then " +
-            "work wherever the manifest is imported."
+            "work wherever the manifest is imported. Tokens that never expire and tokens made " +
+            "from another token are left out."
         )
       )
       .in(authToken)

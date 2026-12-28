@@ -26,7 +26,8 @@ def export(
         False,
         "--with-tokens",
         help="Include the hashes of the users' personal access tokens: the tokens then work "
-        "wherever this file is imported.",
+        "wherever this file is imported. Tokens that never expire and tokens made from another "
+        "token are left out.",
     ),
 ):
     """Export the whole control-plane topology as YAML."""

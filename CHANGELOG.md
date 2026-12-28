@@ -22,11 +22,12 @@
   token's SHA-256 hash, an expiry and the scope fields of `qod auth pat create`. The same token then
   works on every manager set up from that manifest. `qod manifest token` makes a token and prints it
   with its hash; the manifest never holds the token. The owner's maximum lifetime counts from the
-  import. An import never brings back a token that was revoked, and leaves one already there as it
-  is. A token no longer in the manifest keeps working until it is revoked or expires. An export
-  leaves tokens out unless asked for them (`qod manifest export --with-tokens`, `tokens=true` on
-  REST), since they work wherever that file is imported. Even then it leaves out tokens made from
-  another token and those that never expire.
+  import. An import never brings back a token that was revoked on that control plane, and leaves one
+  already there as it is. A new control plane knows of no revocation, so take a revoked token out of
+  the manifest too. A token no longer in the manifest keeps working until it is revoked or expires.
+  An export leaves tokens out unless asked for them (`qod manifest export --with-tokens`,
+  `tokens=true` on REST), since they work wherever that file is imported. Even then it leaves out
+  tokens made from another token and those that never expire.
 - **`GET /ready/nodes` answers 503 while no pool can take a query.** `/ready` checks only Postgres,
   so a load balancer kept sending callers to a manager whose nodes were all down. The new path also
   needs one pool that can take a query: one with a node that queries can be routed to, a suspended
