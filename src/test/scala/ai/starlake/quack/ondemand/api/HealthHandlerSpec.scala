@@ -22,22 +22,22 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
     )
 
   "HealthHandler.health (liveness)" should "return ok when the database is reachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => true)
+    val h = new HealthHandler(sup(), dbHealthy = () => true, servesPool = () => false)
     h.health.unsafeRunSync().isRight shouldBe true
   }
 
   it should "return ok even when the database is unreachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => false)
+    val h = new HealthHandler(sup(), dbHealthy = () => false, servesPool = () => true)
     h.health.unsafeRunSync().isRight shouldBe true
   }
 
   "HealthHandler.ready (readiness)" should "return ok when the database is reachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => true)
+    val h = new HealthHandler(sup(), dbHealthy = () => true, servesPool = () => false)
     h.ready.unsafeRunSync().isRight shouldBe true
   }
 
   it should "return 503 when the database is unreachable" in {
-    val h = new HealthHandler(sup(), dbHealthy = () => false)
+    val h = new HealthHandler(sup(), dbHealthy = () => false, servesPool = () => true)
     h.ready.unsafeRunSync() shouldBe Left(StatusCode.ServiceUnavailable)
   }
 
@@ -48,7 +48,8 @@ class HealthHandlerSpec extends AnyFlatSpec with Matchers:
       dbHealthy = () => {
         thread.set(Thread.currentThread().getName)
         true
-      }
+      },
+      servesPool = () => true
     )
     h.ready.unsafeRunSync().isRight shouldBe true
     thread.get should not be empty
