@@ -319,6 +319,9 @@ control plane, so switch profiles with `NUKE=1`:
 
     NUKE=1 DEMO=minimal LOAD_TPCH=1 qod start
 
+A manifest that cannot be loaded into a control plane with no tenants stops the start: the reason
+is in the log, on the line naming `QOD_BOOTSTRAP_YAML`.
+
 On a terminal, `NUKE=1` asks you to type the control-plane database's name
 before proceeding (it drops the control plane and the demo tenant-dbs and
 wipes the local state dirs); non-tty runs skip the prompt (a script that

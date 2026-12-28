@@ -2031,6 +2031,9 @@ while this replica leads and its current term's prerequisites have not completed
 `qod_ha_leader_term` (this replica's own term, 0 while it follows, 1 on a single manager; not
 comparable across replicas). A single manager still runs the duties before it serves, and a step
 that fails there fails its boot (its log line still reads `retried next tick`).
+A bootstrap manifest that cannot be loaded into a control plane without tenants fails its duty
+(`DemoBootstrapHook.BootstrapFailed`, #607): a single manager does not start, an HA one retries each
+tick; its message is logged, so it never quotes a value of the file, which holds passwords.
 The demo bootstrap (`QOD_BOOTSTRAP_YAML`) is one of the duties, so it also runs on promotion; it
 imports only inside `ControlPlaneStore.whenNoTenants`: a store that already holds a tenant is
 skipped without a lock; an empty-looking one is checked again and imported in one transaction that
