@@ -106,6 +106,7 @@ The manager runs against your own Postgres and object store:
 
 - [One server](https://docs.starlake.ai/qod/operating/deploy-single-server), [Docker Compose](https://docs.starlake.ai/qod/operating/deploy-docker), [Kubernetes](https://docs.starlake.ai/qod/operating/deploy-kubernetes) or [a fleet of servers](https://docs.starlake.ai/qod/operating/deploy-fleet)
 - Terraform for AWS, Google Cloud, Azure and OVHcloud: [qod-deployment](https://github.com/starlake-ai/qod-deployment)
+- [Cloud Run](examples/cloud-run/), to serve a DuckDB file read-only with no server to run
 
 Before exposing it beyond localhost, read [Production hardening](https://docs.starlake.ai/qod/operating/hardening) and [TLS](https://docs.starlake.ai/qod/operating/tls), and change the default metastore password (`QOD_PG_PASSWORD`). Every setting is in the [configuration reference](https://docs.starlake.ai/qod/reference/configuration).
 
