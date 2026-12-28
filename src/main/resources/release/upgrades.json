@@ -322,7 +322,7 @@
     },
     {
       "version": "0.20.1",
-      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired"],
+      "changesets": ["0076-tenant-db-read-only", "0077-pat-retired", "0078-bootstrap-once"],
       "min_from_version": "0.10.0",
       "rollback_without_restore": true,
       "rollback_blocked_by": [],

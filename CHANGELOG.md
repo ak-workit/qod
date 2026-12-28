@@ -51,6 +51,12 @@
 
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
+- **A bootstrap file is imported once.** A file with only users left no tenant behind, so every
+  start imported it again: a changed password went back to the file's, and a superuser who was
+  disabled or deleted came back. The same happened to a whole file once every tenant was deleted.
+  The control plane now records the import, and later starts leave it alone. To apply a changed
+  file, use `qod manifest import`. A control plane set up by an earlier release has no such record:
+  while it holds no tenants, its first start on this release imports the file one last time.
 
 ## 0.20.0
 

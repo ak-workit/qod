@@ -91,11 +91,19 @@ final class PostgresControlPlaneStore(
   def atomically[A](f: => A): A =
     ControlPlaneTx.run(jdbcUrl, () => dataSource.getConnection)(f)
 
-  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and is held
-  // until the transaction ends; reads go on. Taken only while the store looks empty, so a populated
-  // store never waits behind a tenant write, and with lock_timeout, so the wait ends in an error.
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
-    if listTenants().nonEmpty then None
+  def awaitsBootstrap(): Boolean =
+    listTenants().isEmpty && withConn { c =>
+      val st = c.createStatement()
+      try !st.executeQuery("SELECT 1 FROM qodstate_bootstrap LIMIT 1").next()
+      finally st.close()
+    }
+
+  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and with
+  // itself, and is held until the transaction ends; reads go on. Taken only while the store looks
+  // empty, so a populated store never waits behind a tenant write, and with lock_timeout, so the
+  // wait ends in an error.
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    if !awaitsBootstrap() then None
     else
       atomically {
         withConn { c =>
@@ -105,7 +113,15 @@ final class PostgresControlPlaneStore(
             st.execute("LOCK TABLE qodstate_tenant IN SHARE ROW EXCLUSIVE MODE")
           finally st.close()
         }
-        Option.when(listTenants().isEmpty)(f)
+        Option.when(awaitsBootstrap()) {
+          val done = f
+          withConn { c =>
+            val st = c.createStatement()
+            try st.execute("INSERT INTO qodstate_bootstrap (imported_at) VALUES (NOW())")
+            finally st.close()
+          }
+          done
+        }
       }
 
   // A session advisory lock on a connection of its own, opened outside the pool: a holder reads

@@ -159,3 +159,5 @@ databaseChangeLog:
       file: db/changelog/0076-tenant-db-read-only.yaml
   - include:
       file: db/changelog/0077-pat-retired.yaml
+  - include:
+      file: db/changelog/0078-bootstrap-once.yaml
