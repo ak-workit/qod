@@ -2033,7 +2033,9 @@ comparable across replicas). A single manager still runs the duties before it se
 that fails there fails its boot (its log line still reads `retried next tick`).
 A bootstrap manifest that cannot be loaded into a control plane it may still set up fails its duty
 (`DemoBootstrapHook.BootstrapFailed`, #607): a single manager does not start, an HA one retries each
-tick; its message is logged, so it never quotes a value of the file, which holds passwords.
+tick. The file holds passwords and the message is logged, so the message gives a line and column or a
+field path in place of the YAML parser's and the decoder's own texts, which quote the file; a refusal
+by `ManifestImporter` is logged as written, the names it quotes (a user, a role, a kind) included.
 The demo bootstrap (`QOD_BOOTSTRAP_YAML`) is one of the duties, so it also runs on promotion; it
 imports only inside `ControlPlaneStore.bootstrapOnce`: a store that holds a tenant, or a record of an
 earlier import (`qodstate_bootstrap`, Liquibase `0078`, written with the import, #610), is skipped
