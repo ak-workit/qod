@@ -1265,6 +1265,17 @@ inherit `parent.encrypted`; `BranchCloner` copies `ducklake_metadata` wholesale 
 already correct. An exported manifest redacts `encryptionKey`, so it cannot recreate an encrypted
 `duckdb-file` database: deliberate, the key must not leave the control plane.
 
+**Read-only DuckDB file.** `TenantDb.readOnly` (`kind=duckdb-file`, create-time only, same surfaces)
+travels as `encrypted` does: stamped into the effective metastore (`ReadOnlyKey`), read by both
+spawn scripts. They add `READ_ONLY` to the ATTACH and skip `CREATE SCHEMA`, which DuckDB refuses on
+a read-only file even when the schema is there. `HealthProbe.schemaSql` checks that the file is
+attached and has the schema instead of creating it, and its two fixed texts become the
+`file_not_attached` and `schema_missing` causes in `ProbeVerdict.cause`. The check runs again
+whenever the node is not healthy, not once per node id as the `CREATE SCHEMA` does: a restart keeps
+the id and may open a replaced file. The database's own alias
+joins the read-only catalogs in the session handle (`FederatedReadOnlyCatalogs.wire`), so a
+superuser cannot detach the file and attach it as writable.
+
 **Trust boundary:** encryption at rest moves the boundary to the control plane. Whoever can read the
 control-plane Postgres can decrypt the data, for both kinds, and no design at this layer changes
 that. Note an exported manifest still carries `pgPassword` verbatim, which for an encrypted DuckLake

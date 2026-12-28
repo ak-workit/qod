@@ -27,6 +27,7 @@ import ai.starlake.quack.boot.{
 }
 import ai.starlake.quack.mail.{LogMailSender, MailSender, SmtpMailSender}
 import ai.starlake.quack.model.{FederatedSourceType, RunningNode, TenantDb}
+import ai.starlake.quack.route.NodeUnhealthy
 import ai.starlake.quack.observability.metrics.{
   MaintenanceMetrics,
   MetricsBindings,
@@ -1085,7 +1086,10 @@ object Main extends IOApp with LazyLogging:
       ai.starlake.quack.edge.authz.FederatedReadOnlyCatalogs.sourcesOf(
         key => sup.findTenantDb(key.tenant, key.tenantDb).map(_.id),
         manifestFedStore.map(fedStore => fedStore.listSources)
-      )
+      ),
+      key =>
+        val meta = sup.effectiveMetastoreFor(key.tenant, key.tenantDb)
+        Option.when(meta.get(TenantDb.ReadOnlyKey).contains("true"))(TenantDb.catalogAlias(meta))
     )
     // The tenants' local folders, the users' S3 scopes and every database data folder, read live
     // (decisions 15, 18, 23): the decision pipeline's and the credential handlers' rules.
@@ -1604,25 +1608,22 @@ object Main extends IOApp with LazyLogging:
       tracker,
       recordsPids = backend.recordsPids,
       pingFn = n => {
+        val before  = tracker.snapshot(n)
         val initSql =
-          if schemaInited.done(n.nodeId) then None
-          else
-            sup.get(n.poolKey).flatMap { st =>
-              Option(TenantDb.catalogAlias(st.metastore)).filter(_.nonEmpty).map { db =>
-                val schema = st.metastore
-                  .get("schemaName")
-                  .filter(_.nonEmpty)
-                  .getOrElse("main")
-                s"CREATE SCHEMA IF NOT EXISTS $db.$schema"
-              }
-            }
+          sup.get(n.poolKey).flatMap { st =>
+            // A restart keeps the node's id but opens the file again, which may have been replaced:
+            // a read-only file is checked until the node's current process has passed.
+            val readOnly = st.metastore.get(TenantDb.ReadOnlyKey).contains("true")
+            if schemaInited.done(n.nodeId) && (before.healthy || !readOnly) then None
+            else HealthProbe.schemaSql(st.metastore)
+          }
         val probeSql = initSql.map(s => s"$s; SELECT 1").getOrElse("SELECT 1")
         // tracker still holds the PREVIOUS tick's healthy flag here: HealthProbe.start only
         // records the verdict after this pingFn IO completes, so reading it
         // now is a transition check (was healthy, now failing) without restructuring HealthProbe
         // to expose one itself. A node never checked counts as healthy: its first probe failing is
         // the transition (an encrypted database's key mismatch fails the node's first probe).
-        val wasHealthy = { val l = tracker.snapshot(n); l.healthy || l.awaitsCheck }
+        val wasHealthy = before.healthy || before.awaitsCheck
         adapter.healthProbe(n, probeSql, backend.allowsLocalFiles).map { verdict =>
           val ok = verdict.healthy
           if ok && initSql.isDefined then schemaInited.markDone(n.nodeId)
@@ -1647,6 +1648,12 @@ object Main extends IOApp with LazyLogging:
                 "an ENCRYPTION_KEY that does not match the file fails the boot ATTACH, which " +
                 "presents identically to an occupied node port"
             )
+          // Once, when the reason changes: a node still starting was unreachable just before.
+          ProbeVerdict
+            .cause(n, verdict)
+            .filter(c => c == NodeUnhealthy.FileNotAttached || c == NodeUnhealthy.SchemaMissing)
+            .filterNot(c => before.unhealthy.exists(_.code == c.code))
+            .foreach(c => logger.error(s"node ${n.nodeId} is unhealthy: ${c.detail}"))
           verdict
         }
       },

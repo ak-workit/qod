@@ -155,3 +155,5 @@ databaseChangeLog:
       file: db/changelog/0074-query-export.yaml
   - include:
       file: db/changelog/0075-pool-exports.yaml
+  - include:
+      file: db/changelog/0076-tenant-db-read-only.yaml
