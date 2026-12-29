@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError, errorMessage } from './client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
-  downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, fileName, isNoExportOfYours, isRunning,
+  downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, fileName, isRunning,
   lacksLinkLife, leavesFiles, linksOf, movesKeys, oneCall,
-  probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError, type DestinationEdit,
+  pageAfterFailure, pageOf, probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError, type DestinationEdit,
 } from './exports';
 import type { ExportDestination, ExportJob } from './types';
 
@@ -46,14 +46,24 @@ describe('an export', () => {
 });
 
 describe("an export's page", () => {
+  const done = job('succeeded');
   it('names the file by the end of its location', () => {
     expect(fileName(job('succeeded'))).toBe('x.csv');
   });
-  it('knows the answers that hide whether there is an export', () => {
-    expect(isNoExportOfYours(new ApiError(404, 'no such export', 'export_not_found'))).toBe(true);
-    expect(isNoExportOfYours(new ApiError(403, 'admins only', 'admin_required'))).toBe(true);
-    expect(isNoExportOfYours(new ApiError(503, 'try again', 'store_unavailable'))).toBe(false);
-    expect(isNoExportOfYours(new TypeError('Failed to fetch'))).toBe(false);
+  it('keeps nothing of an export the manager says is not there', () => {
+    for (const before of [pageOf(null), pageOf(job('running')), { ...pageOf(done), error: 'boom' }]) {
+      for (const e of [new ApiError(404, 'no such export', 'export_not_found'), new ApiError(403, 'admins only', 'admin_required')]) {
+        expect(pageAfterFailure(before, e)).toEqual({ job: null, notYours: true, error: null });
+      }
+    }
+  });
+  it('keeps the export through any other failure, and says why', () => {
+    for (const e of [new ApiError(503, 'try again', 'store_unavailable'), new TypeError('try again')]) {
+      expect(pageAfterFailure(pageOf(done), e)).toEqual({ job: done, notYours: false, error: errorMessage(e) });
+    }
+  });
+  it('shows an export read after all, and no failure before it', () => {
+    expect(pageOf(done)).toEqual({ job: done, notYours: false, error: null });
   });
 });
 

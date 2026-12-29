@@ -1,15 +1,9 @@
-import { fileName, isRunning } from '../api/exports';
+import { fileName, isRunning, type ExportPage } from '../api/exports';
 import type { ExportJob } from '../api/types';
 import { fmtBytes } from '../format';
 import { ExportStatus } from './ExportsSection';
 
-export interface ExportFileBodyProps {
-  /** The export, once read. */
-  job: ExportJob | null;
-  /** The caller has no such export to read: the manager does not say whether there is one. */
-  notYours: boolean;
-  /** Why the last call failed. */
-  error: string | null;
+export interface ExportFileBodyProps extends ExportPage {
   /** Whether a download starts, for its button to be off meanwhile. */
   busy: boolean;
   username: string;

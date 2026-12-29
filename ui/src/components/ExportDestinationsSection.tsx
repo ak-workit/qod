@@ -26,16 +26,18 @@ function linksWords(d: ExportDestination): string {
   return links === 'none' ? 'no links' : links === 'owner' ? 'who ran the export, signed in' : `${d.linkSeconds} s`;
 }
 
+/** Said of both kinds of links, as the store sends the file to the browser with either. */
+const UNREACHABLE = "Choose none when your users' browsers cannot reach the endpoint.";
+
 /** What each choice of the form means. */
 function linksHelp(links: string): string {
   if (links === 'none') return 'Users read their files in the bucket, with tools and keys of their own.';
   if (links === 'owner') {
     return 'A link opens in the console, for 30 days after the export ended. The manager must know its public ' +
       'address (QOD_PUBLIC_BASE_URL). A script that fetches the URL of qod export link stops working: move it to ' +
-      'qod export download first.';
+      `qod export download first. The file itself still comes from the endpoint. ${UNREACHABLE}`;
   }
-  return "Anyone holding a link downloads the file until it expires. Choose none when your users' browsers cannot " +
-    'reach the endpoint.';
+  return `Anyone holding a link downloads the file until it expires. ${UNREACHABLE}`;
 }
 
 /** The destinations, without state (the tests render it). */

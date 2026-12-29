@@ -146,6 +146,8 @@ describe('DestinationEditor', () => {
     expect(seen(shown('none'))).toContain('Users read their files in the bucket');
     const owner = seen(shown('owner'));
     expect(owner).toContain('for 30 days after the export ended');
+    // The store sends the file to the browser with this choice too.
+    expect(owner).toContain("Choose none when your users' browsers cannot reach the endpoint.");
     expect(owner).toContain('QOD_PUBLIC_BASE_URL');
     expect(owner).toContain('move it to qod export download first');
     for (const links of ['none', 'owner']) expect(seen(shown(links))).not.toContain('Life of a download link');

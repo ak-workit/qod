@@ -98,8 +98,29 @@ export function fileName(j: ExportJob): string {
 
 /** Whether `e` says that the caller has no such export to read: another user's, one that left the
   * lists, or, for platform staff, any. */
-export function isNoExportOfYours(e: unknown): boolean {
+function isNoExportOfYours(e: unknown): boolean {
   return e instanceof ApiError && (e.code === 'export_not_found' || e.code === 'admin_required');
+}
+
+/** What the page of one export knows. */
+export interface ExportPage {
+  /** The export, once read. */
+  job: ExportJob | null;
+  /** The caller has no such export to read: the manager does not say whether there is one. */
+  notYours: boolean;
+  /** Why the last call failed. */
+  error: string | null;
+}
+
+/** The page of `job` as just read, or null before its first read. */
+export function pageOf(job: ExportJob | null): ExportPage {
+  return { job, notYours: false, error: null };
+}
+
+/** `page` after a read or a download failed with `e`. An export the caller has no longer leaves
+  * nothing of itself there: what the page showed is out of date. */
+export function pageAfterFailure(page: ExportPage, e: unknown): ExportPage {
+  return isNoExportOfYours(e) ? { job: null, notYours: true, error: null } : { ...page, error: errorMessage(e) };
 }
 
 /** Downloads the file of `j` through a link made for this one click. `go` navigates in place, which

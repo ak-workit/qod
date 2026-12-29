@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ExportJob } from '../api/types';
+import { ApiError } from '../api/client';
+import { pageAfterFailure, pageOf } from '../api/exports';
 import { ExportFileBody, type ExportFileBodyProps } from './ExportFileBody';
 
 const job = (more: Partial<ExportJob> = {}): ExportJob => ({
@@ -44,6 +46,14 @@ describe('ExportFileBody', () => {
     expect(text).toContain(SIGN_OUT);
     expect(text).not.toContain('Loading');
     expect(text).not.toContain('Download ');
+  });
+  it('shows nothing else once the export it showed is gone', () => {
+    const gone = new ApiError(404, 'no such export', 'export_not_found');
+    for (const before of [job(), job({ status: 'running', bytes: null })]) {
+      const text = seen(page(pageAfterFailure(pageOf(before), gone)));
+      expect(text).toBe(seen(page({ notYours: true })));
+      for (const old of ['exp-1.csv', 'Download', 'Running', 'Look again', 'Error']) expect(text).not.toContain(old);
+    }
   });
   it('says why there is no file, and where one may be', () => {
     const failed = seen(page({ job: job({ status: 'failed', errorCode: 'too_large', error: 'past 1 MiB' }) }));
