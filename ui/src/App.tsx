@@ -14,7 +14,7 @@ const SSO_ERROR_COPY: Record<string, { title: string; detail: string }> = {
   admin_required: {
     title: 'Admin access required',
     detail:
-      'This console is restricted to admin users. If you are a tenant admin, sign in via your tenant URL (e.g. /ui/?tenant=YOURTENANT).',
+      'This sign-in is for platform administrators. If you belong to a tenant, sign in via your tenant URL (e.g. /ui/?tenant=YOURTENANT).',
   },
   invalid_state: {
     title: 'Session expired',

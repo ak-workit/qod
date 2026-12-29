@@ -2704,11 +2704,13 @@ is the credential; new must differ; clears the flag). The auth queries MUST proj
 `QOD_AUTH_DB_SYSTEM_QUERY` / `QOD_AUTH_DB_TENANT_QUERY` fails boot and every login.
 
 **Regular-user profile sessions.** The manager UI is not admin-exclusive: a tenant-scoped
-`kind=user` principal can log in through their tenant (the blank/system login, by password or
-system OIDC, serves only tenant-scoped admins, superusers and staff, and a tenant's OIDC SSO only
-its admins). `AuthHandlers.mintSessionFor` accepts a DB-mode `Tenant(t)` login from any
-principal holding a grant on `t`, not just an admin, and mints a non-admin, profile-only
-session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes such sessions (and
+`kind=user` principal can log in through their tenant, by password or through the tenant's own
+OIDC SSO (the blank/system login, by password or system OIDC, serves only tenant-scoped admins,
+superusers and staff). `AuthHandlers.mintSessionFor` accepts a `Tenant(t)` login from any
+principal holding a row on `t`, not just an admin, and mints a non-admin, profile-only
+session (`LoginResponse.admin = false`), named by the row that matched and not by the token's user
+name (a verified email can match a row of another name), since every profile route finds the
+caller's row by (`profile.tenant`, `profile.username`). An admin's session keeps the token's name. `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
 `/api/auth/logout`, `/api/auth/refresh`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
 `/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials

@@ -42,6 +42,13 @@
 
 ### Changed
 
+- **Regular users can sign in to the console through their tenant's SSO.** Only the tenant's admins
+  could, and such a tenant takes no password, so its other users had no way in. They now get what a
+  regular user gets with a password: Quick Connect and their own profile (access tokens, exports, S3
+  keys, usage), and no admin page. The user must exist in QoD in that tenant, and the role the
+  identity provider names still grants nothing. An access token made there keeps working after the
+  user leaves the identity provider: disable the QoD user too, or limit how long tokens live with
+  `qod tenant set-pat-max-ttl`.
 - **A `QOD_BOOTSTRAP_YAML` file that cannot be loaded stops the start.** The manager used to start
   empty and answer `/ready` with 200, and the default log said nothing. While the control plane has
   no tenants, a file that is missing, is not valid, is refused by the import or holds nothing (a
@@ -66,6 +73,11 @@
   `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field
   and what it expected. This applies to Iceberg, Postgres and MySQL sources, over REST and in a
   manifest.
+- **The Quack front door lets more connections wait.** A DuckDB client opens many connections at
+  once to fetch a large result, and the front door let only 50 wait. On macOS 14.5 the others were
+  cut. From about 10,000 rows, most queries ended in a network error, and this error could hide a
+  refusal. On macOS 26 the others are tried again, and the query is only a little slower. The front
+  door now asks for 1024. The system may allow fewer (#615).
 - **A filtered REST read no longer blames the filter when the node fails.** On `/data/v1`, a node
   that ran out of memory or temp space answered `400 invalid_filter` if the request had a filter.
   So did a view whose own data does not convert, such as a cast of a column that holds `n/a`. Both
