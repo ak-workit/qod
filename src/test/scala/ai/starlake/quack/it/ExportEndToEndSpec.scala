@@ -77,6 +77,9 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
 
   private final case class Token(id: String, value: String)
 
+  /** What a link gave, without the link: a response's own text names it. */
+  private final case class Fetched(bytes: Array[Byte], disposition: String)
+
   private var weed: WeedStore.Running         = null
   private var stack: AuthzStack               = null
   private var lakeDb                          = "" // acme's DuckLake database, served by `sales`
@@ -311,19 +314,18 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     job
 
   private def download(job: Json, as: String = token.value): Array[Byte] =
-    fetched(stack.post("/api/export/link", obj("id" -> s(field(job, "id"))), token = as)).body()
+    fetched(stack.post("/api/export/link", obj("id" -> s(field(job, "id"))), token = as)).bytes
 
   /** The file behind a link of the store's own, asked for with nothing but that link. */
-  private def fetched(link: Json): HttpResponse[Array[Byte]] =
-    val r = http.send(
-      HttpRequest
-        .newBuilder(URI.create(field(link, "url")))
-        .timeout(Duration.ofSeconds(30))
-        .build(),
-      HttpResponse.BodyHandlers.ofByteArray()
-    )
+  private def fetched(link: Json): Fetched =
+    // The failure of either call can quote the address, which is as good as the file.
+    val request = Try(HttpRequest.newBuilder(URI.create(field(link, "url"))))
+      .getOrElse(fail("the link is no web address"))
+      .timeout(Duration.ofSeconds(30))
+      .build()
+    val r = http.send(request, HttpResponse.BodyHandlers.ofByteArray())
     r.statusCode() shouldBe 200
-    r
+    Fetched(r.body(), r.headers().firstValue("Content-Disposition").orElse(""))
 
   /** The data lines of a CSV export, its header checked. */
   private def csv(job: Json, as: String = token.value): List[String] = linesOf(download(job, as))
@@ -623,8 +625,11 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     val byId = obj("id" -> s(id))
 
     val link = stack.post("/api/export/link", byId, token = token.value)
-    // First: a link of the store's own must not reach the message of the next check.
     link.hcursor.get[Boolean]("signIn") shouldBe Right(true)
+    // Asked as a yes or no before the address is compared, which prints it when it differs.
+    withClue("a signed link of the store's: ") {
+      field(link, "url").contains("X-Amz-") shouldBe false
+    }
     field(link, "url") shouldBe s"https://qod.example.com/ui/exports/$id?tenant=$Acme"
     val told = stack.mcpTool(token.value, "get_export", Json.obj("id" -> s(id)))
     told.map(t => (t.contains("linkNeedsSignIn"), t.contains("X-Amz-"))) shouldBe
@@ -636,9 +641,9 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
 
     val opened = stack.post("/api/export/open", byId, token = token.value)
     val file   = fetched(opened)
-    linesOf(file.body()) shouldBe Visible
+    linesOf(file.bytes) shouldBe Visible
     // An attachment: the console's page stays when the browser follows the link.
-    file.headers().firstValue("Content-Disposition").orElse("") should startWith("attachment")
+    file.disposition should startWith("attachment")
 
     val rows = stack.await("the audit row of the opening", 30.seconds) {
       stack
@@ -653,7 +658,12 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     }
     rows.map(e => (field(e, "actor"), field(e, "outcome"), field(e, "patId"))) shouldBe
       List(("alice", "ok", token.id))
-    rows.head.noSpaces.contains("X-Amz-") shouldBe false
+    val text = rows.head.noSpaces
+    // Asked one by one, and never printed.
+    List(
+      "a link"     -> text.contains("X-Amz-"),
+      "an address" -> text.contains(weed.endpoint)
+    ).collect { case (what, true) => what } shouldBe Nil
   }
 
   it should "be reached over MCP by the same token" in {
