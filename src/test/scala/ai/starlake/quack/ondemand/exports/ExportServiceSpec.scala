@@ -896,6 +896,120 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("export_not_published")
   }
 
+  /** Alice's published export, at `w`'s destination, whose links need a sign-in since. */
+  private def signedInExport(w: World): ExportJob =
+    w.add()
+    val job = w.published(requester(alice))
+    w.rewrite(_.copy(signedInLinks = true, linkSeconds = 0))
+    job
+
+  "a link that needs a sign-in" should "lead to the console for 30 days, and sign nothing" in {
+    val w                            = new World()
+    val job                          = signedInExport(w)
+    def linked(): ExportService.Link =
+      var l = Option.empty[ExportService.Link]
+      // The file is looked at all the same: a page that has none to give is no use.
+      w.callsOf { l = ended(w.service.link(viewer(alice), job.id)).toOption } shouldBe
+        List("exists", "close")
+      l.getOrElse(fail("no link"))
+    val l = linked()
+    (l.url, l.signIn) shouldBe
+      ((s"https://qod.example.com/ui/exports/${job.id}?tenant=acme", true))
+    l.toString should not include l.url
+    val finished = w.store.job(job.id).flatMap(_.finishedAt).get
+    l.expiresAt shouldBe Instant.ofEpochMilli(finished).plusSeconds(30L * 24 * 3600)
+    // Whatever life an older manager wrote beside the setting.
+    w.rewrite(_.copy(linkSeconds = 900))
+    linked().signIn shouldBe true
+    w.objects.completed.remove(job.key)
+    code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some("file_gone")
+    code(ended(w.service.link(tenantAdmin, job.id))) shouldBe Some("owner_only")
+    w.events.filter(_.action == "export.open") shouldBe Nil
+  }
+
+  "open" should "sign a link of a minute at most, whatever the destination gives" in {
+    for (signIn, seconds, most, signed) <- List(
+        (true, 0, 3600, 60),
+        (true, 900, 3600, 60),
+        (true, 0, 20, 20),
+        (false, 900, 3600, 60),
+        (false, 45, 3600, 45),
+        (false, 900, 30, 30)
+      )
+    do
+      val w = new World(cfg = ExportConfig(enabled = true, maxLinkSec = most))
+      w.add()
+      val job = w.published(requester(alice))
+      w.rewrite(_.copy(signedInLinks = signIn, linkSeconds = seconds))
+      val l =
+        ended(w.service.open(viewer(alice), job.id, None)).fold(e => fail(e.toString), identity)
+      withClue(s"signed in $signIn, $seconds s, at most $most s: ") {
+        l.url should endWith(s"&expires=$signed")
+        (l.expiresAt, l.signIn) shouldBe ((Now.plusSeconds(signed.toLong), false))
+      }
+  }
+
+  it should "go on without the public address, which only a link needs" in {
+    val w   = new World(publicAddress = None)
+    val job = signedInExport(w)
+    w.callsOf(
+      code(ended(w.service.link(viewer(alice), job.id))) shouldBe Some(
+        "signed_in_links_unavailable"
+      )
+    ) shouldBe Nil
+    ended(w.service.open(viewer(alice), job.id, None)).isRight shouldBe true
+  }
+
+  it should "sign nothing while the operator allows no link, or the destination gives none" in {
+    val none = new World(cfg = ExportConfig(enabled = true, maxLinkSec = 0))
+    val job  = signedInExport(none)
+    none.callsOf {
+      val refused = List(
+        ended(none.service.link(viewer(alice), job.id)),
+        ended(none.service.open(viewer(alice), job.id, None))
+      ).map(_.left.toOption.get)
+      refused.map(e => (e.kind, e.code)).distinct shouldBe
+        List((ExportError.Kind.Conflict, "signed_in_links_unavailable"))
+      all(refused.map(_.message)) should include("QOD_EXPORT_MAX_LINK_SEC")
+    } shouldBe Nil
+    val w = new World()
+    w.add()
+    val shareable = w.published(requester(alice))
+    w.rewrite(_.copy(linkSeconds = 0))
+    w.callsOf(
+      code(ended(w.service.open(viewer(alice), shareable.id, None))) shouldBe Some("links_off")
+    ) shouldBe Nil
+  }
+
+  it should "record each link it made, under the token that asked, and no refusal" in {
+    val w = new World()
+    w.add()
+    val job                                                 = w.published(requester(alice))
+    def open(v: ExportViewer, token: Option[String] = None) =
+      ended(w.service.open(v, job.id, token))
+    def rows = w.events.filter(_.action == "export.open")
+    code(open(viewer(bob))) shouldBe Some("export_not_found")
+    code(open(tenantAdmin)) shouldBe Some("owner_only")
+    w.objects.failExists = Some(StoreFailure(Some(403), transient = false))
+    code(open(viewer(alice))) shouldBe Some("file_unreadable")
+    w.objects.failExists = None
+    w.objects.failLink = Some(new IllegalStateException("no signer"))
+    code(open(viewer(alice))) shouldBe Some("store_failed")
+    w.objects.failLink = None
+    rows shouldBe Nil
+    // The export was started with pat-alice, which opens nothing here.
+    for token <- List(None, Some("pat-other")) do open(viewer(alice), token).isRight shouldBe true
+    rows.map(e => (e.family, e.actor, e.realm, e.outcome, e.patId, e.tenant, e.target)) shouldBe
+      List(None, Some("pat-other")).map(p =>
+        ("data-export", "alice", "tenant", "ok", p, "acme", job.id)
+      )
+    all(rows.map(_.detail)) should contain allOf (
+      "destination" -> "finance",
+      "location"    -> job.location
+    )
+    all(rows.map(_.toString)) should not include "fake.invalid"
+  }
+
   "addDestination" should "check the rules, the data folders and the keys" in {
     val w                                     = new World()
     def add(in: ExportDestinationRules.Input) = ended(w.service.addDestination(actor, "acme", in))
@@ -1140,6 +1254,9 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     for sent <- List(None, Some(true)) do
       w.update(ExportDestinationPatch(maxBytes = Some(1024), signedInLinks = sent))
         .map(_.signedInLinks) shouldBe Right(true)
+    // New keys too, whose change is held to all that a new destination is.
+    w.update(ExportDestinationPatch(secretAccessKey = Some("n3w")))
+      .map(_.signedInLinks) shouldBe Right(true)
   }
 
   it should "refuse to move a destination into a data folder" in {
@@ -1240,6 +1357,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       "list"              -> s.list(viewer(alice), None, 10),
       "cancel"            -> s.cancel(viewer(alice), job.id),
       "link"              -> s.link(viewer(alice), job.id),
+      "open"              -> s.open(viewer(alice), job.id, None),
       "destinations"      -> s.destinations("acme"),
       "addDestination"    -> s.addDestination(actor, "acme", input(name = "two")),
       "updateDestination" -> s
