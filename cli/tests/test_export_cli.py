@@ -2,6 +2,8 @@
 a person reads, and that a destination's secret is taken from stdin or a prompt and shown nowhere."""
 
 import json
+import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -594,7 +596,7 @@ def test_link_says_who_can_open_one_that_needs_a_sign_in(runner):
     result = runner.invoke(app, ["export", "link", ID])
     assert result.exit_code == 0, result.output
     assert result.stdout == url + "\n"
-    assert "for you alone, until 2027-01-26T10:11:12Z" in result.stderr
+    assert "for you alone, signed in, until 2027-01-26T10:11:12Z" in result.stderr
     assert f"qod export download {ID}" in result.stderr
     assert "anyone" not in result.stderr
 
@@ -730,6 +732,54 @@ def test_download_to_a_folder_that_is_not_there_asks_for_no_link(runner, folder)
         assert f"cannot write {out}" in result.stderr.replace("\\", "/")
     assert not opened.called
     assert _names(folder) == ["mine"]
+
+
+@respx.mock
+def test_download_leaves_a_partial_file_it_could_not_open(runner, folder):
+    opened = _succeeded()
+    partial = folder / "x.csv.partial"
+    partial.write_bytes(b"mine")
+    partial.chmod(0o400)
+    if os.access(partial, os.W_OK):
+        pytest.skip("this user writes read-only files")
+    result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+    assert result.exit_code == 1, result.output
+    assert "cannot write x.csv: Permission denied" in result.stderr
+    assert partial.read_bytes() == b"mine" and _names(folder) == ["x.csv.partial"]
+    assert not opened.called
+
+
+@respx.mock
+def test_download_names_the_partial_file_it_cannot_remove(runner, folder, monkeypatch):
+    def held(path, missing_ok=False):
+        raise PermissionError(13, "held by another program", str(path))
+
+    monkeypatch.setattr(Path, "unlink", held)
+    for answer, said, code in [
+        (httpx.Response(403, text=f"<Error>{SIGNED}</Error>"), "HTTP 403: nothing was saved", 1),
+        (httpx.Response(200, stream=_Cut(KeyboardInterrupt())), "stopped: nothing was saved", 130),
+    ]:
+        _succeeded()
+        respx.get(STORE).mock(return_value=answer)
+        result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+        assert result.exit_code == code, result.output
+        first, second = result.stderr.splitlines()[-2:]
+        assert said in first
+        assert second == "x.csv.partial is still there, remove it: held by another program"
+        assert result.stdout == "" and "X-Amz-Signature" not in result.output
+        assert _names(folder) == ["x.csv.partial"]
+
+
+@respx.mock
+def test_download_refuses_an_out_that_names_no_file_before_any_request(runner, folder):
+    _succeeded()
+    # What a script sends for a variable that is not set, then two folders.
+    for out in ("", ".", ".."):
+        result = runner.invoke(app, ["export", "download", ID, "--out", out])
+        assert result.exit_code == 2, (out, result.output)
+        assert "--out" in result.stderr
+    assert not respx.calls
+    assert _names(folder) == []
 
 
 # ---- destinations ----

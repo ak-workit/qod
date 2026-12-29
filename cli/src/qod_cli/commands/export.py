@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import time
-from contextlib import suppress
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
@@ -248,8 +247,8 @@ def link(ctx: typer.Context, export_id: str = _ID):
         print(answer["url"])
         if answer.get("signIn"):
             said = (
-                f"this link opens in the console, for you alone, until {answer['expiresAt']}; to save the "
-                f"file from here: `qod export download {export_id}`"
+                f"this link opens in the console, for you alone, signed in, until {answer['expiresAt']}; "
+                f"to save the file from here: `qod export download {export_id}`"
             )
         else:
             said = f"anyone holding this link downloads the file until {answer['expiresAt']}"
@@ -273,6 +272,9 @@ def download(
     ),
 ):
     """Save the file of your own export that succeeded. The command prints the file's path."""
+    # Empty, as a script's unset variable is: a path to the current folder, which click lets through.
+    if out is not None and not out.name:
+        raise typer.BadParameter("it names no file", param_hint="--out")
     job = _job(call(ctx, "POST", "/api/export/get", body={"id": export_id}, quiet=True))
     if job["status"] != "succeeded":
         why = f" ({job['errorCode']}: {job['error']})" if job.get("errorCode") else ""
@@ -282,7 +284,12 @@ def download(
         _stop(f"{target} exists already: name the file to write with --out")
     partial = target.with_name(f"{target.name}.partial")
     try:
-        with partial.open("wb") as file:
+        file = partial.open("wb")
+    except OSError as exc:
+        _stop(f"cannot write {target}: {exc.strerror}")
+    # From here on the partial file is this run's own, to remove however the run ends.
+    try:
+        with file:
             opened = call(ctx, "POST", "/api/export/open", body={"id": export_id}, quiet=True)
             _fetch(opened["url"], file, job["bytes"])
         os.replace(partial, target)
@@ -292,11 +299,17 @@ def download(
         typer.echo("stopped: nothing was saved", err=True)
         raise typer.Exit(130)
     finally:
-        # Where the partial file could not be made, removing it fails too: the reason is said already.
-        with suppress(OSError):
-            partial.unlink()
+        _remove(partial)
     saved = {"id": export_id, "file": str(target), "bytes": job["bytes"]}
     show(saved, ctx.obj.json_output, lambda _: print(target))
+
+
+def _remove(partial: Path) -> None:
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:
+        for line in visible_lines(f"{partial} is still there, remove it: {exc.strerror}"):
+            typer.echo(line, err=True)
 
 
 def _fetch(url: str, file: BinaryIO, size: int) -> None:

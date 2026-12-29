@@ -31,8 +31,8 @@ _ENDPOINT = (
 _LINK_SECONDS = "How long a download link lives, in seconds; 0 for no links."
 _SIGNED_IN_LINKS = (
     "Whether a link opens only for the user who ran the export, signed in to the console, in place of one "
-    "that anyone holding it may use. A script that fetches the URL of `qod export link` stops working: "
-    "move it to `qod export download` first."
+    "that anyone holding it may use; not with a --link-seconds above 0. A script that fetches the URL of "
+    "`qod export link` stops working: move it to `qod export download` first."
 )
 
 # For a write that tries the keys: the manager makes three calls on the store, each ended after 5
@@ -130,7 +130,10 @@ def add(
         None, "--max-bytes", help="The largest file, in bytes; the manager's own limit by default."
     ),
     link_seconds: int = typer.Option(
-        None, "--link-seconds", help=f"{_LINK_SECONDS} By default 900, or the manager's maximum when lower."
+        None,
+        "--link-seconds",
+        help=f"{_LINK_SECONDS} By default 900, or the manager's maximum when lower; 0 with "
+        "--signed-in-links.",
     ),
     signed_in_links: bool = typer.Option(
         None, "--signed-in-links/--no-signed-in-links", help=_SIGNED_IN_LINKS
