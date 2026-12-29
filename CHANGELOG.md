@@ -78,6 +78,12 @@
   cut. From about 10,000 rows, most queries ended in a network error, and this error could hide a
   refusal. On macOS 26 the others are tried again, and the query is only a little slower. The front
   door now asks for 1024. The system may allow fewer (#615).
+- **A filtered REST read no longer blames the filter when the node fails.** On `/data/v1`, a node
+  that ran out of memory or temp space answered `400 invalid_filter` if the request had a filter.
+  So did a view whose own data does not convert, such as a cast of a column that holds `n/a`. Both
+  now answer `502 upstream_error`, as they do without a filter. A value the column's type rejects is
+  still a 400. So is an `eq`, `neq` or `in` on a text column of such a view, as the edge cannot tell
+  there whether the filter or the data is wrong.
 
 ## 0.20.0
 
