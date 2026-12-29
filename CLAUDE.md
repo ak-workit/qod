@@ -618,8 +618,11 @@ can name any table.
 grant check, and the plan of a `CREATE VIEW` holds nothing of that query. So for a non-superuser
 `Walker::ViewQuery` binds the query itself and describes what it reads (tables with their columns,
 functions, files): creating a view, a temporary one included, needs what running its query needs.
-It binds whatever DuckDB did, as DuckDB skips it for `WITH (DEFER_BINDING)` and for `IF NOT EXISTS`
-over an existing view; a query that does not bind is refused. Before that `QualifyViewTables`
+One exception: a query that calls a listing function (`duckdb_tables()` and the like) or reads a
+filtered `information_schema` view can run, filtered by the gateway, but a view over it is refused
+(`RefuseUnfilteredListing`, `BuiltInView`), since the gateway never rewrites a stored query.
+`ViewQuery` binds whatever DuckDB did, as DuckDB skips it for `WITH (DEFER_BINDING)` and for `IF NOT
+EXISTS` over an existing view; a query that does not bind is refused. Before that `QualifyViewTables`
 writes each table's schema into the stored query (its catalog too when it is not the view's own),
 as DuckDB resolves a bare name again at each bind and would move to another table once this one is
 dropped. A bare name in a `query()` / `query_table()` literal or under an `AT` clause is refused

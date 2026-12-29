@@ -130,7 +130,8 @@
   the same query themselves and get the rows they are granted. In a DuckDB file database, a superuser
   can also make it a secure view, if everyone who can read it may see every row. DuckLake has no
   secure views. Creating such a view, or one over `information_schema`, is refused as well: have a
-  superuser run any job that does.
+  superuser run any job that does. A write that fires a trigger whose body calls one of these
+  functions is refused too: rewrite the trigger.
 
 ## 0.20.0
 
