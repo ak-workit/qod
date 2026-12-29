@@ -79,9 +79,13 @@ object RestSql:
       s" WHERE ${named(catalog, schema, name)} AND COLUMN_COMMENT IS NOT NULL" +
       " ORDER BY ordinal_position"
 
+  /** The `lower()` test adds nothing to [[sameName]], but it is the one DuckDB applies while it
+    * lists: without it, the columns listing binds every view of a DuckLake catalog, opening the
+    * files each one reads.
+    */
   private def named(catalog: String, schema: String, name: String): String =
     s"table_catalog = ${lit(catalog)} AND ${sameName("table_schema", schema)}" +
-      s" AND ${sameName("table_name", name)}"
+      s" AND ${sameName("table_name", name)} AND lower(table_name) = lower(${lit(name)})"
 
   /** [[IdentifierFold]] in SQL: ASCII letters alone fold. `lower()` folds the accented ones too,
     * and a schema can hold both `"Clés"` and `"clÉs"`.

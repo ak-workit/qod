@@ -164,7 +164,7 @@ class RestSqlSpec extends AnyFlatSpec with Matchers:
   "tableEntry and columnComments" should
     "match one object by name, case-insensitively, with values only as literals" in {
       val named = s" WHERE table_catalog = 'db' AND ${folded("table_schema")} = 's''x'" +
-        s" AND ${folded("table_name")} = 'order-items'"
+        s" AND ${folded("table_name")} = 'order-items' AND lower(table_name) = lower('Order-Items')"
       RestSql.tableEntry("db", "s'x", "Order-Items") shouldBe
         s"SELECT table_type, left(TABLE_COMMENT, 4097) FROM information_schema.tables$named LIMIT 1"
       RestSql.columnComments("db", "s'x", "Order-Items") shouldBe
@@ -191,6 +191,21 @@ class RestSqlSpec extends AnyFlatSpec with Matchers:
           second(RestSql.columnComments("memory", "MAIN", asked)) shouldBe List(comment)
         }
       }
+    }
+  }
+
+  "the column comments" should "be looked up by name inside the listing, so no other view is bound" in {
+    // DuckDB binds a DuckLake view, its files included, for each view whose columns it lists.
+    Class.forName("org.duckdb.DuckDBDriver")
+    Using.resource(DriverManager.getConnection("jdbc:duckdb:")) { conn =>
+      val sql  = RestSql.columnComments("memory", "main", "Orders")
+      val plan =
+        Using.resource(conn.createStatement().executeQuery(s"EXPLAIN (FORMAT json) $sql")) { rs =>
+          rs.next()
+          rs.getString(2)
+        }
+      val listing = plan.split("\"name\"").find(_.contains("DUCKDB_COLUMNS")).getOrElse(plan)
+      listing should include("lower(table_name) = 'orders'")
     }
   }
 
