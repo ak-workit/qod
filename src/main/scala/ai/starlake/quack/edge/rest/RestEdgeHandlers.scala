@@ -258,7 +258,7 @@ final class RestEdgeHandlers(
             enc      <- execute(
               t.copy(caller = pinnedCaller),
               sql,
-              dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
+              dataFailure(req.requestId, unchecked = rq.filters.exists(valueCheckedByNode)),
               req
             )(encoding(req.requestId, f, limit, deadline))
             _     <- io(pageBudget.settle(req.requestId, enc.bytes.capacity.toLong))
@@ -701,22 +701,37 @@ final class RestEdgeHandlers(
     case other => common(rid, other)
 
   /** The data statement, after a probe that saw the object: a denial is an `acl_denied` whose
-    * reason (it may name columns or tables) is logged, not returned. A statement the node refuses
-    * as invalid (`BadRequest`: a conversion error) while it carries filters is a filter value the
-    * column's real type rejects, which the probe's Arrow type could not show (a UUID or JSON column
-    * arrives as VARCHAR): a 400, not an upstream failure.
+    * reason (it may name columns or tables) is logged, not returned. A conversion error while the
+    * statement carries a filter value the edge could not check (`unchecked`,
+    * [[valueCheckedByNode]]) is a value the column's real type rejects: a 400, not an upstream
+    * failure. With no such value it comes from the data, such as a view that casts a column. The
+    * router answers `BadRequest` for any other node error too, such as out of memory: that one is
+    * not the filter's fault.
     */
-  private def dataFailure(rid: String, filtered: Boolean)(f: RouterFailure): RestError = f match
+  private def dataFailure(rid: String, unchecked: Boolean)(f: RouterFailure): RestError = f match
     case RouterFailure.AccessDenied(reason, _) =>
       logger.info(s"rest [$rid] data statement denied")
       logger.debug(s"rest [$rid] data statement denied: $reason")
       RestError.AclDenied("access denied")
-    case RouterFailure.NotFound(_)               => RestError.NotFound
-    case RouterFailure.BadRequest(r) if filtered =>
+    case RouterFailure.NotFound(_) => RestError.NotFound
+    case RouterFailure.BadRequest(r) if unchecked && r.contains("Conversion Error: ") =>
       logger.info(s"rest [$rid] data statement refused by the node as invalid")
       logger.debug(s"rest [$rid] data statement refused by the node: $r")
       RestError.InvalidFilter("a filter value does not convert to its column's type")
     case other => common(rid, other)
+
+  /** Whether a bad value of `f` shows only on the node, past [[RestResolver.checkValue]]: a text
+    * column may be a UUID or JSON (the probe's Arrow type is VARCHAR for each), which `eq`, `neq`
+    * and `in` compare bare, and TIMESTAMP_NS holds the years 1677 to 2262 only. DuckDB converts
+    * every value the edge lets through for the other types.
+    */
+  private def valueCheckedByNode(f: ResolvedFilter): Boolean =
+    val nanos = f.column.kind == ColumnKind.Timestamp("TIMESTAMP_NS")
+    f.predicate match
+      case Predicate.Compare(Comparison.Eq | Comparison.Neq, _) | Predicate.Items(_) =>
+        nanos || f.column.kind == ColumnKind.Text
+      case Predicate.Compare(_, _) => nanos
+      case _                       => false
 
   private def common(rid: String, f: RouterFailure): RestError = f match
     // The router's hibernation hold expired, the same test MCP applies.

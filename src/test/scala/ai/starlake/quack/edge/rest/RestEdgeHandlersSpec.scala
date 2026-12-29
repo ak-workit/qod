@@ -196,7 +196,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     "pool_t"     -> "1::INTEGER AS id, 'x' AS pool",
     "tag_t"      -> "1::INTEGER AS id, 'x' AS \"asOfTag\"",
     "nested_t"   -> "1::INTEGER AS id, [1, 2] AS xs",
-    "limit_t"    -> "1::INTEGER AS id, 5 AS \"limit\""
+    "limit_t"    -> "1::INTEGER AS id, 5 AS \"limit\"",
+    "typed_t"    -> ("1::INTEGER AS id, 'x' AS txt, TIMESTAMP '2024-01-01' AS ts, " +
+      "TIMESTAMP_NS '2024-01-01' AS ns")
   )
 
   private def result(
@@ -1241,4 +1243,77 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     e._3.message should not include "not-a-uuid"
     // With no filter, the node's refusal is not the client's doing.
     errOf(rows(fixture(respond = Some(invalid)), "customer"))._1 shouldBe StatusCode.BadGateway
+  }
+
+  it should "be a 502 upstream_error when the error is not about a filter value" in {
+    def answer(error: String, query: String) =
+      val failing: AtomicInteger => Responder = closes =>
+        sql =>
+          if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+          else IO.pure(Left(RouterFailure.BadRequest(s"permanent failure: $error")))
+      errOf(rows(fixture(respond = Some(failing)), "customer", query))
+    List(
+      "Out of Memory Error: failed to offload data block of size 96.0 KiB (9.5 MiB/9.5 MiB used).",
+      "IO Error: Could not read from file",
+      "Invalid Input Error: Authorization callback failed: Out of Memory Error: failed to offload"
+    ).foreach { error =>
+      withClue(error) {
+        val filtered = answer(error, "c_email=eq.a")
+        (filtered._1, filtered._3.error) shouldBe (StatusCode.BadGateway, "upstream_error")
+        filtered._3.message should not include "Error:"
+        answer(error, "")._3.error shouldBe "upstream_error"
+      }
+    }
+    // The router's prefix does not hide a conversion error.
+    answer(
+      "Conversion Error: Could not convert string 'x' to UUID",
+      "c_email=eq.x"
+    )._3.error shouldBe
+      "invalid_filter"
+  }
+
+  it should "be a 502 when the edge had checked every filter value itself, as with a view whose own data does not convert" in {
+    def answer(query: String) =
+      val failing: AtomicInteger => Responder = closes =>
+        sql =>
+          if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+          else
+            IO.pure(
+              Left(
+                RouterFailure.BadRequest(
+                  "permanent failure: Conversion Error: Could not convert string 'n/a' to INT32"
+                )
+              )
+            )
+      errOf(rows(fixture(respond = Some(failing)), "typed_t", query))
+    // An integer or a timestamp is checked before the statement is sent, and a pattern, a range or
+    // a null test on a text column compares text: none of them can fail to convert on the node.
+    List(
+      "id=gte.0",
+      "id=in.(1,2)",
+      "ts=gt.2024-01-01T00:00:00",
+      "txt=like.x*",
+      "txt=gt.x",
+      "txt=not.is.null"
+    ).foreach { query =>
+      withClue(query) {
+        val e = answer(query)
+        (e._1, e._3.error) shouldBe (StatusCode.BadGateway, "upstream_error")
+      }
+    }
+    // A text column may be a UUID, and TIMESTAMP_NS holds fewer years than the edge's check allows.
+    List(
+      "txt=eq.x",
+      "txt=not.eq.x",
+      "txt=neq.x",
+      "txt=in.(x,y)",
+      "ns=gt.9999-01-01T00:00:00",
+      "ns=in.(9999-01-01T00:00:00)",
+      "id=gte.0&txt=eq.x"
+    ).foreach { query =>
+      withClue(query) {
+        val e = answer(query)
+        (e._1, e._3.error) shouldBe (StatusCode.BadRequest, "invalid_filter")
+      }
+    }
   }
