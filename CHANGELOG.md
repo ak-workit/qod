@@ -66,10 +66,11 @@
   `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field
   and what it expected. This applies to Iceberg, Postgres and MySQL sources, over REST and in a
   manifest.
-- **Large results no longer fail through the Quack front door of a manager on macOS.** A DuckDB
-  client opens many connections at once to fetch a result, and the front door let only 50 wait: from
-  about 10,000 rows, most queries ended in a network error, and a refusal could be hidden by one. It
-  now asks for 1024, or as many as the system allows (#615).
+- **The Quack front door lets more connections wait.** A DuckDB client opens many connections at
+  once to fetch a large result, and the front door let only 50 wait. On macOS 14.5 the others were
+  cut. From about 10,000 rows, most queries ended in a network error, and this error could hide a
+  refusal. On macOS 26 the others are tried again, and the query is only a little slower. The front
+  door now asks for 1024. The system may allow fewer (#615).
 
 ## 0.20.0
 

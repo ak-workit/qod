@@ -182,8 +182,8 @@ object QuackFrontDoorServer:
 
   /** How many connections may wait to be accepted; the system caps it (`kern.ipc.somaxconn` on
     * macOS, 128; `net.core.somaxconn` on Linux). Java's default is 50, and a DuckDB client fetching
-    * a large result on 16 cores opened 53 at once: on macOS some failed, and the query with them
-    * (#615).
+    * a large result on 16 cores opened 53 at once: on macOS 14.5 some failed, and the query with
+    * them (#615).
     */
   val ListenBacklog: Int = 1024
 
