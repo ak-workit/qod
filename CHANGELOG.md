@@ -90,6 +90,16 @@
   The control plane now records the import, and later starts leave it alone. To apply a changed
   file, use `qod manifest import`. A control plane set up by an earlier release has no such record:
   while it holds no tenants, its first start on this release imports the file one last time.
+- **MCP's `run_sql` answers dates, enums and unsigned integers as their values.** Some types came
+  back as Arrow stores them, with no error: a `UINTEGER` of 4294967295 as `-1`, an ENUM as the
+  number of its label, a date as days since 1970, a time or a zoned timestamp as a count, a FLOAT
+  with extra digits, and a BLOB as a text that changed each time. They are now written as on the
+  REST data edge, dates and times in ISO-8601 and a BLOB in base64, inside lists and structs too. A
+  timestamp now always shows its seconds, and a HUGEINT inside a list or a struct is a text. The
+  console's table preview and data diff had the same problem. If you turn these numbers back into
+  dates yourself, stop doing it (#588).
+- **A `TIMESTAMP_S` of `infinity` no longer fails a request to the REST data edge** or a CSV export.
+  It is written as a date far away, as for the other timestamps.
 - **A refused federated source no longer shows its password.** With a `config` that cannot be read,
   the error quoted the value it stopped at: a password written there as a number, where a
   `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field

@@ -78,6 +78,9 @@ class RestResultEncoderSpec extends AnyFlatSpec with Matchers:
     one("TIMESTAMP '2024-01-01 10:00:00.5'") shouldBe "\"2024-01-01T10:00:00.5\""
     one("TIMESTAMP '1969-12-31 23:59:59.999999'") shouldBe "\"1969-12-31T23:59:59.999999\""
     one("'2024-01-01 10:00:00'::TIMESTAMP_S") shouldBe "\"2024-01-01T10:00:00\""
+    // Infinity is a date far away, in seconds too.
+    one("'infinity'::TIMESTAMP_S") shouldBe "\"+292278994-08-17T07:12:55.807\""
+    one("'-infinity'::TIMESTAMP_S") shouldBe "\"-292275055-05-16T16:47:04.192\""
     one("'2024-01-01 10:00:00.123'::TIMESTAMP_MS") shouldBe "\"2024-01-01T10:00:00.123\""
     one("'2024-01-01 10:00:00.123456789'::TIMESTAMP_NS") shouldBe
       "\"2024-01-01T10:00:00.123456789\""
