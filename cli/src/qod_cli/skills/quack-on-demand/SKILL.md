@@ -353,7 +353,7 @@ There is no static API key and no open mode: every non-public `/api/...` call ne
 
 ### Regular-user login (profile only)
 
-The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant` (the blank/system login and OIDC SSO still require an admin grant). The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs, its own query exports (see "Query exports") and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
+The admin UI isn't admin-exclusive: a tenant-scoped `kind=user` principal can log in too, with the same `/api/auth/login` call plus a `tenant`, or through the tenant's own SSO at `/ui/?tenant=<tenant>` when the tenant signs in that way (the blank/system login, by password or SSO, still requires an admin grant). Either way the user needs a QoD user in that tenant, and what the identity provider says of their role grants nothing. The resulting session is demoted to a fixed allowlist - `whoami`, `logout`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`, its own PATs, its own query exports (see "Query exports") and the branch routes (see "Branches") - and gets `403 admin_required` on everything else; the UI lands such a session straight on `/profile` (change own password; view own usage + recent statements).
 
 ```bash
 # Log in as a regular tenant user (demo credentials from the bootstrap manifest)
