@@ -2,7 +2,7 @@
 a person reads, and that a destination's secret is taken from stdin or a prompt and shown nowhere."""
 
 import json
-import os
+import re
 from pathlib import Path
 
 import httpx
@@ -734,19 +734,58 @@ def test_download_to_a_folder_that_is_not_there_asks_for_no_link(runner, folder)
     assert _names(folder) == ["mine"]
 
 
+class _Meanwhile(httpx.SyncByteStream):
+    """The file, with `run` between its first bytes and the rest."""
+
+    def __init__(self, run):
+        self.run = run
+
+    def __iter__(self):
+        yield CONTENT[:2]
+        self.run()
+        yield CONTENT[2:]
+
+
 @respx.mock
-def test_download_leaves_a_partial_file_it_could_not_open(runner, folder):
+def test_two_downloads_to_one_file_at_once_leave_one_of_them_whole(runner, folder):
+    other = b"y\r\n" + b"2\r\n" * 9
+    ended = []
+
+    def second():
+        _succeeded(len(other))
+        respx.get(STORE).mock(return_value=httpx.Response(200, content=other))
+        ended.append(runner.invoke(app, ["export", "download", ID, "--out", "latest.csv"]))
+        assert (folder / "latest.csv").read_bytes() == other
+
+    _succeeded()
+    respx.get(STORE).mock(return_value=httpx.Response(200, stream=_Meanwhile(second)))
+    ended.append(runner.invoke(app, ["export", "download", ID, "--out", "latest.csv"]))
+    assert [result.exit_code for result in ended] == [0, 0], [result.output for result in ended]
+    # The last to end is the one that stays.
+    assert (folder / "latest.csv").read_bytes() == CONTENT
+    assert _names(folder) == ["latest.csv"]
+
+
+@respx.mock
+def test_download_touches_no_file_but_its_own(runner, folder, monkeypatch):
     opened = _succeeded()
-    partial = folder / "x.csv.partial"
-    partial.write_bytes(b"mine")
-    partial.chmod(0o400)
-    if os.access(partial, os.W_OK):
-        pytest.skip("this user writes read-only files")
+    respx.get(STORE).mock(return_value=httpx.Response(200, content=CONTENT))
+    monkeypatch.setattr("qod_cli.commands.export.token_hex", lambda _: "0a1b2c3d")
+    (folder / "x.csv.partial").write_bytes(b"mine")
+    # The name this run picks, held by another.
+    taken = folder / "x.csv.0a1b2c3d.partial"
+    taken.write_bytes(b"theirs")
     result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
     assert result.exit_code == 1, result.output
-    assert "cannot write x.csv: Permission denied" in result.stderr
-    assert partial.read_bytes() == b"mine" and _names(folder) == ["x.csv.partial"]
-    assert not opened.called
+    assert "cannot write x.csv: File exists" in result.stderr
+    assert taken.read_bytes() == b"theirs" and not opened.called
+
+    taken.unlink()
+    result = runner.invoke(app, ["export", "download", ID, "--out", "x.csv"])
+    assert result.exit_code == 0, result.output
+    assert (folder / "x.csv").read_bytes() == CONTENT
+    assert (folder / "x.csv.partial").read_bytes() == b"mine"
+    assert _names(folder) == ["x.csv", "x.csv.partial"]
 
 
 @respx.mock
@@ -755,6 +794,7 @@ def test_download_names_the_partial_file_it_cannot_remove(runner, folder, monkey
         raise PermissionError(13, "held by another program", str(path))
 
     monkeypatch.setattr(Path, "unlink", held)
+    left_before = set()
     for answer, said, code in [
         (httpx.Response(403, text=f"<Error>{SIGNED}</Error>"), "HTTP 403: nothing was saved", 1),
         (httpx.Response(200, stream=_Cut(KeyboardInterrupt())), "stopped: nothing was saved", 130),
@@ -765,9 +805,11 @@ def test_download_names_the_partial_file_it_cannot_remove(runner, folder, monkey
         assert result.exit_code == code, result.output
         first, second = result.stderr.splitlines()[-2:]
         assert said in first
-        assert second == "x.csv.partial is still there, remove it: held by another program"
+        [left] = set(_names(folder)) - left_before
+        left_before.add(left)
+        assert re.fullmatch(r"x\.csv\.[0-9a-f]{8}\.partial", left)
+        assert second == f"{left} is still there, remove it: held by another program"
         assert result.stdout == "" and "X-Amz-Signature" not in result.output
-        assert _names(folder) == ["x.csv.partial"]
 
 
 @respx.mock

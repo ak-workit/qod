@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from secrets import token_hex
 from typing import BinaryIO, NoReturn
 
 import httpx
@@ -282,12 +283,13 @@ def download(
     target = out if out is not None else Path(job["location"].rsplit("/", 1)[-1])
     if out is None and target.exists():
         _stop(f"{target} exists already: name the file to write with --out")
-    partial = target.with_name(f"{target.name}.partial")
+    # A name of this run's own: two runs that write to one target would otherwise share the file.
+    partial = target.with_name(f"{target.name}.{token_hex(4)}.partial")
     try:
-        file = partial.open("wb")
+        file = partial.open("xb")
     except OSError as exc:
         _stop(f"cannot write {target}: {exc.strerror}")
-    # From here on the partial file is this run's own, to remove however the run ends.
+    # From here on the partial file is there, to remove however the run ends.
     try:
         with file:
             opened = call(ctx, "POST", "/api/export/open", body={"id": export_id}, quiet=True)
