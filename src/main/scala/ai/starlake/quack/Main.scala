@@ -2591,7 +2591,11 @@ object Main extends IOApp with LazyLogging:
           maxBytes = mgrCfg.queryExport.maxBytes,
           maxLinkSec = mgrCfg.queryExport.maxLinkSec,
           managedBucket =
-            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket)
+            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket),
+          publicAddress = ai.starlake.quack.ondemand.exports.ExportDestinationRules.publicAddress(
+            mgrCfg.publicBaseUrl,
+            mgrCfg.auth.management.publicBaseUrl
+          )
         ),
         audit = auditRecorder,
         // Wired like `poolActivity.sink`, for the same reason.

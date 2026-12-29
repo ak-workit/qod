@@ -39,6 +39,24 @@
   files. Each copy starts with a control plane of its own, built from one bootstrap file, so Cloud Run
   can run several at once and the same access token works on all of them. Data, users and tokens change
   with a new deploy.
+- **An export's link can need its owner's sign-in** (#592). With `--signed-in-links` on a destination
+  (`signedInLinks` on REST, a choice in the console's form), `qod export link` and an agent's
+  `get_export` give the address of a console page instead of a URL that works for anyone. The user who
+  ran the export signs in there and downloads the file, for 30 days after the export ended, while the
+  file is still in the bucket. Nobody else can, administrators included. It is off by default, and a
+  destination gives one kind of link: turn it on and `linkSeconds` becomes 0. The manager must know its
+  public address (`QOD_PUBLIC_BASE_URL`, or `QOD_MGMT_PUBLIC_BASE_URL` when that one is empty), and
+  `QOD_EXPORT_MAX_LINK_SEC` must not be 0. The file still comes straight from the bucket, which the
+  user's browser must reach. Upgrade every manager replica before you turn it on: an older one ignores
+  the option and still answers that the change was made.
+- **`qod export download` saves an export's file from the command line**, with either kind of link and
+  with a sign-in or an access token (`POST /api/export/open` on REST). A script that fetches the URL of
+  `qod export link` must move to it before you turn sign-ins on for its destination: after that, the
+  URL answers a web page with status 200.
+- **The audit log says who asked for an export's file.** Each download from the console, and each
+  `qod export download`, writes an `export.open` row. It does not say that the file arrived: the
+  bucket's access logs do. A link from `qod export link` or `get_export` on a destination with links
+  that anyone may use writes none.
 
 ### Changed
 
@@ -57,6 +75,10 @@
   plane that already has tenants starts as before, and no longer opens the file. A blank value
   counts as unset. With `QOD_REQUIRE_ENCRYPTION=true` the demo manifest is refused, so asking for
   the demo data now stops the start.
+- **Download in the console signs a link of a minute at most**, in place of the destination's
+  `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
+  `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
+  one by one must publish that one too.
 
 ### Fixed
 
@@ -84,6 +106,9 @@
   now answer `502 upstream_error`, as they do without a filter. A value the column's type rejects is
   still a 400. So is an `eq`, `neq` or `in` on a text column of such a view, as the edge cannot tell
   there whether the filter or the data is wrong.
+- **An administrator whom an identity provider knows by another name can use their own exports.** When
+  QoD matched them by a verified email, they could not start an export or get the file of one they
+  had run, and their S3 credentials and connected apps answered that they had no user.
 
 ## 0.20.0
 

@@ -985,6 +985,7 @@ final class ManagerServer(
           ExportEndpoints.list.scoped(h.list(_, _)),
           ExportEndpoints.cancel.scoped(h.cancel(_, _)),
           ExportEndpoints.link.scoped(h.link(_, _)),
+          ExportEndpoints.open.scoped(h.open(_, _)),
           ExportEndpoints.destinations.serverLogic(h.destinations(_, _)),
           ExportEndpoints.tenantList.scoped(h.tenantList(_, _)),
           ExportEndpoints.tenantAdd.scoped(h.tenantAdd(_, _)),
@@ -1543,6 +1544,7 @@ object ManagerServer extends com.typesafe.scalalogging.LazyLogging:
     "/api/export/list",
     "/api/export/cancel",
     "/api/export/link",
+    "/api/export/open",
     "/api/export/destinations",
     // A user's own OAuth grants of MCP (issue #496): the handlers act on the caller's own row.
     "/api/profile/apps/list",
