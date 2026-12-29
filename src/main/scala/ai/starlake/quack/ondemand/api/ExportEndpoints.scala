@@ -237,7 +237,9 @@ object ExportEndpoints:
           "is. An empty `region`, `endpoint` or `urlStyle` clears it, and so does a `maxBytes` " +
           "of 0. " +
           "`signedInLinks` true makes the links need the exporting user's sign-in; set back to " +
-          "false it leaves no links, unless `linkSeconds` comes with it. " +
+          "false it leaves no links, unless `linkSeconds` comes with it. True goes with a " +
+          "`linkSeconds` of 0 or none: 400 invalid_link_seconds otherwise, and 400 " +
+          "signed_in_links_unavailable when the operator's settings allow no such link. " +
           "After any change, one that leaves every field as it was included, an export " +
           "still running there publishes nothing, unless it was already completing. 400 " +
           "secret_required: a change of the location, endpoint, region, URL style or " +

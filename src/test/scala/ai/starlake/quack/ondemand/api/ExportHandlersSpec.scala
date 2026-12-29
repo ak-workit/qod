@@ -521,6 +521,7 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     w.ids(narrow) shouldBe List(byToken)
     ok(w.get(narrow, byToken)).job.id shouldBe byToken
     ok(w.link(narrow, byToken)).url should include(w.exports.store.job(byToken).get.key)
+    ok(w.open(narrow, byToken)).url should include(w.exports.store.job(byToken).get.key)
     for id <- List(bySession, held) do
       code(w.get(narrow, id)) shouldBe ((404, "export_not_found"))
       code(w.link(narrow, id)) shouldBe ((404, "export_not_found"))
@@ -787,12 +788,16 @@ class ExportHandlersSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
   "an admin matched by email" should "export as their own user, and open what they exported" in {
     val w = world()
     ok(w.add("carol-tok"))
+    // Another user bears the session's own name: the account matched decides, never that name.
+    w.store.upsertUserWithHash(Some("acme"), "carol@corp.example", "x", "user", enabled = true)
     val id = w.published("sso-carol-tok")
     ok(w.get("sso-carol-tok", id)).job.user shouldBe "carol"
     w.ids("sso-carol-tok") shouldBe List(id)
     ok(w.open("sso-carol-tok", id)).url should endWith("&expires=60")
     // The same user, however they signed in.
+    val hers = w.published("carol-tok")
     ok(w.open("carol-tok", id)).url should endWith("&expires=60")
+    ok(w.open("sso-carol-tok", hers)).url should endWith("&expires=60")
     code(w.open("sso-carol-tok", w.published("alice-tok"))) shouldBe ((403, "owner_only"))
   }
 
