@@ -297,6 +297,8 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
           s"range($n - 500000) AS b",
       // A union nothing of its own: it is written as the member it holds.
       n => s"SELECT [union_value(n := i::INTEGER) FOR i IN range($n)] AS a",
+      // And what that member holds.
+      n => s"SELECT union_value(l := range($n)) AS a",
       // Every column of the row.
       n => s"SELECT range(200000) AS a, range($n - 200000) AS b, NULL::INTEGER[] AS c"
     )
@@ -352,6 +354,7 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
         "MAP {'k': range, 'z': NULL} AS m, " +
         "CASE WHEN range % 2 = 0 THEN union_value(n := range::INTEGER) " +
         "ELSE union_value(s := 'v,' || range) END::UNION(n INTEGER, s VARCHAR) AS u, " +
+        "union_value(l := [1.50::DECIMAL(10,2), NULL]) AS ul, " +
         "{'a': [1, NULL], 'b': 'x,y'} AS st, 'say \"hi\"' AS q, NULL::VARCHAR AS nul, " +
         "'' AS e, '=1+1' AS f FROM range(0, 3000)"
     val edge = Using.resource(TestArrow.readerFor(sql))(RestResultEncoder.csv(_, Int.MaxValue))

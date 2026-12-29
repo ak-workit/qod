@@ -116,6 +116,47 @@ class RestResultEncoderSpec extends AnyFlatSpec with Matchers:
     one("NULL::VARCHAR") shouldBe "null"
   }
 
+  it should "write the member a UNION holds as that type is written elsewhere (#583)" in {
+    one("union_value(s := 'x')") shouldBe "\"x\""
+    List(
+      "[1, 2]",
+      "{'k': 1}",
+      "MAP {'k': 1}",
+      "1.50::DECIMAL(10,2)",
+      "5::HUGEINT",
+      "[1, 2]::INTEGER[2]",
+      "'2024-01-01 12:00:00+02'::TIMESTAMPTZ",
+      "'b'::ENUM('a', 'b')",
+      "union_value(l := [1])",
+      "NULL::INTEGER[]"
+    ).foreach { value =>
+      withClue(s"$value: ") {
+        one(s"union_value(m := $value)") shouldBe one(value)
+        one(s"[union_value(m := $value)]") shouldBe s"[${one(value)}]"
+        one(s"{'z': union_value(m := $value)}") shouldBe s"{\"z\":${one(value)}}"
+      }
+    }
+    one("union_value(u := union_value(l := [1]))") shouldBe "[1]"
+    one("NULL::UNION(l INTEGER[], s VARCHAR)") shouldBe "null"
+  }
+
+  it should "read each row of a UNION column from its own member, across batches" in {
+    // Two members of one Arrow type, so that the type alone cannot tell them apart.
+    val u =
+      "CASE range % 4 WHEN 0 THEN union_value(a := [range]) WHEN 1 THEN union_value(b := [-range]) " +
+        "WHEN 2 THEN union_value(s := 'v' || range) END" +
+        "::UNION(a BIGINT[], b BIGINT[], s VARCHAR)"
+    val rows = (0 until 3000).map { i =>
+      i % 4 match
+        case 0 => s"[$i]"
+        case 1 => s"[-$i]"
+        case 2 => s"\"v$i\""
+        case _ => "null"
+    }
+    json(s"SELECT $u AS u FROM range(3000)", 3000).body shouldBe
+      rows.map(v => s"{\"u\":$v}").mkString("[", ",", "]")
+  }
+
   it should "produce a document circe parses back" in {
     val body = json("SELECT 1 AS a, 'x\ny' AS b, [1] AS c").body
     parseJson(body).map(_.asArray.map(_.size)) shouldBe Right(Some(1))
@@ -230,6 +271,8 @@ class RestResultEncoderSpec extends AnyFlatSpec with Matchers:
     least("SELECT 'abcdef'::ENUM('x', 'abcdef') AS a") shouldBe Vector(6L)
     least("SELECT list_resize(['abcdef'::ENUM('x', 'abcdef')], 10, 'abcdef') AS a") shouldBe
       Vector(text(List.fill(10)("\"abcdef\"").mkString("[", ",", "]")))
+    // a union what the member it holds takes
+    least("SELECT union_value(l := ['abc', 'de']) AS a") shouldBe Vector(text("[\"abc\",\"de\"]"))
     // nothing for a value CSV writes as nothing
     least("SELECT NULL::INTEGER[] AS a, NULL AS b, 1 AS c") shouldBe Vector(0L)
   }
@@ -239,6 +282,8 @@ class RestResultEncoderSpec extends AnyFlatSpec with Matchers:
       "SELECT list_resize([]::INTEGER[], range % 5, range::INTEGER) AS l, " +
         "[NULL, range % 2 = 0] AS b, {'x': range, 'long name': {'é': [range::VARCHAR]}} AS s, " +
         "MAP {range: [1.5], range + 1: NULL} AS m, union_value(n := range) AS u, " +
+        "CASE WHEN range % 2 = 0 THEN union_value(l := ['x' || range, NULL]) " +
+        "ELSE union_value(o := {'k': range}) END::UNION(l VARCHAR[], o STRUCT(k BIGINT)) AS ul, " +
         "(CASE WHEN range % 3 = 0 THEN 'aa' WHEN range % 3 = 1 THEN NULL ELSE '' END)" +
         "::ENUM('aa', '') AS e, [('aa')::ENUM('aa', ''), '', NULL] AS le, " +
         "[1, range]::BIGINT[2] AS f, row(range, NULL) AS r, [[], NULL, [NULL]] AS n, " +
