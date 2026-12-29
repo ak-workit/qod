@@ -47,7 +47,8 @@
   destination gives one kind of link: turn it on and `linkSeconds` becomes 0. The manager must know its
   public address (`QOD_PUBLIC_BASE_URL`, or `QOD_MGMT_PUBLIC_BASE_URL` when that one is empty), and
   `QOD_EXPORT_MAX_LINK_SEC` must not be 0. The file still comes straight from the bucket, which the
-  user's browser must reach.
+  user's browser must reach. Upgrade every manager replica before you turn it on: an older one ignores
+  the option and still answers that the change was made.
 - **`qod export download` saves an export's file from the command line**, with either kind of link and
   with a sign-in or an access token (`POST /api/export/open` on REST). A script that fetches the URL of
   `qod export link` must move to it before you turn sign-ins on for its destination: after that, the

@@ -199,7 +199,7 @@ describe('a new destination', () => {
     const none = addDestinationRequest('acme', { ...form, links: 'none', linkSeconds: '60' });
     expect([none.linkSeconds, none.signedInLinks]).toEqual([0, undefined]);
     const owner = addDestinationRequest('acme', { ...form, links: 'owner', linkSeconds: '60' });
-    expect([owner.linkSeconds, owner.signedInLinks]).toEqual([undefined, true]);
+    expect([owner.linkSeconds, owner.signedInLinks]).toEqual([0, true]);
   });
   it('is ready once it has a name, a folder and both keys', () => {
     expect(destinationReady(null, form)).toBe(true);
@@ -222,7 +222,7 @@ describe('an edit of a destination', () => {
     expect(kind({ ...dest, linkSeconds: 0 })).toEqual(['none', 'none', '']);
     expect(kind({ ...dest, linkSeconds: 0, signedInLinks: true })).toEqual(['owner', 'owner', '']);
   });
-  it('sends the kind of links it changes to, and no life beside a sign-in', () => {
+  it('sends the kind of links it changes to, and a life of 0 beside a sign-in', () => {
     const none = { ...dest, linkSeconds: 0 };
     const owner = { ...none, signedInLinks: true };
     const change = (d: ExportDestination, links: string, linkSeconds = destinationForm(d).linkSeconds) => {
@@ -230,8 +230,8 @@ describe('an edit of a destination', () => {
       return req && { signedInLinks: req.signedInLinks, linkSeconds: req.linkSeconds };
     };
     expect(change(dest, 'none')).toEqual({ signedInLinks: undefined, linkSeconds: 0 });
-    expect(change(dest, 'owner')).toEqual({ signedInLinks: true, linkSeconds: undefined });
-    expect(change(none, 'owner')).toEqual({ signedInLinks: true, linkSeconds: undefined });
+    expect(change(dest, 'owner', '60')).toEqual({ signedInLinks: true, linkSeconds: 0 });
+    expect(change(none, 'owner')).toEqual({ signedInLinks: true, linkSeconds: 0 });
     expect(change(none, 'anyone', '60')).toEqual({ signedInLinks: undefined, linkSeconds: 60 });
     expect(change(owner, 'none')).toEqual({ signedInLinks: false, linkSeconds: undefined });
     expect(change(owner, 'anyone', '60')).toEqual({ signedInLinks: false, linkSeconds: 60 });

@@ -848,6 +848,21 @@ def test_destination_add_sends_every_option_and_prompts_for_the_secret(runner):
 
 
 @respx.mock
+def test_destination_add_gives_no_life_of_its_own_to_links_that_need_a_sign_in(runner):
+    route = _route("/api/tenant/export-destination/add", _ok(_destination()))
+    for flags, sent in [
+        (["--signed-in-links"], (True, 0)),
+        (["--no-signed-in-links"], (False, None)),
+        # The manager's to refuse, and to say why.
+        (["--signed-in-links", "--link-seconds", "60"], (True, 60)),
+    ]:
+        result = runner.invoke(app, [*ADD, *flags, "--secret-stdin"], input=SECRET + "\n")
+        assert result.exit_code == 0, result.output
+        body = _sent(route)
+        assert (body["signedInLinks"], body.get("linkSeconds")) == sent
+
+
+@respx.mock
 def test_destination_add_needs_one_secret_source_and_no_blank(runner):
     route = _route("/api/tenant/export-destination/add", _ok(_destination()))
     for flags, typed, said in [
@@ -894,10 +909,16 @@ def test_destination_update_sends_only_what_changes(runner):
 @respx.mock
 def test_destination_update_turns_links_that_need_a_sign_in_on_and_off(runner):
     route = _route("/api/tenant/export-destination/update", _ok(_destination()))
-    for flag, sent in [("--signed-in-links", True), ("--no-signed-in-links", False)]:
-        result = runner.invoke(app, [*UPDATE, flag])
+    # Turned on, the life of the links goes to 0 with it: a manager that does not know the sign-in yet
+    # then gives no links, in place of ones that anyone may use.
+    for flags, sent in [
+        (["--signed-in-links"], {"signedInLinks": True, "linkSeconds": 0}),
+        (["--no-signed-in-links"], {"signedInLinks": False}),
+        (["--signed-in-links", "--link-seconds", "60"], {"signedInLinks": True, "linkSeconds": 60}),
+    ]:
+        result = runner.invoke(app, [*UPDATE, *flags])
         assert result.exit_code == 0, result.output
-        assert _sent(route) == {"tenant": "acme", "name": "finance", "signedInLinks": sent}
+        assert _sent(route) == {"tenant": "acme", "name": "finance", **sent}
 
 
 @respx.mock

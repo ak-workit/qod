@@ -203,6 +203,11 @@ export function destinationForm(d: ExportDestination): DestinationForm {
   };
 }
 
+/** What turns on links that need a sign-in. A manager of an earlier release ignores `signedInLinks`
+  * and answers 200 all the same: with the 0 it gives no links, where it would go on giving ones that
+  * anyone may use. */
+const SIGN_INS_ON = { signedInLinks: true, linkSeconds: 0 };
+
 /** The add request for `form`: the secret as typed, and a blank optional field left out, so that the
   * manager's own defaults apply (a link lifetime sent from here could pass its maximum). */
 export function addDestinationRequest(tenant: string, form: DestinationForm): ExportDestinationAddRequest {
@@ -217,7 +222,7 @@ export function addDestinationRequest(tenant: string, form: DestinationForm): Ex
   if (form.endpoint.trim() !== '') req.endpoint = form.endpoint.trim();
   if (form.urlStyle !== '') req.urlStyle = form.urlStyle;
   if (form.maxBytes.trim() !== '') req.maxBytes = Number(form.maxBytes);
-  if (form.links === 'owner') req.signedInLinks = true;
+  if (form.links === 'owner') Object.assign(req, SIGN_INS_ON);
   if (form.links === 'none') req.linkSeconds = 0;
   if (form.links === 'anyone' && form.linkSeconds.trim() !== '') req.linkSeconds = Number(form.linkSeconds);
   return req;
@@ -256,17 +261,17 @@ export function leavesFiles(before: ExportDestination, form: DestinationForm): b
     || host(form.endpoint) !== host(before.endpoint ?? '');
 }
 
-/** What an edit changes of the download links. The two kinds exclude each other, so no life goes with
-  * links that need a sign-in; the manager leaves none behind when they are turned off. */
+/** What an edit changes of the download links. The two kinds exclude each other; the manager leaves
+  * no life behind when links that need a sign-in are turned off. */
 function changedLinks(
   before: ExportDestination, form: DestinationForm,
 ): Pick<ExportDestinationUpdateRequest, 'signedInLinks' | 'linkSeconds'> {
-  const owner = form.links === 'owner';
+  if (form.links === 'owner') return before.signedInLinks ? {} : SIGN_INS_ON;
   const life = form.links === 'none' ? '0' : form.linkSeconds.trim();
   const stored = before.signedInLinks ? 0 : before.linkSeconds;
   return {
-    ...(owner !== before.signedInLinks && { signedInLinks: owner }),
-    ...(!owner && life !== '' && Number(life) !== stored && { linkSeconds: Number(life) }),
+    ...(before.signedInLinks && { signedInLinks: false }),
+    ...(life !== '' && Number(life) !== stored && { linkSeconds: Number(life) }),
   };
 }
 

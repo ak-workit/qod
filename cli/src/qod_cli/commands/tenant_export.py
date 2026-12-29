@@ -69,6 +69,13 @@ def _read_secret(stdin: bool, prompt: bool) -> str | None:
     return value
 
 
+def _link_life(signed_in_links: bool | None, link_seconds: int | None) -> int | None:
+    """The life of the links to send: 0 with --signed-in-links, unless one was given. A manager of an
+    earlier release ignores the sign-in and answers 200 all the same; with the 0 it gives no links,
+    where it would go on giving ones that anyone may use."""
+    return 0 if signed_in_links and link_seconds is None else link_seconds
+
+
 def _write(
     ctx: typer.Context, verb: str, tenant: str, name: str, timeout: httpx.Timeout | None = None, **given
 ) -> None:
@@ -157,7 +164,7 @@ def add(
         endpoint=endpoint,
         urlStyle=url_style,
         maxBytes=max_bytes,
-        linkSeconds=link_seconds,
+        linkSeconds=_link_life(signed_in_links, link_seconds),
         signedInLinks=signed_in_links,
     )
 
@@ -211,7 +218,7 @@ def update(
         "endpoint": endpoint,
         "urlStyle": url_style,
         "maxBytes": max_bytes,
-        "linkSeconds": link_seconds,
+        "linkSeconds": _link_life(signed_in_links, link_seconds),
         "signedInLinks": signed_in_links,
     }
     # The manager takes an update with nothing to change for a change, and ends the exports there.

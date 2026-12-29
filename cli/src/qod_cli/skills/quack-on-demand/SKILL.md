@@ -1226,6 +1226,10 @@ downloads the file, for 30 days after it ended. A destination gives this kind or
 use, never both: turning it on sets `linkSeconds` to 0, and turning it off (`--no-signed-in-links`)
 leaves no links until `--link-seconds` is given.
 
+- **Turn it on once every manager replica runs 0.20.1 or later.** An earlier one ignores the option
+  and still answers that the change was made. The destination is then left without links, or, after a
+  REST call that sent `signedInLinks` without `linkSeconds` 0, with links that work for anyone. Turn
+  it on again after the upgrade.
 - **Move scripts first.** A script that fetches the URL of `qod export link` gets a web page with
   status 200 once this is on, and may save it as its file. `qod export download` works before and
   after.
@@ -1274,6 +1278,9 @@ leaves no links until `--link-seconds` is given.
 | `409 signed_in_links_unavailable` | The destination's links need a sign-in, and the operator removed the public address or set `QOD_EXPORT_MAX_LINK_SEC` to 0. Without the address, `qod export download` and the console still work |
 | `503 store_failed` | The store did not say whether the file is there, or its client failed: try again, then check the destination's settings |
 | `409 export_not_published`, `403 owner_only`, `404 export_not_found` | The export has no file, is another user's, or is unknown to you |
+
+When the store itself answers 403 to a fresh download, check the manager's clock: one that is more
+than a minute slow signs a URL that has already expired.
 
 **When a destination is refused:**
 
