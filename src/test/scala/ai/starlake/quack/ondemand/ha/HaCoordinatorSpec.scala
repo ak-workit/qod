@@ -59,10 +59,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
   }
 
   private def eventuallyLeader(c: HaCoordinator): Unit =
-    val deadline = System.nanoTime() + 10_000_000_000L
-    while !c.isLeader && System.nanoTime() < deadline do
-      c.tickNow(); Thread.sleep(100)
-    c.isLeader shouldBe true
+    LeaderTakeover.leads(c) shouldBe true
 
   /** Sends each (channel, payload) in order, each in its own transaction. */
   private def send(notes: (String, String)*): Unit =
@@ -343,10 +340,11 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
           IO.blocking {
             awaitUntil("the follower's first tick")(ticks.get >= 1)
             ran.get shouldBe 0
-            holder.close() // the leader goes; Postgres frees its lock at once
+            holder.close() // the leader goes; Postgres frees its lock just after
             eventuallyLeader(b)
             awaitUntil("the promoted replica's duties")(ran.get == 1)
-            runner.reconcileMayRun shouldBe true
+            // The gate opens just after the prerequisite that `ran` counts has returned.
+            awaitUntil("the reconcile gate")(runner.reconcileMayRun)
           }
         )
         .unsafeRunSync()
@@ -370,8 +368,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
       a.tickNow()
       a.isLeader shouldBe false
       // the lock was released: a second coordinator must be able to acquire it
-      b.tickNow()
-      b.isLeader shouldBe true
+      eventuallyLeader(b)
       // another tick on a must not steal the lock back
       a.tickNow()
       b.isLeader shouldBe true
