@@ -581,6 +581,13 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     })
     ()
 
+  // Tokens are rows of PatStore's table, on Postgres only (ManifestTokensPostgresSpec): a test sets
+  // what an export reads.
+  @volatile var livePats: List[(PatRecord, String)]                               = Nil
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)]               = livePats
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared =
+    throw new UnsupportedOperationException("no token table in memory")
+
   def deleteUser(id: String): Unit =
     users.remove(id)
     workloadMappings.values.filter(_.userId == id).foreach(m => workloadMappings.remove(m.id))
@@ -1269,8 +1276,16 @@ class InMemoryControlPlaneStore extends ControlPlaneStore:
     */
   def atomically[A](f: => A): A = f
 
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
-    synchronized(Option.when(tenants.isEmpty)(f))
+  private var bootstrapped = false
+
+  def awaitsBootstrap(): Boolean = synchronized(tenants.isEmpty && !bootstrapped)
+
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    synchronized(Option.when(awaitsBootstrap()) {
+      val done = f
+      bootstrapped = true
+      done
+    })
 
   // A semaphore, not a lock: the holder may release it from another thread (an IO Resource).
   private val pinLocks = TrieMap.empty[(String, String), java.util.concurrent.Semaphore]

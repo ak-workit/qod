@@ -1135,10 +1135,11 @@ default: `quack-on-demand.queryExport`, `QOD_EXPORT_*`, checked by `BootPrefligh
 jobs stay readable, destinations manageable, and the sweep runs. Surfaces: REST `/api/export/*`
 (`ExportHandlers`; on the profile allowlist, and open to a token with an `RO` ceiling, an export
 being one SELECT) and `/api/tenant/export-destination/*` (`TenantScopeCheck`), MCP `export_query`,
-`get_export` (which carries the link), `list_exports`, `cancel_export`, `list_export_destinations`,
-the CLI's `qod export` and `qod tenant export-destination`, the console's Profile > Exports and
-Tenant > Export destinations. No MCP tool writes a destination, so its keys never pass through an
-agent (`McpCoverageSpec` exclusion).
+`get_export` (which carries `link`'s answer, never `open`'s: where links need a sign-in, an agent must
+hold no URL of the file), `list_exports`, `cancel_export`, `list_export_destinations`, the CLI's
+`qod export` and `qod tenant export-destination`, the console's Profile > Exports and Tenant > Export
+destinations. No MCP tool writes a destination, so its keys never pass through an agent
+(`McpCoverageSpec` exclusion).
 
 **One statement, run as its caller.** `ExportService.submit` runs the statement through the routed
 executor `run_sql` uses, with `source` and `edge` `export` and `superuserAdmissible = false`, so the
@@ -1222,8 +1223,23 @@ proved by a one byte upload that is then aborted. Every update moves `updated_at
 checks compare, so any update, one that changes nothing included, ends the exports running there. A
 link is presigned with the destination's current keys, and only once a look with those keys found
 the file: a missing one is `file_gone`, a refused look `file_unreadable`. A refusal quotes the
-store's HTTP status and nothing else it said. Audit: `export.start|finish|fail` in the family
+store's HTTP status and nothing else it said. Audit: `export.start|finish|fail|open` in the family
 `data-export`, and `tenant.export-destination.add|update|remove`; no row holds a link.
+
+**Links that need a sign-in** (issue 592; design:
+docs/superpowers/specs/2026-12-29-export-signed-in-link-design.md). `signedInLinks` on a destination
+(Liquibase `0079`) makes `link` answer the console's page of the export
+(`ExportDestinationRules.consoleLink`, `/ui/exports/<id>?tenant=<tenant>`) in place of a presigned URL.
+It excludes `linkSeconds`, stored 0 beside it, and a row an older replica wrote with both counts as 0
+(`linkSecondsNow`): `link` must never answer a URL anyone may use for such a row.
+`POST /api/export/open` is what hands the file out, to its owner alone (`ExportService.open`): it signs
+for `openSecondsNow`, 60 s at most with either kind of link (`links_off` with none), and writes the
+`export.open` row, uncancelable, under the token that asked, not the job's. The console's Download, the
+page (`ExportFile.tsx`, on a click alone, so a browser that restores its tabs downloads nothing) and
+`qod export download` all go through it, and no MCP tool does. The address is `QOD_PUBLIC_BASE_URL`,
+else `QOD_MGMT_PUBLIC_BASE_URL`; without one the setting is refused, a stored one stays, `link` answers
+`409 signed_in_links_unavailable` and `open` goes on. With `QOD_EXPORT_MAX_LINK_SEC` at 0 the setting is
+refused too, and both answer that 409.
 
 ### Encryption at rest (create-time, per tenant-db)
 
@@ -2031,10 +2047,16 @@ while this replica leads and its current term's prerequisites have not completed
 `qod_ha_leader_term` (this replica's own term, 0 while it follows, 1 on a single manager; not
 comparable across replicas). A single manager still runs the duties before it serves, and a step
 that fails there fails its boot (its log line still reads `retried next tick`).
+A bootstrap manifest that cannot be loaded into a control plane it may still set up fails its duty
+(`DemoBootstrapHook.BootstrapFailed`, #607): a single manager does not start, an HA one retries each
+tick. The file holds passwords and the message is logged, so the message gives a line and column or a
+field path in place of the YAML parser's and the decoder's own texts, which quote the file; a refusal
+by `ManifestImporter` is logged as written, the names it quotes (a user, a role, a kind) included.
 The demo bootstrap (`QOD_BOOTSTRAP_YAML`) is one of the duties, so it also runs on promotion; it
-imports only inside `ControlPlaneStore.whenNoTenants`: a store that already holds a tenant is
-skipped without a lock; an empty-looking one is checked again and imported in one transaction that
-locks out tenant creation, so it never imports over tenants another replica creates meanwhile. That
+imports only inside `ControlPlaneStore.bootstrapOnce`: a store that holds a tenant, or a record of an
+earlier import (`qodstate_bootstrap`, Liquibase `0078`, written with the import, #610), is skipped
+without a lock; an empty-looking one is checked again and imported in one transaction that locks out
+tenant creation, so it never imports over tenants another replica creates meanwhile. That
 lock waits at most `DemoBootstrapHook.LockTimeout` (5 s, `lock_timeout`); past it the duty fails and
 the refresh tick logs it like any failed leader duty.
 Pool mutations serialize across replicas via per-pool advisory locks (`PoolLocker`; a single non-HA
@@ -2698,16 +2720,20 @@ is the credential; new must differ; clears the flag). The auth queries MUST proj
 `QOD_AUTH_DB_SYSTEM_QUERY` / `QOD_AUTH_DB_TENANT_QUERY` fails boot and every login.
 
 **Regular-user profile sessions.** The manager UI is not admin-exclusive: a tenant-scoped
-`kind=user` principal can log in through their tenant (the blank/system login, by password or
-system OIDC, serves only tenant-scoped admins, superusers and staff, and a tenant's OIDC SSO only
-its admins). `AuthHandlers.mintSessionFor` accepts a DB-mode `Tenant(t)` login from any
-principal holding a grant on `t`, not just an admin, and mints a non-admin, profile-only
-session (`LoginResponse.admin = false`). `ManagerServer.apiKeyGuard` demotes such sessions (and
+`kind=user` principal can log in through their tenant, by password or through the tenant's own
+OIDC SSO (the blank/system login, by password or system OIDC, serves only tenant-scoped admins,
+superusers and staff). `AuthHandlers.mintSessionFor` accepts a `Tenant(t)` login from any
+principal holding a row on `t`, not just an admin, and mints a non-admin, profile-only
+session (`LoginResponse.admin = false`), named by the row that matched and not by the token's user
+name (a verified email can match a row of another name), since the usage, statement and token routes find
+the caller by (`profile.tenant`, `profile.username`). An admin's session keeps the token's name, so those
+routes miss a row of another name; `ProfileCaller` (exports, S3 credentials, MCP's OAuth grants) reads the
+account the session stands on and finds it. `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
 `/api/auth/logout`, `/api/auth/refresh`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
 `/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, their own OAuth grants of MCP `/api/profile/apps/{list,revoke}`,
-their own query exports `/api/export/{start,get,list,cancel,link,destinations}`,
+their own query exports `/api/export/{start,get,list,cancel,link,open,destinations}`,
 and `/api/auth/sso/ticket` when the Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`

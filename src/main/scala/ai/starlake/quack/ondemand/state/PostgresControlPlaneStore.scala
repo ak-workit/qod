@@ -56,7 +56,8 @@ final class PostgresControlPlaneStore(
     jdbcUrl: String,
     user: String,
     password: String,
-    poolSize: Int = 20
+    poolSize: Int = 20,
+    patCeilingSec: Long = PatStore.NoCeiling
 ) extends ControlPlaneStore
     with FleetServerStore
     with LazyLogging:
@@ -90,11 +91,19 @@ final class PostgresControlPlaneStore(
   def atomically[A](f: => A): A =
     ControlPlaneTx.run(jdbcUrl, () => dataSource.getConnection)(f)
 
-  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and is held
-  // until the transaction ends; reads go on. Taken only while the store looks empty, so a populated
-  // store never waits behind a tenant write, and with lock_timeout, so the wait ends in an error.
-  def whenNoTenants[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
-    if listTenants().nonEmpty then None
+  def awaitsBootstrap(): Boolean =
+    listTenants().isEmpty && withConn { c =>
+      val st = c.createStatement()
+      try !st.executeQuery("SELECT 1 FROM qodstate_bootstrap LIMIT 1").next()
+      finally st.close()
+    }
+
+  // SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every tenant write takes, and with
+  // itself, and is held until the transaction ends; reads go on. Taken only while the store looks
+  // empty, so a populated store never waits behind a tenant write, and with lock_timeout, so the
+  // wait ends in an error.
+  def bootstrapOnce[A](lockTimeout: FiniteDuration)(f: => A): Option[A] =
+    if !awaitsBootstrap() then None
     else
       atomically {
         withConn { c =>
@@ -104,7 +113,15 @@ final class PostgresControlPlaneStore(
             st.execute("LOCK TABLE qodstate_tenant IN SHARE ROW EXCLUSIVE MODE")
           finally st.close()
         }
-        Option.when(listTenants().isEmpty)(f)
+        Option.when(awaitsBootstrap()) {
+          val done = f
+          withConn { c =>
+            val st = c.createStatement()
+            try st.execute("INSERT INTO qodstate_bootstrap (imported_at) VALUES (NOW())")
+            finally st.close()
+          }
+          done
+        }
       }
 
   // A session advisory lock on a connection of its own, opened outside the pool: a holder reads
@@ -258,6 +275,7 @@ final class PostgresControlPlaneStore(
     // tenant that still has tenant-dbs fails on their FK and rolls the users back with it.
     c.setAutoCommit(false)
     try
+      PatStore.retireDeadIn(c, "tenant", id, patCeilingSec)
       deleteById(c, "qodstate_user", "tenant", id)
       deleteById(c, "qodstate_tenant", "id", id)
       c.commit()
@@ -1286,8 +1304,10 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
-  def deleteUser(id: String): Unit =
-    withConn(c => deleteById(c, "qodstate_user", "id", id))
+  def deleteUser(id: String): Unit = withConn { c =>
+    PatStore.retireDeadIn(c, "id", id, patCeilingSec)
+    deleteById(c, "qodstate_user", "id", id)
+  }
 
   private def readRbacUser(rs: ResultSet): RbacUser =
     RbacUser(
@@ -1318,6 +1338,12 @@ final class PostgresControlPlaneStore(
       ()
     finally ps.close()
   }
+
+  def declarePat(userId: String, pat: DeclaredPat, ceilingSec: Long): PatDeclared =
+    withConn(PatStore.declareIn(_, userId, pat, ceilingSec))
+
+  def livePatsWithHash(ceilingSec: Long): List[(PatRecord, String)] =
+    withConn(PatStore.liveWithHashIn(_, ceilingSec))
 
   def setUserExternalId(id: String, externalId: Option[String]): Unit = withConn { c =>
     val ps = c.prepareStatement("UPDATE qodstate_user SET external_id = ? WHERE id = ?")
@@ -4410,7 +4436,8 @@ object PostgresControlPlaneStore:
 
   def fromDefaultMetastore(
       meta: Map[String, String],
-      tls: PgTls = PgTls.fromEnv()
+      tls: PgTls = PgTls.fromEnv(),
+      patCeilingSec: Long = PatStore.NoCeiling
   ): PostgresControlPlaneStore =
     def required(k: String): String =
       meta
@@ -4424,7 +4451,12 @@ object PostgresControlPlaneStore:
     val user = required("pgUser")
     val pass = required("pgPassword")
     val db   = required("dbName")
-    new PostgresControlPlaneStore(PgJdbcUrl.build(host, port, db, tls), user, pass)
+    new PostgresControlPlaneStore(
+      PgJdbcUrl.build(host, port, db, tls),
+      user,
+      pass,
+      patCeilingSec = patCeilingSec
+    )
 
   // ---------------- PoolCohort JSON ----------------
   // Stored as a JSON array in `qodstate_pool.cohorts`. We keep the on-disk

@@ -18,6 +18,97 @@
   such managers restart each other's nodes and queries fail, and the default log did not tell why.
   Each one now logs an ERROR when it finds that the other replaced its node. Nothing else changes:
   this set-up stays unsupported. It is not reported with `QOD_RECONCILE_INTERVAL_SEC=0`.
+- **A manifest can declare a user's personal access tokens.** `users[].tokens` takes a name, the
+  token's SHA-256 hash, an expiry and the scope fields of `qod auth pat create`. The same token then
+  works on every manager set up from that manifest. `qod manifest token` makes a token and prints it
+  with its hash; the manifest never holds the token. The owner's maximum lifetime counts from the
+  import. An import never brings back a token that was revoked on that control plane, and leaves one
+  already there as it is. A new control plane knows of no revocation, so take a revoked token out of
+  the manifest too. A token no longer in the manifest keeps working until it is revoked or expires.
+  An export leaves tokens out unless asked for them (`qod manifest export --with-tokens`,
+  `tokens=true` on REST), since they work wherever that file is imported. Even then it leaves out
+  tokens made from another token and those that never expire.
+- **`GET /ready/nodes` answers 503 while no pool can take a query.** `/ready` checks only Postgres,
+  so a load balancer kept sending callers to a manager whose nodes were all down. The new path also
+  needs one pool that can take a query: one with a node that queries can be routed to, a suspended
+  one, or one that just woke. Pools that are disabled or of size 0 are left out, and with no other
+  pool it answers 200. A node that dies is noticed at the next health check
+  (`QOD_HEALTH_CHECK_INTERVAL_SEC`, 5 s). `/ready` and `/health` do not change: keep start order,
+  rollouts and fleet heartbeats on `/ready`. The CLI has `qod ready --nodes`.
+- **QoD can serve a DuckDB file read-only on Cloud Run** (#596). `examples/cloud-run` holds the deploy
+  files. Each copy starts with a control plane of its own, built from one bootstrap file, so Cloud Run
+  can run several at once and the same access token works on all of them. Data, users and tokens change
+  with a new deploy.
+- **An export's link can need its owner's sign-in** (#592). With `--signed-in-links` on a destination
+  (`signedInLinks` on REST, a choice in the console's form), `qod export link` and an agent's
+  `get_export` give the address of a console page instead of a URL that works for anyone. The user who
+  ran the export signs in there and downloads the file, for 30 days after the export ended, while the
+  file is still in the bucket. Nobody else can, administrators included. It is off by default, and a
+  destination gives one kind of link: turn it on and `linkSeconds` becomes 0. The manager must know its
+  public address (`QOD_PUBLIC_BASE_URL`, or `QOD_MGMT_PUBLIC_BASE_URL` when that one is empty), and
+  `QOD_EXPORT_MAX_LINK_SEC` must not be 0. The file still comes straight from the bucket, which the
+  user's browser must reach. Upgrade every manager replica before you turn it on: an older one ignores
+  the option and still answers that the change was made.
+- **`qod export download` saves an export's file from the command line**, with either kind of link and
+  with a sign-in or an access token (`POST /api/export/open` on REST). A script that fetches the URL of
+  `qod export link` must move to it before you turn sign-ins on for its destination: after that, the
+  URL answers a web page with status 200.
+- **The audit log says who asked for an export's file.** Each download from the console, and each
+  `qod export download`, writes an `export.open` row. It does not say that the file arrived: the
+  bucket's access logs do. A link from `qod export link` or `get_export` on a destination with links
+  that anyone may use writes none.
+
+### Changed
+
+- **Regular users can sign in to the console through their tenant's SSO.** Only the tenant's admins
+  could, and such a tenant takes no password, so its other users had no way in. They now get what a
+  regular user gets with a password: Quick Connect and their own profile (access tokens, exports, S3
+  keys, usage), and no admin page. The user must exist in QoD in that tenant, and the role the
+  identity provider names still grants nothing. An access token made there keeps working after the
+  user leaves the identity provider: disable the QoD user too, or limit how long tokens live with
+  `qod tenant set-pat-max-ttl`.
+- **A `QOD_BOOTSTRAP_YAML` file that cannot be loaded stops the start.** The manager used to start
+  empty and answer `/ready` with 200, and the default log said nothing. While the control plane has
+  no tenants, a file that is missing, is not valid, is refused by the import or holds nothing (a
+  misspelt `tenants:`, for example) now ends a single manager with exit code 1, with the reason in
+  the log at ERROR. With HA on, the manager stays up and tries again at each refresh. A control
+  plane that already has tenants starts as before, and no longer opens the file. A blank value
+  counts as unset. With `QOD_REQUIRE_ENCRYPTION=true` the demo manifest is refused, so asking for
+  the demo data now stops the start.
+- **Download in the console signs a link of a minute at most**, in place of the destination's
+  `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
+  `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
+  one by one must publish that one too.
+
+### Fixed
+
+- **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
+  even with `QOD_TENANT_FILES_ROOT` set.
+- **A bootstrap file is imported once.** A file with only users left no tenant behind, so every
+  start imported it again: a changed password went back to the file's, and a superuser who was
+  disabled or deleted came back. The same happened to a whole file once every tenant was deleted.
+  The control plane now records the import, and later starts leave it alone. To apply a changed
+  file, use `qod manifest import`. A control plane set up by an earlier release has no such record:
+  while it holds no tenants, its first start on this release imports the file one last time.
+- **A refused federated source no longer shows its password.** With a `config` that cannot be read,
+  the error quoted the value it stopped at: a password written there as a number, where a
+  `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field
+  and what it expected. This applies to Iceberg, Postgres and MySQL sources, over REST and in a
+  manifest.
+- **The Quack front door lets more connections wait.** A DuckDB client opens many connections at
+  once to fetch a large result, and the front door let only 50 wait. On macOS 14.5 the others were
+  cut. From about 10,000 rows, most queries ended in a network error, and this error could hide a
+  refusal. On macOS 26 the others are tried again, and the query is only a little slower. The front
+  door now asks for 1024. The system may allow fewer (#615).
+- **A filtered REST read no longer blames the filter when the node fails.** On `/data/v1`, a node
+  that ran out of memory or temp space answered `400 invalid_filter` if the request had a filter.
+  So did a view whose own data does not convert, such as a cast of a column that holds `n/a`. Both
+  now answer `502 upstream_error`, as they do without a filter. A value the column's type rejects is
+  still a 400. So is an `eq`, `neq` or `in` on a text column of such a view, as the edge cannot tell
+  there whether the filter or the data is wrong.
+- **An administrator whom an identity provider knows by another name can use their own exports.** When
+  QoD matched them by a verified email, they could not start an export or get the file of one they
+  had run, and their S3 credentials and connected apps answered that they had no user.
 
 ### Security
 

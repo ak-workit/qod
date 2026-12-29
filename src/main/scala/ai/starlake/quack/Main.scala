@@ -757,7 +757,8 @@ object Main extends IOApp with LazyLogging:
     val store: PostgresControlPlaneStore =
       PostgresControlPlaneStore.fromDefaultMetastore(
         mgrCfg.defaultMetastore.asMap,
-        tls = PgTls.fromConfig(mgrCfg.defaultMetastore)
+        tls = PgTls.fromConfig(mgrCfg.defaultMetastore),
+        patCeilingSec = mgrCfg.pat.maxTtlSec
       )
     // After every module changelog (above) and before pool restore, which renders federated
     // sources: modules whose providers need stored state load it here (ManagerModule.prepare).
@@ -1127,8 +1128,13 @@ object Main extends IOApp with LazyLogging:
     def catalogReader(tenant: String, tenantDb: String): DuckLakeCatalogReader =
       catalogReaders.get(tenant, tenantDb)
 
-    val dbHealth = new CachedDbHealth(() => store.ping())
-    val health   = new HealthHandler(sup, () => dbHealth.healthy())
+    val dbHealth   = new CachedDbHealth(() => store.ping())
+    val nodesReady = new NodeReadiness(
+      sup,
+      tracker.snapshot,
+      scala.concurrent.duration.DurationLong(edgeCfg.resumeHoldTimeoutSec).seconds
+    )
+    val health = new HealthHandler(sup, () => dbHealth.healthy(), () => nodesReady.servesPool())
 
     val sessionTokens = new SessionTokenStore(
       secret = mgrCfg.auth.management.sessionJwtSecret,
@@ -2585,7 +2591,11 @@ object Main extends IOApp with LazyLogging:
           maxBytes = mgrCfg.queryExport.maxBytes,
           maxLinkSec = mgrCfg.queryExport.maxLinkSec,
           managedBucket =
-            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket)
+            Option.when(mgrCfg.managedObjectStore.enabled)(mgrCfg.managedObjectStore.bucket),
+          publicAddress = ai.starlake.quack.ondemand.exports.ExportDestinationRules.publicAddress(
+            mgrCfg.publicBaseUrl,
+            mgrCfg.auth.management.publicBaseUrl
+          )
         ),
         audit = auditRecorder,
         // Wired like `poolActivity.sink`, for the same reason.
@@ -3017,7 +3027,8 @@ object Main extends IOApp with LazyLogging:
       // coordinator, refresh and gated reconcile loops once the listeners are up.
       val haRuntime =
         val bootstrap = DemoBootstrapHook.run(
-          env = k => sys.env.get(k).orElse(sys.props.get(k)),
+          // A blank variable, as Docker Compose passes, does not hide the demo's property.
+          env = k => sys.env.get(k).filter(_.trim.nonEmpty).orElse(sys.props.get(k)),
           readFile = path =>
             if path.startsWith("classpath:") then
               val resource = path.stripPrefix("classpath:")
@@ -3039,7 +3050,9 @@ object Main extends IOApp with LazyLogging:
           ,
           store = store,
           fedStore = manifestFedStore,
-          requireEncryption = mgrCfg.requireEncryption
+          requireEncryption = mgrCfg.requireEncryption,
+          tenantFilesRoot = mgrCfg.tenantFiles.rootOpt,
+          patCeilingSec = mgrCfg.pat.maxTtlSec
         )
         haWiring.prepare(
           bootstrap = bootstrap,

@@ -693,7 +693,9 @@ object ManagerServerHarness:
         managedEnabled = managedStore.exists(_.enabled),
         requireEncryption = false
       )
-    val health = new HealthHandler(sup, () => true)
+    val nodesReady =
+      new NodeReadiness(sup, tracker.snapshot, scala.concurrent.duration.Duration.Zero)
+    val health = new HealthHandler(sup, () => true, () => nodesReady.servesPool())
 
     val tagHandlers = new TagHandlers(
       sup,
