@@ -273,6 +273,8 @@ class RestResultEncoderSpec extends AnyFlatSpec with Matchers:
       Vector(text(List.fill(10)("\"abcdef\"").mkString("[", ",", "]")))
     // a union what the member it holds takes
     least("SELECT union_value(l := ['abc', 'de']) AS a") shouldBe Vector(text("[\"abc\",\"de\"]"))
+    // the same for the floor, which an export's 16 MiB limit reads
+    floors("SELECT union_value(l := ['abc', 'de']) AS a") shouldBe Vector(5L)
     // nothing for a value CSV writes as nothing
     least("SELECT NULL::INTEGER[] AS a, NULL AS b, 1 AS c") shouldBe Vector(0L)
   }
