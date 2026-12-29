@@ -3572,11 +3572,20 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/schemas/tpch1/tables/orders/rows?l
   boundary once its body would pass `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` (16 MiB, at most
   64 MiB), also flagged `X-QoD-Truncated`. Pages in flight share a fifth of the manager's
   heap: past it a request waits up to its statement bound, then answers 503 `edge_busy`.
+  The tables listing has the same byte cap, budget and `X-QoD-Truncated`. A table detail reads
+  its column comments up to that cap (`X-QoD-Truncated` past it), and answers without them when
+  the budget has no room.
   At most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) edge requests are answered at once;
   past it a request answers 503 `edge_busy` at once.
 
 Things to know:
 
+- **Comments.** The tables listing and the table detail carry `comment`, the `COMMENT ON` text of a
+  table, view or column, at most 4096 characters (`commentTruncated` true when cut). It is null when
+  there is none, when the caller's column policy covers that column, for a member of an OPA
+  tenant who is not its admin, and in a detail read with `asOf`, `asOfTag` or `asOfTs`. CSV has the
+  same two columns at the end. If the comments cannot be read, the detail still answers, with null
+  ones.
 - **Same policy as every door.** Grants, pool permissions, row filters and column masks
   apply; masked columns look like ordinary columns. Statements carry origin `rest-data`
   and the token's id in audit and history (OPA sees `client.edge = "rest-data"`). An

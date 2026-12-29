@@ -132,7 +132,7 @@ object RestResultEncoder:
   /** The one buffer a page is encoded into. Its backing array is handed on as the body without a
     * copy ([[BodyBytes]]), which `ByteArrayOutputStream.toByteArray` would make.
     */
-  private final class Utf8Buffer extends ByteArrayOutputStream(8192):
+  private[rest] final class Utf8Buffer(size: Int = 8192) extends ByteArrayOutputStream(size):
     /** Appends the UTF-8 bytes of `text`; returns how many. */
     def append(text: String): Int = append(text.getBytes(UTF_8))
 

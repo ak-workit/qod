@@ -28,6 +28,13 @@
   An export leaves tokens out unless asked for them (`qod manifest export --with-tokens`,
   `tokens=true` on REST), since they work wherever that file is imported. Even then it leaves out
   tokens made from another token and those that never expire.
+- **The REST data edge shows comments.** The tables listing and the table detail under `/data/v1`
+  carry `comment` and `commentTruncated` for tables, views and columns, as MCP and the catalog
+  routes do. A column under the caller's column policy shows none, and neither does anything for a
+  member of an OPA tenant who is not its admin. The CSV of both answers has these two new columns at
+  the end. The tables listing now has the byte limit of a page of rows
+  (`QOD_DATA_EDGE_MAX_RESPONSE_BYTES`): past it the list is cut, with `X-QoD-Truncated: true`. It
+  can also answer 503 `edge_busy`, as `/rows` does.
 - **`GET /ready/nodes` answers 503 while no pool can take a query.** `/ready` checks only Postgres,
   so a load balancer kept sending callers to a manager whose nodes were all down. The new path also
   needs one pool that can take a query: one with a node that queries can be routed to, a suspended
