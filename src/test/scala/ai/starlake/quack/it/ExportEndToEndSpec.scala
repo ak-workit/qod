@@ -103,6 +103,7 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
           userS3Endpoints = weed.endpoint,
           stackPrefixes = List("acmeexportx"),
           extraManagerConfig = s"""sessionBrowserIdleSec = ${CookieLife.toSeconds}
+               |publicBaseUrl = "https://qod.example.com"
                |queryExport { enabled = true, maxLinkSec = 900, tempDir = "$temp" }""".stripMargin
         )
         stack.boot()
@@ -310,8 +311,11 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
     job
 
   private def download(job: Json, as: String = token.value): Array[Byte] =
-    val link = stack.post("/api/export/link", obj("id" -> s(field(job, "id"))), token = as)
-    val r    = http.send(
+    fetched(stack.post("/api/export/link", obj("id" -> s(field(job, "id"))), token = as)).body()
+
+  /** The file behind a link of the store's own, asked for with nothing but that link. */
+  private def fetched(link: Json): HttpResponse[Array[Byte]] =
+    val r = http.send(
       HttpRequest
         .newBuilder(URI.create(field(link, "url")))
         .timeout(Duration.ofSeconds(30))
@@ -319,11 +323,13 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
       HttpResponse.BodyHandlers.ofByteArray()
     )
     r.statusCode() shouldBe 200
-    r.body()
+    r
 
   /** The data lines of a CSV export, its header checked. */
-  private def csv(job: Json, as: String = token.value): List[String] =
-    val text = new String(download(job, as), "UTF-8")
+  private def csv(job: Json, as: String = token.value): List[String] = linesOf(download(job, as))
+
+  private def linesOf(file: Array[Byte]): List[String] =
+    val text = new String(file, "UTF-8")
     text should endWith("\r\n")
     text.split("\r\n").toList match
       case header :: rows =>
@@ -603,6 +609,51 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
         "a statement" -> text.contains("SELECT")
       ).collect { case (what, true) => what } shouldBe Nil
     }
+  }
+
+  it should "be opened by its owner alone when its destination's links need a sign-in" in {
+    destination("signed", s"$Acme-signed")
+    stack.post(
+      "/api/tenant/export-destination/update",
+      obj("tenant" -> s(Acme), "name" -> s("signed"), "signedInLinks" -> Json.True)
+    )
+    val job = awaitEnd(started(Orders, destination = "signed"))
+    withClue(s"$job: ")(field(job, "status") shouldBe "succeeded")
+    val id   = field(job, "id")
+    val byId = obj("id" -> s(id))
+
+    val link = stack.post("/api/export/link", byId, token = token.value)
+    // First: a link of the store's own must not reach the message of the next check.
+    link.hcursor.get[Boolean]("signIn") shouldBe Right(true)
+    field(link, "url") shouldBe s"https://qod.example.com/ui/exports/$id?tenant=$Acme"
+    val told = stack.mcpTool(token.value, "get_export", Json.obj("id" -> s(id)))
+    told.map(t => (t.contains("linkNeedsSignIn"), t.contains("X-Amz-"))) shouldBe
+      Right((true, false))
+
+    // The stack's own session: a superuser reads the export and gets no file of it.
+    val (status, refused) = stack.postStatus("/api/export/open", byId)
+    (status, parse(refused).toOption.map(field(_, "error"))) shouldBe ((403, Some("owner_only")))
+
+    val opened = stack.post("/api/export/open", byId, token = token.value)
+    val file   = fetched(opened)
+    linesOf(file.body()) shouldBe Visible
+    // An attachment: the console's page stays when the browser follows the link.
+    file.headers().firstValue("Content-Disposition").orElse("") should startWith("attachment")
+
+    val rows = stack.await("the audit row of the opening", 30.seconds) {
+      stack
+        .get(s"/api/audit/list?tenant=$Acme&limit=500")
+        .hcursor
+        .get[List[Json]]("events")
+        .toOption
+        .map(_.filter { e =>
+          field(e, "action") == "export.open" && e.hcursor.get[String]("target").contains(id)
+        })
+        .filter(_.nonEmpty)
+    }
+    rows.map(e => (field(e, "actor"), field(e, "outcome"), field(e, "patId"))) shouldBe
+      List(("alice", "ok", token.id))
+    rows.head.noSpaces.contains("X-Amz-") shouldBe false
   }
 
   it should "be reached over MCP by the same token" in {
