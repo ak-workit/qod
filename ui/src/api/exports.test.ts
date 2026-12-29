@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError, errorMessage } from './client';
 import {
   EMPTY_DESTINATION_FORM, addDestinationRequest, destinationForm, destinationReady, destinationUpdate,
-  downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, isRunning, leavesFiles, movesKeys, oneCall,
+  downloadExport, editAfterFailedSave, exportAgain, fileMayBeThere, fileName, isNoExportOfYours, isRunning,
+  lacksLinkLife, leavesFiles, linksOf, movesKeys, oneCall,
   probesKeys, removalWarning, runAgain, statusWords, wholeExport, writeError, type DestinationEdit,
 } from './exports';
 import type { ExportDestination, ExportJob } from './types';
@@ -16,7 +17,7 @@ const job = (status: string, more: Partial<ExportJob> = {}): ExportJob => ({
 
 const dest: ExportDestination = {
   tenant: 'acme', name: 'finance', location: 's3://b/f/', endpoint: null, region: 'eu-west-1',
-  urlStyle: null, maxBytes: null, linkSeconds: 900, accessKeyId: 'AKIA', secretSet: true,
+  urlStyle: null, maxBytes: null, linkSeconds: 900, signedInLinks: false, accessKeyId: 'AKIA', secretSet: true,
   createdAt: '', updatedAt: '', createdBy: 'carol',
 };
 const edited = (more: Partial<typeof EMPTY_DESTINATION_FORM>) => ({ ...destinationForm(dest), ...more });
@@ -41,6 +42,18 @@ describe('an export', () => {
     expect(fileMayBeThere(job('failed', { errorCode: 'replica_lost' }))).toBe(true);
     expect(fileMayBeThere(job('failed', { errorCode: 'timeout' }))).toBe(false);
     expect(fileMayBeThere(job('succeeded'))).toBe(false);
+  });
+});
+
+describe("an export's page", () => {
+  it('names the file by the end of its location', () => {
+    expect(fileName(job('succeeded'))).toBe('x.csv');
+  });
+  it('knows the answers that hide whether there is an export', () => {
+    expect(isNoExportOfYours(new ApiError(404, 'no such export', 'export_not_found'))).toBe(true);
+    expect(isNoExportOfYours(new ApiError(403, 'admins only', 'admin_required'))).toBe(true);
+    expect(isNoExportOfYours(new ApiError(503, 'try again', 'store_unavailable'))).toBe(false);
+    expect(isNoExportOfYours(new TypeError('Failed to fetch'))).toBe(false);
   });
 });
 
@@ -111,19 +124,19 @@ describe('downloadExport', () => {
   const done = job('succeeded');
   it('goes to a fresh link in place', async () => {
     const go = vi.fn();
-    await downloadExport(done, { exportLink: async () => ({ url: 'https://s3/x?sig=1', expiresAt: '' }) }, go);
+    await downloadExport(done, { exportOpen: async () => ({ url: 'https://s3/x?sig=1', expiresAt: '' }) }, go);
     expect(go).toHaveBeenCalledWith('https://s3/x?sig=1');
   });
   const refused = async (e: unknown) => {
     const go = vi.fn();
-    const why = await downloadExport(done, { exportLink: async () => { throw e; } }, go).catch(String);
+    const why = await downloadExport(done, { exportOpen: async () => { throw e; } }, go).catch(String);
     expect(go).not.toHaveBeenCalled();
     return why;
   };
   it('says where the file is when no link to it can be made', async () => {
     expect(await refused(new ApiError(409, 'the destination gives no download links', 'links_off')))
       .toContain('the destination gives no download links. The file is at s3://b/f/alice/x.csv.');
-    for (const code of ['destination_changed', 'destination_not_allowed', 'file_unreadable']) {
+    for (const code of ['signed_in_links_unavailable', 'destination_changed', 'destination_not_allowed', 'file_unreadable']) {
       expect(await refused(new ApiError(409, 'no link', code))).toContain('no link. The file is at s3://b/f/alice/x.csv.');
     }
   });
@@ -166,9 +179,17 @@ describe('a new destination', () => {
       tenant: 'acme', name: 'finance', location: 's3://b/f/', accessKeyId: 'AKIA', secretAccessKey: ' s e ',
     });
   });
-  it('sends the limits an admin typed, no links included', () => {
-    expect(addDestinationRequest('acme', { ...form, region: 'eu-west-1', urlStyle: 'path', maxBytes: '1048576', linkSeconds: '0' }))
-      .toMatchObject({ region: 'eu-west-1', urlStyle: 'path', maxBytes: 1048576, linkSeconds: 0 });
+  it('sends the limits an admin typed', () => {
+    expect(addDestinationRequest('acme', { ...form, region: 'eu-west-1', urlStyle: 'path', maxBytes: '1048576', linkSeconds: '60' }))
+      .toMatchObject({ region: 'eu-west-1', urlStyle: 'path', maxBytes: 1048576, linkSeconds: 60 });
+  });
+  it('gives links to anyone unless told otherwise, and one kind of links at a time', () => {
+    expect(form.links).toBe('anyone');
+    // A life typed before another choice was made goes nowhere.
+    const none = addDestinationRequest('acme', { ...form, links: 'none', linkSeconds: '60' });
+    expect([none.linkSeconds, none.signedInLinks]).toEqual([0, undefined]);
+    const owner = addDestinationRequest('acme', { ...form, links: 'owner', linkSeconds: '60' });
+    expect([owner.linkSeconds, owner.signedInLinks]).toEqual([undefined, true]);
   });
   it('is ready once it has a name, a folder and both keys', () => {
     expect(destinationReady(null, form)).toBe(true);
@@ -182,11 +203,42 @@ describe('an edit of a destination', () => {
   it('opens on what is stored, never on the secret', () => {
     expect(destinationForm(dest)).toEqual({
       name: 'finance', location: 's3://b/f/', accessKeyId: 'AKIA', secretAccessKey: '', region: 'eu-west-1',
-      endpoint: '', urlStyle: '', maxBytes: '', linkSeconds: '900',
+      endpoint: '', urlStyle: '', maxBytes: '', links: 'anyone', linkSeconds: '900',
     });
   });
+  it('opens on the kind of links stored, with a life for those anyone may use alone', () => {
+    const kind = (d: ExportDestination) => [linksOf(d), destinationForm(d).links, destinationForm(d).linkSeconds];
+    expect(kind(dest)).toEqual(['anyone', 'anyone', '900']);
+    expect(kind({ ...dest, linkSeconds: 0 })).toEqual(['none', 'none', '']);
+    expect(kind({ ...dest, linkSeconds: 0, signedInLinks: true })).toEqual(['owner', 'owner', '']);
+  });
+  it('sends the kind of links it changes to, and no life beside a sign-in', () => {
+    const none = { ...dest, linkSeconds: 0 };
+    const owner = { ...none, signedInLinks: true };
+    const change = (d: ExportDestination, links: string, linkSeconds = destinationForm(d).linkSeconds) => {
+      const req = destinationUpdate(d, { ...destinationForm(d), links, linkSeconds });
+      return req && { signedInLinks: req.signedInLinks, linkSeconds: req.linkSeconds };
+    };
+    expect(change(dest, 'none')).toEqual({ signedInLinks: undefined, linkSeconds: 0 });
+    expect(change(dest, 'owner')).toEqual({ signedInLinks: true, linkSeconds: undefined });
+    expect(change(none, 'owner')).toEqual({ signedInLinks: true, linkSeconds: undefined });
+    expect(change(none, 'anyone', '60')).toEqual({ signedInLinks: undefined, linkSeconds: 60 });
+    expect(change(owner, 'none')).toEqual({ signedInLinks: false, linkSeconds: undefined });
+    expect(change(owner, 'anyone', '60')).toEqual({ signedInLinks: false, linkSeconds: 60 });
+    expect(change(owner, 'owner', '60')).toBeNull();
+  });
+  it('waits for a life when it turns on links anyone may use', () => {
+    for (const before of [{ ...dest, linkSeconds: 0 }, { ...dest, linkSeconds: 0, signedInLinks: true }]) {
+      const form = { ...destinationForm(before), links: 'anyone' };
+      expect(lacksLinkLife(before, form)).toBe(true);
+      expect(destinationReady(before, form)).toBe(false);
+      expect(destinationReady(before, { ...form, linkSeconds: '60' })).toBe(true);
+    }
+    expect(lacksLinkLife(null, EMPTY_DESTINATION_FORM)).toBe(false);
+    expect(lacksLinkLife(dest, edited({ linkSeconds: '' }))).toBe(false);
+  });
   it('sends only what it changes', () => {
-    expect(destinationUpdate(dest, edited({ linkSeconds: '0' }))).toEqual({ tenant: 'acme', name: 'finance', linkSeconds: 0 });
+    expect(destinationUpdate(dest, edited({ linkSeconds: '60' }))).toEqual({ tenant: 'acme', name: 'finance', linkSeconds: 60 });
     expect(destinationUpdate(dest, edited({ location: 's3://b/g/', secretAccessKey: 'new' }))).toEqual({
       tenant: 'acme', name: 'finance', location: 's3://b/g/', secretAccessKey: 'new',
     });
@@ -205,8 +257,8 @@ describe('an edit of a destination', () => {
     expect(destinationReady(dest, edited({}))).toBe(false);
   });
   it('knows when it moves the keys, and is then ready only with the secret', () => {
-    expect(movesKeys(dest, edited({ linkSeconds: '0', maxBytes: '5' }))).toBe(false);
-    expect(destinationReady(dest, edited({ linkSeconds: '0' }))).toBe(true);
+    expect(movesKeys(dest, edited({ links: 'none', maxBytes: '5' }))).toBe(false);
+    expect(destinationReady(dest, edited({ links: 'none' }))).toBe(true);
     for (const moved of [{ location: 's3://b/g/' }, { accessKeyId: 'AKIB' }, { region: '' }, { endpoint: 'h' }, { urlStyle: 'path' }]) {
       expect(movesKeys(dest, edited(moved))).toBe(true);
       expect(destinationReady(dest, edited(moved))).toBe(false);
@@ -229,7 +281,7 @@ describe('an edit of a destination', () => {
   it('has the keys tried when they move or are typed, and not for its limits alone', () => {
     expect(probesKeys(null, EMPTY_DESTINATION_FORM)).toBe(true);
     expect(probesKeys(dest, edited({}))).toBe(false);
-    expect(probesKeys(dest, edited({ linkSeconds: '0', maxBytes: '5' }))).toBe(false);
+    expect(probesKeys(dest, edited({ links: 'owner', maxBytes: '5' }))).toBe(false);
     expect(probesKeys(dest, edited({ region: 'us-east-1' }))).toBe(true);
     expect(probesKeys(dest, edited({ secretAccessKey: 's' }))).toBe(true);
   });
