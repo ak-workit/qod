@@ -119,13 +119,14 @@ final case class ExportDestinationPatch(
     endpoint: Option[String] = None,
     urlStyle: Option[String] = None,
     maxBytes: Option[Long] = None,
-    linkSeconds: Option[Int] = None
+    linkSeconds: Option[Int] = None,
+    signedInLinks: Option[Boolean] = None
 ):
   override def toString: String =
     s"ExportDestinationPatch(location=$location,accessKeyId=$accessKeyId," +
       s"secretAccessKey=${secretAccessKey.map(_ => FederatedSecret.RedactedMarker)}," +
       s"region=$region,endpoint=$endpoint,urlStyle=$urlStyle,maxBytes=$maxBytes," +
-      s"linkSeconds=$linkSeconds)"
+      s"linkSeconds=$linkSeconds,signedInLinks=$signedInLinks)"
 
 /** Query exports (issue 495): what REST, the CLI, the console and MCP call. A job runs on the
   * replica that took it, as a fiber of its own that no request's end reaches; this replica's slots
@@ -491,7 +492,7 @@ final class ExportService(
   ): IO[Either[ExportError, ExportDestination]] =
     written(actor, AuditActions.TenantExportDestinationAdd, tenant, in.name) {
       for
-        a <- accepted(in)
+        a <- accepted(in, signedInBefore = false)
         now = deps.now().toEpochMilli
         d   = ExportDestination(
           id = ExportDestination.newId(),
@@ -505,7 +506,7 @@ final class ExportService(
           secretAccessKey = a.secretAccessKey,
           maxBytes = a.maxBytes,
           linkSeconds = a.linkSeconds,
-          signedInLinks = false,
+          signedInLinks = a.signedInLinks,
           createdAt = now,
           updatedAt = now,
           createdBy = Some(actor.username)
@@ -540,7 +541,11 @@ final class ExportService(
     written(actor, AuditActions.TenantExportDestinationUpdate, tenant, name) {
       for
         old <- named(tenant, name)
-        in = ExportDestinationRules.Input(
+        signedIn = p.signedInLinks.getOrElse(old.signedInLinks)
+        // A stored limit past the manager's own, lowered since, is no fault of this change. Links
+        // that need a sign-in leave no life behind, whatever an older manager wrote beside them.
+        held = if old.signedInLinks then 0 else old.linkSeconds.min(deps.limits.maxLinkSec)
+        in   = ExportDestinationRules.Input(
           name = old.name,
           location = p.location.getOrElse(old.location),
           accessKeyId = p.accessKeyId.getOrElse(old.accessKeyId),
@@ -548,11 +553,11 @@ final class ExportService(
           region = p.region.orElse(old.region),
           endpoint = p.endpoint.orElse(old.endpoint),
           urlStyle = p.urlStyle.orElse(old.urlStyle),
-          // A stored limit past the manager's own, lowered since, is no fault of this change.
           maxBytes = p.maxBytes.fold(old.maxBytes.map(_.min(deps.limits.maxBytes)))(b =>
             Option.when(b != 0)(b)
           ),
-          linkSeconds = Some(p.linkSeconds.getOrElse(old.linkSeconds.min(deps.limits.maxLinkSec)))
+          linkSeconds = p.linkSeconds.orElse(Option.when(!signedIn)(held)),
+          signedInLinks = signedIn
         )
         d <-
           if p.secretAccessKey.isEmpty && ExportDestinationRules.keepsPlace(in, old) then
@@ -574,10 +579,16 @@ final class ExportService(
       in: ExportDestinationRules.Input
   ): Either[ExportError, ExportDestination] =
     ExportDestinationRules
-      .ownLimits(in, deps.limits)
+      .ownLimits(in, deps.limits, signedInBefore = old.signedInLinks)
       .left
       .map((code, message) => bad(code, message))
-      .map(own => old.copy(maxBytes = own.maxBytes, linkSeconds = own.linkSeconds))
+      .map(own =>
+        old.copy(
+          maxBytes = own.maxBytes,
+          linkSeconds = own.linkSeconds,
+          signedInLinks = own.signedInLinks
+        )
+      )
 
   /** `old` with all that `in` holds, its keys tried there. The stored secret goes only where it was
     * saved for: another location, endpoint, region, URL style or key id takes it sent again.
@@ -588,7 +599,7 @@ final class ExportService(
       secretSent: Boolean
   ): Either[ExportError, ExportDestination] =
     for
-      a <- accepted(in)
+      a <- accepted(in, signedInBefore = old.signedInLinks)
       _ <- Either.cond(
         secretSent,
         (),
@@ -605,7 +616,8 @@ final class ExportService(
         accessKeyId = a.accessKeyId,
         secretAccessKey = a.secretAccessKey,
         maxBytes = a.maxBytes,
-        linkSeconds = a.linkSeconds
+        linkSeconds = a.linkSeconds,
+        signedInLinks = a.signedInLinks
       )
       _ <- probe(d)
     yield d
@@ -662,10 +674,11 @@ final class ExportService(
 
   /** `in` as stored, or why it may not be a destination. */
   private def accepted(
-      in: ExportDestinationRules.Input
+      in: ExportDestinationRules.Input,
+      signedInBefore: Boolean
   ): Either[ExportError, ExportDestinationRules.Accepted] =
     ExportDestinationRules
-      .validate(in, deps.limits)
+      .validate(in, deps.limits, signedInBefore)
       .left
       .map((code, message) => bad(code, message))
       .flatMap(a => outsideDataFolders(a.location).as(a))

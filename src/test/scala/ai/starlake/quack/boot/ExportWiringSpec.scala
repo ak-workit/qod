@@ -181,7 +181,7 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
       pat = _ => PatRecheck.Live(None),
       grant = _ => None,
       dataFolders = () => Right(Nil),
-      limits = ExportDestinationRules.Limits(Nil, 1L << 20, 0, None),
+      limits = ExportDestinationRules.Limits(Nil, 1L << 20, 0, None, None),
       audit = AuditRecorder.noop,
       touch = _ => ()
     )
@@ -217,7 +217,7 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
       pat = _ => PatRecheck.Stopped,
       grant = _ => None,
       dataFolders = () => Right(Nil),
-      limits = ExportDestinationRules.Limits(Nil, 1L << 20, 0, None),
+      limits = ExportDestinationRules.Limits(Nil, 1L << 20, 0, None, None),
       audit = AuditRecorder.noop,
       touch = _ => ()
     )

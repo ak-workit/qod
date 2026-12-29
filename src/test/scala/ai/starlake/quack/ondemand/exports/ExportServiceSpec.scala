@@ -106,7 +106,8 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       cfg: ExportConfig = ExportConfig(enabled = true),
       answer: String => IO[Either[RouterFailure, QueryResult]] = rowsOf,
       folders: Either[String, List[String]] = Right(List("s3://lake/acme_sales/")),
-      isLoneRead: String => Boolean = loneRead
+      isLoneRead: String => Boolean = loneRead,
+      publicAddress: Option[String] = Some("https://qod.example.com")
   ):
     /** Runs as the service opens a destination's store. */
     @volatile var opening: () => Unit   = () => ()
@@ -166,8 +167,13 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
           opening()
           objects
         },
-        limits = ExportDestinationRules
-          .Limits(List(Minio), cfg.maxBytes, cfg.maxLinkSec, Some("qod-managed")),
+        limits = ExportDestinationRules.Limits(
+          List(Minio),
+          cfg.maxBytes,
+          cfg.maxLinkSec,
+          Some("qod-managed"),
+          publicAddress
+        ),
         audit = audit,
         now = () => clock()
       )
@@ -180,6 +186,14 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     ): Either[ExportError, ExportDestination] =
       ended(service.updateDestination(actor, "acme", name, p))
     def stored: ExportDestination = store.destination("acme", "finance").get
+
+    /** The destination as a manager under other settings, or an older one, left it. */
+    def rewrite(change: ExportDestination => ExportDestination): Unit =
+      val row = stored
+      store.updateDestination(
+        change(row).copy(updatedAt = row.updatedAt + 1),
+        row.updatedAt
+      ) shouldBe a[ExportStore.Update.Updated]
 
     /** The calls `f` makes on the destination's store. */
     def callsOf(f: => Any): List[String] =
@@ -1079,6 +1093,53 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
       w.update(ExportDestinationPatch(endpoint = Some(""), secretAccessKey = Some("n3w")))
     ) shouldBe Some("deny_set_unavailable")
     w.objects.calls.toList shouldBe Nil
+  }
+
+  it should "turn links that need a sign-in on and off, never beside ones anyone may use" in {
+    val w = new World()
+    w.add()
+    def links(p: ExportDestinationPatch) =
+      w.update(p).map(d => (d.signedInLinks, d.linkSeconds))
+    val on  = ExportDestinationPatch(signedInLinks = Some(true))
+    val off = ExportDestinationPatch(signedInLinks = Some(false))
+    // It needs no secret, and no look at the folder.
+    w.callsOf(links(on) shouldBe Right((true, 0))) shouldBe Nil
+    // Both at once are refused, in one request and over two.
+    for p <- List(on.copy(linkSeconds = Some(300)), ExportDestinationPatch(linkSeconds = Some(300)))
+    do code(w.update(p)) shouldBe Some("invalid_link_seconds")
+    links(ExportDestinationPatch(maxBytes = Some(1024))) shouldBe Right((true, 0))
+    links(ExportDestinationPatch(secretAccessKey = Some("n3w"))) shouldBe Right((true, 0))
+    // Links anyone may use come back only with a life of their own.
+    links(off) shouldBe Right((false, 0))
+    links(on) shouldBe Right((true, 0))
+    links(off.copy(linkSeconds = Some(300))) shouldBe Right((false, 300))
+  }
+
+  it should "bring back no link an older manager wrote beside the setting" in {
+    val w = new World()
+    w.add()
+    w.rewrite(_.copy(signedInLinks = true, linkSeconds = 300))
+    w.update(ExportDestinationPatch(maxBytes = Some(1024))).map(_.linkSeconds) shouldBe Right(0)
+    w.rewrite(_.copy(linkSeconds = 300))
+    w.update(ExportDestinationPatch(signedInLinks = Some(false)))
+      .map(d => (d.signedInLinks, d.linkSeconds)) shouldBe Right((false, 0))
+  }
+
+  it should "refuse the setting without a public address, and keep it once stored" in {
+    val w = new World(publicAddress = None)
+    w.add()
+    code(w.update(ExportDestinationPatch(signedInLinks = Some(true)))) shouldBe
+      Some("signed_in_links_unavailable")
+    code(
+      ended(
+        w.service.addDestination(actor, "acme", input(name = "two").copy(signedInLinks = true))
+      )
+    ) shouldBe Some("signed_in_links_unavailable")
+    w.rewrite(_.copy(signedInLinks = true, linkSeconds = 0))
+    // Sent again as the answer shows it, or left out.
+    for sent <- List(None, Some(true)) do
+      w.update(ExportDestinationPatch(maxBytes = Some(1024), signedInLinks = sent))
+        .map(_.signedInLinks) shouldBe Right(true)
   }
 
   it should "refuse to move a destination into a data folder" in {
