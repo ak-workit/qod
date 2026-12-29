@@ -39,9 +39,9 @@ object BodyBytes:
 /** Turns the data statement's `ArrowReader` into the edge's bodies: a JSON array of objects, or RFC
   * 4180 CSV.
   *
-  * This does not reuse `ArrowRowsDecoder`: its `toString` fallback loses information on nested
-  * types, and the JSON contract here is exact. Every value goes through ONE mapping to a circe
-  * [[Json]], and CSV is derived from it, so the two formats cannot disagree on a type:
+  * The JSON contract here is exact, and MCP's `ArrowRowsDecoder` takes its cells from it. Every
+  * value goes through ONE mapping to a circe [[Json]], and CSV is derived from it, so the two
+  * formats cannot disagree on a type:
   *
   *   - integers up to 64 bits (signed or unsigned) are JSON numbers;
   *   - DECIMAL is an exact plain number built from the vector's `BigDecimal`, never a double;

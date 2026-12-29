@@ -159,6 +159,11 @@ class ArrowRowsDecoderSpec extends AnyFlatSpec with Matchers:
       "(-128)::TINYINT"                                  -> "-128",
       "1.50::DECIMAL(10,2)"                              -> "1.50",
       "1.5::DOUBLE"                                      -> "1.5",
+      "123456789.75::DOUBLE"                             -> "123456789.75",
+      "0.00025::DOUBLE"                                  -> "0.00025",
+      "0::DOUBLE"                                        -> "0.0",
+      "'nan'::DOUBLE"                                    -> "\"NaN\"",
+      "16777216::FLOAT"                                  -> "16777216",
       "170141183460469231731687303715884105727::HUGEINT" ->
         "170141183460469231731687303715884105727",
       "sum(x) FROM (VALUES (1), (2)) t(x)" -> "3",

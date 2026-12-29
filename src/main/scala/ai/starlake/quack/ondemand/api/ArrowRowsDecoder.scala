@@ -4,7 +4,7 @@ import ai.starlake.quack.edge.rest.RestResultEncoder
 import io.circe.Json
 import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.ArrowType
-import org.apache.arrow.vector.{DecimalVector, FieldVector}
+import org.apache.arrow.vector.{DecimalVector, FieldVector, FloatingPointVector}
 
 import scala.jdk.CollectionConverters._
 
@@ -14,9 +14,10 @@ import scala.jdk.CollectionConverters._
   * that would return millions of rows never fully buffers in the manager process -- once the cap is
   * hit, no further batch is pulled from the reader.
   *
-  * Value rendering is the REST data edge's ([[RestResultEncoder]]), with two differences: a column
-  * of HUGEINT or DECIMAL(38,0) holds numbers, and a list, a struct or a map is a text of its
-  * compact JSON, as the edge writes it. Null cells render as `Json.Null`.
+  * Value rendering is the REST data edge's ([[RestResultEncoder]]), with three differences: a
+  * column of HUGEINT or DECIMAL(38,0) holds numbers, a column of DOUBLE or FLOAT writes 12345678.9
+  * and not 1.23456789E7, and a list, a struct or a map is a text of its compact JSON, as the edge
+  * writes it. Null cells render as `Json.Null`.
   */
 object ArrowRowsDecoder:
 
@@ -98,6 +99,11 @@ object ArrowRowsDecoder:
     // The edge writes a HUGEINT, which DuckDB exports as a DECIMAL(38,0), as a text.
     case d: DecimalVector =>
       i => if d.isNull(i) then Json.Null else Json.fromBigDecimal(d.getObject(i))
+    // The edge writes 12345678.9 as 1.23456789E7, which a reader can take for another number.
+    case _: FloatingPointVector =>
+      i =>
+        val cell = edge(i)
+        cell.asNumber.fold(cell)(n => Json.fromBigDecimal(new java.math.BigDecimal(n.toString)))
     case _ =>
       i =>
         val cell = edge(i)
