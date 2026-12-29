@@ -1100,6 +1100,8 @@ qod tenant export-destination add acme lake s3://exports/acme/ --access-key-id m
   --secret-prompt --endpoint http://minio.internal:9000 --url-style path
 # Limits of its own: files of at most 100 MiB, links of 5 minutes (--link-seconds 0 = no links)
 qod tenant export-destination update acme finance --max-bytes 104857600 --link-seconds 300
+# Links that open only for the user who ran the export, signed in to the console
+qod tenant export-destination update acme finance --signed-in-links
 # Another key: a change of the key id, folder, endpoint, region or URL style sends the secret again
 qod tenant export-destination update acme finance --access-key-id AKIA... --secret-stdin < new.secret
 qod tenant export-destination list acme
@@ -1142,6 +1144,8 @@ qod export destinations
 # --wait waits for the export's end (see below for its exit codes)
 qod export start acme_tpch "SELECT * FROM tpch1.orders" --destination finance --format parquet --wait
 qod export link exp-...
+# Save the file from here: a script's way, with either kind of link
+qod export download exp-... --out orders.parquet
 # A statement in a file, and a CSV to open in a spreadsheet
 qod export start acme_tpch --file orders.sql --destination finance --spreadsheet
 qod export get exp-...
@@ -1160,8 +1164,9 @@ qod export cancel exp-...
   refused start exits 1 too. Read `status` with `qod export get` (`qod export list` when no id was
   printed), and never start it again on exit 1 alone.
 - From an agent: `list_export_destinations`, `export_query`, then `get_export` every few seconds
-  until the status is no longer `running`. Its answer carries the download link. `list_exports` and
-  `cancel_export` do the rest.
+  until the status is no longer `running`. Its answer carries the download link. When it also says
+  `linkNeedsSignIn`, only the user can open that link: the agent gives it to them and never fetches
+  it. `list_exports` and `cancel_export` do the rest.
 - In the console, Profile > Exports lists a user's exports, with Details, Download, Cancel and Run
   again; a new one starts from the CLI or a chat client. Tenant > Export destinations holds the
   tenant's destinations and "This tenant's exports", every user's.
@@ -1178,7 +1183,7 @@ qod export cancel exp-...
   others.
 - A token with a `--tool` list must name `export_query` to export, over REST and the CLI too. A
   `--verb-ceiling RO` token may export. A token restricted on roles, databases, pools, tools,
-  `--max-rows` or branch-only sees, cancels and links only the exports it made itself.
+  `--max-rows` or branch-only sees, cancels, links and downloads only the exports it made itself.
 
 **The file.** A CSV has a header row, is UTF-8 with CRLF line ends, and writes NULL as an empty cell
 and an empty string as `""`. With `--spreadsheet` it starts with a byte order mark, and a header or
@@ -1209,6 +1214,26 @@ manager reaches, or a bucket policy that refuses the users' network, set `--link
 then read the file at its location. A user who lost the pool keeps downloading what they had already
 exported, until the export leaves the list or the file is deleted.
 
+**Links that need a sign-in.** With `--signed-in-links` a destination's links lead to the console
+(`https://<qod>/ui/exports/<id>?tenant=<tenant>`), where the user who ran the export signs in and
+downloads the file, for 30 days after it ended. A destination gives this kind or links anyone may
+use, never both: turning it on sets `linkSeconds` to 0, and turning it off (`--no-signed-in-links`)
+leaves no links until `--link-seconds` is given.
+
+- **Move scripts first.** A script that fetches the URL of `qod export link` gets a web page with
+  status 200 once this is on, and may save it as its file. `qod export download` works before and
+  after.
+- The manager needs its public address: `QOD_PUBLIC_BASE_URL`, else `QOD_MGMT_PUBLIC_BASE_URL`. Set
+  both to the same one when a tenant signs in through an identity provider, which sends the user back
+  to the second. `QOD_EXPORT_MAX_LINK_SEC` must not be 0; 60 is enough for these links alone.
+- The user must reach the console and the bucket's endpoint. The console sends the browser to a URL
+  of the bucket that lives 60 seconds at most: time to start the download, not to finish it.
+- The link opens the file for nobody else, administrators included. When a service account that
+  nobody signs in as ran the export, it opens for nobody: only the account's own token gets the file,
+  with `qod export download`. Send files meant for other people to a second destination, whose links
+  anyone may use.
+- Links handed out before it was turned on work until they expire.
+
 **When a start is refused:**
 
 | Code | What to do |
@@ -1234,13 +1259,14 @@ exported, until the export leaves the list or the file is deleted.
 | `credential_ended`, `account_disabled`, `pool_access_lost` | The session or token ended, the user or their tenant was disabled or removed, or the user lost the pool, before the file was published. Sign in again, or restore the access |
 | `cancelled`, `killed` | Stopped on purpose: by the user, or because its statement was killed (by an admin, or by a revoke of the token that started it) |
 
-**When a link is refused:**
+**When a link or a download is refused:**
 
 | Code | What to do |
 |---|---|
 | `409 file_gone` | The file is not at the export's location: it was deleted, by a lifecycle rule for example, or the destination was pointed at another store. Export again |
 | `409 file_unreadable` | The destination's keys may not read there, or the file is gone: on AWS, keys that may not list the bucket read 403 for both. A tenant admin adds `s3:GetObject` |
 | `409 links_off`, `409 destination_changed`, `409 destination_not_allowed` | The destination gives no links, was removed or moved to another folder since, or is one the operator no longer allows: read the file at its location |
+| `409 signed_in_links_unavailable` | The destination's links need a sign-in, and the operator removed the public address or set `QOD_EXPORT_MAX_LINK_SEC` to 0. Without the address, `qod export download` and the console still work |
 | `503 store_failed` | The store did not say whether the file is there, or its client failed: try again, then check the destination's settings |
 | `409 export_not_published`, `403 owner_only`, `404 export_not_found` | The export has no file, is another user's, or is unknown to you |
 
@@ -1252,6 +1278,8 @@ exported, until the export leaves the list or the file is deleted.
 | `400 invalid_location`, `400 managed_bucket`, `409 data_path_taken` | Choose another folder (see the first rule above), or a shorter one when the text gives a length |
 | `400 endpoint_not_allowed` | Ask the operator to list the endpoint in `QOD_USER_S3_ALLOWED_ENDPOINTS` |
 | `400 secret_required` | Send the secret again with this change |
+| `400 invalid_link_seconds` | Give a number up to `QOD_EXPORT_MAX_LINK_SEC`. Where links need a sign-in, give 0 or nothing, or add `--no-signed-in-links` |
+| `400 signed_in_links_unavailable` | The operator sets `QOD_PUBLIC_BASE_URL` to the `http(s)://` address where users open the console, and `QOD_EXPORT_MAX_LINK_SEC` above 0 |
 | `409 destination_changed` | Someone changed it meanwhile: list the destinations and make the change again |
 | `409 destination_exists`, `409 too_many_destinations` | Update the one of that name; remove one the tenant no longer uses |
 | `503 store_failed`, `503 deny_set_unavailable` | The store's client failed, or the data folders could not be read: try again |
@@ -1260,10 +1288,14 @@ exported, until the export leaves the list or the file is deleted.
 Any other code (`invalid_name`, `invalid_endpoint`, `invalid_max_bytes`, ...) names the value to
 fix.
 
-**Audit.** `export.start`, `export.finish` and `export.fail` are in the family `data-export`
-(`qod audit list --family data-export`), with the destination, the location, the rows and the bytes,
-and never a link. A change of a destination is `tenant.export-destination.add`, `update` or `remove`
-in the family `control-plane`.
+**Audit.** `export.start`, `export.finish`, `export.fail` and `export.open` are in the family
+`data-export` (`qod audit list --family data-export`), with the destination and the location, and
+never a link. `export.finish` adds the rows and the bytes. `export.open` says who asked for the file,
+from the console or with `qod export download`, and with which token, if any. It does not say that
+the file arrived, and a link that anyone may use, from `qod export link` or `get_export`, leaves no
+such row.
+A change of a destination is `tenant.export-destination.add`, `update` or `remove` in the family
+`control-plane`.
 
 **OPA.** For a tenant on OPA, `client.edge` reads `export` in the `connect` check, made at the
 start and again before the file is published. The statement's own check reads `node`, as for any

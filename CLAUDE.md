@@ -1135,10 +1135,11 @@ default: `quack-on-demand.queryExport`, `QOD_EXPORT_*`, checked by `BootPrefligh
 jobs stay readable, destinations manageable, and the sweep runs. Surfaces: REST `/api/export/*`
 (`ExportHandlers`; on the profile allowlist, and open to a token with an `RO` ceiling, an export
 being one SELECT) and `/api/tenant/export-destination/*` (`TenantScopeCheck`), MCP `export_query`,
-`get_export` (which carries the link), `list_exports`, `cancel_export`, `list_export_destinations`,
-the CLI's `qod export` and `qod tenant export-destination`, the console's Profile > Exports and
-Tenant > Export destinations. No MCP tool writes a destination, so its keys never pass through an
-agent (`McpCoverageSpec` exclusion).
+`get_export` (which carries `link`'s answer, never `open`'s: where links need a sign-in, an agent must
+hold no URL of the file), `list_exports`, `cancel_export`, `list_export_destinations`, the CLI's
+`qod export` and `qod tenant export-destination`, the console's Profile > Exports and Tenant > Export
+destinations. No MCP tool writes a destination, so its keys never pass through an agent
+(`McpCoverageSpec` exclusion).
 
 **One statement, run as its caller.** `ExportService.submit` runs the statement through the routed
 executor `run_sql` uses, with `source` and `edge` `export` and `superuserAdmissible = false`, so the
@@ -1222,8 +1223,23 @@ proved by a one byte upload that is then aborted. Every update moves `updated_at
 checks compare, so any update, one that changes nothing included, ends the exports running there. A
 link is presigned with the destination's current keys, and only once a look with those keys found
 the file: a missing one is `file_gone`, a refused look `file_unreadable`. A refusal quotes the
-store's HTTP status and nothing else it said. Audit: `export.start|finish|fail` in the family
+store's HTTP status and nothing else it said. Audit: `export.start|finish|fail|open` in the family
 `data-export`, and `tenant.export-destination.add|update|remove`; no row holds a link.
+
+**Links that need a sign-in** (issue 592; design:
+docs/superpowers/specs/2026-12-29-export-signed-in-link-design.md). `signedInLinks` on a destination
+(Liquibase `0079`) makes `link` answer the console's page of the export
+(`ExportDestinationRules.consoleLink`, `/ui/exports/<id>?tenant=<tenant>`) in place of a presigned URL.
+It excludes `linkSeconds`, stored 0 beside it, and a row an older replica wrote with both counts as 0
+(`linkSecondsNow`): `link` must never answer a URL anyone may use for such a row.
+`POST /api/export/open` is what hands the file out, to its owner alone (`ExportService.open`): it signs
+for `openSecondsNow`, 60 s at most with either kind of link (`links_off` with none), and writes the
+`export.open` row, uncancelable, under the token that asked, not the job's. The console's Download, the
+page (`ExportFile.tsx`, on a click alone, so a browser that restores its tabs downloads nothing) and
+`qod export download` all go through it, and no MCP tool does. The address is `QOD_PUBLIC_BASE_URL`,
+else `QOD_MGMT_PUBLIC_BASE_URL`; without one the setting is refused, a stored one stays, `link` answers
+`409 signed_in_links_unavailable` and `open` goes on. With `QOD_EXPORT_MAX_LINK_SEC` at 0 the setting is
+refused too, and both answer that 409.
 
 ### Encryption at rest (create-time, per tenant-db)
 
@@ -2709,13 +2725,15 @@ OIDC SSO (the blank/system login, by password or system OIDC, serves only tenant
 superusers and staff). `AuthHandlers.mintSessionFor` accepts a `Tenant(t)` login from any
 principal holding a row on `t`, not just an admin, and mints a non-admin, profile-only
 session (`LoginResponse.admin = false`), named by the row that matched and not by the token's user
-name (a verified email can match a row of another name), since every profile route finds the
-caller's row by (`profile.tenant`, `profile.username`). An admin's session keeps the token's name. `ManagerServer.apiKeyGuard` demotes such sessions (and
+name (a verified email can match a row of another name), since the usage, statement and token routes find
+the caller by (`profile.tenant`, `profile.username`). An admin's session keeps the token's name, so those
+routes miss a row of another name; `ProfileCaller` (exports, S3 credentials, MCP's OAuth grants) reads the
+account the session stands on and finds it. `ManagerServer.apiKeyGuard` demotes such sessions (and
 a non-admin's PATs) to a fixed allowlist (`isProfileApi`: `/api/auth/whoami`,
 `/api/auth/logout`, `/api/auth/refresh`, `/api/profile/usage`, `/api/profile/statements`, `/api/profile/pools`,
 `/api/profile/databases`, the caller's own `/api/auth/pat/{create,list,revoke,delete}`, their own S3 credentials
 `/api/profile/s3/{list,add,remove}`, their own OAuth grants of MCP `/api/profile/apps/{list,revoke}`,
-their own query exports `/api/export/{start,get,list,cancel,link,destinations}`,
+their own query exports `/api/export/{start,get,list,cancel,link,open,destinations}`,
 and `/api/auth/sso/ticket` when the Starlake integration is on; `isBranchApi`: `POST /api/branch/{create,propose,discard}` and the `GET`s
 `/api/branch/tenant/<t>/database/<d>/branches[/<b>[/changes|/diff|/schema-diff]]`, matched on method and
 whole segments, never a prefix, which also skip the guard's URL-tenant check since `BranchHandlers.gate`
