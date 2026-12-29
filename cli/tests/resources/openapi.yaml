@@ -8656,18 +8656,20 @@ paths:
         it, and so does a `maxBytes` of 0. `signedInLinks` true makes the links need
         the exporting user''s sign-in; set back to false it leaves no links, unless
         `linkSeconds` comes with it. True goes with a `linkSeconds` of 0 or none:
-        400 invalid_link_seconds otherwise, and 400 signed_in_links_unavailable when
-        the operator''s settings allow no such link. After any change, one that leaves
-        every field as it was included, an export still running there publishes nothing,
-        unless it was already completing. 400 secret_required: a change of the location,
-        endpoint, region, URL style or key id sends the secret again. 400 destination_unreachable:
-        the keys could not write under the folder. 400 managed_bucket: the folder
-        lies in the server''s own storage. 403 tenant_forbidden: you do not administer
-        that tenant. 404 tenant_not_found. 404 destination_not_found. 409 destination_changed:
-        someone else changed it meanwhile, read it again and retry. 409 data_path_taken:
-        the folder lies at, under or above a database''s data folder. 503 deny_set_unavailable
-        and store_failed: nothing was changed, try again. 503 store_unavailable: the
-        change may be done all the same, look at the list before you try again.'
+        400 invalid_link_seconds otherwise. 400 signed_in_links_unavailable: the operator''s
+        settings allow no such link; only an update that turns the setting on is refused
+        so, not one of a destination that has it already. After any change, one that
+        leaves every field as it was included, an export still running there publishes
+        nothing, unless it was already completing. 400 secret_required: a change of
+        the location, endpoint, region, URL style or key id sends the secret again.
+        400 destination_unreachable: the keys could not write under the folder. 400
+        managed_bucket: the folder lies in the server''s own storage. 403 tenant_forbidden:
+        you do not administer that tenant. 404 tenant_not_found. 404 destination_not_found.
+        409 destination_changed: someone else changed it meanwhile, read it again
+        and retry. 409 data_path_taken: the folder lies at, under or above a database''s
+        data folder. 503 deny_set_unavailable and store_failed: nothing was changed,
+        try again. 503 store_unavailable: the change may be done all the same, look
+        at the list before you try again.'
       operationId: postApiTenantExport-destinationUpdate
       parameters:
       - name: X-API-Key

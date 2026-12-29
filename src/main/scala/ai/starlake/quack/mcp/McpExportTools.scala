@@ -97,7 +97,9 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         "destination's keys could not read the file, or it is " +
         "gone; give the user the location, as a tenant admin must check the keys. " +
         "destination_not_allowed: the server's operator no longer allows the destination's " +
-        "store; give the user the location. For any other, " +
+        "store; give the user the location. signed_in_links_unavailable: the server's settings " +
+        "allow no link that needs a sign-in, and trying again will not help; give the user the " +
+        "location, and say that the server's operator must change the settings. For any other, " +
         "try once or twice more, then give the user the location. With neither link nor " +
         "linkError there is no link for you: the destination gives none or has changed, or this " +
         "token did not start the export; the file is at location. A tenant admin reads the " +
@@ -167,9 +169,9 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
     description =
       "The export destinations of your tenant: each one's name (what export_query takes), its " +
         "folder, the largest file it takes in bytes (maxBytes), and how many seconds its " +
-        "download links last (linkSeconds, 0: no links that open by themselves). With " +
-        "signedInLinks a link opens only for the user who ran the export, signed in to the " +
-        "console. A tenant admin sets them up in the console or " +
+        "download links last (linkSeconds, 0: no links, unless signedInLinks is true). With " +
+        "signedInLinks true a link opens only for the user who ran the export, signed in to " +
+        "the console. A tenant admin sets them up in the console or " +
         "with the qod CLI, never here.",
     inputSchema = objectSchema(required = Nil),
     adminOnly = false,
