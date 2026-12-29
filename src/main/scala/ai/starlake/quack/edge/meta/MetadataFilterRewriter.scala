@@ -77,8 +77,8 @@ enum MetadataFilterOutcome:
   * `*.*.* ALL` holder only the listings whose comments it withholds are rewritten, the rest left as
   * written, and a reference to one of those it cannot reach, another catalog's included, is
   * refused. Superusers and the tenant's admins read every comment. Not covered: a comment on a view
-  * or a view's column (policies name tables), and a listing read through another user's view body,
-  * as for the narrowing.
+  * or a view's column (policies name tables). A listing called in a plain view's body is not
+  * rewritten here: the node refuses that view to everyone but a superuser.
   *
   * Fail-closed, and DENIAL is how it stays that way: a filterable reference the substitution walk
   * cannot reach is refused, not filtered. The walk alone cannot promise this (SQL puts tables in

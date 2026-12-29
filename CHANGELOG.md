@@ -124,6 +124,29 @@
   QoD matched them by a verified email, they could not start an export or get the file of one they
   had run, and their S3 credentials and connected apps answered that they had no user.
 
+### Security
+
+- **A view can no longer pass on an unfiltered catalog listing.** `duckdb_tables()`,
+  `duckdb_columns()`, `duckdb_views()` and `duckdb_schemas()` are filtered to the user's grants where
+  the statement itself calls them, but not in a view's body. So whoever could read such a view got
+  every name and comment it listed. A node now refuses to create or read that view for everyone but a
+  superuser. The same calls inside a `query('...')` string are refused too: holders of `*.*.* ALL`
+  with no policy could run them until now. Creating a view over `information_schema` is refused as
+  well, as reading one already was. Secure views are not affected: they run with their owner's rights.
+
+### Upgrading
+
+- **Restart every node after upgrading: this release speaks node protocol 17 (session handle version
+  15).** A node an earlier release started refuses this manager's handles, so it is never routed to
+  until it restarts. On Kubernetes pull this release's node image. Fleet servers need this release's
+  `qod fleet join`.
+- **If you share a data dictionary view built on one of these functions, replace it.** Users can run
+  the same query themselves and get the rows they are granted. In a DuckDB file database, a superuser
+  can also make it a secure view, if everyone who can read it may see every row. DuckLake has no
+  secure views. Creating such a view, or one over `information_schema`, is refused as well: have a
+  superuser run any job that does. A write that fires a trigger whose body calls one of these
+  functions is refused too: rewrite the trigger.
+
 ## 0.20.0
 
 ### Added

@@ -1,0 +1,1 @@
+QoD: duckdb_views() is filtered to your grants only when the statement itself calls it

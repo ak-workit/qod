@@ -1,0 +1,1 @@
+{"control":[],"functions":[],"objects":[{"access":"create","catalog":"memory","catalogType":"duckdb","columns":[],"kind":"view","name":"v_new","schema":"main","via":null}],"settings":[],"statement":"CREATE_VIEW","v":1}

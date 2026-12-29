@@ -1454,7 +1454,12 @@ ordinary user: the DuckDB client syncs the remote catalog with
 denied for anyone without a `*.*.*` ALL grant (`unsupported constructs (deny,
 fail-closed): table function duckdb_tables`). The attached catalog then lists only the
 tables the user is granted; an ungranted table is simply absent (`does not exist` on
-the client), never described. Other table functions stay denied without a wildcard ALL
+the client), never described. Creating or reading a plain view whose body calls one of these functions is
+refused to everyone but a superuser ("QoD: duckdb_tables() is filtered to your grants only
+when the statement itself calls it"), since the filter reads the statement's own text. Give
+users the query itself instead. In a DuckDB file database a secure view also works, if they
+may see every row it returns. DuckLake has no secure views.
+Other table functions stay denied without a wildcard ALL
 grant, and the file-reading ones (`read_parquet`, `read_csv`, `glob`, ...) reach only the
 locations the user may (see "Direct file access" under Hardening).
 

@@ -158,6 +158,8 @@ class DescriptionContractSpec extends AnyFlatSpec with Matchers:
     // gateway filters, so the description that reaches the decider is that read's, or a superuser's
     "builtin_view_information_schema" -> Allow, // duckdb_tables, duckdb_views: listing
     "superuser_builtin_view_pg_views" -> Allow, // duckdb_views: listing
+    "superuser_listing_in_plain_view" -> Allow, // duckdb_tables: listing
+    "superuser_create_view_listing"   -> lacks("memory.main.v_new:create"),
     // settings
     "settings_explicit_session" -> Allow, // SET SESSION default_order
     "settings_global_default" -> Refuse("setting default_order at global scope is superuser-only"),
@@ -188,6 +190,7 @@ class DescriptionContractSpec extends AnyFlatSpec with Matchers:
       "memory.main.sv_fn:read, memory.main.u:read"
     ), // no grant on sv_fn
     "view_secure_information_schema" -> Allow, // listing functions through the view
+    "view_secure_listing"            -> Allow, // duckdb_tables through the view
     "view_secure_macro_body_ok"      -> Allow,
     "view_secure_macro_qualified"    -> Allow,
     "view_secure_manager_schema"     -> Allow,
@@ -217,6 +220,7 @@ class DescriptionContractSpec extends AnyFlatSpec with Matchers:
     "sv_ctes",
     "sv_int",
     "sv_is",
+    "sv_dict",
     "sv_mok",
     "sv_ord",
     "sv_outer",

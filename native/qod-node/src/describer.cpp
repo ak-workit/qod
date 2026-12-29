@@ -772,7 +772,12 @@ public:
 		} else {
 			all = ReachedNames(context_, statement);
 		}
+		// A view's query is stored, where the gateway's filter never rewrites it: judged as a view's body is.
+		auto &inner = *Unwrapped(&statement);
+		auto stored = !calls_ && inner.type == StatementType::CREATE_STATEMENT &&
+		              inner.Cast<CreateStatement>().info->type == CatalogType::VIEW_ENTRY;
 		for (auto &reached : all) {
+			reached.literal = reached.literal || stored;
 			if (reached.kind == ReachedName::Kind::VALUE_CALL && !calls_) {
 				// The facts call's alone: the node's own walk judges no column name.
 				continue;
@@ -825,6 +830,9 @@ private:
 			Written(reached.name, retriever, Write::MERGE);
 			break;
 		case ReachedName::Kind::TABLE_CALL:
+			if (reached.literal) {
+				RefuseUnfilteredListing(StringUtil::Lower(Text(reached.name.Name())));
+			}
 			Resolution(reached.name, reached.arguments, CatalogType::TABLE_FUNCTION_ENTRY, retriever);
 			break;
 		case ReachedName::Kind::FEED_RELATION:
@@ -885,6 +893,15 @@ private:
 			auto kind = column_policies_ && !column_policies_->empty() ? "column" : "row";
 			Unsupported(std::string("a DuckLake change feed with ") + kind +
 			            " policies; no filterable base-table scan");
+		}
+	}
+
+	//! The gateway's metadata filter narrows a listing function only where the statement's own text calls it,
+	//! not in a query() literal nor in a plain view's body (BuiltInView's rule, for the functions).
+	static void RefuseUnfilteredListing(const std::string &lower) {
+		if (IsListingFunction(lower)) {
+			throw PermissionException("QoD: " + lower +
+			                          "() is filtered to your grants only when the statement itself calls it");
 		}
 	}
 
@@ -952,6 +969,9 @@ private:
 		}
 		if (!rules.secure && IsSuperuserFunction(lower)) {
 			throw PermissionException("QoD: function " + lower + " is superuser-only");
+		}
+		if (!rules.secure) {
+			RefuseUnfilteredListing(lower);
 		}
 		if (entry) {
 			BuiltInBody(*entry, retriever, rules.secure);
