@@ -35,6 +35,7 @@ class ExportDestinationRulesSpec extends AnyFlatSpec with Matchers:
     secretAccessKey = a.secretAccessKey,
     maxBytes = a.maxBytes,
     linkSeconds = a.linkSeconds,
+    signedInLinks = false,
     createdAt = 1L,
     updatedAt = 1L,
     createdBy = None

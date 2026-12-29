@@ -505,6 +505,7 @@ final class ExportService(
           secretAccessKey = a.secretAccessKey,
           maxBytes = a.maxBytes,
           linkSeconds = a.linkSeconds,
+          signedInLinks = false,
           createdAt = now,
           updatedAt = now,
           createdBy = Some(actor.username)

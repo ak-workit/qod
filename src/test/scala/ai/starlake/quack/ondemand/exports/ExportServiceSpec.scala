@@ -556,6 +556,7 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     secretAccessKey = "s3cr3t",
     maxBytes = None,
     linkSeconds = 900,
+    signedInLinks = false,
     createdAt = 1L,
     updatedAt = 1L,
     createdBy = None

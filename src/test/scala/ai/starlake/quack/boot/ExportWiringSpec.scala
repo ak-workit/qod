@@ -162,6 +162,7 @@ class ExportWiringSpec extends AnyFlatSpec with Matchers:
         secretAccessKey = "s",
         maxBytes = None,
         linkSeconds = 0,
+        signedInLinks = false,
         createdAt = 0L,
         updatedAt = 0L,
         createdBy = None
