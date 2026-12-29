@@ -701,18 +701,19 @@ final class RestEdgeHandlers(
     case other => common(rid, other)
 
   /** The data statement, after a probe that saw the object: a denial is an `acl_denied` whose
-    * reason (it may name columns or tables) is logged, not returned. A statement the node refuses
-    * as invalid (`BadRequest`: a conversion error) while it carries filters is a filter value the
-    * column's real type rejects, which the probe's Arrow type could not show (a UUID or JSON column
-    * arrives as VARCHAR): a 400, not an upstream failure.
+    * reason (it may name columns or tables) is logged, not returned. A conversion error while the
+    * statement carries filters is a filter value the column's real type rejects, which the probe's
+    * Arrow type could not show (a UUID or JSON column arrives as VARCHAR): a 400, not an upstream
+    * failure. The router answers `BadRequest` for any other node error too, such as out of memory:
+    * that one is not the filter's fault.
     */
   private def dataFailure(rid: String, filtered: Boolean)(f: RouterFailure): RestError = f match
     case RouterFailure.AccessDenied(reason, _) =>
       logger.info(s"rest [$rid] data statement denied")
       logger.debug(s"rest [$rid] data statement denied: $reason")
       RestError.AclDenied("access denied")
-    case RouterFailure.NotFound(_)               => RestError.NotFound
-    case RouterFailure.BadRequest(r) if filtered =>
+    case RouterFailure.NotFound(_) => RestError.NotFound
+    case RouterFailure.BadRequest(r) if filtered && r.contains("Conversion Error: ") =>
       logger.info(s"rest [$rid] data statement refused by the node as invalid")
       logger.debug(s"rest [$rid] data statement refused by the node: $r")
       RestError.InvalidFilter("a filter value does not convert to its column's type")

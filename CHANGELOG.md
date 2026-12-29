@@ -66,6 +66,10 @@
   `{{secret.NAME}}` placeholder belongs, reached the manager's log. The error now gives the field
   and what it expected. This applies to Iceberg, Postgres and MySQL sources, over REST and in a
   manifest.
+- **A filtered REST read no longer blames the filter when the node fails.** On `/data/v1`, a node
+  that ran out of memory or temp space answered `400 invalid_filter` if the request had a filter.
+  It now answers `502 upstream_error`, as it does without one. A value the column's type rejects is
+  still a 400.
 
 ## 0.20.0
 

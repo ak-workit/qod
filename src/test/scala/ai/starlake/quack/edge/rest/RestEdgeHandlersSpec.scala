@@ -1242,3 +1242,30 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     // With no filter, the node's refusal is not the client's doing.
     errOf(rows(fixture(respond = Some(invalid)), "customer"))._1 shouldBe StatusCode.BadGateway
   }
+
+  it should "be a 502 upstream_error when the error is not about a filter value" in {
+    def answer(error: String, query: String) =
+      val failing: AtomicInteger => Responder = closes =>
+        sql =>
+          if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+          else IO.pure(Left(RouterFailure.BadRequest(s"permanent failure: $error")))
+      errOf(rows(fixture(respond = Some(failing)), "customer", query))
+    List(
+      "Out of Memory Error: failed to offload data block of size 96.0 KiB (9.5 MiB/9.5 MiB used).",
+      "IO Error: Could not read from file",
+      "Invalid Input Error: Authorization callback failed: Out of Memory Error: failed to offload"
+    ).foreach { error =>
+      withClue(error) {
+        val filtered = answer(error, "c_email=eq.a")
+        (filtered._1, filtered._3.error) shouldBe (StatusCode.BadGateway, "upstream_error")
+        filtered._3.message should not include "Error:"
+        answer(error, "")._3.error shouldBe "upstream_error"
+      }
+    }
+    // The router's prefix does not hide a conversion error.
+    answer(
+      "Conversion Error: Could not convert string 'x' to UUID",
+      "c_email=eq.x"
+    )._3.error shouldBe
+      "invalid_filter"
+  }
