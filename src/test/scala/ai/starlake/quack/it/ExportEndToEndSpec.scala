@@ -105,8 +105,10 @@ class ExportEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAl
           relayed = false,
           userS3Endpoints = weed.endpoint,
           stackPrefixes = List("acmeexportx"),
+          // Two public addresses: the links must name the first.
           extraManagerConfig = s"""sessionBrowserIdleSec = ${CookieLife.toSeconds}
                |publicBaseUrl = "https://qod.example.com"
+               |auth.management.publicBaseUrl = "https://sso.example.com"
                |queryExport { enabled = true, maxLinkSec = 900, tempDir = "$temp" }""".stripMargin
         )
         stack.boot()

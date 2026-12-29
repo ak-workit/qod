@@ -327,7 +327,9 @@
       "rollback_without_restore": true,
       "rollback_blocked_by": [],
       "notes": "https://github.com/starlake-ai/quack-on-demand/blob/v0.20.1/CHANGELOG.md",
-      "steps": []
+      "steps": [
+        { "when": "before", "boot_refuses_until_done": false, "text": "If a reverse proxy publishes the console's routes one by one, publish /api/export/open too: Download in the console now calls it in place of /api/export/link, and fails without it." }
+      ]
     }
   ]
 }
