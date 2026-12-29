@@ -1010,6 +1010,39 @@ class ExportServiceSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll
     all(rows.map(_.toString)) should not include "fake.invalid"
   }
 
+  it should "record a link it made though its request went away" in {
+    // As for a submit: a cancel that came too late runs again, the store held longer.
+    val made = Iterator
+      .iterate(50.millis)(_ * 4L)
+      .take(5)
+      .map { held =>
+        val w = new World()
+        w.add()
+        val job     = w.published(requester(alice))
+        val opening = new CountDownLatch(1)
+        val go      = new CountDownLatch(1)
+        w.opening = () =>
+          opening.countDown()
+          await(go, "the store")
+        val out = ended(
+          for
+            // As in a request, a step follows: it is where the cancel shows.
+            request <- (w.service.open(viewer(alice), job.id, None) <* IO.cede).start
+            _       <- IO.blocking(await(opening, "the store's client"))
+            gone    <- request.cancel.start
+            _       <- (IO.sleep(held) >> IO(go.countDown())).start
+            out     <- request.join
+            _       <- gone.joinWithNever
+          yield out
+        )
+        Option.when(out.isCanceled)(
+          (w.objects.calls.count(_ == "link"), w.events.count(_.action == "export.open"))
+        )
+      }
+      .collectFirst { case Some(counts) => counts }
+    made shouldBe Some((1, 1))
+  }
+
   "addDestination" should "check the rules, the data folders and the keys" in {
     val w                                     = new World()
     def add(in: ExportDestinationRules.Input) = ended(w.service.addDestination(actor, "acme", in))
