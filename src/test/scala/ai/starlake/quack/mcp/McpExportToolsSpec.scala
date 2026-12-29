@@ -300,7 +300,7 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
 
   private def keys(j: Json): Set[String] = j.hcursor.keys.fold(Set.empty[String])(_.toSet)
 
-  private val LinkKeys = Set("link", "linkExpiresAt", "linkError")
+  private val LinkKeys = Set("link", "linkExpiresAt", "linkNeedsSignIn", "linkError")
 
   private val OnSales = TokenRestriction.Unrestricted.copy(databases = Some(Set("sales")))
 
@@ -445,6 +445,25 @@ class McpExportToolsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterEa
     bare()
     w.remove("finance")
     bare()
+  }
+
+  it should "say that a link needs the user's sign-in, and that it is not the agent's to open" in {
+    val w     = world()
+    val alice = w.token("alice", "pat-alice")
+    val id    = w.published(alice)
+    keys(ok(w.get(alice, id))) should not contain "linkNeedsSignIn"
+    val signed = w.exports.objects.calls.count(_ == "link")
+    w.update(TenantExportDestinationUpdateRequest("acme", "finance", signedInLinks = Some(true)))
+    val job = ok(w.get(alice, id))
+    str(job, "link") shouldBe s"https://qod.example.com/ui/exports/$id?tenant=acme"
+    job.hcursor.get[Boolean]("linkNeedsSignIn") shouldBe Right(true)
+    val until = Instant.parse(str(job, "linkExpiresAt"))
+    until.isAfter(Instant.now().plusSeconds(29L * 24 * 3600)) shouldBe true
+    // No agent gets the store's own link to such a file, nor a word of it.
+    w.exports.objects.calls.count(_ == "link") shouldBe signed
+    val said = descriptionOf(w, alice, "get_export")
+    said should (include("linkNeedsSignIn") and include("never open it yourself"))
+    descriptionOf(w, alice, "list_export_destinations") should include("signedInLinks")
   }
 
   it should "say that a link could not be made just now, with its code (M1)" in {

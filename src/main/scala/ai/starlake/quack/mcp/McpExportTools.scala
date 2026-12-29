@@ -88,7 +88,10 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
         "its rows and bytes; errorCode and error say why another ended. A failed or cancelled " +
         s"export normally publishes nothing, but $MayHaveFile Your own succeeded export carries " +
         "a download link (link, good until linkExpiresAt) when its destination gives them: " +
-        "anyone holding the link can download the file, so hand it only to the user. linkError " +
+        "anyone holding the link can download the file, so hand it only to the user. With " +
+        "linkNeedsSignIn the link leads to the console instead, where the user alone can " +
+        "download the file, signed in: give it to the user, and never open it yourself. " +
+        "linkError " +
         "is the code of a link that could not be made. file_gone: the file is not at location: " +
         "it was deleted, or the destination was pointed at another store. file_unreadable: the " +
         "destination's keys could not read the file, or it is " +
@@ -164,8 +167,9 @@ final class McpExportTools(exports: ExportHandlers, scopeOf: SessionScope.Resolv
     description =
       "The export destinations of your tenant: each one's name (what export_query takes), its " +
         "folder, the largest file it takes in bytes (maxBytes), and how many seconds its " +
-        "download links last (linkSeconds, 0: no links). A tenant admin sets them up in the " +
-        "console or " +
+        "download links last (linkSeconds, 0: no links that open by themselves). With " +
+        "signedInLinks a link opens only for the user who ran the export, signed in to the " +
+        "console. A tenant admin sets them up in the console or " +
         "with the qod CLI, never here.",
     inputSchema = objectSchema(required = Nil),
     adminOnly = false,
@@ -205,11 +209,14 @@ object McpExportTools:
     */
   private val NoLink = Set("links_off", "destination_changed", "owner_only")
 
-  /** What a succeeded export's answer says of its link: the link, nothing when it has none, or the
-    * code of any other refusal, which must not read as "no link".
+  /** What a succeeded export's answer says of its link: the link, and whether it needs the user's
+    * sign-in; nothing when it has none; or the code of any other refusal, which must not read as
+    * "no link".
     */
   private def linkFields(link: Either[(StatusCode, ErrorResponse), ExportLinkResponse]): Json =
     link match
-      case Right(l) => Json.obj("link" -> l.url.asJson, "linkExpiresAt" -> l.expiresAt.asJson)
+      case Right(l) =>
+        val link = Json.obj("link" -> l.url.asJson, "linkExpiresAt" -> l.expiresAt.asJson)
+        if l.signIn then link.deepMerge(Json.obj("linkNeedsSignIn" -> true.asJson)) else link
       case Left((_, e)) if NoLink(e.error) => Json.obj()
       case Left((_, e))                    => Json.obj("linkError" -> e.error.asJson)
