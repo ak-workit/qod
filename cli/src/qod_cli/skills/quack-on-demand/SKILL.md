@@ -1043,7 +1043,7 @@ of their tenant set up. The export runs in the background. Off by default.
 | `QOD_EXPORT_ENABLED` | `false` | Whether an export can be started. While it is off, past exports can still be read and destinations managed |
 | `QOD_EXPORT_MAX_BYTES` | `536870912` (512 MiB) | The largest file, from 1 MiB to 83886080000 bytes. A destination can set a lower limit |
 | `QOD_EXPORT_MAX_CONCURRENT` | `4` | How many exports each manager runs at once (1 to 64) |
-| `QOD_EXPORT_MAX_LINK_SEC` | `3600` | The longest life of a download link, in seconds, at most `604800`; `0` = no links |
+| `QOD_EXPORT_MAX_LINK_SEC` | `3600` | The longest life, in seconds, of a link that anyone may use, at most `604800`. `0` = no links of either kind |
 | `QOD_EXPORT_TEMP_DIR` | the JVM's temporary folder (`/tmp` on Linux) | Where a Parquet file is written before its upload |
 
 With exports on, the temporary folder must be an absolute path to an existing folder the manager can
@@ -1116,11 +1116,12 @@ qod tenant export-destination remove acme finance
   there, is not refused, and its maintenance can then delete the exported Parquet files under its
   data path, as files its catalog does not know.
 - What the keys need under the folder, in AWS's names: `s3:PutObject` and `s3:AbortMultipartUpload`
-  to export, and `s3:GetObject` for download links; without links (`--link-seconds 0`) the first two
-  are enough. Grant `s3:ListBucket` on the bucket too: with it, and with read access, QoD can tell a
-  missing file from one it may not look at. If the keys lack either, an export whose last answer
-  from the store was lost can end `publish_unknown`, and someone must look for the file. A session
-  token is not taken, so temporary keys do not work.
+  to export, and `s3:GetObject` for download links, those that need a sign-in included. For a
+  destination that gives no links of either kind, the first two are enough. Grant `s3:ListBucket` on
+  the bucket too: with it, and with read access, QoD can tell a missing file from one it may not look
+  at. If the keys lack either, an export whose last answer from the store was lost can end
+  `publish_unknown`, and someone must look for the file. A session token is not taken, so temporary
+  keys do not work.
 - The manager checks the keys by uploading one byte in an upload it then aborts, so no file is made.
 - On AWS, name the region of a bucket outside `us-east-1`: without it the check fails
   (`400 destination_unreachable`, with the store's HTTP 400 or 301 in the text).
@@ -1206,13 +1207,18 @@ more from the start, with the whole time limit again. An export stays listed for
 ended.
 
 **Download links.** A link is made for the user who started the export, once the manager has seen
-the file with the destination's keys. It lives as long as the destination says (900 seconds by
-default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloads the file until it
-expires, so treat it as a password. It carries the destination's access key id, never its secret.
-It opens in the user's browser, which must reach the destination's endpoint: for a store only the
-manager reaches, or a bucket policy that refuses the users' network, set `--link-seconds 0`. Users
-then read the file at its location. A user who lost the pool keeps downloading what they had already
-exported, until the export leaves the list or the file is deleted.
+the file with the destination's keys. One that needs no sign-in lives as long as the destination says
+(900 seconds by default), never longer than `QOD_EXPORT_MAX_LINK_SEC`. Anyone holding it downloads
+the file until it expires, so treat it as a password. It carries the destination's access key id,
+never its secret.
+
+With either kind of link, the console's Download button and `qod export download` take the file from a
+URL of the bucket that lives 60 seconds at most, whatever `--link-seconds` says: time to start the
+download, not to finish it. The user's browser, or the machine that runs the command, must reach the
+destination's endpoint. For a store only the manager reaches, or a bucket policy that refuses the
+users' network, give no links: `--link-seconds 0`, with `--no-signed-in-links` where links need a
+sign-in. Users then read the file at its location. A user who lost the pool keeps downloading what
+they had already exported, until the export leaves the list or the file is deleted.
 
 **Links that need a sign-in.** With `--signed-in-links` a destination's links lead to the console
 (`https://<qod>/ui/exports/<id>?tenant=<tenant>`), where the user who ran the export signs in and
@@ -1226,8 +1232,7 @@ leaves no links until `--link-seconds` is given.
 - The manager needs its public address: `QOD_PUBLIC_BASE_URL`, else `QOD_MGMT_PUBLIC_BASE_URL`. Set
   both to the same one when a tenant signs in through an identity provider, which sends the user back
   to the second. `QOD_EXPORT_MAX_LINK_SEC` must not be 0; 60 is enough for these links alone.
-- The user must reach the console and the bucket's endpoint. The console sends the browser to a URL
-  of the bucket that lives 60 seconds at most: time to start the download, not to finish it.
+- The user must reach the console as well as the bucket's endpoint.
 - The link opens the file for nobody else, administrators included. When a service account that
   nobody signs in as ran the export, it opens for nobody: only the account's own token gets the file,
   with `qod export download`. Send files meant for other people to a second destination, whose links

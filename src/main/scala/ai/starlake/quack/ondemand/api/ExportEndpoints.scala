@@ -115,7 +115,7 @@ object ExportEndpoints:
           "holding the link downloads the file until `expiresAt`, so treat it as a password. With " +
           "`signIn` true, the destination's links need a sign-in: the link leads to the console, " +
           "where you alone can download the file, for 30 days after the export ended. A script " +
-          "takes the file with /api/export/open, whatever the destination. 403 owner_only: only " +
+          "takes the file with /api/export/open, with either kind of link. 403 owner_only: only " +
           "the user who started an export gets one. 404 export_not_found. 409 " +
           "export_not_published: the export did not succeed, or not yet. 409 links_off: the " +
           "destination gives no links; read the file at the export's `location`. 409 " +

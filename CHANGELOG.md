@@ -75,7 +75,9 @@
   counts as unset. With `QOD_REQUIRE_ENCRYPTION=true` the demo manifest is refused, so asking for
   the demo data now stops the start.
 - **Download in the console signs a link of a minute at most**, in place of the destination's
-  `linkSeconds`. It limits when a download starts, not how long it takes.
+  `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
+  `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
+  one by one must publish that one too.
 
 ### Fixed
 

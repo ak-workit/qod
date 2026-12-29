@@ -240,8 +240,8 @@ def cancel(ctx: typer.Context, export_id: str = _ID):
 def link(ctx: typer.Context, export_id: str = _ID):
     """A link to the file of your own export that succeeded. Anyone holding it downloads the file
     until it expires, so treat it as a password; when the destination's links need a sign-in, it opens
-    in the console, for you alone. A script saves the file with `qod export download`, whatever the
-    destination."""
+    in the console, for you alone. A script saves the file with `qod export download`, with either
+    kind of link."""
 
     def for_people(answer: dict) -> None:
         print(answer["url"])
