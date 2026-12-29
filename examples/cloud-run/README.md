@@ -18,7 +18,7 @@ instead: one copy, with DuckLake on Cloud SQL and Cloud Storage.
 | `start.sh` | Runs in the QoD container: copies the file, completes `bootstrap.yaml`, starts QoD |
 | `haproxy.cfg` | Sends gRPC to Flight SQL and `/data/` to the REST data edge, and answers 404 to the rest |
 
-It needs QoD 0.20.1 or later, for the image and for the `qod` command.
+It needs QoD 1.0.0 or later, for the image and for the `qod` command.
 
 ## Limits
 

@@ -40,8 +40,8 @@ spec:
         - name: haproxy
           mountPath: /etc/qod-edge
       - name: qod
-        # 0.20.1 or later.
-        image: starlakeai/quack-on-demand:0.20.1
+        # 1.0.0 or later.
+        image: starlakeai/quack-on-demand:1.0.0
         command: [bash, /etc/qod-start/start.sh]
         resources:
           limits:
