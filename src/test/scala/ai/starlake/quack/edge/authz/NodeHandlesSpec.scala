@@ -28,7 +28,7 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
 
   private def golden(key: String): String =
     Files
-      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v14.txt"))
+      .readAllLines(Paths.get("native/qod-node/tests/golden/handle-v15.txt"))
       .asScala
       .collectFirst { case l if l.startsWith(s"$key=") => l.drop(key.length + 1) }
       .get
@@ -68,13 +68,12 @@ class NodeHandlesSpec extends AnyFlatSpec with Matchers:
     golden("readOnly") shouldBe "crm,erp_pg"
   }
 
-  it should "write handle version 14, which a protocol 15 node refuses" in {
-    // A protocol 15 node's spawn script ignores metadataSchema and attaches the database's public
-    // schema, where DuckLake creates an empty catalog holding the lake's data path; it refuses every
-    // handle whose v is not 13, the probe's included: so it stays unroutable.
+  it should "write handle version 15, which a protocol 16 node refuses" in {
+    // A protocol 16 node runs a view whose body calls duckdb_tables() unfiltered; it refuses every
+    // handle whose v is not 14, the probe's included: so it stays unroutable.
     val minted =
       NodeHandles.mint("s" * 32, "n", "r", Alice, "p", 0L, Ctx0, "", "", Set.empty, 1000L)
-    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(14)
+    HandleInspector.payload(minted.text).hcursor.get[Int]("v") shouldBe Right(15)
   }
 
   it should "write an ordinary statement's task as empty, and a planning call's as plan" in {

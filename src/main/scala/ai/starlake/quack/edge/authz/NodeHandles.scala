@@ -94,11 +94,15 @@ object NodeHandles:
     * and nowhere else, and a protocol 15 node's script ignores the key and attaches the database's
     * `public` schema, where DuckLake then creates an empty catalog holding the real lake's data
     * path, so such a node never serves. It also ends no refusal of its parse screen with a
-    * [[refusedMarker]], without which the router books none of them as a denial. This keeps an
-    * older node unhealthy and never routed to on every backend (Kubernetes pods and fleet servers
-    * are not checked by [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
+    * [[refusedMarker]], without which the router books none of them as a denial. Version 15 is node
+    * protocol 17's: a plain view whose body calls `duckdb_columns`, `duckdb_schemas`,
+    * `duckdb_tables` or `duckdb_views` is refused, and so is creating one, or one over the
+    * `information_schema` views. A protocol 16 node runs the first unfiltered and creates both, so
+    * such a node never serves. This keeps an older node unhealthy and never routed to on every
+    * backend (Kubernetes pods and fleet servers are not checked by
+    * [[ai.starlake.quack.ondemand.runtime.QodNodeBinary]]).
     */
-  val Version: Int = 14
+  val Version: Int = 15
 
   /** A wire/memory bound, not a policy-count limit across the user's databases. */
   val MaxPayloadBytes: Int         = 2 * 1024 * 1024

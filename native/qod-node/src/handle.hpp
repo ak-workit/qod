@@ -211,7 +211,10 @@ struct Handle {
 //! protocol 15 node's script ignores that key and attaches the database's public schema, where DuckLake then
 //! creates an empty catalog holding the real lake's data path, so such a node never serves. It also ends no
 //! refusal of its parse screen with a marker (RefusedMarker), without which the manager books none as a denial.
-constexpr int64_t kHandleVersion = 14;
+//! Version 15 is protocol 17's: a plain view whose body calls duckdb_columns, duckdb_schemas,
+//! duckdb_tables or duckdb_views is refused, and so is creating one, or one over the information_schema views.
+//! A protocol 16 node runs the first unfiltered and creates both, so such a node never serves.
+constexpr int64_t kHandleVersion = 15;
 
 //! How far ahead of this node's clock a handle may expire: the manager mints them for 60 s, and the
 //! rest tolerates a manager clock up to 4 minutes ahead of the node's. That is the one direction it

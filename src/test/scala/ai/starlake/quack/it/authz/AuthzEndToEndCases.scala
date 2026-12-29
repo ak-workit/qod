@@ -3804,6 +3804,58 @@ abstract class AuthzEndToEndCases(
     }
   }
 
+  it should "be refused in a view's body, which the gateway's filter does not rewrite" in {
+    ready()
+    List("tables", "columns", "views", "schemas").foreach { listing =>
+      val view = s"$lake.main.v_dict_$listing"
+      admin("lake", s"CREATE OR REPLACE VIEW $view AS SELECT comment FROM duckdb_$listing()")
+      grant(lake, "main", s"v_dict_$listing", "RO")
+      // Nor for a tenant admin (tess): only a superuser reads the listings unfiltered.
+      List("alice", "tess").foreach { user =>
+        refused(
+          user,
+          "lake",
+          s"SELECT * FROM $view",
+          node =
+            s"duckdb_$listing() is filtered to your grants only when the statement itself calls it"
+        )
+      }
+      admin("lake", s"SELECT count(*) FROM $view")
+    }
+    // A macro over a listing needs no rule of its own: a user calls no macro a superuser made.
+    admin("lake", s"CREATE OR REPLACE MACRO $lake.main.m_dict() AS TABLE FROM duckdb_tables()")
+    refused("alice", "lake", s"SELECT * FROM $lake.main.m_dict()")
+  }
+
+  it should "be refused when a user creates the view, the filtered information_schema views included" in {
+    ready()
+    // bob holds `*.*.* ALL` and no policy, so the gateway rewrites none of these.
+    val listing =
+      "duckdb_tables() is filtered to your grants only when the statement itself calls it"
+    val body = "AS SELECT table_name FROM duckdb_tables()"
+    val view = s"$lake.main.v_own_dict"
+    List(
+      s"CREATE VIEW $view $body",
+      s"CREATE OR REPLACE VIEW $view $body",
+      s"EXPLAIN ANALYZE CREATE VIEW $view $body"
+    ).foreach(refused("bob", "lake", _, node = listing))
+    List("schemata", "tables", "columns", "views").foreach { listed =>
+      refused(
+        "bob",
+        "lake",
+        s"CREATE VIEW $view AS SELECT * FROM information_schema.$listed",
+        node = s"information_schema.$listed is filtered to your grants only"
+      )
+    }
+    admin(
+      "lake",
+      s"SELECT count(*) FROM duckdb_views() WHERE view_name = 'v_own_dict'"
+    ) shouldBe List("0")
+    // bob can still create another view.
+    allowed("bob", "lake", s"CREATE OR REPLACE VIEW $view AS SELECT 1 AS a")
+    admin("lake", s"DROP VIEW $view")
+  }
+
   it should "not reach other tables' names or view definitions through DuckDB's built-in views" in {
     ready()
     val marker = s"qod-c1-$run"

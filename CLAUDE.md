@@ -298,8 +298,8 @@ again: a statement's success (`served`) clears a probe's failure but never admit
 inconclusive canary (a timeout, a 5xx: `ProbeVerdict.Unverified`, healthy) admits nothing and
 withdraws nothing, so a serving node does not flap. A node started before session handles does not
 know `qod_session` and is never routed to either. Nor is a node of an earlier node protocol, on any backend: the handle's
-`v` is 14 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 16), and such a node
-refuses every handle of another version, the probe's included (and a protocol 16 node refuses theirs);
+`v` is 15 (`NodeHandles.Version` = qod-node's `kHandleVersion`, node protocol 17), and such a node
+refuses every handle of another version, the probe's included (and a protocol 17 node refuses theirs);
 the probe names such a refusal as a node of another release (`NodeHandles.VersionRefusal`,
 `NodeUnhealthy.HandleVersion`).
 A change to what a node admits or refuses bumps both, so an older node never serves after an upgrade.
@@ -395,7 +395,7 @@ lost answer a COMMIT still in flight can land; it says `retryable` and "nothing 
 node itself refused the COMMIT because DuckLake gave up on its retries. A restore answers that refusal `409
 concurrent_write`, like the fence's (`MergeDecision.retriesExhausted`).
 
-**Node-side authorization (node protocol 16).** A non-superuser statement is decided on what
+**Node-side authorization (node protocol 17).** A non-superuser statement is decided on what
 DuckDB resolved for it, on the node, before it runs, and nowhere else. The parse screen re-parses every PREPARE with
 DuckDB's own parser and refuses what binding would already do outside the node (IMPORT, CONNECT,
 DESCRIBE / SHOW / SUMMARIZE of a table or query (the listing forms such as SHOW TABLES stay), PRAGMAs

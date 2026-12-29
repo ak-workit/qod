@@ -85,6 +85,10 @@ bool IsSuperuserFunction(const std::string &name) {
 	return AllClasses().superuser.count(name) != 0;
 }
 
+bool IsListingFunction(const std::string &name) {
+	return CompiledFunctionClassOf(name, "table") == FunctionClass::Listing;
+}
+
 bool IsCompiledClassifiedFunction(const std::string &name) {
 	return AllClasses().names.count(name) != 0;
 }

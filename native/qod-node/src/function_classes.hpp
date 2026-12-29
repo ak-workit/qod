@@ -21,6 +21,10 @@ std::optional<FunctionClass> FunctionClassOf(const std::string &name, const std:
 //! lists is classed superuser under one type and something else under another.
 bool IsSuperuserFunction(const std::string &name);
 
+//! Whether `name` (lower case) is a table function classed listing: duckdb_columns, duckdb_schemas,
+//! duckdb_tables or duckdb_views.
+bool IsListingFunction(const std::string &name);
+
 //! Whether function-classes.tsv classifies `name` (lower case) under any type, or it names a built-in
 //! macro (builtin_macros.inc, from macros.json: one the table does not class is judged by its
 //! expansion). A name neither lists (a function an extension loaded at runtime, a macro a superuser

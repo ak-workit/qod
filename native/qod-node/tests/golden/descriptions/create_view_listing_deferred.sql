@@ -1,0 +1,1 @@
+CREATE OR REPLACE VIEW v_new WITH (DEFER_BINDING) AS SELECT table_name FROM duckdb_tables()
