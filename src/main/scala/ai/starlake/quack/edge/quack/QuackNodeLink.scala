@@ -119,6 +119,14 @@ final class QuackNodeLink(
       IO.pure(Left(LinkFailure.Permanent("a PREPARE is never relayed without its session handle")))
     else relay(QuackWire.rewriteHeader(frame, nodeConnectionId))
 
+  /** The node's answer to a FETCH of batch `batch` (1-based) of the running statement's result. */
+  def fetch(
+      uuid: QuackWire.Hugeint,
+      clientQueryId: Long,
+      batch: Long
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch))
+
   /** Relay `req` as this connection's next PREPARE, after a fresh session handle; the node's
     * response bytes as they are. A failed handle ([[LinkFailure.HandleFailed]]) means `req` was not
     * sent. With an `interrupt` (an engine run's final stage): one already completed once the handle
@@ -366,7 +374,7 @@ final class QuackNodeLink(
     if batch > QuackNodeLink.MaxDrainRounds then
       IO.pure(Left(LinkFailure.Permanent("result did not terminate while draining")))
     else
-      relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch)).flatMap {
+      fetch(uuid, clientQueryId, batch).flatMap {
         case Left(f)     => IO.pure(Left(f))
         case Right(resp) =>
           if QuackWire.messageType(resp) == QuackWire.Type.ErrorResponse then
