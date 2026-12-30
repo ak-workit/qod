@@ -53,8 +53,21 @@ import scala.sys.process.{Process, ProcessLogger}
   * The Python cases provision their DuckDB through `uv`: a 2.0 pre-release wheel whose bundled
   * quack extension is the nodes' own commit ([[Python20]]), and a 1.5 release that the front door
   * must refuse by version ([[Python15]]).
+  *
+  * Every case runs twice: on a DuckDB file, and on DuckLake with the author stamp on, as a pool
+  * runs by default. A stamped write commits only when the manager sends its COMMIT, so what a
+  * client does at the end of a result matters there and nowhere else.
   */
-class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
+class QuackCompatibilitySpec extends QuackCompatibilityCases(TenantDbKind.DuckDbFile)
+
+class QuackCompatibilityDuckLakeSpec extends QuackCompatibilityCases(TenantDbKind.DuckLake)
+
+abstract class QuackCompatibilityCases(kind: TenantDbKind)
+    extends AnyFlatSpec
+    with Matchers
+    with BeforeAndAfterAll:
+
+  private val onDuckLake = kind == TenantDbKind.DuckLake
 
   // -no-agent: under an AI agent (AI_AGENT / CLAUDECODE set) the 2.0 CLI switches its output format.
   // Total: with no `duckdb` on PATH, starting the process throws (IOException "Cannot run program"),
@@ -101,8 +114,15 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
     if liveReady then
       decide.serveRowPolicies(keys)
       dir = Files.createTempDirectory("qod-quack-compat")
+      // DuckLake keeps its catalog in a DuckDB file here: a write takes the same path, without a
+      // Postgres to run.
+      val attachDb =
+        if onDuckLake then
+          s"INSTALL ducklake; LOAD ducklake; " +
+            s"ATTACH 'ducklake:$dir/acme.ducklake' AS acme_db (DATA_PATH '$dir/data/')"
+        else s"ATTACH '$dir/acme.duckdb' AS acme_db"
       val init =
-        s"""ATTACH '$dir/acme.duckdb' AS acme_db;
+        s"""$attachDb;
            |CREATE SCHEMA acme_db.tpch1;
            |CREATE TABLE acme_db.tpch1.customer AS SELECT range AS c_custkey, 'name' || range AS c_name FROM range(2000);
            |CREATE TABLE acme_db.tpch1.secret AS SELECT 1 AS x;
@@ -148,15 +168,24 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
       def discoverExisting()             = IO.pure(n.values.toList)
       def cleanup()                      = IO(n.clear())
     val tracker = new NodeLoadTracker(unchecked = NodeLoadTracker.Unchecked.Routed)
-    val sup     = new PoolSupervisor(backend, tracker, new InMemoryControlPlaneStore())
+    val sup     = new PoolSupervisor(
+      backend,
+      tracker,
+      new InMemoryControlPlaneStore(),
+      duckLakeInitializer = (_, _, _) => ()
+    )
     sup.createTenant(Tenant(poolKey.tenant)).unsafeRunSync()
     sup
       .createTenantDb(
         poolKey.tenant,
         poolKey.tenantDb,
-        TenantDbKind.DuckDbFile,
-        Map("dbName" -> "acme_db", "schemaName" -> "tpch1"),
-        s"$dir/acme.duckdb",
+        kind,
+        Map("dbName" -> "acme_db", "schemaName" -> "tpch1") ++
+          // Never reached: the initializer above does nothing and the node attaches its own.
+          (if onDuckLake then
+             Map("pgHost" -> "localhost", "pgPort" -> "5432", "pgUser" -> "u", "pgPassword" -> "p")
+           else Map.empty),
+        if onDuckLake then s"$dir/data/" else s"$dir/acme.duckdb",
         writerTrusted = true
       )
       .unsafeRunSync()
@@ -171,6 +200,7 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
       new SessionRegistry,
       tracker,
       new QuackHttpAdapter(client, tracker, keys),
+      stampWrites = onDuckLake,
       metadataFilterRewriter = new MetadataFilterRewriter(enabled = true, opaTenant = _ => false),
       protectedWriteGuard = ai.starlake.quack.edge.policy.ProtectedWriteGuard.disabled
     )
@@ -488,6 +518,33 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
     rc2 should not be 0
     err2 should include("access denied")
     err2 should include("acme_db.tpch1.ids:Write")
+
+  it should "keep the rows a client feeds it, read back by another client" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    def rows(): Int =
+      val (rc, out, err) = cli(s"$attach SELECT count(*) FROM q.tpch1.orders;")
+      withClue(err)(rc shouldBe 0)
+      out.toInt
+    val csv = Files.writeString(dir.resolve("fed.csv"), "c_custkey,c_name\n1,a\n2,b\n3,c\n")
+    val fed = List(
+      "CREATE TABLE l AS SELECT range AS c_custkey, 'n' AS c_name FROM range(3); " +
+        "INSERT INTO q.tpch1.orders SELECT * FROM l;" -> 3,
+      // More than one batch, and none.
+      "CREATE TABLE l AS SELECT range AS c_custkey, 'n' AS c_name FROM range(300000); " +
+        "INSERT INTO q.tpch1.orders SELECT * FROM l;" -> 300000,
+      "CREATE TABLE l (c_custkey BIGINT, c_name VARCHAR); " +
+        "INSERT INTO q.tpch1.orders SELECT * FROM l;"               -> 0,
+      s"COPY q.tpch1.orders FROM '$csv';"                           -> 3,
+      s"INSERT INTO q.tpch1.orders SELECT * FROM read_csv('$csv');" -> 3,
+      "CREATE TABLE l AS SELECT 1 AS c_custkey, 'n' AS c_name; " +
+        "BEGIN; INSERT INTO q.tpch1.orders SELECT * FROM l; COMMIT;" -> 1
+    )
+    fed.foreach { (sql, added) =>
+      val before       = rows()
+      val (rc, _, err) = cli(s"$attach $sql")
+      withClue(s"$sql: $err")(rc shouldBe 0)
+      withClue(sql)(rows() - before shouldBe added)
+    }
 
   // DuckDB 2.0 aborts a transaction whose statement failed and then refuses every statement but
   // ROLLBACK, the manager's session-handle CALL included, so the front door fences the session

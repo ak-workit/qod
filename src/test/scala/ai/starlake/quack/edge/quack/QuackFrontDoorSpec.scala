@@ -8,6 +8,7 @@ import ai.starlake.quack.edge.config.AuthenticationConfig
 import ai.starlake.quack.edge.meta.MetadataFilterRewriter
 import ai.starlake.quack.model.*
 import ai.starlake.quack.ondemand.PoolSupervisor
+import ai.starlake.quack.ondemand.api.ActiveStatementHandlers
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, EffectiveSet}
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser, RoleColumnPolicy}
@@ -120,7 +121,10 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var duringFetch: Option[() => Unit] = None
 
     /** Fails every FETCH in transport. */
-    @volatile var losesFetches: Boolean      = false
+    @volatile var losesFetches: Boolean = false
+
+    /** Fails the statement's FETCHes in transport from this one on, counted from 1. */
+    @volatile var losesFetchesFrom: Int      = Int.MaxValue
     val posted: ArrayBuffer[Frame]           = ArrayBuffer.empty
     val prepared: ArrayBuffer[Prepared]      = ArrayBuffer.empty
     val prepareUris: ArrayBuffer[URI]        = ArrayBuffer.empty
@@ -218,7 +222,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
               duringFetch = None
               during.foreach(_())
               fetchesServed += 1
-              if losesFetches then throw QuackWireError.Transient(StatementTransportError)
+              if losesFetches || fetchesServed >= losesFetchesFrom then
+                throw QuackWireError.Transient(StatementTransportError)
               fetchReply.getOrElse(
                 if fetchesServed <= fetchChunksBeforeEnd then fetchResp(true) else fetchResp(false)
               )
@@ -1153,6 +1158,23 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         fx.router.registry.list() shouldBe empty
       }
 
+  it should "be answered as of unknown outcome when its COMMIT is lost in transport" in:
+    // The COMMIT went out: the rows may be kept, and a client told otherwise loads them twice.
+    for more <- List(false, true) do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = more
+      fx.transport.fetchChunksBeforeEnd = 0
+      fx.transport.onPrepare =
+        p => if p.sql == "COMMIT" then fx.transport.statementTransportFailures = 1
+      val connId = connect(fx)
+      val answer = prepare(fx, connId, StampedWrite)
+      withClue(s"more=$more: ") {
+        errorText(if more then fetch(fx, connId) else answer) shouldBe
+          "the statement's outcome is unknown: its node connection failed after it was sent " +
+          s"($StatementTransportError); it may have run, check the data before retrying"
+        outcomes(fx) shouldBe List("ok" -> None, "transient" -> Some(StatementTransportError))
+      }
+
   it should "never go out unstamped when its stamp's handle is refused" in:
     val fx     = setup(stamping = true)
     val connId = connect(fx)
@@ -1209,6 +1231,152 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       Type.PrepareRequest,
       Type.Disconnect
     )
+
+  // A DuckDB client that feeds a write its rows (SEND_DATA) reads the one row of its result, the
+  // count, and asks for nothing after it: no terminal FETCH ever comes.
+  private val FedWrite = "INSERT INTO t SELECT * FROM scan_data_from_quack_client('s')"
+
+  /** A session whose stamped [[FedWrite]] got its rows and waits for its result to be read, the
+    * node holding `batches` of it.
+    */
+  private def fed(batches: Int = 1, limitSec: Option[Int] = None): (Fixture, String) =
+    val fx = setup(stamping = true)
+    fx.router.supervisor
+      .setPoolStatementTimeout(poolKey, limitSec, bySuperuser = true)
+      .unsafeRunSync()
+    fx.transport.prepareNeedsMore = true
+    fx.transport.fetchChunksBeforeEnd = batches
+    val connId = connect(fx)
+    prepare(fx, connId, FedWrite) shouldBe prepareResp(true)
+    fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+    fx.transport.prepared.map(_.sql) should not contain "COMMIT"
+    (fx, connId)
+
+  private def commits(fx: Fixture): Int = fx.transport.prepared.count(_.sql == "COMMIT")
+
+  "a stamped write the client feeds" should "commit once its count is read" in:
+    val (fx, connId) = fed()
+    val before       = fx.transport.posted.size
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 1
+    // The manager asked the node for the batch after the client's, of the same result.
+    val asked = fx.transport.posted.toList
+      .slice(before, before + 2)
+      .map(decodeFetchRequest(_).toOption.get)
+    asked.map(_.uuid).distinct should have size 1
+    asked.map(_.batchIndex) shouldBe List(asked.head.batchIndex, asked.head.batchIndex + 1)
+    fx.router.registry.list() shouldBe empty
+    // A client that does ask for the end gets it, not that the result is closed.
+    fetch(fx, connId) shouldBe fetchResp(false)
+    fx.door.handle(bare(Type.Disconnect, connId)).unsafeRunSync()
+    commits(fx) shouldBe 1
+    outcomes(fx) shouldBe List("ok" -> None)
+
+  it should "not commit while the node still holds rows of its result" in:
+    val (fx, connId) = fed(batches = 3)
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 0
+    fx.router.registry.list() should have size 1
+
+  it should "answer the count with the error of a refused COMMIT" in:
+    val conflict     = "Transaction conflict: catalog was modified by a concurrent transaction"
+    val (fx, connId) = fed()
+    fx.transport.onPrepare =
+      p => if p.sql == "COMMIT" then fx.transport.prepareError = Some(conflict)
+    errorText(fetch(fx, connId)) should include("conflict")
+    outcomes(fx) shouldBe List("ok" -> None, "permanent" -> Some(conflict))
+    fx.router.registry.list() shouldBe empty
+
+  it should "not commit, nor read as written, when the end of its result is lost" in:
+    val (fx, connId) = fed()
+    // The count reaches the manager; what follows it does not.
+    fx.transport.duringFetch = Some(() => fx.transport.losesFetchesFrom = 2)
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    commits(fx) shouldBe 0
+    outcomes(fx) shouldBe List("ok" -> None, "transient" -> Some(StatementTransportError))
+
+  it should "answer an error, not a count of rows that are not kept, to a FETCH it cannot read" in:
+    val (fx, connId) = fed()
+    // A field this manager does not know, ahead of the message's terminator.
+    val known   = encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L)
+    val unknown = known.dropRight(2) ++ Array[Byte](9, 0, 1) ++ known.takeRight(2)
+    errorText(fx.door.handle(unknown).unsafeRunSync()) should include("the rows were not kept")
+    commits(fx) shouldBe 0
+    outcomes(fx).map(_._1) shouldBe List("ok", "permanent")
+
+  it should "leave its COMMIT to the client inside a transaction" in:
+    val fx     = setup(stamping = true)
+    val connId = connect(fx)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, FedWrite) shouldBe prepareResp(true)
+    fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+    fetch(fx, connId) shouldBe fetchResp(true)
+    commits(fx) shouldBe 0
+    fx.transport.types.count(_ == Type.FetchRequest) shouldBe 1
+
+  it should "not commit, nor read as written, once a kill took it" in:
+    for whenRead <- List("while the kill stops it", "after the kill") do
+      val (fx, connId) = fed()
+      var answer       = ""
+      val id           = fx.router.registry.list().head.id
+      def read(): Unit = answer = errorText(fetch(fx, connId))
+      withClue(s"$whenRead: ") {
+        // The kill is on record before its handle runs: the client can read its answer in between.
+        fx.router.registry.kill(
+          id,
+          stop => { if whenRead.startsWith("while") then read(); stop() }
+        ) should not be empty
+        if answer.isEmpty then read()
+        answer shouldBe QuackFrontDoor.StoppedWriteMessage
+        commits(fx) shouldBe 0
+        // Whichever ends the statement, the read or the kill's handle, has the node stop it.
+        fx.transport.types.count(_ == Type.CancelRequest) shouldBe 1
+        outcomes(fx) shouldBe List("ok" -> None)
+        fx.router.registry.list() shouldBe empty
+      }
+
+  it should "be recorded timed out alone, and not kept, when its time limit takes it" in:
+    val (fx, connId) = fed(limitSec = Some(60))
+    var answer       = ""
+    val handlers     = new ActiveStatementHandlers(
+      fx.router.registry,
+      fx.router.history,
+      new InMemoryControlPlaneStore(),
+      haEnabled = false
+    )
+    val late = Instant.now().plusSeconds(100000)
+    // The sweep records every statement past its limit before it stops any.
+    handlers.expireOverdue(
+      late,
+      stop => { answer = errorText(fetch(fx, connId)); stop() }
+    ) shouldBe 1
+    answer shouldBe QuackFrontDoor.StoppedWriteMessage
+    commits(fx) shouldBe 0
+    fx.router.history.snapshot(10).map(_.status) shouldBe List("timeout", "ok")
+
+  "a kill during a stamped write's COMMIT" should "leave the write to finish, and not take it" in:
+    for how <- List("fed by its client", "served in full", "fetched") do
+      val fx = setup(stamping = true)
+      fx.transport.prepareNeedsMore = how != "served in full"
+      fx.transport.fetchChunksBeforeEnd = if how == "fed by its client" then 1 else 0
+      val connId                                           = connect(fx)
+      @volatile var taken: Option[Option[ActiveStatement]] = None
+      fx.transport.onPrepare = p =>
+        if p.sql == "COMMIT" then
+          taken = Some(fx.router.registry.kill(fx.router.registry.list().head.id))
+      withClue(s"$how: ") {
+        val prepared =
+          prepare(fx, connId, if how == "fed by its client" then FedWrite else StampedWrite)
+        if how == "fed by its client" then
+          fx.door.handle(bare(Type.DataRequest, connId)).unsafeRunSync() shouldBe success
+        val answer = if how == "served in full" then prepared else fetch(fx, connId)
+        messageType(answer) should not be Type.ErrorResponse
+        taken shouldBe Some(None)
+        commits(fx) shouldBe 1
+        outcomes(fx) shouldBe List("ok" -> None)
+        fx.router.registry.list() shouldBe empty
+      }
 
   "SEND_DATA_REQUEST" should "answer like a node when no statement is streaming" in:
     val fx     = setup()

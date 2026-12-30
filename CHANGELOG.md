@@ -89,6 +89,22 @@
 
 ### Fixed
 
+- **Rows loaded from a DuckDB client into DuckLake are kept.** On the native Quack front door, an
+  `INSERT ... SELECT` from a table on the client, or a `COPY` from a file there, wrote nothing to a
+  DuckLake database. There was no error, and the statement history said `ok`. The same statement
+  inside `BEGIN ... COMMIT` did write its rows, and so did `CREATE TABLE ... AS`. If you loaded
+  data this way, check the table and load it again.
+- **On the native Quack front door, a write recorded killed or timed out is not kept.** With
+  `QOD_STAMP_WRITES` on (the default), a kill or the statement time limit could come while a write
+  to DuckLake was being committed. The write was then recorded as `killed` or `timeout` although
+  its rows were kept. Now, if the stop comes first, the rows are not written and the client reads
+  an error. If the commit has already started, the write is left to finish and a kill on the
+  replica that runs it answers `already-completed`. The same rule applies on FlightSQL, REST and
+  MCP.
+- **A DuckLake write whose commit loses its answer no longer reads as failed.** On the native Quack
+  front door, the client read `commit failed` although its rows could have been written. Running
+  the statement again could then load them twice. The client now reads that the outcome is unknown
+  and that the data should be checked first.
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST

@@ -64,7 +64,11 @@ final class QuackFrontDoor(
       // of a stage task (an engine run's final stage, whose text is the writer's): its errors
       // reach every caller without DuckDB's excerpt (decision 29).
       systemAnswered: Boolean
-  )
+  ) extends ai.starlake.quack.edge.adapter.CommitOnClose:
+    /** The COMMIT `stamped` asks for, which the router calls off when it stops the statement. */
+    val commit: OwedCommit            = new OwedCommit(stamped)
+    def disarm(): Unit                = commit.disarm()
+    override def tryDisarm(): Boolean = commit.tryDisarm()
 
   private val Supported = Set(
     Type.PrepareRequest,
@@ -406,10 +410,10 @@ final class QuackFrontDoor(
         cq,
         routed.close,
         excerptWithheld,
+        po.commit,
         routed.retire,
         routed.failed
       )
-    statement.pendingCommit.set(po.stamped)
     val moreOpt: Option[Boolean] =
       if messageType(po.response) == Type.PrepareResponse then
         QuackNodeLink.nativeNeedsMore(po.response)
@@ -930,7 +934,8 @@ final class QuackFrontDoor(
                         cq,
                         closer(s, link, cq, reused = false),
                         // The manager's own rendering, as the system principal.
-                        excerptWithheld = false
+                        excerptWithheld = false,
+                        commit = new OwedCommit(stamped = false)
                       )
                       if QuackNodeLink.nativeNeedsMore(resp).contains(false) then
                         finishStatement(s, st, commit = false).as(resp)
@@ -1060,23 +1065,59 @@ final class QuackFrontDoor(
     case lost                     => QuackError.Transient(lost.message)
 
   /** Commits `st` when it is a stamped write whose COMMIT is still owed. The client-facing error
-    * when that failed.
+    * when that failed, or when a stop called it off.
     */
   private def commitPending(st: QuackStatement): IO[Option[String]] =
-    if st.pendingCommit.getAndSet(false) then
+    if st.commit.take() then
       st.link.runDiscard("COMMIT", st.clientQueryId).map {
         case Left(fail) =>
-          Some(st.failed(errorOf(fail)).fold(commitMessage(fail.message))(_.reason))
+          Some(st.failed(errorOf(fail)).fold(commitMessage(fail))(_.reason))
         case Right(()) => None
       }
-    else IO.pure(None)
+    else IO.pure(Option.when(st.commit.calledOff)(QuackFrontDoor.StoppedWriteMessage))
+
+  /** The node's answer `sent` to `f`, a FETCH of the client's for `st`. A stamped write commits
+    * once the node has nothing left to send, which its PREPARE or a terminal FETCH tells. A DuckDB
+    * client that feeds a write its rows (SEND_DATA) gives neither: it reads the one row of the
+    * result, the count, and asks for nothing after it, and its DISCONNECT would roll the rows back
+    * with no error. So the manager reads that end itself (`st.end`) before the client gets the
+    * count, and an end it cannot ask for is an error, never a count of rows that are not kept.
+    */
+  private def readEndOfFedWrite(
+      st: QuackStatement,
+      f: Frame,
+      sent: Either[LinkFailure, Array[Byte]]
+  ): IO[Either[LinkFailure, Array[Byte]]] =
+    val countOfFedWrite = st.fedByClient.get() && st.commit.notKept &&
+      sent.exists(resp => messageType(resp) == Type.FetchResponse && !isTerminalFetch(resp))
+    if !countOfFedWrite then IO.pure(sent)
+    else
+      decodeFetchRequest(f) match
+        case Left(e) =>
+          val why = s"the rows were not kept, as this FETCH_REQUEST cannot be read: ${e.message}"
+          logger.error(s"quack front door: a write fed by its client on ${st.nodeId}: $why")
+          IO.pure(Left(LinkFailure.Permanent(why)))
+        case Right(asked) =>
+          st.link.fetch(asked.uuid, st.clientQueryId, asked.batchIndex + 1).map {
+            case Right(next) if messageType(next) == Type.FetchResponse =>
+              if isTerminalFetch(next) then st.end.set(Some(next))
+              sent
+            case failed => failed
+          }
 
   private def forwardToCurrent(s: QuackSession, f: Frame, onNone: => Array[Byte]): IO[Array[Byte]] =
+    val isFetch = f.header.msgType == Type.FetchRequest
     s.current.get() match
-      case None     => IO.pure(onNone)
-      case Some(st) =>
-        val isFetch = f.header.msgType == Type.FetchRequest
-        st.link.forward(f).flatMap {
+      case None                                       => IO.pure(onNone)
+      case Some(st) if isFetch && st.commit.calledOff =>
+        // The stop's own handle may not have run yet, and finds the statement finished: it is
+        // stopped on its node here.
+        val answer = firstFailure(st, encodeError(QuackFrontDoor.StoppedWriteMessage))
+        finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction)
+          .as(answer)
+      case Some(st) if isFetch && st.end.get().nonEmpty => IO.pure(st.end.get().getOrElse(onNone))
+      case Some(st)                                     =>
+        st.link.forward(f).flatMap(readEndOfFedWrite(st, f, _)).flatMap {
           case Left(fail) if isFetch && !s.txLink.get().exists(_._2 eq st.link) =>
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where
@@ -1087,7 +1128,11 @@ final class QuackFrontDoor(
           case Left(fail)   => IO.pure(encodeError(fail.message))
           case Right(resp0) =>
             val resp = if st.excerptWithheld then shownToHolder(resp0, st) else resp0
-            if isFetch && messageType(resp) == Type.FetchResponse && isTerminalFetch(resp) then
+            if f.header.msgType == Type.DataRequest && messageType(resp) != Type.ErrorResponse then
+              st.fedByClient.set(true)
+            if isFetch && messageType(resp) == Type.FetchResponse &&
+              (isTerminalFetch(resp) || st.end.get().nonEmpty)
+            then
               // The client has the whole result. A pending stamping bracket commits now; the
               // link itself stays open for the drain grace (late fetches from the client's other
               // threads must still reach the node), the sweeper releases it.
@@ -1179,10 +1224,15 @@ final class QuackFrontDoor(
       case Some((_, link)) => link.close()
       case None            => IO.unit
 
-  private def commitMessage(m: String): String =
-    if m.toLowerCase(Locale.ROOT).contains("conflict") then
+  /** What the client reads of a stamped write's failed COMMIT. One lost in transport went out after
+    * its session handle, so the rows may be kept: a client told that it failed would load them
+    * twice.
+    */
+  private def commitMessage(fail: LinkFailure): String = fail match
+    case LinkFailure.Transient(cause) => FlightSqlRouter.outcomeUnknown(cause).reason
+    case other if other.message.toLowerCase(Locale.ROOT).contains("conflict") =>
       "concurrent write conflict committing the transaction; retry the statement"
-    else s"commit failed: $m"
+    case other => s"commit failed: ${other.message}"
 
   /** Forget the session on both tables: the front door's and the router's, which `executeWith`
     * opened under the same connection id on the first statement.
@@ -1289,6 +1339,12 @@ object QuackFrontDoor:
   val TxKilledMessage: String =
     "transaction aborted: a statement was killed by an administrator or ran past its time " +
       "limit; ROLLBACK to continue"
+
+  /** What the client reads of a stamped write that a kill or its time limit stopped before its
+    * COMMIT.
+    */
+  val StoppedWriteMessage: String =
+    "the statement was killed by an administrator or ran past its time limit: its rows were not kept"
 
   /** Answer to a statement that failed (`f`) on its client transaction's link, and to every
     * statement after it until ROLLBACK. When the node says the transaction is aborted (DuckDB 2.0
