@@ -1044,6 +1044,71 @@ class KubernetesQuackBackendSpec
       .unsafeRunSync()
     backend.liveNodeIds(keyA).unsafeRunSync() shouldBe Some(Set("quack-live-a1"))
 
+  it should "list every pool's live pods at once, as liveNodeIds lists each pool's" in:
+    val backend = fedBackend
+    val keyA    = PoolKey("acme", "acme_default", "listed")
+    val keyB    = PoolKey("acme", "acme_default", "listed2")
+    val keyM    = PoolKey("acme", "acme_listed", "__merge")
+    val started = List(
+      keyA -> "quack-ll-a1",
+      keyB -> "quack-ll-b1",
+      keyB -> "quack-ll-b2",
+      keyM -> "quack-ll-m1"
+    ).map((key, id) => backend.start(nodeOf(key, id)).unsafeRunSync())
+    // A pod being deleted is not live: a finalizer holds it, marked for deletion.
+    val b2 = server.getClient.pods.inNamespace("default").withName("quack-ll-b2")
+    b2.edit(((p: io.fabric8.kubernetes.api.model.Pod) => {
+      p.getMetadata.setFinalizers(java.util.List.of("test/hold"))
+      p
+    }): java.util.function.UnaryOperator[io.fabric8.kubernetes.api.model.Pod])
+    b2.delete()
+    Option(b2.get()).map(_.getMetadata.getDeletionTimestamp) should not be None
+    val listing = backend.liveListing().unsafeRunSync().get
+    listing.live(keyA) shouldBe Set("quack-ll-a1")
+    listing.live(keyB) shouldBe Set("quack-ll-b1")
+    listing.live(keyM) shouldBe Set("quack-ll-m1")
+    listing.live(PoolKey("acme", "acme_default", "none")) shouldBe empty
+    for key <- List(keyA, keyB, keyM) do
+      backend.liveNodeIds(key).unsafeRunSync() shouldBe Some(listing.live(key))
+    // Nothing moves a pod: every node is where its row says.
+    started.foreach(n => listing.atRecorded(n) shouldBe true)
+    // Leave the shared server as it was.
+    b2.edit(((p: io.fabric8.kubernetes.api.model.Pod) => {
+      p.getMetadata.setFinalizers(java.util.List.of())
+      p
+    }): java.util.function.UnaryOperator[io.fabric8.kubernetes.api.model.Pod])
+    started.foreach(n => backend.stop(n.poolKey, n.nodeId).unsafeRunSync())
+    started.foreach(n =>
+      server.getClient.pods.inNamespace("default").withName(n.nodeId).get() shouldBe null
+    )
+
+  it should "answer no listing when the API server cannot be reached" in:
+    val unreachable = new io.fabric8.kubernetes.client.KubernetesClientBuilder()
+      .withConfig(
+        new io.fabric8.kubernetes.client.ConfigBuilder()
+          .withMasterUrl("http://127.0.0.1:1/")
+          .withRequestRetryBackoffLimit(0)
+          .withConnectionTimeout(500)
+          .withRequestTimeout(500)
+          .build()
+      )
+      .build()
+    try
+      val backend = new KubernetesQuackBackend(
+        client = unreachable,
+        namespace = "default",
+        image = "starlakeai/quack:test",
+        quackPort = 8080,
+        podLabel = "managed-by=quack-on-demand",
+        startupTimeoutSec = 5,
+        readPodReady = _ => true,
+        nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+        nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+        nodeFiles = ai.starlake.quack.NodeFilesConfig()
+      )
+      backend.liveListing().unsafeRunSync() shouldBe None
+    finally unreachable.close()
+
   it should "leave serviceAccountName unset and default the Service type to ClusterIP" in:
     val backend = new KubernetesQuackBackend(
       client = server.getClient,
@@ -1593,3 +1658,53 @@ class KubernetesQuackBackendSpec
       OldFed,
       "qod-nodeenv-acme-acme-ref-bi"
     ).foreach(n => withClue(n)(secretExists(n) shouldBe true))
+
+  // The nodes of one pool start at once, and each start writes the pool's two Secrets. A write
+  // over an existing Secret reads its version and puts it back, and the API server refuses a put
+  // of a version another write already replaced: no start may fail on its sibling's write. The
+  // init SQL differs from node to node here so that each write changes the Secret, as the mock,
+  // like the API server, leaves the version of a Secret a write does not change.
+  "starts of one pool's nodes at once" should "all succeed while they write the pool's Secrets" in:
+    val backend = new KubernetesQuackBackend(
+      client = server.getClient,
+      namespace = "default",
+      image = "starlakeai/quack:test",
+      quackPort = 8080,
+      podLabel = "managed-by=quack-on-demand",
+      startupTimeoutSec = 5,
+      readPodReady = _ => true,
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig()
+    )
+    val key   = PoolKey("acme", "acme_default", "sales")
+    val specs = (1 to 24).toList.map { i =>
+      NodeSpec(
+        key,
+        s"quack-par$i",
+        Role.Dual,
+        metastore = Map("pgHost" -> "pg", "pgPassword" -> s"pw$i"),
+        s3 = Map.empty,
+        tenantPoolInitSql = s"SET threads = $i;"
+      )
+    }
+    val outcomes = specs
+      .grouped(PoolSupervisor.MaxInParallel)
+      .toList
+      .flatMap(batch =>
+        cats.effect.IO
+          .parTraverseN(batch.size)(batch)(s => backend.start(s).attempt)
+          .unsafeRunSync()
+      )
+    outcomes.collect { case Left(e) => e.getMessage } shouldBe empty
+    specs.foreach { s =>
+      server.getClient.pods.inNamespace("default").withName(s.nodeId).get() should not be null
+    }
+    List(
+      KubernetesQuackBackend.perPoolSecretName(KubernetesQuackBackend.NodeEnvSecretPrefix, key),
+      KubernetesQuackBackend.perPoolSecretName(KubernetesQuackBackend.FederationSecretPrefix, key)
+    ).foreach { n =>
+      withClue(n)(
+        server.getClient.secrets.inNamespace("default").withName(n).get() should not be null
+      )
+    }

@@ -16,7 +16,7 @@ import ai.starlake.quack.ondemand.state.{
   FleetServerRow,
   FleetServerStore
 }
-import cats.effect.{IO, Outcome}
+import cats.effect.IO
 import com.typesafe.scalalogging.LazyLogging
 import io.fabric8.kubernetes.api.model.Quantity
 
@@ -142,6 +142,13 @@ final class FleetQuackBackend(
     }
 
   def start(spec: NodeSpec): IO[RunningNode] =
+    IO.uncancelable(poll => claimStart(spec).flatMap(_.run(poll)))
+
+  /** Claims a server for `spec` and leaves the wait for its node to report running. The supervisor
+    * claims a pool's slots one after another, in slot order, as each claim takes the server the
+    * slots after it no longer get, and waits for several at once.
+    */
+  override def claimStart(spec: NodeSpec): IO[QuackBackend.ClaimedStart] =
     val token = LocalQuackBackend.randomToken()
     // The supervisor only starts a node id it believes has no live node, so any server still
     // holding this id is stale: a dead or drained server, a crash orphan (claimed and running, but
@@ -154,14 +161,15 @@ final class FleetQuackBackend(
     //     new epoch and token, and its join process restarts the node on the new assignment identity;
     //   - otherwise the holder's join process sees no assignment on its next heartbeat and stops its node.
     // Releasing first also keeps the unique assigned_node_id from refusing the claim.
-    // Claim and arm the release atomically: a cancellation between the claim and the guarantee
-    // would otherwise leak a claimed server. Every non-success outcome after the claim (error,
-    // cancellation, failed report, timeout) releases it.
+    // The claim runs uncancelable and hands its release with it: the caller arms the release
+    // before any cancellation can reach it (ClaimedStart.run), so a cancellation between the
+    // claim and the wait cannot leak a claimed server. Every non-success outcome after the claim
+    // (error, cancellation, failed report, timeout) releases it.
     // The cohort's nodeSelector narrows the claim to servers carrying every pair; an empty one
     // (no cohorts, a maintenance or merge node) takes any server, plain ones first.
-    val need                          = requiredMemoryBytes(spec)
-    val selector                      = spec.placement.nodeSelector
-    val claimAndWait: IO[RunningNode] = IO.uncancelable { poll =>
+    val need     = requiredMemoryBytes(spec)
+    val selector = spec.placement.nodeSelector
+    IO.uncancelable { _ =>
       IO.blocking {
         reportTolerations(spec)
         store.claimReplacing(assignmentFor(spec, token), cfg.heartbeatTimeoutSec, need, selector)
@@ -201,13 +209,14 @@ final class FleetQuackBackend(
               serverName = Some(row.name)
             )
           }
-          poll(waited).guaranteeCase {
-            case Outcome.Succeeded(_) => IO.unit
-            case _                    => IO.blocking(store.releaseClaim(claim)).attempt.void
-          }
+          IO.pure(
+            QuackBackend.ClaimedStart(
+              waited,
+              IO.blocking(store.releaseClaim(claim)).attempt.void
+            )
+          )
       }
     }
-    claimAndWait
 
   /** True when `row`'s node state answers `claim`: the row still holds that very claim, and the
     * stored report names the claim's token. Claim and release never reset node_state, so a
@@ -280,8 +289,12 @@ final class FleetQuackBackend(
     * assignment's token into the node, but a manager that dies between the claim and the node row
     * write leaves the row naming the previous server.
     */
-  override def located(node: RunningNode): IO[RunningNode] = IO.blocking {
-    store.byNodeId(node.nodeId).flatMap(r => r.assignment.map(a => (r, a))) match
+  override def located(node: RunningNode): IO[RunningNode] =
+    IO.blocking(locatedOn(store.byNodeId(node.nodeId), node))
+
+  /** [[located]], given the server row holding `node`'s assignment, if any. */
+  private def locatedOn(holder: Option[FleetServerRow], node: RunningNode): RunningNode =
+    holder.flatMap(r => r.assignment.map(a => (r, a))) match
       case Some((row, a)) =>
         val current = node.copy(
           host = row.advertiseHost,
@@ -291,20 +304,33 @@ final class FleetQuackBackend(
         )
         if current == node then node else current
       case None => node
-  }
 
   /** Filtered on the pool key inside the assignment only; node-id prefixes are ambiguous. */
-  override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] = IO.blocking {
-    Some(
-      store
-        .list()
-        .collect {
-          case r if r.assignment.exists(_.poolKey == key) && livenessOf(r) != ServerLiveness.Dead =>
-            r.assignment.map(_.nodeId)
-        }
-        .flatten
-        .toSet
-    )
+  override def liveNodeIds(key: PoolKey): IO[Option[Set[String]]] =
+    IO.blocking(Some(liveOn(store.list(), key)))
+
+  /** [[liveNodeIds]] of `key`, given every server row. */
+  private def liveOn(rows: List[FleetServerRow], key: PoolKey): Set[String] =
+    rows
+      .collect {
+        case r if r.assignment.exists(_.poolKey == key) && livenessOf(r) != ServerLiveness.Dead =>
+          r.assignment.map(_.nodeId)
+      }
+      .flatten
+      .toSet
+
+  /** One read of every server row, answered as [[liveNodeIds]] and [[located]] answer from theirs.
+    * A node two rows name as theirs is not taken as where its row says.
+    */
+  override def liveListing(): IO[Option[QuackBackend.LiveListing]] = IO.blocking {
+    val rows = store.list()
+    Some(new QuackBackend.LiveListing:
+      def live(key: PoolKey): Set[String]        = liveOn(rows, key)
+      def atRecorded(node: RunningNode): Boolean =
+        rows.filter(_.assignedNodeId.contains(node.nodeId)) match
+          case Nil         => true
+          case List(owner) => locatedOn(Some(owner), node) eq node
+          case _           => false)
   }
 
   /** The silence past which [[livenessOf]] calls a server dead, for the store's orphan release:
@@ -331,10 +357,11 @@ final class FleetQuackBackend(
     *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
     *     join process older than the token digest is judged by its state alone, so a late report of
     *     its previous claim can still release one).
-    *   - a `running` crash orphan is owned by the reconcile's missing-slot fill: the supervisor
-    *     starts the slot's node id again and `start` (through `claimReplacing`) releases the holder
-    *     and claims in one transaction: a reachable orphan is re-claimed in place under a new epoch
-    *     (its join process restarts the node), otherwise the orphan's join process stops its node.
+    *   - a `running` crash orphan is a pool's, and the next repair pass of that pool stops it under
+    *     the pool's lock (`PoolSupervisor.stopUnrecorded`), whatever slot it was started for. When
+    *     a start of the same node id comes first, `start` (through `claimReplacing`) releases the
+    *     holder and claims in one transaction: a reachable orphan is re-claimed in place under a
+    *     new epoch (its join process restarts the node), otherwise its join process stops its node.
     */
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
     store.list().foreach { r =>
