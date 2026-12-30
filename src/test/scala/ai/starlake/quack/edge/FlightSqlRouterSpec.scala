@@ -2748,6 +2748,7 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
       router.registry,
       history,
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       new InMemoryControlPlaneStore(),
       haEnabled = true
     )

@@ -134,6 +134,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     new ActiveStatementHandlers(
       r.registry,
       new StatementHistoryStore(),
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       new InMemoryControlPlaneStore(),
       haEnabled = false
     )

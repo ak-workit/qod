@@ -98,6 +98,16 @@ class CsvExportEncoderSpec extends AnyFlatSpec with Matchers:
       "h,s,d,b,f,ni,pi,nan\r\n-1,-42,-1.50,-5,-1.5,'-Infinity,Infinity,NaN\r\n"
   }
 
+  it should "with spreadsheet, keep the sign of a HUGEINT a UNION holds, and defuse its text" in {
+    val u = "UNION(h HUGEINT, s VARCHAR)"
+    csv(
+      s"SELECT union_value(h := (-5)::HUGEINT)::$u AS a UNION ALL SELECT union_value(s := '-5')::$u",
+      spreadsheet = true
+    )._2.text.drop(1) shouldBe "a\r\n-5\r\n'-5\r\n"
+    csv("SELECT union_value(u := union_value(h := (-5)::HUGEINT)) AS a", spreadsheet = true)._2.text
+      .drop(1) shouldBe "a\r\n-5\r\n"
+  }
+
   it should "with spreadsheet, defuse an ENUM's text, whose vector holds integer indexes" in {
     csv(
       "SELECT '-x'::ENUM('-x', 'y') AS en, ['=a'::ENUM('=a', 'b')] AS le",
