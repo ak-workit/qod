@@ -21,8 +21,9 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
 
-/** What a repair pass does about a pool deleted while the pass waited for its lock: it does not
-  * start it again.
+/** What a repair pass and a delete do about what another holder of the pool left: a pool deleted
+  * while the pass waited for its lock is not started again, and a node no row names, left by a
+  * manager killed while it started the pool's nodes, is stopped.
   */
 class ReconcileLeftoversSpec extends AnyFlatSpec with Matchers:
 
@@ -82,6 +83,24 @@ class ReconcileLeftoversSpec extends AnyFlatSpec with Matchers:
     sup.createPool(key, RoleDistribution(0, 0, size)).unsafeRunSync()
     val pid: String = sup.poolId(key).get
 
+    def id(i: Int): String                 = PoolSupervisor.nodeId(key, i)
+    def ids(n: Int): Set[String]           = (1 to n).map(id).toSet
+    def runningTokens: Map[String, String] =
+      backend.running.readOnlySnapshot().map((i, n) => i -> n.token).toMap
+    def rowTokens: Map[String, String] =
+      store.listNodes(pid).map(n => n.nodeId -> n.token).toMap
+
+    /** `is` run as pods of the pool that no row names. */
+    def leave(is: Int*): Unit =
+      is.foreach(i => backend.running.put(id(i), backend.node(key, id(i))))
+
+    /** What a manager killed before it recorded any node of a wake leaves: pods and no row. */
+    def killedBeforeAnyRow(size: Int): Unit =
+      store.deleteNodesForPool(pid)
+      backend.running.clear()
+      leave((1 to size)*)
+      sup.restore()
+
   "a pool deleted while a repair pass waits for it" should "not be started again" in {
     val fx = new Fx(2)
     fx.backend.onPass = fx.sup.deletePool(fx.key, force = true)
@@ -100,4 +119,58 @@ class ReconcileLeftoversSpec extends AnyFlatSpec with Matchers:
     }
     fx.sup.reconcile().unsafeRunSync()
     fx.backend.running.keySet shouldBe empty
+  }
+
+  "a node no row names" should "be stopped by the next repair pass, and the pool's own nodes kept" in {
+    val fx  = new Fx(2)
+    val own = fx.rowTokens
+    fx.leave(7, 9)
+    fx.sup.reconcile().unsafeRunSync()
+    fx.runningTokens shouldBe own
+    fx.rowTokens shouldBe own
+    // Nothing is left to repair: the next pass leaves the pool alone again.
+    val before = fx.locks.of(fx.key)
+    fx.sup.reconcile().unsafeRunSync()
+    fx.locks.of(fx.key) shouldBe before
+  }
+
+  it should "not keep the pool from starting when it holds a slot's name" in {
+    val fx = new Fx(4)
+    fx.killedBeforeAnyRow(4)
+    fx.sup.reconcile().unsafeRunSync()
+    fx.rowTokens.keySet shouldBe fx.ids(4)
+    fx.runningTokens shouldBe fx.rowTokens
+  }
+
+  it should "be stopped when the pool is suspended" in {
+    val fx = new Fx(2)
+    fx.sup.suspendPool(fx.key, "rest").unsafeRunSync().isRight shouldBe true
+    fx.leave(1, 2)
+    fx.sup.reconcile().unsafeRunSync()
+    fx.backend.running.keySet shouldBe empty
+    fx.sup.get(fx.key).map(_.suspended) shouldBe Some(true)
+  }
+
+  it should "go with the pool on a delete" in {
+    val fx = new Fx(2)
+    fx.leave(7)
+    fx.sup.deletePool(fx.key, force = false).unsafeRunSync()
+    fx.backend.running.keySet shouldBe empty
+  }
+
+  it should "stay while what runs cannot be listed" in {
+    val fx = new Fx(2)
+    fx.leave(7)
+    fx.backend.listingFails = true
+    fx.sup.reconcile().unsafeRunSync()
+    fx.backend.running.keySet shouldBe fx.ids(2) + fx.id(7)
+  }
+
+  it should "be left alone when it is another pool's, a merge node's included" in {
+    val fx    = new Fx(1)
+    val merge = PoolKey("acme", "acme_db", "__merge")
+    fx.backend.running.put("merge-1", fx.backend.node(merge, "merge-1"))
+    fx.leave(7)
+    fx.sup.reconcile().unsafeRunSync()
+    fx.backend.running.keySet shouldBe fx.ids(1) + "merge-1"
   }

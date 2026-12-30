@@ -2878,7 +2878,10 @@ time (`PoolSupervisor.MaxInParallel`), the claims one at a time in slot order. F
 scale-up a cancellation reaches only the starts: once they have returned, the target, the rows and
 the caller's cache update are one uncancelable step, so a new pool is never left with rows this
 replica's cache does not hold. A wake and reconcile's respawns and fill write each node's row and
-list it as it comes up (`spawnListed`, `recordOne`), and keep those when another fails. A repair pass repairs what it reads under the
+list it as it comes up (`spawnListed`, `recordOne`), and keep those when another fails. A manager
+killed between a start and its row can do none of this, so a repair pass and a delete stop every
+node of the pool that runs and no row names (`stopUnrecorded`, #634). Only the pool's lock makes that
+safe: a node is started and its row written under it. A repair pass repairs what it reads under the
 lock, never the pool state it listed before: a pool this replica no longer lists, or whose row is
 gone, was deleted meanwhile, and starting it again would bring it back (#633). The server holding an assignment is the
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
@@ -2899,7 +2902,8 @@ server dead (the larger of `QOD_FLEET_HEARTBEAT_TIMEOUT_SEC` and `QOD_FLEET_REAS
 the store's clock; never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`, where only a drain frees such a
 claim), the threshold at which reconcile moves a dead server's pool nodes, any claim with no node row
 is released whatever the last report, a `running` maintenance or merge node's included. Discovery
-runs only at boot and on promotion, so nothing releases such a claim in between. A report without a
+runs only at boot and on promotion; in between, a pool's claim with no node row is released by the
+next repair pass of that pool (`stopUnrecorded`), and nothing releases a maintenance or merge node's. A report without a
 digest (below) is judged by its state alone, so a late `stopped` of a server's previous claim can
 still release a maintenance or merge claim in flight there until its `qod fleet join` is upgraded. A started fleet node's row is
 written through `ControlPlaneStore.publishNode`, which locks the server row FOR SHARE and checks

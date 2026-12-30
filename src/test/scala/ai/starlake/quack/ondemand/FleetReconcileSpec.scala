@@ -847,6 +847,30 @@ class FleetReconcileRealBackendSpec extends AnyFlatSpec with Matchers:
     }
   }
 
+  it should "free a server whose node no row names, and keep the pool's own" in {
+    val fx = new Fx
+    fx.run {
+      fx.join("a")
+      fx.sup.createPool(fx.key, RoleDistribution(0, 0, 1)).unsafeRunSync()
+      fx.join("b")
+      // A manager claimed -5 on `b` and died before writing the node row; the agent runs it.
+      fx.inner
+        .claim(
+          FleetAssignment(0, id(5), fx.key, 0, "t", "memory", Map.empty, "", "", ""),
+          30,
+          None
+        )
+        .isRight shouldBe true
+      fx.eventually(fx.inner.get("b").get.nodeState == "running")
+      val epoch = fx.inner.get("a").get.assignmentEpoch
+      fx.sup.reconcile().unsafeRunSync()
+      fx.inner.get("b").get.assignedNodeId shouldBe None
+      fx.holder(id(1)) shouldBe List("a")
+      fx.inner.get("a").get.assignmentEpoch shouldBe epoch
+      fx.rowIds shouldBe List(id(1))
+    }
+  }
+
   it should "fill a pending slot only once the waiting server is approved" in {
     val fx = new Fx
     fx.run {

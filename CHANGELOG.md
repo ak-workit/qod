@@ -120,6 +120,11 @@
 - **A deleted pool stays deleted.** A pool deleted while the repair loop was busy with another could
   come back: its nodes ran again, with nothing about it in the database, until a second delete
   (#633).
+- **Nodes left by a manager that was killed are removed.** On Kubernetes, a manager killed while it
+  started a pool's nodes left pods that nothing removed, not even deleting the pool, and the pool
+  could stay empty for good. The repair loop now stops them and the pool comes back. Deleting a pool
+  stops them too. A fleet server held by such a node is freed the same way. Pods left by a pool you
+  have already deleted are not found: remove those with `kubectl` (#634).
 - **Rows loaded from a DuckDB client into DuckLake are kept.** On the native Quack front door, an
   `INSERT ... SELECT` from a table on the client, or a `COPY` from a file there, wrote nothing to a
   DuckLake database. There was no error, and the statement history said `ok`. The same statement

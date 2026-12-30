@@ -357,10 +357,11 @@ final class FleetQuackBackend(
     *     release reads `running`, or a report about their own claim, and nothing else, as theirs (a
     *     join process older than the token digest is judged by its state alone, so a late report of
     *     its previous claim can still release one).
-    *   - a `running` crash orphan is owned by the reconcile's missing-slot fill: the supervisor
-    *     starts the slot's node id again and `start` (through `claimReplacing`) releases the holder
-    *     and claims in one transaction: a reachable orphan is re-claimed in place under a new epoch
-    *     (its join process restarts the node), otherwise the orphan's join process stops its node.
+    *   - a `running` crash orphan is a pool's, and the next repair pass of that pool stops it under
+    *     the pool's lock (`PoolSupervisor.stopUnrecorded`), whatever slot it was started for. When
+    *     a start of the same node id comes first, `start` (through `claimReplacing`) releases the
+    *     holder and claims in one transaction: a reachable orphan is re-claimed in place under a
+    *     new epoch (its join process restarts the node), otherwise its join process stops its node.
     */
   def discoverExisting(): IO[List[RunningNode]] = IO.blocking {
     store.list().foreach { r =>

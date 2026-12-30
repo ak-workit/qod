@@ -2405,7 +2405,8 @@ final class PoolSupervisor(
 
   /** Whether `key`'s pool needs nothing of this pass: its tenant enabled, the pool not suspended,
     * node rows that fill its stored target slot for slot, none carrying a pid (whose liveness is
-    * the process's, not the listing's), and each node live in `listing` where its row says.
+    * the process's, not the listing's), each node live in `listing` where its row says, and no
+    * other node of the pool live there ([[stopUnrecorded]]).
     */
   private def agrees(
       key: PoolKey,
@@ -2419,7 +2420,7 @@ final class PoolSupervisor(
           rows.nonEmpty && rows.size == target.total && rows.forall(_.pid.isEmpty) &&
           missingSlots(key, target, rows).isEmpty && {
             val live = listing.live(key)
-            rows.forall(n => live.contains(n.nodeId) && listing.atRecorded(n))
+            live == rows.map(_.nodeId).toSet && rows.forall(listing.atRecorded)
           }
         }
       }
@@ -2519,8 +2520,42 @@ final class PoolSupervisor(
     }.flatMap {
       case None =>
         IO.delay(logger.info(s"reconcile: $key was deleted meanwhile; nothing to repair")).as(state)
-      case Some(fresh) => reconcilePoolUnlockedWith(key, fresh)
+      case Some(fresh) =>
+        stopUnrecorded(key, fresh.nodes, "reconcile-stray") *> reconcilePoolUnlockedWith(key, fresh)
     }
+
+  /** Stops every node of `key`'s pool that runs and is none of `known`, its node rows read under
+    * the lock and the nodes this replica caches: a manager killed while it started the pool's nodes
+    * left it. Nothing else would ever stop it, and on Kubernetes its pod keeps the name, so a start
+    * of the same slot fails for good. A node is started and its row written under the pool's lock,
+    * so to whoever holds that lock a node without a row is no start under way. Call it there only.
+    * One whose row is another pool's is left alone: pools whose names read alike once shared an id.
+    *
+    * Does nothing when the backend cannot list what runs (the local one, whose own sweeps find a
+    * left process, or a failed listing), or when this replica knows no row for the pool. A
+    * maintenance or a merge node, which never has a row, runs under a pool key of its own.
+    */
+  private def stopUnrecorded(key: PoolKey, known: List[RunningNode], reason: String): IO[Unit] =
+    if poolId(key).isEmpty then IO.unit
+    else
+      backend
+        .liveNodeIds(key)
+        .map(live => (live.getOrElse(Set.empty) -- known.map(_.nodeId)).toList.sorted)
+        .flatMap(ids =>
+          if ids.isEmpty then IO.pure(Nil) else IO.blocking(ids.filterNot(store.nodeExists))
+        )
+        .flatMap { left =>
+          if left.isEmpty then IO.unit
+          else
+            IO.delay(
+              logger.warn(
+                s"$key: stopping ${left.size} node(s) that no row records, left by a start that was " +
+                  s"cut short: ${left.mkString(", ")}"
+              )
+            ) *> PoolSupervisor.boundedParallel(PoolSupervisor.MaxInParallel)(left)(
+              stopNodeBestEffort(key, _, reason)
+            )
+        }
 
   /** `current`, the cached state of `key`'s pool, with the node rows and the target the store holds
     * now, or None when the store no longer holds the pool's row. Reads the store: call it under the
@@ -6215,7 +6250,8 @@ final class PoolSupervisor(
           val stopAll =
             if force then stopNodesBestEffort(key, nodes, "pool-delete")
             else drainAndStop(key, nodes, waitForHolds = true)
-          stopAll *> deletePoolRows(key, nodes)
+          // Once the pool is gone, no repair pass looks for a node it left.
+          stopAll *> stopUnrecorded(key, nodes, "pool-delete") *> deletePoolRows(key, nodes)
         }
 
   /** The pool's node rows (the authoritative list) followed by each node of `cached` that no row
