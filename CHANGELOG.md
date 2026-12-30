@@ -86,6 +86,13 @@
   `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
   `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
   one by one must publish that one too.
+- **Listing the columns of many tables takes a few statements, not one per table.** A Flight SQL
+  `GetTables` that asks for each table's schema (what JDBC's `getColumns` and most SQL tools send)
+  read the tables one after the other, one statement each. It now reads up to 50 tables in each
+  statement and runs up to 8 statements at once. Each table gets the schema it got before. When a
+  statement is refused or fails, its tables are read one by one, so a table the caller may not read
+  still gets an empty schema and the others keep theirs. These reads no longer appear in statement
+  history, but for a table the caller may not read, recorded there once as denied.
 
 ### Fixed
 

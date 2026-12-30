@@ -166,8 +166,10 @@ calls by session and ticket: a ticket names a statement, not one run, so two run
 in a session both stop, and another session's answers `NOT_FOUND` as one that is not running does. A
 write, a batch or a metadata call is `NOT_CANCELLABLE`, and a read sent over DoPut is `NOT_FOUND`.
 The action waits `DefaultCancelWait` (5 s) for the end
-(`CANCELLED`), then answers `CANCELLING`. It is per replica, like the sessions. A `GetTables` with `include_schema` probes no further table once
-its client went away. The wake of a suspended pool runs on a fiber of its own
+(`CANCELLED`), then answers `CANCELLING`. It is per replica, like the sessions. A `GetTables` with `include_schema` reads up to 50 tables
+in one statement, each table's whole row as one STRUCT column, and at most 8 statements at once
+(`TableSchemas`); the tables of a statement that is refused or fails are read one by one. None is
+recorded, but for a table refused to the caller, and none starts once its client went away. The wake of a suspended pool runs on a fiber of its own
 (`resumePool(...).start` then `joinWithNever`), so a statement cancelled while it waits stops
 waiting and the wake goes on. gRPC learns of a cancel or a closed connection on its own server
 executor (`FlightEdgeServer.grpcExecutor`, `GrpcThreads` threads, apart from the handler pool,
