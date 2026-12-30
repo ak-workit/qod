@@ -3,8 +3,9 @@ package ai.starlake.quack.edge.quack
 import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
 import ai.starlake.quack.edge.adapter.{CommitOnClose, QuackError}
 import ai.starlake.quack.model.StatementKind
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.effect.std.Mutex
+import cats.syntax.all.*
 
 import java.security.SecureRandom
 import java.time.Instant
@@ -102,8 +103,18 @@ final class QuackSession(
     val hello: QuackWire.ConnectionRequest,
     val heartbeatSec: Long,
     val expiresAt: Instant,
-    val mutex: Mutex[IO]
+    val mutex: Mutex[IO],
+    /** Completes once the client is gone (its heartbeat lease lapsed) or the manager stops: the
+      * lone read the session's PREPARE runs, if any, which holds `mutex` for as long as it runs, is
+      * then cancelled and answered with this error.
+      */
+    val left: Deferred[IO, String]
 ):
+  /** Set while a fiber of the front door's ends this session, or its finished statement: there is
+    * one at a time.
+    */
+  val releasing: AtomicBoolean = new AtomicBoolean(false)
+
   val current: AtomicReference[Option[QuackStatement]]         = new AtomicReference(None)
   val txLink: AtomicReference[Option[(String, QuackNodeLink)]] = new AtomicReference(None)
 
@@ -165,7 +176,7 @@ final class QuackSessionRegistry(sessionTtlSec: Long, maxHeartbeatSec: Long):
     b.map(x => f"${x & 0xff}%02X").mkString
 
   def bind(bound: HandshakeBound, hello: QuackWire.ConnectionRequest): IO[QuackSession] =
-    Mutex[IO].map { m =>
+    (Mutex[IO], IO.deferred[String]).mapN { (m, left) =>
       val heartbeat =
         if hello.heartbeatTimeoutSec <= 0 then 0L
         else math.min(hello.heartbeatTimeoutSec, math.max(1L, maxHeartbeatSec))
@@ -175,14 +186,14 @@ final class QuackSessionRegistry(sessionTtlSec: Long, maxHeartbeatSec: Long):
         hello,
         heartbeat,
         Instant.now().plusSeconds(sessionTtlSec),
-        m
+        m,
+        left
       )
       byId.put(s.connectionId, s)
       s
     }
 
-  def get(id: String): Option[QuackSession]     = byId.get(id)
-  def unbind(id: String): Option[QuackSession]  = byId.remove(id)
-  def all: List[QuackSession]                   = byId.values.toList
-  def expired(now: Instant): List[QuackSession] = all.filter(_.expired(now))
-  def size: Int                                 = byId.size
+  def get(id: String): Option[QuackSession]    = byId.get(id)
+  def unbind(id: String): Option[QuackSession] = byId.remove(id)
+  def all: List[QuackSession]                  = byId.values.toList
+  def size: Int                                = byId.size

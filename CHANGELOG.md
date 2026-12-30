@@ -151,6 +151,12 @@
 - **An administrator whom an identity provider knows by another name can use their own exports.** When
   QoD matched them by a verified email, they could not start an export or get the file of one they
   had run, and their S3 credentials and connected apps answered that they had no user.
+- **A Quack client that dies no longer holds up the others.** The front door closed the sessions of
+  such clients one after another and waited for each one's query, so one long query kept every other
+  dead client's transaction open and every finished statement's node connection taken. Once a
+  client's heartbeat lapses (60 s by default), the front door now stops the `SELECT` it left on its
+  node, and closes the other sessions meanwhile. Any other statement still runs to its end, as it
+  may write. A manager that stops no longer waits for the `SELECT`s of its Quack clients either.
 
 ### Security
 

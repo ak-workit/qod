@@ -132,7 +132,7 @@ final class QuackNodeLink(
     * sent. With an `interrupt` (an engine run's final stage): one already completed once the handle
     * is in keeps `req` unsent (`Transient`, [[NodeInterrupt.Unsent]]), and one that completes while
     * `req` runs has the node interrupt it ([[interrupt]], [[NodeInterrupt.around]]); either way the
-    * call still ends with the node's own answer.
+    * call still ends with the node's own answer. A cancel interrupts it too ([[interruptible]]).
     */
   def prepare(
       req: QuackWire.PrepareRequest,
@@ -143,13 +143,35 @@ final class QuackNodeLink(
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
         val sent = relay(QuackWire.encodePrepareRequest(nodeConnectionId, clientQueryId, req))
-        interrupt match
-          case None    => sent
-          case Some(i) =>
-            i.tryGet.flatMap {
-              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
-              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(sent)
+        interruptible(interrupt)(sent)
+    }
+
+  /** `call`, which runs a statement on this connection. With an `interrupt`: one already completed
+    * sends nothing ([[NodeInterrupt.Unsent]]), and one that completes while `call` runs has the
+    * node interrupt it. So does a cancel, which ends once the node answered: a request through
+    * `post` ends for nothing else, and a cancel that only waited for it would last as long as the
+    * statement. A `cancelable` link's requests end with their caller, which cancels the statement
+    * itself ([[cancel]]).
+    */
+  private def interruptible[A](
+      interrupt: Option[DeferredSource[IO, Unit]]
+  )(call: IO[Either[LinkFailure, A]]): IO[Either[LinkFailure, A]] =
+    interrupt.fold(IO.pure(Option.empty[Unit]))(_.tryGet).flatMap {
+      case Some(_)            => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
+      case None if cancelable =>
+        interrupt.fold(call)(NodeInterrupt.around(_, this.interrupt(NodeInterrupt.Within))(call))
+      case None =>
+        IO.deferred[Unit].flatMap { cancelled =>
+          val stop = interrupt.fold[DeferredSource[IO, Unit]](cancelled)(
+            NodeInterrupt.either(_, cancelled)
+          )
+          IO.uncancelable { poll =>
+            NodeInterrupt.around(stop, this.interrupt(NodeInterrupt.Within))(call).start.flatMap {
+              running =>
+                poll(running.joinWithNever).onCancel(cancelled.complete(()) *> running.cancel)
             }
+          }
+        }
     }
 
   /** Run `sql` on this connection after a fresh session handle, and discard its result: the
@@ -183,14 +205,7 @@ final class QuackNodeLink(
     authorized(clientQueryId).flatMap {
       case Left(f)   => IO.pure(Left(f))
       case Right(()) =>
-        val read = collected(sql, clientQueryId, maxBytes)
-        interrupt match
-          case None    => read
-          case Some(i) =>
-            i.tryGet.flatMap {
-              case Some(_) => IO.pure(Left(LinkFailure.Transient(NodeInterrupt.Unsent)))
-              case None    => NodeInterrupt.around(i, this.interrupt(NodeInterrupt.Within))(read)
-            }
+        interruptible(interrupt)(collected(sql, clientQueryId, maxBytes))
     }
 
   /** [[collect]] once its session handle went out. */
@@ -396,16 +411,14 @@ final class QuackNodeLink(
     * was replaced (`stillServes`): it carries no statement, and the random 128-bit connection id
     * matches nothing on a replacement or a stranger on the port, while a process that survived its
     * stop would otherwise keep the client's transaction open. A failing or hanging DISCONNECT never
-    * fails the caller and never holds the release back.
+    * fails the caller, never holds the release back, and holds the caller for at most
+    * [[NodeInterrupt.Within]]: a server that went away answers nothing for minutes.
     */
   def close(): IO[Unit] =
     (IO(hold.release()) *>
-      sent(QuackWire.encodeDisconnect(nodeConnectionId))
-        .flatMap {
-          case Left(f) =>
-            IO(logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${f.message}"))
-          case Right(_) => IO.unit
-        }
+      IO.defer(transport.send(url, QuackWire.encodeDisconnect(nodeConnectionId)))
+        .void
+        .timeoutTo(NodeInterrupt.Within, IO.unit)
         .handleError { e =>
           logger.debug(s"DISCONNECT for $nodeConnectionId failed (ignored): ${e.getMessage}")
         }).guarantee(IO(hold.release()))
