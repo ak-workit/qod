@@ -114,9 +114,21 @@
   to every node, are still counted in full. With `QOD_SPLIT_LEARN=true`, the speed at which nodes
   exchange rows is now learned only from work that reads no table, so slow reads no longer make
   exchanges look slow. That setting stays off by default.
+- **Distributed `SELECT DISTINCT`, `UNION`, `INTERSECT` and `EXCEPT` send fewer rows between nodes.**
+  Each node sent every row it read, and duplicates were removed on arrival. Now each node can remove
+  its own duplicates first. The planner chooses by predicted time, so a query may still send its rows
+  as they are, and a query that one node runs does not change. Over nearly unique rows the local pass
+  removes almost nothing, so such a query can be slower than before, as a `GROUP BY` on the same
+  columns already is. Its first run after a manager restart can be slower still, as the manager does
+  not know the number of distinct rows yet and may collect them on one node. Nodes need this release:
+  restart them.
 
 ### Fixed
 
+- **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
+  parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
+  they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part
+  could answer `-0.0` where only the other part held it. Such parts no longer share their grouping.
 - **A deleted pool stays deleted.** A pool deleted while the repair loop was busy with another could
   come back: its nodes ran again, with nothing about it in the database, until a second delete
   (#633).

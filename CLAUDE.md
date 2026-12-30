@@ -1511,6 +1511,23 @@ group, no FILTER) keeps its own split, its input hashed on the value; DISTINCT c
 columns run whole. Design:
 docs/superpowers/specs/2026-12-03-distributed-select-engine-design.md.
 
+**Duplicates removed before an exchange** (qod-node's `GroupBeforeExchanges`, `facts_plan.cpp`). The
+planner splits aggregates, never a `Distinct` or a set operation, so the facts write a removal of
+duplicates as an aggregate: a plain DISTINCT (a UNION's too) becomes a GROUP BY on the same columns
+with no aggregate call, and each input of an INTERSECT or an EXCEPT without ALL gets one on all its
+columns, unless the plan shows that the input holds no duplicates (`UniqueColumns`). Everything the
+engine does for an aggregate then applies: partials, learned sizes, a hash on some of the columns, key
+ranges, shared scans. It runs after JOIN_ORDER, so the join order and the estimates are DuckDB's own,
+and before the shares, in plan A and plan B alike, so their table indexes stay aligned. The statement
+one node runs is never changed. A `Distinct` operator is still in the facts, and runs whole, for a
+DISTINCT ON and for a DISTINCT on something else than its input's columns, each once (DuckDB compares a
+normalized value of an INTERVAL, a TIMETZ, a BIT or a VARIANT); every ALL form keeps its inputs.
+DuckDB does not know how many distinct rows a DuckLake table holds, so the first run of a statement
+can gather nearly unique rows into one task; its next runs are priced at what that run measured. The
+search prices the bytes an exchange carries, never the time a partial takes, so partials that remove
+almost nothing still win by those few bytes, on every run, as for any GROUP BY. A run's profile names
+a GROUP BY with no aggregate call `Distinct` (`RunProfile.labelOf`).
+
 **The decision** (`split.SplitDecider`, before any node is claimed). The gate: a lone SELECT outside a
 transaction, at least 2 idle nodes that may read, the caller running no other distributed query
 (`SplitCallers`, else `caller_busy`), tables of the pool's catalog sized from `ducklake_table_stats`,
@@ -1699,6 +1716,10 @@ row of the part reaches stay absent. Each part gets a compensation that reads th
 offered only when everything a cover evaluates over rows a part never saw raises nothing
 (`MayRaise`). An aggregate call itself is exempt, as its `FILTER` keeps the part's own rows; its
 arguments, its `FILTER` and its `ORDER BY` keys are not, since DuckDB computes them over every row.
+Aggregates grouping on a type whose equal values may differ (FLOAT, DOUBLE, INTERVAL, VARIANT, or a type
+holding one: 0.0 and -0.0, 30 days and a month) are grouped only when alike in full
+(`GroupsEqualValuesThatDiffer`), as a cover would keep one part's value for another; the reads under
+them still group.
 At most 8 groups are offered. A part that is a materialized CTE's definition is never grouped, since
 it cannot be replaced, and a group is dropped when a later DuckDB pass narrows a compensation's
 columns below its part's width. A cover's references read its columns by position, so a projection
