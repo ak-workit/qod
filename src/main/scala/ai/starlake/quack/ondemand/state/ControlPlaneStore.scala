@@ -315,6 +315,13 @@ trait ControlPlaneStore:
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean
 
   def listNodes(poolId: String): List[RunningNode]
+
+  /** Every pool's target and node rows, read together, which reconcile reads before it takes any
+    * pool's lock. None from a store that cannot answer them in one read: every pool then takes the
+    * full repair.
+    */
+  def reconcileView(): Option[ReconcileView] = None
+
   def deleteNode(nodeId: String): Unit
 
   /** True when a qodstate_node row exists for `nodeId` (any pool). */
@@ -800,6 +807,15 @@ trait ControlPlaneStore:
 
   /** Cheap liveness probe for readiness checks. */
   def ping(): Boolean = true
+
+/** [[ControlPlaneStore.reconcileView]]: by pool id, each pool's stored target and its node rows,
+  * ordered by node id as [[ControlPlaneStore.listNodes]] orders them. A pool with no node row has
+  * no entry in `nodes`.
+  */
+final case class ReconcileView(
+    targets: Map[String, ai.starlake.quack.model.RoleDistribution],
+    nodes: Map[String, List[RunningNode]]
+)
 
 /** A tombstone row for a managed-object-store prefix carved out for one tenant-db. `deletedAt` /
   * `purgeEligibleAt` are `None` while the tenant-db is live; both get set together when it is

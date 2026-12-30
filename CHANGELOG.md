@@ -86,6 +86,20 @@
   `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
   `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
   one by one must publish that one too.
+- **A pool's nodes start and stop side by side**, at most eight at a time, so a large pool is ready
+  sooner after a create, a scale-up, a wake or a repair, and is suspended, scaled down or deleted
+  sooner. When a node of a create or a scale-up fails to start, the nodes started with it are
+  stopped, and the answer is the error of the lowest-numbered node that failed. On a fleet the
+  servers are still claimed one at a time, in node order: only the wait for them runs side by side.
+  After a wake or a repair, each node is listed as soon as it is up, so queries can reach it while
+  others still start. The query that wakes a pool is the exception: it waits until every node is up
+  or has failed to start. When a node of a woken pool fails to start, the nodes that did start stay,
+  and the repair loop starts the missing one, possibly under another number. That loop works on up
+  to eight pools at a time, so a pool whose node is slow to start no longer delays the others
+  repaired in the same pass. The next pass still waits for it: a pool that breaks in the meantime
+  is repaired once that start has ended. On Kubernetes and on a fleet the loop first reads every
+  pool's nodes at once, and leaves alone a pool whose nodes all run as its size says. The autoscale
+  and hibernation sweeps also act on up to eight pools at a time.
 - **Listing the columns of many tables takes a few statements, not one per table.** A Flight SQL
   `GetTables` that asks for each table's schema (what JDBC's `getColumns` and most SQL tools send)
   read the tables one after the other, one statement each. It now reads up to 50 tables in each
@@ -103,6 +117,14 @@
 
 ### Fixed
 
+- **A deleted pool stays deleted.** A pool deleted while the repair loop was busy with another could
+  come back: its nodes ran again, with nothing about it in the database, until a second delete
+  (#633).
+- **Nodes left by a manager that was killed are removed.** On Kubernetes, a manager killed while it
+  started a pool's nodes left pods that nothing removed, not even deleting the pool, and the pool
+  could stay empty for good. The repair loop now stops them and the pool comes back. Deleting a pool
+  stops them too. A fleet server held by such a node is freed the same way. Pods left by a pool you
+  have already deleted are not found: remove those with `kubectl` (#634).
 - **Rows loaded from a DuckDB client into DuckLake are kept.** On the native Quack front door, an
   `INSERT ... SELECT` from a table on the client, or a `COPY` from a file there, wrote nothing to a
   DuckLake database. There was no error, and the statement history said `ok`. The same statement

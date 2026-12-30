@@ -415,9 +415,12 @@ class FleetQuackBackendSpec extends AnyFlatSpec with Matchers with TimeLimitedTe
   }
 
   it should "re-claim a reachable stale holder of the same node id in place with a new epoch" in {
-    val (store, backend, _, _) = fixture()
-    val a                      = new FakeAgent(store, "a"); a.beat()
-    val b                      = new FakeAgent(store, "b"); b.beat()
+    // The two agents move the clock two seconds each round, so the fixture's two second deadline
+    // could pass before the start read its server's report.
+    val (store, backend, _, _) =
+      fixture(FleetConfig(joinToken = "j", startupTimeoutSec = 600, stopTimeoutSec = 1))
+    val a = new FakeAgent(store, "a"); a.beat()
+    val b = new FakeAgent(store, "b"); b.beat()
     // A crash orphan: claimed and running on `a`, no node row, `a` reachable and schedulable.
     val first = withAgent(a)(backend.start(spec("n1")))
     first.serverName shouldBe Some("a")

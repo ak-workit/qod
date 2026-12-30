@@ -103,6 +103,20 @@ final class KubernetesQuackBackend(
 
   private val tokens = scala.collection.concurrent.TrieMap.empty[String, String]
 
+  /** The nodes of a pool start at once, and each start writes the pool's Secrets. A write over an
+    * existing Secret reads its version and puts it back once, and the API server refuses the put of
+    * a version another write replaced meanwhile, so writes of one name take turns here. Several
+    * names share a lock, which only makes their writes take turns too.
+    */
+  private val secretWriteLocks = Array.fill(64)(new Object)
+
+  private def writeSecret(secret: Secret): Unit =
+    val name = secret.getMetadata.getName
+    secretWriteLocks(Math.floorMod(name.hashCode, secretWriteLocks.length)).synchronized {
+      client.secrets.inNamespace(namespace).resource(secret).createOr(r => r.update())
+    }
+    ()
+
   private val postgresEnv = pgTls.getOrElse(PgTls.fromEnv(readEnv)).nodeEnv
 
   // Metastore keys that reach no pod, named once per pool and key.
@@ -985,14 +999,13 @@ final class KubernetesQuackBackend(
     val data = new java.util.HashMap[String, String]()
     values.foreach { case (k, v) => data.put(k, v) }
     secret.setStringData(data)
-    client.secrets.inNamespace(namespace).resource(secret).createOr(r => r.update())
-    ()
+    writeSecret(secret)
 
   /** Create-or-replace the per-pool federation Secret. Content is `stringData` (UTF-8, kubelet
     * base64-encodes); kubelet rejects pods that reference a missing Secret so this MUST run before
-    * pod create. Idempotent -- fabric8's `resource(...).createOr(replace)` mirrors a kubectl-apply,
-    * so concurrent ensure-calls for the same pool either both succeed (latest wins) or one races on
-    * resourceVersion (auto-retried by fabric8).
+    * pod create. Idempotent -- fabric8's `resource(...).createOr(replace)` mirrors a kubectl-apply.
+    * Concurrent ensure-calls for the same pool take turns ([[writeSecret]]), as fabric8 does not
+    * retry an update the API server refuses for a stale version.
     */
   /** The pool's init SQL Secret ([[secretNameFor]]): its non-empty values by key, which is also
     * each file's name in the secrets volume (the names the spawn script reads).
@@ -1014,12 +1027,10 @@ final class KubernetesQuackBackend(
     val data = new java.util.HashMap[String, String]()
     values.foreach { case (k, v) => data.put(k, v) }
     secret.setStringData(data)
-    val ops = client.secrets.inNamespace(namespace).resource(secret)
     // fabric8 6.x replaced createOrReplace with createOr(r => r.update())
     // for explicit conflict semantics. The first call creates; subsequent
     // calls update the existing object's stringData in place.
-    ops.createOr(r => r.update())
-    ()
+    writeSecret(secret)
 
   def isAlive(nodeId: String): Boolean =
     Option(client.pods.inNamespace(namespace).withName(nodeId).get()).exists(readPodReady)
@@ -1050,6 +1061,35 @@ final class KubernetesQuackBackend(
     catch
       case e: Throwable =>
         logger.warn(s"liveNodeIds($key) failed; keeping current view: ${e.getMessage}")
+        None
+  }
+
+  /** One labeled pod list for every pool ([[QuackBackend.liveListing]]), read as [[liveNodeIds]]
+    * reads each pool's: the pods whose three pool labels are the pool's, terminating pods left out.
+    * A pod never moves, so every node is where its row says. None on any apiserver error.
+    */
+  override def liveListing(): IO[Option[QuackBackend.LiveListing]] = IO.blocking {
+    try
+      val byPool = client.pods
+        .inNamespace(namespace)
+        .withLabel(labelKey, labelValue)
+        .list()
+        .getItems
+        .asScala
+        .toList
+        .filterNot(p => Option(p.getMetadata.getDeletionTimestamp).exists(_.nonEmpty))
+        .groupMap { p =>
+          val labels = Option(p.getMetadata.getLabels).map(_.asScala.toMap).getOrElse(Map.empty)
+          KubernetesQuackBackend.PoolLabelKeys.map(labels.get)
+        }(_.getMetadata.getName)
+      Some(new QuackBackend.LiveListing:
+        def live(key: PoolKey): Set[String] =
+          val want = poolLabels(key).asScala
+          byPool.getOrElse(KubernetesQuackBackend.PoolLabelKeys.map(want.get), Nil).toSet
+        def atRecorded(node: RunningNode): Boolean = true)
+    catch
+      case e: Throwable =>
+        logger.warn(s"liveListing() failed; each pool is listed on its own: ${e.getMessage}")
         None
   }
 
@@ -1227,6 +1267,9 @@ final class KubernetesQuackBackend(
 end KubernetesQuackBackend
 
 object KubernetesQuackBackend:
+
+  /** The labels that name a pod's pool ([[KubernetesQuackBackend.poolLabels]]). */
+  private val PoolLabelKeys: List[String] = List("quack-tenant", "quack-tenant-db", "quack-pool")
 
   /** The pod label the AKS workload identity webhook acts on. */
   val AzureWorkloadIdentityLabel: String = "azure.workload.identity/use"

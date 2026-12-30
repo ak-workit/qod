@@ -844,6 +844,34 @@ class LocalQuackBackendSpec extends AnyFlatSpec with Matchers with org.scalatest
       backend.stop(key, spec.nodeId).unsafeRunSync()
       java.nio.file.Files.deleteIfExists(capture.toPath)
 
+  // The nodes of a pool start at once: each takes a port and a secrets directory of its own, and
+  // their stops at once give every port back.
+  it should "start and stop the nodes of a pool at once, each on a port of its own" in:
+    assume(!isWindows)
+    val backend = new LocalQuackBackend(
+      23400,
+      23415,
+      commandFor = (_, _, _) => sleepCmd(30),
+      nodeKeys = ai.starlake.quack.edge.authz.NodeKeys.ephemeral(),
+      nodeAuthzLimits = ai.starlake.quack.NodeAuthzLimitsConfig(),
+      nodeFiles = ai.starlake.quack.NodeFilesConfig(),
+      exchange = true
+    )
+    val key   = PoolKey("t", "t_default", "p")
+    val specs =
+      (1 to 8).toList.map(i => NodeSpec(key, s"node-par-$i", Role.Dual, Map.empty, Map.empty))
+    val nodes = cats.effect.IO.parTraverseN(8)(specs)(backend.start).unsafeRunSync()
+    try
+      nodes.map(_.port).distinct should have size 8
+      nodes.map(_.port).sorted shouldBe (23400 to 23415 by 2).toList
+      specs.foreach(s => backend.isAlive(s.nodeId) shouldBe true)
+    finally cats.effect.IO.parTraverseN(8)(specs)(s => backend.stop(key, s.nodeId)).unsafeRunSync()
+    specs.foreach(s => backend.isAlive(s.nodeId) shouldBe false)
+    // Every port came back: the same eight nodes start again.
+    val again = cats.effect.IO.parTraverseN(8)(specs)(backend.start).unsafeRunSync()
+    try again.map(_.port).sorted shouldBe (23400 to 23415 by 2).toList
+    finally cats.effect.IO.parTraverseN(8)(specs)(s => backend.stop(key, s.nodeId)).unsafeRunSync()
+
 object LocalQuackBackendSpec:
   val isWindows: Boolean = sys.props.getOrElse("os.name", "").toLowerCase.contains("win")
 

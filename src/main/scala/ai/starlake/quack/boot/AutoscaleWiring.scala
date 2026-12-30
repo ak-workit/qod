@@ -67,23 +67,34 @@ final class AutoscaleWiring(
           val (actions, updated) = Autoscale.decide(now(), vs, state, skip, cfg)
           state = updated
           backoff = backoff.collect { case (k, n) if n > 1 => k -> (n - 1) }
-          actions.foldLeft(IO.unit) { (acc, a) =>
+          // The pools scale side by side, at most MaxInParallel at a time. The maps are
+          // this fiber's own, so each outcome is booked once the scales have ended, in the
+          // order of the actions; a sweep cancelled meanwhile books those that ended.
+          // IO.defer around scale(a): a synchronous throw from the action (e.g. a `require`
+          // inside PoolSupervisor.scale) must be deferred until the action runs, so
+          // `.attempt` can catch it -- otherwise it escapes while the sweep is still being
+          // built and kills the whole sweep before noteFailure ever sees it.
+          val indexed = actions.zipWithIndex
+          IO.ref(Map.empty[Int, Either[Throwable, Either[String, Unit]]]).flatMap { done =>
             // IO.blocking on the bookkeeping: noteSuccess/noteFailure write an audit
             // row synchronously (same contract as MaintenanceRunner.auditRun).
-            // IO.defer around scale(a): a synchronous throw from the action (e.g. a
-            // `require` inside PoolSupervisor.scale) must be deferred until this step of
-            // the fold actually runs, so `.attempt` can catch it -- otherwise it escapes
-            // while the fold is still being built and kills the whole sweep before
-            // noteFailure ever sees it.
-            acc *> IO.defer(scale(a)).attempt.flatMap { outcome =>
+            val book = done.get.flatMap { outcomes =>
               IO.blocking {
-                outcome match
-                  case Left(_: PoolSupervisor.PoolBusy) => noteBusy(a, before)
-                  case Right(Right(()))                 => noteSuccess(a, byKey.get(keyOf(a)))
-                  case Right(Left(err))                 => noteFailure(a, err)
-                  case Left(t) => noteFailure(a, Option(t.getMessage).getOrElse(t.toString))
+                indexed.foreach { (a, i) =>
+                  outcomes.get(i).foreach {
+                    case Left(_: PoolSupervisor.PoolBusy) => noteBusy(a, before)
+                    case Right(Right(()))                 => noteSuccess(a, byKey.get(keyOf(a)))
+                    case Right(Left(err))                 => noteFailure(a, err)
+                    case Left(t) => noteFailure(a, Option(t.getMessage).getOrElse(t.toString))
+                  }
+                }
               }
             }
+            PoolSupervisor
+              .boundedParallel(PoolSupervisor.MaxInParallel)(indexed) { (a, i) =>
+                IO.defer(scale(a)).attempt.flatMap(o => done.update(_.updated(i, o)))
+              }
+              .guarantee(book)
           }
         }
     }

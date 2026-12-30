@@ -339,18 +339,20 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       private val n          = TrieMap.empty[String, RunningNode]
       private val spawns     = new AtomicInteger(0)
       def start(s: NodeSpec) = IO {
-        val r = RunningNode(
+        // Each spawn is a new process, as on a real backend: a port and a start time of its own,
+        // under the node id it replaces when it is a respawn. The number is taken in one step, as
+        // a pool's nodes start side by side.
+        val spawn = spawns.getAndIncrement()
+        val r     = RunningNode(
           s.nodeId,
           s.poolKey,
           s.role,
           "127.0.0.1",
-          // Each spawn is a new process, as on a real backend: a port and a start time of its own,
-          // under the node id it replaces when it is a respawn.
-          21800 + spawns.get(),
+          21800 + spawn,
           "nodetok",
           Some(1L),
           None,
-          Instant.EPOCH.plusSeconds(spawns.getAndIncrement().toLong),
+          Instant.EPOCH.plusSeconds(spawn.toLong),
           maxConcurrent = s.maxConcurrent
         )
         n.put(s.nodeId, r); r

@@ -1428,7 +1428,7 @@ suspended pool. The FlightSQL edge wakes a suspended pool on the first
 statement: `resumePool(key, "query")` then a bounded poll
 (`resumeHoldTimeoutSec`, env `PROXY_RESUME_HOLD_TIMEOUT_SEC`, default 60s)
 until a routable node appears, else a retryable "pool is resuming"
-UNAVAILABLE. The wake saves the pool as running before any node exists, and a node
+UNAVAILABLE. The wake lists each node as it comes up, so the pool serves from its first node. The wake saves the pool as running before any node exists, and a node
 is listed before it listens, so the statements that come meanwhile are held the same
 way: `PoolSupervisor.wokenWithin` says this replica saw the pool wake less than that
 hold ago (its own wake, still under way included, or a restore showing a peer's), and
@@ -2057,7 +2057,10 @@ initialized again in a later term; a new, changed, failed, timed-out or refused 
 is the process's: a catalog changed outside QoD while its row stays the same is initialized again
 only after a restart. Discovery is a later step: reconcile lists each pool's live nodes itself
 (`QuackBackend.liveNodeIds`, failing open) and takes node rows and their tokens from the store, so
-it neither adopts through discovery nor starts a second node without it. With
+it neither adopts through discovery nor starts a second node without it. A pass repairs up to eight
+pools at once. On Kubernetes and a fleet it first reads one listing of every pool
+(`QuackBackend.liveListing`) and every pool's rows (`ControlPlaneStore.reconcileView`), before any
+lock, and leaves alone a pool whose nodes all run as its target says. With
 `QOD_RECONCILE_INTERVAL_SEC=0` the term's only reconcile is the duty's, after the inits and
 discovery, so a failing discovery holds it back until a later tick. The first tick of a term whose
 prerequisites fail logs an ERROR with the cause (`ha: reconcile waits in term N: the leader duty
@@ -2843,7 +2846,7 @@ The labels `quack-tenant`, `quack-tenant-db` and `quack-pool` hold the name as i
 
 **The rule on names.** A new tenant, database or pool name, read lowercase with `_` as `-`, holds no `--` and neither starts nor ends with `-` (`Names.readsAsOneField`), so `--` splits a plain id back into its key and two pools can never read alike. A new tenant or database name holds only letters, digits and `_` (`Names.tenantNameRefusal`, `databaseNameRefusal`), and a new pool name is 1..63 letters, digits, `_` or `-`, starting with a letter (`Names.poolNameRefusal`). `Names.newCreateCouldMake`, the three together, is the one condition of a plain id and of what a manifest import reports: each name's own rule, short of what a create adds in composing a database's name (the tenant's prefix, not being the tenant's name). A rule narrowing what a new name may hold for another reason goes at the create it applies to, not in those refusals, where every stored key holding such a name would start hashing: a new tenant's letters-and-digits rule (`Names.normalizeTenantId`, which keeps two tenants from composing one database name) is one, and lives in `PoolSupervisor.createTenant` only. A pool can hold `-`, so `PoolSupervisor.createPool` refuses a pool whose converted name another pool of its database has, read from the store under a lock on the converted name: `409 pool_reads_alike`, naming it. The rule lives in the supervisor's three create functions, so REST, MCP, `qod serve` provisioning and the hosted signup, which calls the supervisor directly, all meet it: `400 invalid_id` for a tenant, `400 invalid_name` for a database or a pool. The SQL dialect and SCIM create none of these. The manager's own names hold `__` by design and are made by paths that do not ask: `createPool(internalName = true)` and `registerBranchTenantDb`; no request reaches them. Nothing stored is refused: an update never renames, and a manifest import keeps importing a name a new create would refuse, a database holding `-` included, with one ERROR per name (`ManifestImporter.namesANewCreateWouldRefuse`), so a backup always restores. A fresh slot of a key holding such a name takes the hash form; no stored id moves. Pools that already read alike get no boot report. `qodstate_node.node_id` is the primary key and `upsertNode` moves the row, so such a pair held one row per id, and at the first boot a node with a row keeps its id while a pool left with none starts in the new form (fleet: once a server is free). On Kubernetes a running pod keeps reading the old-named Secrets, whoever last wrote them, until the manager next starts it; a container restart is not that. Two pools of one database that differ only by `_` and `-` read alike in the new form too: on the local and fleet runtimes a fresh slot of the one on a stored id takes the other's id and they restart each other as before, and on Kubernetes each start writes the per-pool Secrets both read. Only recreating one under another name ends it, and on Kubernetes the other's nodes then need a restart, since deleting the first removes the Secrets they share. A label value past 63 characters still gets a 422: a name made before the rule with `_` at either end past 55 characters once wrapped, or a pool name past 63. So does a name holding anything a label value cannot hold, a space or a `/` among them, which `PoolLabelValue`'s wrap does not cure: such a pool's node id is valid, and it still cannot start on Kubernetes.
 
-All referenced Secrets must exist BEFORE pod create (kubelet will not start a pod whose volume references a missing Secret), so `start(spec)` runs `ensureTokenSecret`, `ensureFederationSecret`, `ensureNodeEnvSecret` and `ensureObjectStoreSecret` first, then creates the pod. The node image entrypoint passes only the port. The mounted files stay readable inside the pod by a node user with unrestricted SQL (a superuser; tenant users' file reads are decided on the node), and nothing bounds what that credential reaches yet: a database without its own metastore credentials inherits `QOD_PG_USER` / `QOD_PG_PASSWORD`, the control plane's login, so one read opens the `qod` database and every tenant's catalog (and the Postgres server itself when that login is a superuser). The per-database least-privilege Postgres role (docs/superpowers/specs/2026-10-11-node-least-privilege-pg-role-design.md) would bound it, but is design only. Interim mitigation: tenant users cannot read the mounted files (the node refuses every file outside a tenant's authorized folders and the user's own S3 scopes to non-superusers, on every pool; per-pool lockdown and `QOD_NODE_LOCKDOWN` are gone, and a set `QOD_NODE_LOCKDOWN` refuses boot), and in the Helm chart `postgres.user` has no default (the chart `required`s it and documents a non-superuser `CREATEDB` role). The chart also `required`s `admin.password` or `admin.existingSecret` (nobody could log in otherwise: the manager has no static API key) and `fail`s on a non-empty `apiKey` value (an all-empty block left in an older values file passes).
+All referenced Secrets must exist BEFORE pod create (kubelet will not start a pod whose volume references a missing Secret), so `start(spec)` runs `ensureTokenSecret`, `ensureFederationSecret`, `ensureNodeEnvSecret` and `ensureObjectStoreSecret` first, then creates the pod. A pool's starts run side by side, so the two per-pool Secrets are written under a lock picked by their name (`writeSecret`). The node image entrypoint passes only the port. The mounted files stay readable inside the pod by a node user with unrestricted SQL (a superuser; tenant users' file reads are decided on the node), and nothing bounds what that credential reaches yet: a database without its own metastore credentials inherits `QOD_PG_USER` / `QOD_PG_PASSWORD`, the control plane's login, so one read opens the `qod` database and every tenant's catalog (and the Postgres server itself when that login is a superuser). The per-database least-privilege Postgres role (docs/superpowers/specs/2026-10-11-node-least-privilege-pg-role-design.md) would bound it, but is design only. Interim mitigation: tenant users cannot read the mounted files (the node refuses every file outside a tenant's authorized folders and the user's own S3 scopes to non-superusers, on every pool; per-pool lockdown and `QOD_NODE_LOCKDOWN` are gone, and a set `QOD_NODE_LOCKDOWN` refuses boot), and in the Helm chart `postgres.user` has no default (the chart `required`s it and documents a non-superuser `CREATEDB` role). The chart also `required`s `admin.password` or `admin.existingSecret` (nobody could log in otherwise: the manager has no static API key) and `fail`s on a non-empty `apiKey` value (an all-empty block left in an older values file passes).
 
 **Upgrading:** pods created by an earlier manager keep their old env shape and are NOT migrated in place. Restart every node after upgrading, for example by scaling each pool down and back up.
 
@@ -2868,11 +2871,19 @@ With no free server the dead server keeps its assignment and its node row, so if
 first its join process still runs the node at the same epoch and reconcile adopts it with no restart; a
 drained or removed holder's node goes pending instead. On every runtime a started node is recorded
 or stopped (#409): a spawn that fails, is cancelled, or cannot write a node's row (or a scale's new
-target) stops every node it started that no row records (`spawnAll` for a batch, `startRecorded`
-for a respawn or a restart), so no node runs that no row tracks, which on Kubernetes made every
-later start of its id conflict with its pod. A cancellation reaches only the starts: once they
-have returned, the target, the rows and the caller's cache update are one uncancelable step, so a
-new pool is never left with rows this replica's cache does not hold. The server holding an assignment is the
+target) stops every node it started that no row records (`spawnAll` for a create or a scale-up,
+`startRecorded` for a restart), so no node runs that no row tracks, which on Kubernetes made every
+later start of its id conflict with its pod. A pool's starts run side by side, at most eight at a
+time (`PoolSupervisor.MaxInParallel`), the claims one at a time in slot order. For a create or a
+scale-up a cancellation reaches only the starts: once they have returned, the target, the rows and
+the caller's cache update are one uncancelable step, so a new pool is never left with rows this
+replica's cache does not hold. A wake and reconcile's respawns and fill write each node's row and
+list it as it comes up (`spawnListed`, `recordOne`), and keep those when another fails. A manager
+killed between a start and its row can do none of this, so a repair pass and a delete stop every
+node of the pool that runs and no row names (`stopUnrecorded`, #634). Only the pool's lock makes that
+safe: a node is started and its row written under it. A repair pass repairs what it reads under the
+lock, never the pool state it listed before: a pool this replica no longer lists, or whose row is
+gone, was deleted meanwhile, and starting it again would bring it back (#633). The server holding an assignment is the
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
 rewrites a node row that still names the previous server (a manager that died between the claim
 and the node row write).
@@ -2891,7 +2902,8 @@ server dead (the larger of `QOD_FLEET_HEARTBEAT_TIMEOUT_SEC` and `QOD_FLEET_REAS
 the store's clock; never with `QOD_FLEET_REASSIGN_AFTER_SEC=-1`, where only a drain frees such a
 claim), the threshold at which reconcile moves a dead server's pool nodes, any claim with no node row
 is released whatever the last report, a `running` maintenance or merge node's included. Discovery
-runs only at boot and on promotion, so nothing releases such a claim in between. A report without a
+runs only at boot and on promotion; in between, a pool's claim with no node row is released by the
+next repair pass of that pool (`stopUnrecorded`), and nothing releases a maintenance or merge node's. A report without a
 digest (below) is judged by its state alone, so a late `stopped` of a server's previous claim can
 still release a maintenance or merge claim in flight there until its `qod fleet join` is upgraded. A started fleet node's row is
 written through `ControlPlaneStore.publishNode`, which locks the server row FOR SHARE and checks
@@ -2900,7 +2912,8 @@ are ordered, so the release either reads the row or comes first and leaves no cl
 start's node then has no row, and reconcile starts the slot again). `publishNode` is abstract on the
 store trait, so no store or wrapper inherits an unfenced write. A started node enters the
 supervisor's pool cache only once its row is written, so a refused node never enters it: it is left
-out of a create's, scale-up's or resume's answer, and reconcile claims the slot afresh (a refused
+out of a create's, scale-up's or resume's answer (a resume that fails keeps the nodes it
+recorded listed), and reconcile claims the slot afresh (a refused
 respawn or row rewrite drops the stale row, and with it any quarantine). A node restart whose replacement loses its claim before its row is written answers
 `503 claim_lost` (retryable, `SupervisorError.ClaimLost`, audited as an error): the row, the cache
 and any quarantine stay as they were, the stopped node reads unhealthy, and reconcile respawns it as
