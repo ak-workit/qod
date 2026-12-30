@@ -130,6 +130,12 @@
 - **An administrator whom an identity provider knows by another name can use their own exports.** When
   QoD matched them by a verified email, they could not start an export or get the file of one they
   had run, and their S3 credentials and connected apps answered that they had no user.
+- **`SUMMARIZE` over Flight SQL reads the table once.** JDBC, ODBC and ADBC clients ask for a
+  statement's columns before they run it, and QoD ran the whole `SUMMARIZE` to answer that, then ran
+  it again. It now asks the node for the columns alone.
+- **A Flight SQL query can name a column whose name holds an empty line or a Windows line break.**
+  QoD changed those when it asked the node for the query's columns, so the query failed: the node
+  found no such column.
 
 ### Security
 
