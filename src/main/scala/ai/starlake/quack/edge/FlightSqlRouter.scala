@@ -686,7 +686,13 @@ final class FlightSqlRouter(
         * ([[BoundStatement]]): what history, audit and the active list show. Required, so no caller
         * can leave the values in them.
         */
-      recordAs: Option[String]
+      recordAs: Option[String],
+      /** Only the columns of `sql`'s answer are wanted ([[PrepareStrategy.SchemaOnly]], a
+        * SUMMARIZE): LIMIT 0 goes around the statement that runs for it, the tenant rewrite's
+        * SELECT or a superuser's own text. A tenant's statement the rewrite does not know runs as
+        * written, for the node to refuse as it always does.
+        */
+      schemaOnly: Boolean = false
   ): IO[Either[RouterFailure, QueryResult]] =
     adminExecutor match
       // Before anything reads it: see FlightSqlRouter.Unsendable.
@@ -743,7 +749,8 @@ final class FlightSqlRouter(
               commitMessage = commitMessage,
               timeout = timeout,
               arrivedAt = arrivedAt,
-              recordAs = recordAs
+              recordAs = recordAs,
+              schemaOnly = schemaOnly
             ).map(_.map(r => QueryResult(r.value, r.close, r.nodeId, r.durationMs, r.left)))
             // The session state follows the request's first statement: `BEGIN; ...; COMMIT`
             // would leave it "in a transaction" (pinned, writes unstamped) though the request
@@ -1011,7 +1018,9 @@ final class FlightSqlRouter(
       /** [[execute]]'s `arrivedAt`: when the statement's time limit starts. None is now. */
       arrivedAt: Option[java.time.Instant] = None,
       /** [[execute]]'s `recordAs`. */
-      recordAs: Option[String]
+      recordAs: Option[String],
+      /** [[execute]]'s `schemaOnly`. */
+      schemaOnly: Boolean = false
   ): IO[Either[RouterFailure, Routed[A]]] =
     if !QuackProtocol.sendable(sql) then IO.pure(Left(FlightSqlRouter.Unsendable))
     else if purpose == DecidePurpose.DryRun && !FlightSqlRouter.dryRunnable(effectiveSet) then
@@ -1038,7 +1047,8 @@ final class FlightSqlRouter(
         commitMessage,
         timeout,
         arrivedAt.getOrElse(java.time.Instant.now()),
-        recordAs
+        recordAs,
+        schemaOnly
       ).map(_.left.map(shownTo(effectiveSet, sql)))
 
   /** `failure` as the principal of `effectiveSet` reads it: a node's error can name the managed
@@ -1078,7 +1088,8 @@ final class FlightSqlRouter(
       commitMessage: Option[String],
       timeout: Option[FiniteDuration],
       arrivedAt: java.time.Instant,
-      recordAs: Option[String]
+      recordAs: Option[String],
+      schemaOnly: Boolean
   ): IO[Either[RouterFailure, Routed[A]]] =
     // The statement as history, audit and the active list show it.
     val shownSql    = recordAs.getOrElse(sql)
@@ -1205,7 +1216,12 @@ final class FlightSqlRouter(
                         "ROLLBACK to continue"
                       abort(answer) *> refused(RouterFailure.BadRequest(answer))
               }
-          case _ => run(sql, preferredNode)
+          case _ =>
+            val own =
+              if schemaOnly && !FlightSqlRouter.rewritable(effectiveSet) then
+                PrepareStrategy.limitZero(sql)
+              else sql
+            run(own, preferredNode)
       case Some(RefusedForms.Form.Rewritten(other))           => run(other, preferredNode)
       case Some(RefusedForms.Form.Summarize(columns, target)) =>
         evaluate match
@@ -1235,8 +1251,13 @@ final class FlightSqlRouter(
                 case Left(failure)         => refused(failure)
                 case Right((rows, nodeId)) =>
                   FlightSqlRouter.summarizeColumns(rows) match
-                    case Some(cols) => run(RefusedForms.summarizeSql(target, cols), Some(nodeId))
-                    case None       => run(sql, preferredNode)
+                    case Some(cols) =>
+                      val summary = RefusedForms.summarizeSql(target, cols)
+                      run(
+                        if schemaOnly then PrepareStrategy.limitZero(summary) else summary,
+                        Some(nodeId)
+                      )
+                    case None => run(sql, preferredNode)
               }
 
   /** The literal of each computed location ([[ComputedLocations]]), each evaluated in turn by the

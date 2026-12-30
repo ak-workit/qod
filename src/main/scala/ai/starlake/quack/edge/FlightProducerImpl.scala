@@ -170,12 +170,18 @@ final class FlightProducerImpl(
   /** `sql`'s probe when it has `?`: its schema is read with every one NULL, no value being known
     * yet. Only one SELECT takes values.
     */
-  private def probeWithNulls(sql: String, parameters: Int): Either[String, String] =
+  private def probeWithNulls(
+      sql: String,
+      parameters: Int
+  ): Either[String, PrepareStrategy.Probe] =
     BoundStatement
       .bind(sql, Vector.fill(parameters)(BoundStatement.Value.Null))
-      .flatMap(strategyOf(_) match
-        case PrepareStrategy.ProbeWrap(probe) => Right(probe)
-        case _                                => Left("values can only be bound to one SELECT"))
+      .flatMap(bound =>
+        strategyOf(bound) match
+          case wrap: PrepareStrategy.ProbeWrap =>
+            wrap.probe(bound).toRight("values can only be bound to one SELECT")
+          case _ => Left("values can only be bound to one SELECT")
+      )
 
   /** Whether a statement refused with `f` while every `?` was NULL can still run with real values:
     * its schema then comes from the stream. No value cures a syntax error, a missing table, a
@@ -777,19 +783,20 @@ final class FlightProducerImpl(
 
         // recordExecution = false: the operator-visible history row is the matching Execute,
         // which carries the probe's duration via prepareDurationMs.
-        def probeThenPrepare(probeSql: String): Unit =
-          executeWatched(probeSql)(
+        def probeThenPrepare(probe: PrepareStrategy.Probe): Unit =
+          executeWatched(probe.sql)(
             router
               .execute(
                 connId,
                 user,
                 poolKey,
-                probeSql,
+                probe.sql,
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = probe.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -813,7 +820,8 @@ final class FlightProducerImpl(
                 s"a statement takes at most ${BoundStatement.MaxParameters} parameters"
               )
             )
-          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.FullExecute if parameters > 0 =>
+          case PrepareStrategy.ProbeWrap(_) | PrepareStrategy.SchemaOnly |
+              PrepareStrategy.FullExecute if parameters > 0 =>
             probeWithNulls(sql, parameters) match
               case Right(probe) => probeThenPrepare(probe)
               case Left(why)    => listener.onError(badParameters(why))
@@ -834,14 +842,13 @@ final class FlightProducerImpl(
               prepared(Some(adminStatusSchema), None, None)
             else prepared(Some(countSchema), None, None, answered = Some(emptySchemaBytes))
 
-          case PrepareStrategy.Unprobed =>
-            // No node call: running the text to read its schema would run its effects, and the
-            // Execute runs them again (audit F17). The schema is advertised as absent, which
-            // FlightSQL clients read as "take it from the stream".
-            prepared(None, None, None)
-
-          case PrepareStrategy.ProbeWrap(probe) => probeThenPrepare(probe)
-          case PrepareStrategy.FullExecute      => probeThenPrepare(sql)
+          case strategy =>
+            strategy.probe(sql) match
+              case Some(probe) => probeThenPrepare(probe)
+              // Unprobed: running the text to read its schema would run its effects, and the
+              // Execute runs them again (audit F17). The schema is advertised as absent, which
+              // FlightSQL clients read as "take it from the stream".
+              case None => prepared(None, None, None)
       case Left(err) =>
         listener.onError(err)
 
@@ -873,23 +880,22 @@ final class FlightProducerImpl(
       val probe = strategyOf(call.sql) match
         case PrepareStrategy.ProbeWrap(_) if call.exec.parameters > 0 =>
           probeWithNulls(call.sql, call.exec.parameters).toOption
-        case PrepareStrategy.ProbeWrap(probeSql) => Some(probeSql)
-        case PrepareStrategy.FullExecute         => Some(call.sql)
-        case _                                   => None
+        case strategy => strategy.probe(call.sql)
       probe match
-        case Some(probeSql) if call.effectiveSet != call.exec.probedUnder =>
-          executeWatched(probeSql)(
+        case Some(schemaRequest) if call.effectiveSet != call.exec.probedUnder =>
+          executeWatched(schemaRequest.sql)(
             router
               .execute(
                 call.connId,
                 call.user,
                 call.poolKey,
-                probeSql,
+                schemaRequest.sql,
                 call.effectiveSet,
                 recordExecution = false,
                 patId = call.patId,
                 adminDispatch = call.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = schemaRequest.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>
@@ -2178,23 +2184,20 @@ final class FlightProducerImpl(
       case Right(
             (entry @ ConnectionContext.Entry(poolKey, connId, user, _, _, _, _), eff)
           ) =>
-        val probeSqlOpt: Option[String] = strategyOf(sql) match
-          case PrepareStrategy.SkipExecute | PrepareStrategy.Unprobed => None
-          case PrepareStrategy.ProbeWrap(probe)                       => Some(probe)
-          case PrepareStrategy.FullExecute                            => Some(sql)
-        probeSqlOpt.map { probeSql =>
-          executeWatched(probeSql)(
+        strategyOf(sql).probe(sql).map { probe =>
+          executeWatched(probe.sql)(
             router
               .execute(
                 connId,
                 user,
                 poolKey,
-                probeSql,
+                probe.sql,
                 eff,
                 recordExecution = false,
                 patId = entry.patId,
                 adminDispatch = entry.adminDialect,
-                recordAs = None
+                recordAs = None,
+                schemaOnly = probe.schemaOnly
               )
           ) match
             case scala.util.Success(Right(result)) =>

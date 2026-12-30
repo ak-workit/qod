@@ -164,6 +164,12 @@
   client's heartbeat lapses (60 s by default), the front door now stops the `SELECT` it left on its
   node, and closes the other sessions meanwhile. Any other statement still runs to its end, as it
   may write. A manager that stops no longer waits for the `SELECT`s of its Quack clients either.
+- **`SUMMARIZE` over Flight SQL reads the table once.** JDBC, ODBC and ADBC clients ask for a
+  statement's columns before they run it, and QoD ran the whole `SUMMARIZE` to answer that, then ran
+  it again. It now asks the node for the columns alone.
+- **A Flight SQL query can name a column whose name holds an empty line or a Windows line break.**
+  QoD changed those when it asked the node for the query's columns, so the query failed: the node
+  found no such column.
 
 ### Security
 
