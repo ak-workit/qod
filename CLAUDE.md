@@ -172,8 +172,11 @@ count toward `ConnectionProbation`'s backlog. A statement cancelled before its e
 gone, a handler's timeout) is recorded once with status `cancelled`
 (`FlightSqlRouter.CancelledStatus`, the time from its pick, or from its arrival when no node was
 picked; a distributed run's tasks and compute time with it), unless a row of its own already gives
-its outcome, and sends its `StatementExecuted` event with `ok = false`; usage counts it as an error,
-as it does `killed` and `timeout`.
+its outcome, and sends its `StatementExecuted` event with `ok = false`; usage counts it as an error.
+A stop's `killed` or `timeout` row is a second one (`ActiveStatementHandlers.recordEnded`, in the
+recent statements and the stored history): the statement's own row stands beside it (`ok` once its
+node answered, else `permanent` with the reason) and alone counts in usage, whose rollups leave out
+`StatementEvent.StopStatuses`.
 **An error past the first rows** (GHSA-qqfh-fcq4-6fm9). A node runs a request's statements in order,
 answers before it reached the last, and checks each one's grants only when it plans it, so a refusal
 can come after the router wrote the `ok` row and handed the answer out. `Routed.failed`
