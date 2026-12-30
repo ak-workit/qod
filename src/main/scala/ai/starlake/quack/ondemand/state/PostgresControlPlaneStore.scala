@@ -1042,6 +1042,38 @@ final class PostgresControlPlaneStore(
     finally ps.close()
   }
 
+  /** One statement, so the targets and the rows are of one snapshot. */
+  override def reconcileView(): Option[ReconcileView] = withConn { c =>
+    val ps = c.prepareStatement(
+      """SELECT p.id AS pool_id, p.dist_writeonly, p.dist_readonly, p.dist_dual,
+        |       n.node_id, n.host, n.port, n.token, n.role,
+        |       n.pid, n.pod_name, n.started_at, n.last_seen, n.max_concurrent, n.server_name,
+        |       t.id AS tenant_id, td.name AS tenant_db_name, p.name AS pool_name
+        |FROM qodstate_pool p
+        |JOIN qodstate_tenant_db td ON td.id = p.tenant_db_id
+        |JOIN qodstate_tenant t     ON t.id  = td.tenant_id
+        |LEFT JOIN qodstate_node n  ON n.pool_id = p.id
+        |ORDER BY p.id, n.node_id""".stripMargin
+    )
+    try
+      val rs = ps.executeQuery()
+      try
+        val targets = scala.collection.mutable.LinkedHashMap.empty[String, RoleDistribution]
+        val nodes   = scala.collection.mutable.LinkedHashMap.empty[String, List[RunningNode]]
+        while rs.next() do
+          val pid = rs.getString("pool_id")
+          targets(pid) = RoleDistribution(
+            writeonly = rs.getInt("dist_writeonly"),
+            readonly = rs.getInt("dist_readonly"),
+            dual = rs.getInt("dist_dual")
+          )
+          if rs.getString("node_id") != null then
+            nodes(pid) = readNode(rs) :: nodes.getOrElse(pid, Nil)
+        Some(ReconcileView(targets.toMap, nodes.map((pid, ns) => pid -> ns.reverse).toMap))
+      finally rs.close()
+    finally ps.close()
+  }
+
   def setNodeMaxConcurrent(nodeId: String, max: Int): Boolean = withConn { c =>
     val ps = c.prepareStatement("UPDATE qodstate_node SET max_concurrent = ? WHERE node_id = ?")
     try { ps.setInt(1, max); ps.setString(2, nodeId); ps.executeUpdate() == 1 }

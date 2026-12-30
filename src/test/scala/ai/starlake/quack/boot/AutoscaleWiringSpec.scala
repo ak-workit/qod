@@ -161,6 +161,34 @@ class AutoscaleWiringSpec extends AnyFlatSpec with Matchers:
     calls shouldBe 6
     w.backoffForTest.isEmpty shouldBe true
 
+  it should "scale several pools side by side, at most MaxInParallel at a time, booking each" in:
+    val keys     = (1 to 10).map(i => PoolKey("t", "db", s"p$i")).toList
+    val inFlight = new java.util.concurrent.atomic.AtomicInteger(0)
+    val most     = new java.util.concurrent.atomic.AtomicInteger(0)
+    val w        = new AutoscaleWiring(
+      cfg,
+      views = () => keys.map(k => hotView.copy(key = k)),
+      flushLocal = () => (),
+      purge = () => (),
+      scale = a =>
+        IO(most.accumulateAndGet(inFlight.incrementAndGet(), math.max)) *>
+          IO.sleep(scala.concurrent.duration.DurationInt(300).millis) *>
+          IO(inFlight.decrementAndGet()) *> IO.defer {
+            a match
+              case AutoscaleAction.ScaleOut(k, _, _) if k.pool == "p1" => IO.pure(Left("boom"))
+              case AutoscaleAction.ScaleOut(k, _, _) if k.pool == "p2" =>
+                IO.raiseError(new ai.starlake.quack.ondemand.PoolSupervisor.PoolBusy(k, "test"))
+              case _ => IO.pure(Right(()))
+          },
+      isLeader = () => true
+    )
+    w.sweep().unsafeRunSync()
+    most.get shouldBe ai.starlake.quack.ondemand.PoolSupervisor.MaxInParallel
+    // The failure is booked for its pool alone, and the busy pool is decided again next sweep.
+    w.failuresForTest shouldBe Map(keys.head -> 1)
+    w.stateForTest.contains(keys(1)) shouldBe false
+    keys.drop(2).foreach(k => w.stateForTest.contains(k) shouldBe true)
+
   // The disabled fiber completes instead of looping. Main keys the PoolLoadStats
   // sink off the same flag, because this sweep is the sink's sole drainer.
   "fiber" should "start no loop when autoscale is disabled" in:
