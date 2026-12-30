@@ -93,6 +93,13 @@
   statement is refused or fails, its tables are read one by one, so a table the caller may not read
   still gets an empty schema and the others keep theirs. These reads no longer appear in statement
   history, but for a table the caller may not read, recorded there once as denied.
+- **More large queries run on several nodes.** To decide whether a query is worth distributing, the
+  manager added up the time a node spends reading and the time it spends sending rows to the other
+  nodes, though it does both at once. It now counts the longer of the two, so some large joins that
+  stayed on one node are distributed, mostly in pools of a few nodes. Rows sent to a single node, or
+  to every node, are still counted in full. With `QOD_SPLIT_LEARN=true`, the speed at which nodes
+  exchange rows is now learned only from work that reads no table, so slow reads no longer make
+  exchanges look slow. That setting stays off by default.
 
 ### Fixed
 
