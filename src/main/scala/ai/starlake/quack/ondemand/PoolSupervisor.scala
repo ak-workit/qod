@@ -2511,28 +2511,38 @@ final class PoolSupervisor(
     //      pass snapshot and this pool's turn, on its stale suspended=true;
     //   2. the persisted node rows, on top of that fresh state.
     // Deferred via IO.blocking so the reads run when withLock's bracket executes (after the lock is
-    // acquired), not at IO-construction time. Fall back to the passed / fresh state when the pool or
-    // its rows are missing (InMemory / no-row cases).
+    // acquired), not at IO-construction time. A pool this replica no longer lists, or whose row the
+    // store no longer holds, was deleted since the pass began, here or by a peer: `state` must not
+    // start it again. Nodes no row lists fall back to the cached ones.
     IO.blocking {
-      val current = pools.get(key).getOrElse(state)
-      poolId(key) match
-        case Some(pid) =>
-          val rows      = store.listNodes(pid)
-          val withNodes = if rows.nonEmpty then current.copy(nodes = rows) else current
-          // The distribution above rides the in-memory `pools` cache, which can lag the
-          // persisted row (stale-low on a peer replica's fresh scale-up, or after a restore
-          // race). A too-small cached distribution makes the heal below compute a too-small
-          // target, pruning a dead row the true target would have respawned instead. Overlay
-          // the authoritative distribution from the store when the pool's row is found; keep
-          // the cached value otherwise (InMemory / no-row cases).
-          val storeRow =
-            poolRows
-              .get(pid)
-              .map(_.tenantDbId)
-              .flatMap(tid => store.listPools(tid).find(_.id == pid))
-          storeRow.fold(withNodes)(row => withNodes.copy(distribution = row.distribution))
-        case None => current
-    }.flatMap(fresh => reconcilePoolUnlockedWith(key, fresh))
+      pools.get(key).flatMap(lockedState(key, _))
+    }.flatMap {
+      case None =>
+        IO.delay(logger.info(s"reconcile: $key was deleted meanwhile; nothing to repair")).as(state)
+      case Some(fresh) => reconcilePoolUnlockedWith(key, fresh)
+    }
+
+  /** `current`, the cached state of `key`'s pool, with the node rows and the target the store holds
+    * now, or None when the store no longer holds the pool's row. Reads the store: call it under the
+    * pool's lock, in a blocking context.
+    */
+  private def lockedState(key: PoolKey, current: PoolState): Option[PoolState] =
+    poolId(key) match
+      case None      => Some(current)
+      case Some(pid) =>
+        val rows      = store.listNodes(pid)
+        val withNodes = if rows.nonEmpty then current.copy(nodes = rows) else current
+        poolRows.get(pid).map(_.tenantDbId) match
+          case None             => Some(withNodes)
+          case Some(tenantDbId) =>
+            // The distribution rides the in-memory `pools` cache, which can lag the persisted row
+            // (stale-low on a peer replica's fresh scale-up, or after a restore race). A too-small
+            // cached distribution makes the heal below compute a too-small target, pruning a dead
+            // row the true target would have respawned instead: the row's own is taken.
+            store
+              .listPools(tenantDbId)
+              .find(_.id == pid)
+              .map(row => withNodes.copy(distribution = row.distribution))
 
   /** The tenant-db's CURRENT federation blob, or `None` when one could not be produced - the caller
     * then keeps its last-known-good value rather than spawning without federation.

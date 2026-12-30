@@ -2878,7 +2878,9 @@ time (`PoolSupervisor.MaxInParallel`), the claims one at a time in slot order. F
 scale-up a cancellation reaches only the starts: once they have returned, the target, the rows and
 the caller's cache update are one uncancelable step, so a new pool is never left with rows this
 replica's cache does not hold. A wake and reconcile's respawns and fill write each node's row and
-list it as it comes up (`spawnListed`, `recordOne`), and keep those when another fails. The server holding an assignment is the
+list it as it comes up (`spawnListed`, `recordOne`), and keep those when another fails. A repair pass repairs what it reads under the
+lock, never the pool state it listed before: a pool this replica no longer lists, or whose row is
+gone, was deleted meanwhile, and starting it again would bring it back (#633). The server holding an assignment is the
 truth for a live node's address and token: reconcile adopts through `QuackBackend.located` and
 rewrites a node row that still names the previous server (a manager that died between the claim
 and the node row write).
