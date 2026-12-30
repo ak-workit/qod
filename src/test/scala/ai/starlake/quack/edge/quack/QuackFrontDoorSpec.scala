@@ -17,6 +17,7 @@ import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
 import ai.starlake.quack.security.InMemoryAuthService
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -69,6 +70,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
   private val TxAbortedError =
     "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
 
+  /** DuckDB's answer to a statement a CANCEL_REQUEST interrupted. */
+  private val InterruptedError = "INTERRUPT Error: Interrupted!"
+
   /** How [[ScriptedTransport.statementTransportFailures]] fails a statement: a 5xx, after the node
     * received it.
     */
@@ -116,6 +120,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var fetchReply: Option[Array[Byte]] = None
     @volatile var dataReply: Option[Array[Byte]]  = None
 
+    /** Takes DISCONNECTs and never answers them, as a server that went away. */
+    @volatile var losesDisconnects: Boolean = false
+
     /** Runs once, while the next FETCH is with the node. */
     @volatile var duringFetch: Option[() => Unit] = None
 
@@ -147,7 +154,52 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     @volatile var hangWhen: Prepared => Boolean = _ => false
     val hung                                    = new java.util.concurrent.CountDownLatch(1)
 
+    /** The PREPAREs it matches are held as a node holds a statement it runs: the request ends for
+      * no cancel, as the JDK's blocking exchange, but with DuckDB's interrupt once a CANCEL_REQUEST
+      * comes on its connection (never while `deaf`), or with `letGo`'s answer.
+      */
+    @volatile var holdWhen: Prepared => Boolean = _ => false
+    @volatile var deaf: Boolean                 = false
+    private val holding = TrieMap.empty[String, cats.effect.Deferred[IO, Array[Byte]]]
+
+    /** Statements held now. */
+    def held: Int = holding.size
+
+    /** Answers every statement held now. */
+    def letGo(answer: Array[Byte]): Unit =
+      holding.keys.toList.flatMap(holding.remove).foreach(_.complete(answer).unsafeRunSync())
+
+    private def hold(f: Frame, p: Prepared): IO[Array[Byte]] =
+      IO.deferred[Array[Byte]].flatMap { answered =>
+        IO {
+          posted.synchronized { posted += f; prepared += p }
+          holding.put(p.connectionId, answered)
+        } *> IO.uncancelable(_ => answered.get)
+      }
+
     def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+      val sent = frame(body).toOption
+      val kept = sent
+        .filter(_.header.msgType == Type.PrepareRequest)
+        .flatMap(f =>
+          decodePrepareRequest(f).toOption
+            .map(r => (f, Prepared(r.sql, uri, f.header.connectionId)))
+        )
+        .filter((_, p) => !p.isHandle && holdWhen(p))
+      val interrupted = sent
+        .filter(f => f.header.msgType == Type.CancelRequest && !deaf)
+        .flatMap(f => holding.remove(f.header.connectionId))
+      kept match
+        case Some((f, p)) => hold(f, p)
+        case None         =>
+          val lost = losesDisconnects && sent.exists(_.header.msgType == Type.Disconnect)
+          // Recorded before it takes effect, so `posted` holds it once the statement ended.
+          served(uri, body)
+            .flatTap(_ => interrupted.traverse_(_.complete(encodeError(InterruptedError))))
+            .flatMap(answer => if lost then IO.never else IO.pure(answer))
+    }
+
+    private def served(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
       val hangs = frame(body).toOption
         .filter(_.header.msgType == Type.PrepareRequest)
         .flatMap(f => decodePrepareRequest(f).toOption.map(r => Prepared(r.sql, uri, "")))
@@ -392,11 +444,12 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       tracker
     )
 
-  private def hello(token: String) =
-    ConnectionRequest(token, "v2.0.0", "osx_arm64", 3L, 3L, "qod-test", 0L)
+  private def hello(token: String, leaseSec: Long = 0L) =
+    ConnectionRequest(token, "v2.0.0", "osx_arm64", 3L, 3L, "qod-test", leaseSec)
 
-  private def connect(fx: Fixture, token: String = Token): String =
-    val resp = fx.door.handle(encodeConnectionRequest(hello(token), 1L)).unsafeRunSync()
+  /** `leaseSec` is the heartbeat lease the client asks for, none by default. */
+  private def connect(fx: Fixture, token: String = Token, leaseSec: Long = 0L): String =
+    val resp = fx.door.handle(encodeConnectionRequest(hello(token, leaseSec), 1L)).unsafeRunSync()
     messageType(resp) shouldBe Type.ConnectionResponse
     decodeConnectionResponse(resp).toOption.get._1
 
@@ -1739,8 +1792,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     withClue(what)(cond shouldBe true)
 
   /** Whether `fiber` is still running after `wait`. */
-  private def stillRunning(fiber: cats.effect.FiberIO[Unit], wait: FiniteDuration): Boolean =
-    IO.race(fiber.joinWithNever, IO.sleep(wait)).unsafeRunSync().isRight
+  private def stillRunning(fiber: cats.effect.FiberIO[?], wait: FiniteDuration): Boolean =
+    IO.race(fiber.join.void, IO.sleep(wait)).unsafeRunSync().isRight
 
   "a non-force teardown" should "wait for a front-door statement whose result the client still reads" in:
     val fx = setup()
@@ -1877,6 +1930,11 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     held(fx) shouldBe 0
     fx.transport.types.last shouldBe Type.Disconnect
 
+  /** A write, which runs on its request's own fiber (a lone read has one of its own), so a cancel
+    * of the request is the statement's at once.
+    */
+  private val HandedOff = "INSERT INTO t VALUES (1)"
+
   "a statement cancelled between its node's answer and its hand-off to the session" should "release its link" in:
     val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
     val entered = new java.util.concurrent.CountDownLatch(1)
@@ -1892,7 +1950,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val connId = connect(fx)
     armed.set(true)
     val f = fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(HandedOff, None, None)))
       .start
       .unsafeRunSync()
     // The node answered (its result needs FETCH, so the link must outlive the PREPARE) and the
@@ -1922,7 +1980,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val connId = connect(fx)
     armed.set(true)
     val f = fx.door
-      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 1", None, None)))
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(HandedOff, None, None)))
       .start
       .unsafeRunSync()
     entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
@@ -1941,6 +1999,184 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.router.registry.list() shouldBe empty
     held(fx) shouldBe 0
     fx.sessions.get(connId).get.current.get() shouldBe None
+
+  /** Sends `sql` and returns once its node runs it, held there ([[ScriptedTransport.holdWhen]]). */
+  private def running(fx: Fixture, connId: String, sql: String): cats.effect.FiberIO[Array[Byte]] =
+    val before = fx.transport.held
+    fx.transport.holdWhen = _.sql.contains(sql)
+    val f = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest(sql, None, None)))
+      .start
+      .unsafeRunSync()
+    awaitTrue(s"the node runs $sql")(fx.transport.held == before + 1)
+    f
+
+  private def ended(f: cats.effect.FiberIO[Array[Byte]]): Array[Byte] =
+    f.joinWithNever.timeout(3.seconds).unsafeRunSync()
+
+  /** Past the lease of a client that asked for 10 s, within any session's TTL. */
+  private def leaseLapsed: Instant = Instant.now().plusSeconds(60)
+
+  /** The messages each node connection received, in order. */
+  private def onConnection(fx: Fixture, node: String): List[Int] =
+    fx.transport.posted.toList.filter(_.header.connectionId == node).map(_.header.msgType)
+
+  "a client gone while its read runs" should "have the read interrupted, then its session closed" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    val read   = running(fx, connId, "SELECT 42")
+    held(fx) shouldBe 1
+    fx.door.sweep(leaseLapsed).timeout(3.seconds).unsafeRunSync()
+    messageType(ended(read)) shouldBe Type.ErrorResponse
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.sessions.get(connId) shouldBe None
+    fx.router.registry.list() shouldBe Nil
+    held(fx) shouldBe 0
+    fx.router.history.snapshot(10).map(_.status) shouldBe List(FlightSqlRouter.CancelledStatus)
+
+  it should "end its transaction uncommitted, as an idle one's" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    val read = running(fx, connId, "SELECT 42")
+    fx.door.sweep(leaseLapsed).timeout(3.seconds).unsafeRunSync()
+    ended(read)
+    fx.transport.typesSinceHandshake.takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+    fx.transport.prepared.map(_.verb) should not contain "COMMIT"
+    fx.sessions.get(connId) shouldBe None
+
+  it should "get the answer to its next message without waiting for the read" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 1)
+    val read   = running(fx, connId, "SELECT 42")
+    awaitTrue("the lease lapsed")(fx.sessions.get(connId).get.leaseExpired(Instant.now()))
+    val answer = fx.door.handle(bare(Type.HeartbeatRequest, connId)).timeout(3.seconds)
+    errorText(answer.unsafeRunSync()) shouldBe "Connection heartbeat lease expired"
+    ended(read)
+    fx.transport.types.last shouldBe Type.Disconnect
+
+  it should "leave nothing open when its node had just answered" in:
+    val armed   = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val entered = new java.util.concurrent.CountDownLatch(1)
+    val gate    = new java.util.concurrent.CountDownLatch(1)
+    val fx      = setup(onEvent = {
+      case _: ManagerEvent.StatementExecuted if armed.get() =>
+        entered.countDown()
+        gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        ()
+      case _ => ()
+    })
+    fx.transport.prepareNeedsMore = true
+    val connId = connect(fx, leaseSec = 10)
+    armed.set(true)
+    val read = fx.door
+      .handle(encodePrepareRequest(connId, 3L, PrepareRequest("SELECT 42", None, None)))
+      .start
+      .unsafeRunSync()
+    // The session does not hold the statement yet.
+    entered.await(3, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+    val sweep = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    awaitTrue("the pass closes the session")(fx.sessions.get(connId).get.releasing.get())
+    armed.set(false)
+    gate.countDown()
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    errorText(ended(read)) shouldBe "Connection heartbeat lease expired"
+    fx.transport.types.last shouldBe Type.Disconnect
+    fx.router.registry.list() shouldBe Nil
+    held(fx) shouldBe 0
+    fx.sessions.get(connId) shouldBe None
+
+  "a client gone while its write runs" should "have the write run to its end, then its session closed" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    val write  = running(fx, connId, "INSERT INTO t VALUES (1)")
+    val sweep  = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    stillRunning(write, 300.millis) shouldBe true
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.letGo(prepareResp(false))
+    ended(write) shouldBe prepareResp(false)
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.router.history.snapshot(10).map(_.status) shouldBe List("ok")
+    fx.sessions.get(connId) shouldBe None
+
+  "a live client's read that outlasts the session's TTL" should "reach the client, then its session is closed" in:
+    val fx     = setup(ttlSec = 30)
+    val connId = connect(fx, leaseSec = 3600)
+    val read   = running(fx, connId, "SELECT 42")
+    val sweep  = fx.door.sweep(Instant.now().plusSeconds(60)).start.unsafeRunSync()
+    awaitTrue("the pass closes the session")(fx.sessions.get(connId).get.releasing.get())
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.transport.letGo(prepareResp(false))
+    ended(read) shouldBe prepareResp(false)
+    sweep.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.sessions.get(connId) shouldBe None
+
+  "a session whose node does not answer" should "hold back no other session's end nor a finished statement's" in:
+    val fx = setup()
+    fx.transport.deaf = true
+    val stuck = connect(fx, leaseSec = 10)
+    val read  = running(fx, stuck, "SELECT 42")
+    // A second client gone, inside a transaction.
+    val idle = connect(fx, leaseSec = 10)
+    prepare(fx, idle, "BEGIN") shouldBe prepareResp(false)
+    val txNode = fx.sessions.get(idle).get.txLink.get().get._2.nodeConnectionId
+    // A live client whose statement was read to its end.
+    val live = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, live, "SELECT 7") shouldBe prepareResp(true)
+    fetch(fx, live) shouldBe fetchResp(true)
+    fetch(fx, live) shouldBe fetchResp(false)
+    val liveNode = fx.sessions.get(live).get.current.get().get.link.nodeConnectionId
+
+    val sweep = fx.door.sweep(leaseLapsed).start.unsafeRunSync()
+    awaitTrue("the second client's transaction ended")(
+      onConnection(fx, txNode).lastOption.contains(Type.Disconnect)
+    )
+    awaitTrue("the finished statement gave its node connection back")(
+      onConnection(fx, liveNode).lastOption.contains(Type.Disconnect)
+    )
+    awaitTrue("the second client's session is closed")(fx.sessions.get(idle).isEmpty)
+    fx.sessions.get(live).isDefined shouldBe true
+    // The pass ends without the stuck one, and a next pass leaves it alone.
+    sweep.joinWithNever.timeout(10.seconds).unsafeRunSync()
+    fx.sessions.get(stuck).isDefined shouldBe true
+    fx.door.sweep(leaseLapsed).timeout(1.second).unsafeRunSync()
+    // Once its node answers, it is closed with no pass of its own.
+    fx.transport.letGo(encodeError(InterruptedError))
+    ended(read)
+    awaitTrue("the stuck session is closed")(fx.sessions.get(stuck).isEmpty)
+    held(fx) shouldBe 0
+
+  "a node that never answers a DISCONNECT" should "not hold the sweep" in:
+    val fx     = setup()
+    val connId = connect(fx, leaseSec = 10)
+    prepare(fx, connId, "BEGIN") shouldBe prepareResp(false)
+    fx.transport.losesDisconnects = true
+    fx.door.sweep(leaseLapsed).timeout(10.seconds).unsafeRunSync()
+    awaitTrue("the session is closed")(fx.sessions.get(connId).isEmpty)
+
+  "closeAll" should "interrupt the reads that run, all at once" in:
+    val fx    = setup()
+    val reads = List.fill(3)(connect(fx)).map(c => running(fx, c, "SELECT 42"))
+    fx.door.closeAll().timeout(3.seconds).unsafeRunSync()
+    reads.foreach(r => errorText(ended(r)) shouldBe "the manager is stopping; reconnect")
+    fx.sessions.size shouldBe 0
+    held(fx) shouldBe 0
+
+  it should "wait for a write that runs, and close the other sessions meanwhile" in:
+    val fx     = setup()
+    val writer = connect(fx)
+    val write  = running(fx, writer, "INSERT INTO t VALUES (1)")
+    val idle   = connect(fx)
+    prepare(fx, idle, "BEGIN") shouldBe prepareResp(false)
+    val closing = fx.door.closeAll().start.unsafeRunSync()
+    awaitTrue("the idle session is closed")(fx.sessions.get(idle).isEmpty)
+    stillRunning(closing, 200.millis) shouldBe true
+    fx.transport.letGo(prepareResp(false))
+    ended(write) shouldBe prepareResp(false)
+    closing.joinWithNever.timeout(3.seconds).unsafeRunSync()
+    fx.transport.typesSinceHandshake should not contain Type.CancelRequest
+    fx.sessions.size shouldBe 0
 
   "the evaluation of a value on a fresh link" should "be refused Transient by a draining node, sending nothing" in:
     val fx     = setup()

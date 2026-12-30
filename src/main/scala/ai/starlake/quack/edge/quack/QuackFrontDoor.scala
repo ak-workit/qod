@@ -22,7 +22,8 @@ import ai.starlake.quack.edge.admin.AdminSqlParser
 import ai.starlake.quack.model.{PoolKey, RunningNode, SqlLiterals, StatementKind}
 import ai.starlake.quack.route.{Router, RoutingDecision}
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
-import cats.effect.{IO, Outcome}
+import cats.effect.{IO, Outcome, SyncIO}
+import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.typesafe.scalalogging.LazyLogging
@@ -94,9 +95,9 @@ final class QuackFrontDoor(
           case None    => IO.pure(encodeError("Invalid connection id"))
           case Some(s) =>
             val now = Instant.now()
-            if s.ttlExpired(now) then expire(s).as(encodeError("session expired; reconnect"))
+            if s.ttlExpired(now) then expire(s, now).as(encodeError("session expired; reconnect"))
             else if s.leaseExpired(now) then
-              expire(s).as(encodeError("Connection heartbeat lease expired"))
+              expire(s, now).as(encodeError(QuackFrontDoor.LeaseExpired))
             else
               s.renewLease(now)
               dispatch(s, f).map(shownToSession(s, _))
@@ -236,8 +237,20 @@ final class QuackFrontDoor(
             case Some(answer) => fenced(s, f, prep, answer)
             case None         =>
               if AdminSqlParser.claims(prep.sql) then admin(s, f, prep)
-              else relayPrepare(s, f, prep)
+              else whileClientStays(s, prep.sql)(relayPrepare(s, f, prep))
         }
+
+  /** `run`, which answers `sql`, cancelled once the client is gone or the manager stops
+    * ([[QuackSession.left]]). A lone read only, as on the FlightSQL edge
+    * ([[FlightSqlRouter.isLoneRead]]): anything else may commit, and runs to its end. The cancel
+    * reaches whatever the router does with the read: a pool's wake, a distributed run, or the node
+    * call, which it has the node interrupt.
+    */
+  private def whileClientStays(s: QuackSession, sql: String)(
+      run: IO[Array[Byte]]
+  ): IO[Array[Byte]] =
+    if !router.isLoneRead(sql) then run
+    else IO.race(s.left.get, run).map(_.fold(encodeError, identity))
 
   /** A statement of a fenced session (`txAborted`), whose client transaction the node no longer
     * holds: a ROLLBACK is served on a fresh link, anything else gets the fence's `answer`.
@@ -636,7 +649,15 @@ final class QuackFrontDoor(
                     case None    => IO.pure(Right(()))
                     case Some(p) => link.runDiscard(p, cq)
                   preludeIO.flatMap {
-                    case Right(()) => body(link, stampedPrelude.isDefined, reused, elapsed)
+                    case Right(()) =>
+                      // A cancel leaves no statement on the link: it is closed, unless the session
+                      // already has it to close (`handoff`).
+                      body(link, stampedPrelude.isDefined, reused, elapsed).onCancel(
+                        IO.defer(
+                          if s.handoff.get().exists(_ eq link) then IO.unit
+                          else dropLink(link, reused)
+                        )
+                      )
                     // A failed handle is never fail-open: the write is not sent, whatever the cause.
                     // The statement behind a stamp is a write, never a COMMIT.
                     case Left(fail: LinkFailure.HandleFailed) =>
@@ -780,7 +801,10 @@ final class QuackFrontDoor(
                         )
                       }
                     )
-                  link.collect(wrappedSql, cq, interrupt = interrupt).flatTap(stoppedOnTx).flatMap {
+                  val rows = link
+                    .collect(wrappedSql, cq, interrupt = interrupt)
+                    .onCancel(dropLink(link, reused))
+                  rows.flatTap(stoppedOnTx).flatMap {
                     case Left(fail) =>
                       linkFailed[NodeRows](s, link, reused, fail, elapsed, clientCommit = false)
                     case Right(Left(nodeError)) =>
@@ -1191,42 +1215,101 @@ final class QuackFrontDoor(
     sessions.unbind(s.connectionId)
     router.sessions.close(s.connectionId)
 
-  private def expire(s: QuackSession): IO[Unit] =
-    s.mutex.lock
-      .surround(
-        finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.Always) *> releaseTx(s)
-      )
-      .void *>
-      IO(unbind(s)).void
+  /** How many sessions talk to their nodes at once to be ended ([[locked]]). */
+  private val ending =
+    Semaphore.in[SyncIO, IO](QuackFrontDoor.MaxConcurrentEnds).unsafeRunSync()
 
-  /** Finish and unbind every session past its lease or TTL, and release every statement drained
-    * longer ago than the grace period. Run periodically by the listener. Deferred so the session
-    * table is read when the IO runs, not when the listener builds its tick.
+  /** `work` on `s`'s node connections, once no statement holds the session's lock. */
+  private def locked(s: QuackSession)(work: IO[?]): IO[Unit] =
+    s.mutex.lock.surround(ending.permit.surround(work.void))
+
+  /** End `s`: its statement interrupted and finished, its client transaction gone with its link. It
+    * waits for the PREPARE that holds the session's lock, if any.
+    */
+  private def end(s: QuackSession): IO[Unit] =
+    locked(s)(
+      finishCurrent(s, commit = false, QuackFrontDoor.StopRunning.Always) *> releaseTx(s)
+    ) *>
+      IO(unbind(s))
+
+  /** `work` for `s` on a fiber of its own, waited for at most [[QuackFrontDoor.EndWait]]. Past that
+    * the fiber goes on alone, so a session still busy (a write that runs, a node that does not
+    * answer) holds back no other, and is ended as soon as it can be. While it goes on, another
+    * `work` for `s` is left to a later pass.
+    */
+  private def apart(s: QuackSession)(work: IO[Unit]): IO[Unit] =
+    IO.uncancelable { poll =>
+      IO(s.releasing.compareAndSet(false, true)).flatMap {
+        case false => IO.unit
+        case true  =>
+          work
+            .handleError(e =>
+              logger.warn(s"quack session ${s.connectionId.take(8)}: ending it failed", e)
+            )
+            .guarantee(IO(s.releasing.set(false)))
+            .start
+            .flatMap(f => poll(f.join.void.timeoutTo(QuackFrontDoor.EndWait, IO.unit)))
+      }
+    }
+
+  /** End `s`, past its lease or its TTL. Past its lease the client is gone, so a read that still
+    * runs is stopped first ([[QuackSession.left]]). Past its TTL alone the client may be there,
+    * waiting for its statement: that one runs to its end, and the session ends after it.
+    */
+  private def expire(s: QuackSession, now: Instant): IO[Unit] =
+    IO.whenA(s.leaseExpired(now))(s.left.complete(QuackFrontDoor.LeaseExpired).void) *>
+      apart(s)(end(s))
+
+  /** End every session past its lease or TTL ([[expire]]), and release every statement drained
+    * longer ago than the grace period, each on a fiber of its own ([[apart]]). Run periodically by
+    * the listener. Deferred so the session table is read when the IO runs, not when the listener
+    * builds its tick.
     */
   def sweep(now: Instant): IO[Unit] = IO.defer {
-    sessions.expired(now).traverse_(expire) *>
-      sessions.all.traverse_ { s =>
-        s.current.get() match
-          case Some(st)
-              if st.drainedAt
-                .get()
-                .exists(t => !now.isBefore(t.plusSeconds(QuackFrontDoor.DrainGraceSec))) =>
-            s.mutex.lock.surround(finishStatement(s, st, commit = false)).void
-          case _ => IO.unit
-      }
+    val (gone, live) = sessions.all.partition(_.expired(now))
+    val drained      = live.flatMap(s => s.current.get().filter(drainedBy(now)).map(st => (s, st)))
+    (gone.map(expire(_, now)) ++ drained.map { (s, st) =>
+      apart(s)(locked(s)(finishStatement(s, st, commit = false)))
+    }).parSequence_
   }
 
-  /** Manager shutdown: release every node connection. Deferred like [[sweep]]: the listener holds
-    * this IO from boot, and it must see the sessions that exist when it runs.
+  /** Whether `st` was read to its end longer before `now` than the drain grace. */
+  private def drainedBy(now: Instant)(st: QuackStatement): Boolean =
+    st.drainedAt.get().exists(t => !now.isBefore(t.plusSeconds(QuackFrontDoor.DrainGraceSec)))
+
+  /** Manager shutdown: release every node connection. A lone read that runs is stopped; any other
+    * statement is waited for, as it may commit, beside the other sessions' end. Deferred like
+    * [[sweep]]: the listener holds this IO from boot, and it must see the sessions that exist when
+    * it runs.
     */
   def closeAll(): IO[Unit] =
-    IO.defer(sessions.all.traverse_(expire)) *> IO(scala.util.Try(allocator.close())).void
+    IO.defer(
+      sessions.all.parTraverse_(s =>
+        s.left.complete(QuackFrontDoor.ManagerStopping) *> end(s).attempt
+      )
+    ) *> IO(scala.util.Try(allocator.close())).void
 
   def sessionCount: Int = sessions.size
 
 object QuackFrontDoor:
   /** The one Quack protocol version the front door speaks: DuckDB 2.0 clients only. */
   val ProtocolVersion: Long = 3L
+
+  /** The answer to a client whose heartbeat lease lapsed, a node's own words for it. */
+  val LeaseExpired: String = "Connection heartbeat lease expired"
+
+  /** The answer to a read the manager's stop ended. */
+  val ManagerStopping: String = "the manager is stopping; reconnect"
+
+  /** How many sessions the front door ends at once: each sends its nodes a few short requests. */
+  val MaxConcurrentEnds: Int = 32
+
+  /** How long a sweep, or a client's message on an expired session, waits for a session to end. A
+    * node has 2 s for the interrupt and 2 s for the DISCONNECT
+    * ([[ai.starlake.quack.edge.adapter.NodeInterrupt.Within]]).
+    */
+  val EndWait: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.DurationInt(5).seconds
 
   /** What a session that is not a superuser's reads in place of a node error the manager cannot
     * read, which may name the managed bucket.

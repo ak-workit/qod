@@ -96,6 +96,7 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
   private var live: LiveQodNode            = null
   private var server: QuackFrontDoorServer = null
   private var router: FlightSqlRouter      = null
+  private var door: QuackFrontDoor         = null
 
   override def beforeAll(): Unit =
     if liveReady then
@@ -207,7 +208,7 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
       audit = ai.starlake.quack.ondemand.telemetry.HandshakeAudit.noop
     )
     val transport = new QuackProtocol.JdkHttpTransport(java.net.http.HttpClient.newHttpClient())
-    val door      = new QuackFrontDoor(
+    door = new QuackFrontDoor(
       router,
       handshake,
       new QuackSessionRegistry(3600, 3600),
@@ -539,6 +540,43 @@ class QuackCompatibilitySpec extends AnyFlatSpec with Matchers with BeforeAndAft
       Seq("uv", "run", "--no-project", "--with", s"duckdb==$duckdbVersion", "python", "-c", script)
     ).!(ProcessLogger(l => out.append(l).append('\n'), l => err.append(l).append('\n')))
     (rc, out.toString.trim, err.toString.trim)
+
+  "a client killed while its query runs" should "have the query stopped on the node once its lease lapses" in:
+    assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")
+    // Hours of work on one node.
+    val endless  = "SELECT count(*) FROM range(100000000000000) t(i) WHERE hash(i) = 1"
+    val leaseSec = 3
+    val client   = new ProcessBuilder(
+      "duckdb",
+      "-no-agent",
+      "-c",
+      s"SET quack_default_heartbeat_timeout = $leaseSec; " +
+        s"SELECT * FROM quack_query('$endpoint', '$endless', token := '$Token');"
+    ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+    def runs: Boolean    = router.registry.list().exists(_.sql == endless)
+    def sweepNow(): Unit =
+      door
+        .sweep(Instant.now())
+        .timeout(scala.concurrent.duration.DurationInt(10).seconds)
+        .unsafeRunSync()
+    def within(sec: Int)(holds: => Boolean): Boolean =
+      val end = System.nanoTime() + sec * 1000000000L
+      while !holds && System.nanoTime() < end do
+        sweepNow()
+        Thread.sleep(200)
+      holds
+    try
+      within(20)(runs) shouldBe true
+      // The client renews its lease while its query runs, so the sweep leaves it alone.
+      within(2 * leaseSec)(!runs) shouldBe false
+      client.destroyForcibly().waitFor()
+      within(4 * leaseSec)(!runs) shouldBe true
+      // The row is written once the node answered the interrupt.
+      within(5)(router.history.snapshot(50).exists(_.sql == endless)) shouldBe true
+      router.history.snapshot(50).find(_.sql == endless).map(_.status) shouldBe
+        Some(FlightSqlRouter.CancelledStatus)
+      within(5)(door.sessionCount == 0) shouldBe true
+    finally client.destroyForcibly()
 
   "the Python client" should "connect through a uv-provisioned DuckDB 2.0 pre-release" in:
     assume(liveReady, "DuckDB 2.0 CLI or a qod-node build not available")

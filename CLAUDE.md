@@ -135,7 +135,11 @@ ms until the call ends), and once the answer is handed out, closing it unread se
 DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's kill handle interrupts a live
 statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
 expired session, `closeAll` and a statement that supersedes one outside a transaction
-(`QuackFrontDoor.StopRunning`); a statement read to its end leaves the registry at once
+(`QuackFrontDoor.StopRunning`). A PREPARE holds the session's lock while its node works on it, so
+the sweep of a client whose lease lapsed, and `closeAll`, first complete `QuackSession.left`, which
+cancels a lone read that runs; a write runs to its end, and so does a read whose session is past its
+TTL alone. The sweep ends each session on a fiber of its own and leaves one still busy to that fiber
+(`QuackFrontDoor.apart`). A statement read to its end leaves the registry at once
 (`Routed.retire`), so a kill of its connection no longer counts it as running, and a gateway
 evaluation (`QuackNodeLink.collect`'s `interrupt`) is interruptible too, a stopped one on a
 transaction's link aborting the transaction. `FlightSqlRouter.stoppable` hands the answer to the
