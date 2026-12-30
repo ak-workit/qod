@@ -12,7 +12,7 @@ import ai.starlake.quack.ondemand.api.ActiveStatementHandlers
 import ai.starlake.quack.ondemand.rbac.{AuthorizedHandshake, EffectiveSet}
 import ai.starlake.quack.ondemand.runtime.QuackBackend
 import ai.starlake.quack.ondemand.state.{InMemoryControlPlaneStore, RbacUser, RoleColumnPolicy}
-import ai.starlake.quack.ondemand.telemetry.EventJournal
+import ai.starlake.quack.ondemand.telemetry.{EventJournal, StatementQuery}
 import ai.starlake.quack.ondemand.telemetry.testkit.RecordingTelemetryStore
 import ai.starlake.quack.spi.{ManagerEvent, ManagerEventSink}
 import ai.starlake.quack.security.InMemoryAuthService
@@ -1342,6 +1342,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val handlers     = new ActiveStatementHandlers(
       fx.router.registry,
       fx.router.history,
+      fx.journal,
       new InMemoryControlPlaneStore(),
       haEnabled = false
     )
@@ -1354,6 +1355,10 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     answer shouldBe QuackFrontDoor.StoppedWriteMessage
     commits(fx) shouldBe 0
     fx.router.history.snapshot(10).map(_.status) shouldBe List("timeout", "ok")
+    // The stored history, which the console's filter reads, has both rows too (#630).
+    outcomes(fx) shouldBe List("ok" -> None, "timeout" -> None)
+    fx.store.searchStatements(StatementQuery()).map(_.event.tenantDb).distinct shouldBe
+      List(Some(poolKey.tenantDb))
 
   "a kill during a stamped write's COMMIT" should "leave the write to finish, and not take it" in:
     for how <- List("fed by its client", "served in full", "fetched") do

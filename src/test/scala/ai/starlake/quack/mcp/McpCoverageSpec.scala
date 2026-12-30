@@ -309,6 +309,7 @@ class McpCoverageSpec extends AnyFlatSpec with Matchers:
     val statements = new ActiveStatementHandlers(
       registry,
       new ai.starlake.quack.edge.StatementHistoryStore(),
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       store,
       haEnabled = false
     )

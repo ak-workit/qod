@@ -1323,10 +1323,14 @@ object Main extends IOApp with LazyLogging:
 
     val stmtHistory =
       new ai.starlake.quack.edge.StatementHistoryStore(serverOf = sup.serverOfNode)
+    // Built here for the kill handlers, which the HA wiring below needs; its drop counters are
+    // wired in runWithMetrics, once the metrics are up.
+    val eventJournal       = new EventJournal(telemetryStore, mgrCfg.telemetry.journalCapacity)
     val activeStatements   = new ActiveStatementRegistry()
     val activeStmtHandlers = new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
       activeStatements,
       stmtHistory,
+      eventJournal,
       store,
       haEnabled = haOn,
       audit = auditRecorder
@@ -1866,13 +1870,7 @@ object Main extends IOApp with LazyLogging:
         metricsReg.composite
           .counter("qod_journal_dropped_total", "table", "stmt_history")
           .increment(n.toDouble)
-      val eventJournal =
-        new EventJournal(
-          telemetryStore,
-          mgrCfg.telemetry.journalCapacity,
-          onDrop = journalDropped,
-          onStatementDrop = journalStatementDropped
-        )
+      eventJournal.onDropCounters(audit = journalDropped, statements = journalStatementDropped)
       // Workload identity sign-in on the FlightSQL edge (the Quack front door offers none). The
       // verifiers hold the STS exchange pool and the issuers' key sets, so they are built once,
       // here.

@@ -666,6 +666,7 @@ object ManagerServerHarness:
     val activeStmtHandlers = new ai.starlake.quack.ondemand.api.ActiveStatementHandlers(
       activeRegistry,
       statementStore,
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       store,
       haEnabled = false
     )

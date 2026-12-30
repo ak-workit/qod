@@ -105,6 +105,11 @@
   front door, the client read `commit failed` although its rows could have been written. Running
   the statement again could then load them twice. The client now reads that the outcome is unknown
   and that the data should be checked first.
+- **The stored statement history has killed and timed-out statements.** The `killed` and `timeout`
+  filters of the console's History page found nothing: that row was only in the recent statements of
+  the manager that stopped the statement. A load that was killed could read `ok` there. The stored
+  history, and the audit sink when one is set, now get it too, beside the statement's own row. Usage
+  is unchanged: it counts a stopped statement once, by its own row (#630).
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST

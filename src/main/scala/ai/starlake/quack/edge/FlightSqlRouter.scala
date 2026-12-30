@@ -2246,7 +2246,8 @@ final class FlightSqlRouter(
                             nodeId,
                             activeSql,
                             patId,
-                            deadline = deadline
+                            deadline = deadline,
+                            tenantDb = Some(poolKey.tenantDb)
                           )
                         )
                         val pickedAt = System.nanoTime()
@@ -2300,7 +2301,8 @@ final class FlightSqlRouter(
                                     deadline = deadline,
                                     // A probe (the FlightSQL Prepare-time probe, the dry run) is
                                     // not listed, but its deadline and a revocation bind it.
-                                    listed = recordExecution || internal
+                                    listed = recordExecution || internal,
+                                    tenantDb = Some(poolKey.tenantDb)
                                   )
                                 )
                               // Killed before its send (between the decision, the run and here):
@@ -2925,7 +2927,8 @@ final class FlightSqlRouter(
                   clientSql,
                   patId,
                   deadline = deadline,
-                  listed = recordLoad || internal
+                  listed = recordLoad || internal,
+                  tenantDb = Some(poolKey.tenantDb)
                 )
                 val t0 = System.nanoTime()
                 stoppable(stmtId, limit, handOut)(stop =>
