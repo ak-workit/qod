@@ -1545,9 +1545,18 @@ cut column's type travels to the writer as DuckDB prints it (`SplitType`: `TIMES
 for DuckLake's `timestamptz`, the spelling the stage writer renders; it reads `TIMESTAMPTZ` too).
 
 **The cost model** (`split.engine.CostModel`, `ExchangeRates`). A stage costs the bytes its busiest
-node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s; an exchange moves each node's bytes
+node reads at the shape's rate (`secPerGib`) plus a fixed 0.25 s. A hash or range exchange is sent
+while its stage works, so the stage takes the longer of the two, never their sum (Ganguly, Hasan and
+Krishnamurthy, SIGMOD 1992); the stage of a CTE's definition shares its work among its readers'
+exchanges (`Search.readersOf`), so none of it hides two. A gather or a broadcast adds its whole sending
+(`Search.sendingSec`): one node receives every byte, DuckDB's estimate of a join's rows is often far too
+low, and with that sending hidden the planner gathered raw join rows into one task where it had
+aggregated or spread them, which no exchange guard judges. An exchange moves each node's bytes
 at the pool's learned rate: the median of the last 32 rates of producer tasks that sent at least
-64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Rates are kept per
+64 MiB, each its bytes over its duration, and 256 MiB/s until a pool has one. Only a stage that reads no
+table teaches it (`EngineRunner`), as a task that scans lasts as long as its scan; a pool with no such
+stage stays at 256 MiB/s. The median, never the best: a task whose rows stay on its own node sends at
+memory speed. Rates are kept per
 replica and per pool, in memory: a restart, or another replica, starts from 256 MiB/s. A shape's rate
 is the median of its last 20 measured runs that read at least 64 MiB, a measured run being a one-node
 run whose first answer waits for every row the node reads (`SplitDecider.pipelineBreaker`, which walks
@@ -1557,10 +1566,13 @@ grouping with no aggregate call streams) (`ShapeStats`, per replica, loaded
 from statement history at boot), else its pool's, else `QOD_SPLIT_DEFAULT_SEC_PER_GIB`.
 Both rates are learned only with `QOD_SPLIT_LEARN=true` (`quack-on-demand.split.learn`, default
 false). By default neither is, from runs or from history: every decision reads the configured rate
-and 256 MiB/s. It is off because a producer task's duration covers its scan and joins, so the learned
-exchange rate reads low while the learned scan rate is right: exchanges look dear, and statements that
-split faster stay on one node, where nothing corrects the rate. Turn it back on by default only once
-the exchange rate is measured from exchange work alone. Sizes are learned
+and 256 MiB/s. It is off because statements that split faster still stay on one node with it on, for
+two reasons. `SplitDecider.gate` multiplies the shape's rate by each table's size counted once, while
+the rate was learned over every read of the statement, so a statement that reads one table several
+times looks short (`not_worth_it`), and one the gate refuses teaches nothing, so nothing corrects it.
+And a pool that has learned how fast it reads but no exchange rate still prices its exchanges at 256
+MiB/s. Turn it back on by default only once both are fixed and a benchmark with it on is no slower than
+with it off. Sizes are learned
 whatever it says ("Learned sizes" below). Groups DuckDB
 does not know (owner ruling): DuckDB counts a key's distinct values only on its own tables, so over a
 DuckLake table it estimates a GROUP BY at half its input rows (an expression) or all of them (a
@@ -1926,8 +1938,8 @@ against the `pg_dump` file `QOD_SF1000_DUMP` names, restored into a fresh databa
 moved to a missing folder, so no byte of data is read; the recording holds no path). On eight nodes
 at SF1000 the product's settings distribute every TPC-H query but q14 in `by_date`
 (`one_node_cheaper`: its month lies in 12 date-sorted files, so one node reads little, and a cut by
-date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q05,
-q08, q09 and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
+date leaves `part` to exchange whole; `TpchLakePlans.OneNodeAtSf1000`); on four they also keep q09
+and q11 on one node (`not_worth_it`). `scripts/dev/engine-benchmark.sh` runs the benchmark
 (`EngineBenchmark`, opt-in), one CSV line per measured run: both times (one node's empty when not
 compared), run mode and reason, stages, tasks, bytes read, and over the statement's runs the decision
 time and the streams between nodes with their mean rate, read from `/metrics` before and after
