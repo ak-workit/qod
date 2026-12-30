@@ -1305,9 +1305,11 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
     /** A node that answers the session handle at once and the statement once a CANCEL_REQUEST
       * arrived, with DuckDB's interrupt, as qod-node does, or after 3 s with another error, so a
       * call that sends no cancel fails rather than hangs (the client runs the request masked).
-      * Counts the statements and records the connection of every CANCEL_REQUEST.
+      * Counts the statements and records the connection of every CANCEL_REQUEST. The first `lost`
+      * cancels stop nothing: the very first is answered once the statement stopped, the others at
+      * once, as a node answers them.
       */
-    final class InterruptingNode extends QuackTransport:
+    final class InterruptingNode(lost: Int = 0) extends QuackTransport:
       private val cancelled                                  = cats.effect.Deferred.unsafe[IO, Unit]
       val statements                                         = AtomicInteger(0)
       val cancels                                            = ConcurrentLinkedQueue[String]()
@@ -1323,8 +1325,10 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         else if t == ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest then
           val id =
             ai.starlake.quack.edge.quack.QuackWire.frame(body).toOption.get.header.connectionId
-          IO(cancels.add(id)) *>
-            cancelled.complete(()).as(ai.starlake.quack.edge.quack.QuackWire.encodeSuccess())
+          IO { cancels.add(id); cancels.size }.flatMap { n =>
+            if n > lost then cancelled.complete(()).void
+            else IO.whenA(n == 1)(cancelled.get)
+          } *> IO.pure(ai.starlake.quack.edge.quack.QuackWire.encodeSuccess())
         else IO(QuackTestFixtures.serializeSampleConnectionResponse(connId))
       }
 
@@ -1348,6 +1352,26 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         transport.cancels.asScala.toList.distinct shouldBe List(connId)
         transport.statements.get shouldBe 1
         (System.nanoTime() - started).nanos should be < 3.seconds
+      finally allocator.close()
+    }
+
+    it("asks the node again until the statement stopped") {
+      val transport = InterruptingNode(lost = 2)
+      val allocator = new RootAllocator()
+      try
+        val client  = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        val stop    = cats.effect.Deferred.unsafe[IO, Unit]
+        val started = System.nanoTime()
+        (IO.sleep(100.millis) *> stop.complete(())).background
+          .surround(client.query(endpoint, token, "SELECT 42", None, authorize, Some(stop)))
+          .timeout(5.seconds)
+          .unsafeRunSync() match
+          case QuackResponse.Failed(QuackError.Permanent(msg), _) =>
+            msg should include("Interrupted")
+          case other => unexpected(other, "Failed(Permanent)")
+        transport.cancels.size shouldBe 3
+        // Not only once the first cancel ran out of time.
+        (System.nanoTime() - started).nanos should be < NodeInterrupt.Within
       finally allocator.close()
     }
 

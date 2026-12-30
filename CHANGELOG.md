@@ -221,6 +221,12 @@
   superuser. The same calls inside a `query('...')` string are refused too: holders of `*.*.* ALL`
   with no policy could run them until now. Creating a view over `information_schema` is refused as
   well, as reading one already was. Secure views are not affected: they run with their owner's rights.
+- **A kill or a time limit now stops a request that goes on after a COMMIT.** DuckDB ignores
+  interrupts from a COMMIT to the end of the request that holds it. So when `BEGIN; COMMIT; SELECT
+  ...` was sent as one request, a kill or the time limit gave the client its error, but the SELECT
+  kept a core of the node busy. The node now takes interrupts again after each COMMIT, and the
+  manager asks again until the node says that the statement stopped. If a node does not confirm that
+  within 2 seconds, the manager logs an ERROR that names the node.
 
 ### Upgrading
 

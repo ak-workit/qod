@@ -1141,7 +1141,10 @@ final class QuackFrontDoor(
           .as(answer)
       case Some(st) if isFetch && st.end.get().nonEmpty => IO.pure(st.end.get().getOrElse(onNone))
       case Some(st)                                     =>
-        st.link.forward(f).flatMap(readEndOfFedWrite(st, f, _)).flatMap {
+        val answered =
+          if f.header.msgType == Type.CancelRequest then st.link.forwardCancel(f)
+          else st.link.forward(f)
+        answered.flatMap(readEndOfFedWrite(st, f, _)).flatMap {
           case Left(fail) if isFetch && !s.txLink.get().exists(_._2 eq st.link) =>
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where

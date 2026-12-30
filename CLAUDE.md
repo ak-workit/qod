@@ -132,7 +132,16 @@ fiber of its own, `ActiveStatementHandlers.stopApart`, so a node that does not a
 other) fires the handle, which has the node interrupt the statement: while the call runs, `QuackHttpClient.query`'s
 `interrupt` sends a CANCEL_REQUEST on its own connection (`NodeInterrupt.around`, again every 200
 ms until the call ends), and once the answer is handed out, closing it unread sends one before the
-DISCONNECT (`ChainedQuackArrowReader.close`); the native front door's kill handle interrupts a live
+DISCONNECT (`ChainedQuackArrowReader.close`). DuckDB ignores interrupts from a COMMIT to the end of
+the request that holds it, so qod-node takes them again after each COMMIT (`SessionState::QueryEnd`)
+and keeps one that arrived while the transaction committed. One that lands between the two is lost,
+so a stop asks again every 200 ms, for at most 2 s, until the node answers the first
+(`NodeInterrupt.untilStopped`): a node answers a connection's first CANCEL_REQUEST once the statement
+stopped and the next ones at once. A client's own CANCEL_REQUEST on the native front door is asked
+again too. While a stop is under way on a node connection, `QuackNodeLink` neither closes it nor sends
+a PREPARE on it (`stopsAnswered`, 2 s at most, then the PREPARE fails as `HandleFailed`): the next
+cancels would find no connection, or another statement's uuid. A node that does not confirm within 2 s is logged at ERROR, once per connection. On the
+native front door, the kill handle interrupts a live
 statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
 expired session, `closeAll` and a statement that supersedes one outside a transaction
 (`QuackFrontDoor.StopRunning`). A PREPARE holds the session's lock while its node works on it, so

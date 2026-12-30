@@ -45,6 +45,9 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
   private val RowsSql =
     "SELECT a.range + b.range AS s FROM range(10000000) a CROSS JOIN range(10000000) b"
 
+  /** What follows a COMMIT in the same request: DuckDB ignores interrupts from there to its end. */
+  private val AfterCommitSql = s"BEGIN; COMMIT; $CountSql"
+
   private var dir: Path                 = null
   private var live: LiveQodNode         = null
   private var sup: PoolSupervisor       = null
@@ -201,14 +204,14 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     out.isRight shouldBe true
     out.foreach(_.close())
 
-  "an administrator's kill" should "stop a cross join running on the node" in {
+  private def killsWhileItRuns(sql: String): Unit =
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     val r       = router()
     val h       = handlers(r)
-    val running = run(r, CountSql).unsafeToFuture()
-    eventually(20.seconds)(r.registry.list().exists(_.sql == CountSql)) shouldBe true
+    val running = run(r, sql).unsafeToFuture()
+    eventually(20.seconds)(r.registry.list().exists(_.sql == sql)) shouldBe true
     val (_, after) = busyThenIdle("kill while it runs") {
-      val id = r.registry.list().find(_.sql == CountSql).get.id
+      val id = r.registry.list().find(_.sql == sql).get.id
       h.kill(KillStatementRequest(id), None)(_ => SessionScope.Superuser)
         .unsafeRunSync() shouldBe Right(KillStatementResponse("accepted"))
     }
@@ -217,7 +220,11 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     out.left.map(_.reason) shouldBe Left(FlightSqlRouter.KilledReason)
     r.registry.list() shouldBe Nil
     stillServes(r)
-  }
+
+  "an administrator's kill" should "stop a cross join running on the node" in
+    killsWhileItRuns(CountSql)
+
+  it should "stop one that follows a COMMIT in its request" in killsWhileItRuns(AfterCommitSql)
 
   it should "stop a cross join whose rows are being read" in {
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
@@ -257,7 +264,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     stillServes(r)
   }
 
-  "a statement time limit" should "stop a cross join running on the node" in {
+  private def timesOutWhileItRuns(sql: String): Unit =
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")
     val r     = router(limit = Some(3.seconds))
     val h     = handlers(r)
@@ -265,7 +272,7 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       .unsafeRunSync()
     try
       val t0      = System.nanoTime()
-      val running = run(r, CountSql).unsafeToFuture()
+      val running = run(r, sql).unsafeToFuture()
       var before  = 0.0
       eventually(3.seconds) { before = cores(500.millis); before > 0.5 } shouldBe true
       val out  = Await.result(running, 30.seconds)
@@ -281,7 +288,11 @@ class KillLiveSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       took should be < 10000L
       stillServes(r)
     finally sweep.cancel.unsafeRunSync()
-  }
+
+  "a statement time limit" should "stop a cross join running on the node" in
+    timesOutWhileItRuns(CountSql)
+
+  it should "stop one that follows a COMMIT in its request" in timesOutWhileItRuns(AfterCommitSql)
 
   it should "end a stream being read with a timeout, never as complete" in {
     assume(nodeReady, "no qod-node binary (QOD_NODE_BIN or a local build)")

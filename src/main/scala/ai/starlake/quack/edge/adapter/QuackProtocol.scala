@@ -455,6 +455,7 @@ final class Connection private[adapter] (
 
   @volatile private var heartbeat: Option[FiberIO[Nothing]] = None
   private val closing: AtomicBoolean                        = AtomicBoolean(false)
+  private val unconfirmed: AtomicBoolean                    = AtomicBoolean(false)
 
   /** Renews the node lease until [[close]]. A failed beat is ignored: a dead node already fails the
     * in-flight request, and the next beat retries. The bytes are built inside the beat's IO, so a
@@ -597,14 +598,19 @@ final class Connection private[adapter] (
   /** Asks the node to interrupt the statement this connection runs: a CANCEL_REQUEST for every
     * query of the connection (the wildcard uuid), on a request of its own, which the node answers
     * while the statement's request waits (decision 10); the statement's request then ends with
-    * DuckDB's interrupt. Through `send`, so `within` bounds it; best effort, never fails
-    * ([[NodeInterrupt]]).
+    * DuckDB's interrupt. Asked again until the statement stopped ([[NodeInterrupt.untilStopped]]).
+    * Through `send`, so `within` bounds it; best effort, never fails.
     */
   def interrupt(within: FiniteDuration): IO[Unit] =
-    transport
-      .send(url, QuackWire.encodeCancel(connectionId))
-      .void
-      .timeoutTo(within, IO.unit)
+    NodeInterrupt
+      .untilStopped(transport.send(url, QuackWire.encodeCancel(connectionId)).void)
+      .timeoutTo(
+        within,
+        IO {
+          if unconfirmed.compareAndSet(false, true) then
+            logger.error(NodeInterrupt.notStopped(url.getAuthority, connectionId, within))
+        }
+      )
       .handleError { e =>
         logger.debug(s"CANCEL for $connectionId failed (ignored): ${e.getMessage}")
         ()

@@ -181,7 +181,24 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         } *> IO.uncancelable(_ => answered.get)
       }
 
-    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+    /** The first of these CANCEL_REQUESTs stop nothing: the very first is answered once the
+      * statement stopped, the others at once, as a node answers them.
+      */
+    @volatile var losesCancels: Int = 0
+    private val stoppedAtLast       = cats.effect.Deferred.unsafe[IO, Unit]
+
+    def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] =
+      if losesCancels > 0 && frame(body).exists(_.header.msgType == Type.CancelRequest) then
+        IO(posted.synchronized {
+          posted += frame(body).toOption.get
+          posted.count(_.header.msgType == Type.CancelRequest)
+        }).flatMap { n =>
+          if n > losesCancels then stoppedAtLast.complete(()).void
+          else IO.whenA(n == 1)(stoppedAtLast.get)
+        }.as(success)
+      else taken(uri, body)
+
+    private def taken(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
       val sent = frame(body).toOption
       val kept = sent
         .filter(_.header.msgType == Type.PrepareRequest)
@@ -1479,6 +1496,59 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.door.handle(bare(Type.CancelRequest, connId)).unsafeRunSync() shouldBe success
     fx.door.handle(bare(Type.Acknowledgement, connId)).unsafeRunSync() shouldBe success
     fx.transport.typesSinceHandshake shouldBe Nil
+
+  "a client's CANCEL_REQUEST" should "be asked again until the node stopped, though the client gives up" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    val cancel = fx.door
+      .handle(bare(Type.CancelRequest, connId))
+      .timeoutTo(50.millis, IO.pure(success))
+    scala.concurrent.Await.result(cancel.unsafeToFuture(), 5.seconds)
+    fx.transport.types.count(_ == Type.CancelRequest) shouldBe 3
+
+  it should "keep the node connection until the node stopped, though a FETCH ended the statement" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .filter(Set(Type.CancelRequest, Type.Disconnect)) shouldBe
+      List(Type.CancelRequest, Type.CancelRequest, Type.CancelRequest, Type.Disconnect)
+
+  it should "hold back the next statement of its transaction until the node stopped" in:
+    val fx     = setup()
+    val connId = connect(fx)
+    fx.transport.prepareNeedsMore = true
+    prepare(fx, connId, "BEGIN; COMMIT; SELECT * FROM big") shouldBe prepareResp(true)
+    fx.transport.losesCancels = 2
+    fx.transport.fetchReply = Some(encodeError("INTERRUPT Error: Interrupted: query was cancelled"))
+    val cancel = fx.door.handle(bare(Type.CancelRequest, connId)).unsafeToFuture()
+    IO(fx.transport.types.count(_ == Type.CancelRequest))
+      .delayBy(10.millis)
+      .iterateUntil(_ > 0)
+      .timeout(3.seconds)
+      .unsafeRunSync()
+    messageType(fetch(fx, connId)) shouldBe Type.ErrorResponse
+    fx.transport.prepareNeedsMore = false
+    prepare(fx, connId, "SELECT 1") shouldBe prepareResp(false)
+    scala.concurrent.Await.result(cancel, 5.seconds)
+    fx.transport.typesSinceHandshake
+      .dropWhile(_ != Type.CancelRequest)
+      .filter(Set(Type.CancelRequest, Type.PrepareRequest)) shouldBe
+      List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
 
   "DISCONNECT_MESSAGE" should "release the statement, unbind, and refuse a second disconnect" in:
     val fx = setup()
