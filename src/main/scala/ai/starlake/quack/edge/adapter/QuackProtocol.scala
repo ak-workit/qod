@@ -63,8 +63,9 @@ trait QuackTransport:
 
   /** One POST of `body`, as [[post]] sends it, which a transport may also end when its caller is
     * cancelled ([[QuackProtocol.JdkHttpTransport]] does), where [[post]] never does. Only a plan E
-    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`) and the bounded
-    * CANCEL_REQUEST of an interrupted call ([[NodeInterrupt]]) call it.
+    * link ([[ai.starlake.quack.edge.quack.QuackNodeLink]]'s `cancelable`), the bounded DISCONNECT
+    * of the front door's links and the bounded CANCEL_REQUEST of an interrupted call
+    * ([[NodeInterrupt]]) call it.
     */
   def send(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer(post(uri, body))
 

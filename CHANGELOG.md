@@ -86,9 +86,37 @@
   `linkSeconds`. It limits when a download starts, not how long it takes. The console now calls
   `POST /api/export/open` in place of `/api/export/link`: a proxy that publishes the console's routes
   one by one must publish that one too.
+- **Listing the columns of many tables takes a few statements, not one per table.** A Flight SQL
+  `GetTables` that asks for each table's schema (what JDBC's `getColumns` and most SQL tools send)
+  read the tables one after the other, one statement each. It now reads up to 50 tables in each
+  statement and runs up to 8 statements at once. Each table gets the schema it got before. When a
+  statement is refused or fails, its tables are read one by one, so a table the caller may not read
+  still gets an empty schema and the others keep theirs. These reads no longer appear in statement
+  history, but for a table the caller may not read, recorded there once as denied.
 
 ### Fixed
 
+- **Rows loaded from a DuckDB client into DuckLake are kept.** On the native Quack front door, an
+  `INSERT ... SELECT` from a table on the client, or a `COPY` from a file there, wrote nothing to a
+  DuckLake database. There was no error, and the statement history said `ok`. The same statement
+  inside `BEGIN ... COMMIT` did write its rows, and so did `CREATE TABLE ... AS`. If you loaded
+  data this way, check the table and load it again.
+- **On the native Quack front door, a write recorded killed or timed out is not kept.** With
+  `QOD_STAMP_WRITES` on (the default), a kill or the statement time limit could come while a write
+  to DuckLake was being committed. The write was then recorded as `killed` or `timeout` although
+  its rows were kept. Now, if the stop comes first, the rows are not written and the client reads
+  an error. If the commit has already started, the write is left to finish and a kill on the
+  replica that runs it answers `already-completed`. The same rule applies on FlightSQL, REST and
+  MCP.
+- **A DuckLake write whose commit loses its answer no longer reads as failed.** On the native Quack
+  front door, the client read `commit failed` although its rows could have been written. Running
+  the statement again could then load them twice. The client now reads that the outcome is unknown
+  and that the data should be checked first.
+- **The stored statement history has killed and timed-out statements.** The `killed` and `timeout`
+  filters of the console's History page found nothing: that row was only in the recent statements of
+  the manager that stopped the statement. A load that was killed could read `ok` there. The stored
+  history, and the audit sink when one is set, now get it too, beside the statement's own row. Usage
+  is unchanged: it counts a stopped statement once, by its own row (#630).
 - **A bootstrap file can list a tenant's local folders.** `tenants[].locations` was refused there
   even with `QOD_TENANT_FILES_ROOT` set.
 - **A UNION value that is a list, a struct, a map or a decimal is answered as it is.** On the REST
@@ -130,6 +158,12 @@
 - **An administrator whom an identity provider knows by another name can use their own exports.** When
   QoD matched them by a verified email, they could not start an export or get the file of one they
   had run, and their S3 credentials and connected apps answered that they had no user.
+- **A Quack client that dies no longer holds up the others.** The front door closed the sessions of
+  such clients one after another and waited for each one's query, so one long query kept every other
+  dead client's transaction open and every finished statement's node connection taken. Once a
+  client's heartbeat lapses (60 s by default), the front door now stops the `SELECT` it left on its
+  node, and closes the other sessions meanwhile. Any other statement still runs to its end, as it
+  may write. A manager that stops no longer waits for the `SELECT`s of its Quack clients either.
 - **`SUMMARIZE` over Flight SQL reads the table once.** JDBC, ODBC and ADBC clients ask for a
   statement's columns before they run it, and QoD ran the whole `SUMMARIZE` to answer that, then ran
   it again. It now asks the node for the columns alone.

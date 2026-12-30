@@ -134,6 +134,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     val kills    = new ActiveStatementHandlers(
       registry,
       new StatementHistoryStore(),
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       new InMemoryControlPlaneStore(),
       haEnabled = true
     )
@@ -207,6 +208,7 @@ class HaCoordinatorSpec extends AnyFlatSpec with Matchers:
     val kills    = new ActiveStatementHandlers(
       registry,
       new StatementHistoryStore(),
+      ai.starlake.quack.ondemand.telemetry.EventJournal.noop,
       new InMemoryControlPlaneStore(),
       haEnabled = true
     )
