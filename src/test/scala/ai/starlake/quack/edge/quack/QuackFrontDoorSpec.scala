@@ -2184,8 +2184,20 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       killRunning(fx)
       fx.transport.losesFetches = true
     }
-    errorText(fetch(fx, connId)) shouldBe unknownOutcome(StatementTransportError)
+    errorText(fetch(fx, connId)) shouldBe
+      unknownOutcome(StatementTransportError) + "; ROLLBACK to continue"
     errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxKilledMessage
+
+  it should "say nothing of a transaction the client has ended when its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    shouldHoldNone(fx, connId)
 
   "a send led by a ROLLBACK and lost in transport" should "never be sent again" in:
     for (sql, fenced) <- List(

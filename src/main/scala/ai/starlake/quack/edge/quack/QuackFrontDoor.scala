@@ -802,7 +802,7 @@ final class QuackFrontDoor(
   ): IO[String] =
     val mayBeKept = tx.mayCommit && !LinkFailure.unsent(fail)
     val answer    =
-      if mayBeKept then QuackFrontDoor.batchOutcomeUnknown(fail.message, tx)
+      if mayBeKept then QuackFrontDoor.batchOutcomeUnknown(fail.message, fenced = !tx.closes)
       else QuackFrontDoor.txEndedMessage(fail, commit = false)
     abortTx(s, link, answer) *> IO {
       if mayBeKept then s.txAborted.set(Option.when(!tx.closes)(QuackFrontDoor.TxAbortedMessage))
@@ -843,6 +843,15 @@ final class QuackFrontDoor(
       )
     })
 
+  /** What the client reads when a FETCH of `st` is lost: that the outcome is unknown while rows of
+    * a send of several statements may be kept, and that it must send a ROLLBACK first when the
+    * session is fenced; else what failed, as for a send that another statement replaced.
+    */
+  private def lostFetch(s: QuackSession, st: QuackStatement, fail: LinkFailure): String =
+    if st.tx.batch && st.tx.mayCommit && (st.stopped.get() || !st.finished.get()) then
+      QuackFrontDoor.batchOutcomeUnknown(fail.message, fenced = s.txAborted.get().nonEmpty)
+    else fail.message
+
   /** A FETCH of `st` was lost on the link of the client's transaction, and rows of its send may be
     * kept: nothing tells how far the node went. The transaction ends with its link and the client
     * goes on where the send was to leave it, as when its PREPARE is lost ([[batchLost]]). Under the
@@ -850,15 +859,15 @@ final class QuackFrontDoor(
     * transaction already, and a send that was replaced says nothing of the one that goes on.
     */
   private def loseBatch(s: QuackSession, st: QuackStatement, fail: LinkFailure): IO[Array[Byte]] =
-    val why = QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
     def unlessLive(end: IO[Array[Byte]]): IO[Array[Byte]] = IO.defer {
-      if st.stopped.get() then IO.pure(encodeError(why))
+      if st.stopped.get() then IO.pure(encodeError(lostFetch(s, st, fail)))
       else if st.finished.get() then IO.pure(st.failure.get().getOrElse(encodeError(fail.message)))
       else end
     }
     unlessLive(s.mutex.lock.surround(unlessLive(IO.defer {
-      val answer = answerFailed(st, QuackError.Permanent(why), encodeError(why))
       s.txAborted.set(Option.when(!st.tx.closes)(QuackFrontDoor.TxAbortedMessage))
+      val why    = lostFetch(s, st, fail)
+      val answer = answerFailed(st, QuackError.Permanent(why), encodeError(why))
       (finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.Always) *>
         closeEnded(s, st)).as(answer)
     })))
@@ -1272,11 +1281,7 @@ final class QuackFrontDoor(
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where
             // that would abort the transaction: there it stays registered, within reach of both.
-            val told =
-              if st.tx.batch && st.tx.mayCommit then
-                QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
-              else fail.message
-            val answer = answerFailed(st, errorOf(fail), encodeError(told))
+            val answer = answerFailed(st, errorOf(fail), encodeError(lostFetch(s, st, fail)))
             finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction)
               .as(answer)
           case Left(fail) if isFetch && st.tx.batch && st.tx.mayCommit => loseBatch(s, st, fail)
@@ -1510,16 +1515,11 @@ object QuackFrontDoor:
   private def saysNoTransaction(error: String): Boolean =
     error.startsWith("TransactionContext Error: ") && error.contains(NoTransaction)
 
-  /** What the client reads of a send of several statements lost on the link of its transaction
-    * (`cause`) when rows of it may be kept, and that it must send a ROLLBACK first when the send
-    * was to leave a transaction open.
+  /** What the client reads of a send of several statements lost in transport (`cause`) when rows of
+    * it may be kept, and that it must send a ROLLBACK first when the session is `fenced`.
     */
-  private def batchOutcomeUnknown(
-      cause: String,
-      tx: FlightSqlRouter.TransactionControl
-  ): String =
-    FlightSqlRouter.outcomeUnknown(cause).reason +
-      (if tx.closes then "" else "; ROLLBACK to continue")
+  private def batchOutcomeUnknown(cause: String, fenced: Boolean): String =
+    FlightSqlRouter.outcomeUnknown(cause).reason + (if fenced then "; ROLLBACK to continue" else "")
 
   /** How a send of several statements failed, when that decides what becomes of the client's
     * transaction: answered with an error on a link of its own, which it left with a transaction

@@ -125,18 +125,18 @@
 
 ### Fixed
 
-- **On the native Quack front door, your transaction now follows every statement you send
-  together.** The front door read only the first word of such a send. After
-  `ROLLBACK; BEGIN` or `INSERT ...; BEGIN` the next statements committed one by one, and inside a
-  transaction, after `INSERT ...; COMMIT`, the session still counted as inside one. The last
-  `BEGIN`, `COMMIT` or `ROLLBACK` of the send now decides. When a send opens a transaction without
-  ending it and a later statement of it fails, the next ones are refused until your `ROLLBACK`, as
-  in DuckDB. One difference remains: when a statement fails ahead of a `COMMIT` or `ROLLBACK` of
-  the same send, DuckDB waits for another `ROLLBACK`, and the front door may not.
-- **Several statements sent together are never run twice.** On the native Quack front door, inside a
-  transaction, a send that began with `ROLLBACK` was sent again when its answer was lost. An
-  `INSERT` after the `ROLLBACK` could then load its rows twice, and the client read a success. The
-  client now reads that the outcome is unknown.
+- **The native Quack front door follows your transaction through every statement of a batch.** When
+  you sent several statements at once, it read only the first word. After `ROLLBACK; BEGIN` or
+  `COMMIT; BEGIN` the next statements committed one by one, and inside a transaction, after
+  `INSERT ...; COMMIT`, the session still counted as inside one. The last `BEGIN`, `COMMIT` or
+  `ROLLBACK` of the batch now decides. When a batch opens a transaction without ending it and a
+  later statement of it fails, the next ones are refused until your `ROLLBACK`, as in DuckDB. One
+  difference remains: when a statement fails inside a transaction, ahead of a `COMMIT` or `ROLLBACK`
+  of the same batch, DuckDB waits for another `ROLLBACK`, and the front door may not.
+- **The native Quack front door never runs a batch twice.** Inside a transaction, a batch that began
+  with `ROLLBACK` was sent again when its answer was lost. An `INSERT` after the `ROLLBACK` could
+  then load its rows twice, and the client read a success. The client now reads that the outcome is
+  unknown, and the transaction ends there.
 - **A DuckLake write sent together with `BEGIN`, `COMMIT` or `ROLLBACK` no longer fails because of
   the commit author.** On FlightSQL, REST and MCP, `INSERT ...; BEGIN; ...; COMMIT` failed with
   "cannot start a transaction within a transaction". On the native Quack front door,
