@@ -782,7 +782,30 @@ class FlightSqlRouterSpec extends AnyFlatSpec with Matchers:
     }
     calls shouldBe empty
 
-  "FlightSqlRouter.transactionControl" should "pair transaction statements within one request" in:
+  "FlightSqlRouter.transactionControl" should "say whether a request sent inside a transaction may keep rows" in:
+    def mayCommit(sql: String) = FlightSqlRouter
+      .transactionControl(sql, ai.starlake.quack.route.StatementClassifier.classify)
+      .mayCommit
+    for sql <- List(
+        "COMMIT",
+        "INSERT INTO t VALUES (1); END",
+        "COMMIT; BEGIN",
+        "ROLLBACK; INSERT INTO t VALUES (1)",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1); COMMIT",
+        "ROLLBACK; INSERT INTO t VALUES (1); BEGIN"
+      )
+    do withClue(s"$sql: ")(mayCommit(sql) shouldBe true)
+    for sql <- List(
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+        "ROLLBACK",
+        "INSERT INTO t VALUES (1); ROLLBACK",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1)",
+        "ROLLBACK; BEGIN; INSERT INTO t VALUES (1); ABORT"
+      )
+    do withClue(s"$sql: ")(mayCommit(sql) shouldBe false)
+
+  it should "pair transaction statements within one request" in:
     def tc(sql: String) =
       FlightSqlRouter.transactionControl(sql, ai.starlake.quack.route.StatementClassifier.classify)
     def refused(sql: String) = tc(sql).refusal.isDefined

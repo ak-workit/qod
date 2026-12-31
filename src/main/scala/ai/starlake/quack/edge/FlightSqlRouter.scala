@@ -3177,12 +3177,14 @@ object FlightSqlRouter:
     * run (`refusal`) on a front door whose requests share no node connection, when they do not pair
     * up within it. `opens` / `closes` say what the last of them does, `lastLeads` that it is also
     * the request's first statement, and `batch` that the request holds more than one statement.
+    * `mayCommit`: sent inside a transaction, the request may leave rows that no ROLLBACK undoes,
+    * through its COMMIT or through a statement that runs after its ROLLBACK.
     */
   final case class TransactionControl(
       present: Boolean,
       refusal: Option[RouterFailure],
       holdsBegin: Boolean = false,
-      holdsCommit: Boolean = false,
+      mayCommit: Boolean = false,
       opens: Boolean = false,
       closes: Boolean = false,
       lastLeads: Boolean = false,
@@ -3197,8 +3199,12 @@ object FlightSqlRouter:
   def transactionControl(sql: String, classify: String => StatementKind): TransactionControl =
     def isTx(k: StatementKind) =
       k == StatementKind.Begin || k == StatementKind.Commit || k == StatementKind.Rollback
-    val all              = SqlCommentStripper.splitStatements(sql).map(classify)
-    val kinds            = all.filter(isTx)
+    val all            = SqlCommentStripper.splitStatements(sql).map(classify)
+    val kinds          = all.filter(isTx)
+    val (_, mayCommit) = all.foldLeft((true, false)) { case ((open, may), k) =>
+      if isTx(k) then (k == StatementKind.Begin, may || k == StatementKind.Commit)
+      else (open, may || !open)
+    }
     val (open, strayEnd) = kinds.foldLeft((false, false)) { case ((open, stray), k) =>
       if k == StatementKind.Begin then (true, stray) else (false, stray || !open)
     }
@@ -3210,7 +3216,7 @@ object FlightSqlRouter:
       kinds.nonEmpty,
       why.map(w => RouterFailure.BadRequest(crossRequestTx(w))),
       holdsBegin = kinds.contains(StatementKind.Begin),
-      holdsCommit = kinds.contains(StatementKind.Commit),
+      mayCommit = mayCommit,
       opens = kinds.lastOption.contains(StatementKind.Begin),
       closes = kinds.lastOption.exists(_ != StatementKind.Begin),
       lastLeads = all.lastIndexWhere(isTx) == 0,

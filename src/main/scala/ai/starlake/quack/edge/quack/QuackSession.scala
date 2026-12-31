@@ -95,11 +95,6 @@ final case class QuackStatement(
     */
   val detached: AtomicBoolean = new AtomicBoolean(false)
 
-  /** Set once the node was asked what a failed FETCH left of the transaction: it is asked once,
-    * though several of the client's threads may read the error.
-    */
-  val txSettled: AtomicBoolean = new AtomicBoolean(false)
-
   /** The node's end of the result, when the manager read it ahead of the client: what every later
     * FETCH is answered, as the COMMIT closed the result on the node.
     */
