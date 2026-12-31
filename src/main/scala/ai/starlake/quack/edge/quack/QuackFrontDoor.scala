@@ -748,8 +748,8 @@ final class QuackFrontDoor(
           case Right(())  =>
             link.prepare(prep.copy(sql = wrappedSql), cq, interrupt).flatMap {
               case Left(fail) if reused && tx.batch =>
-                batchLost(s, link, tx, fail, failed) *>
-                  elapsed().map(ms => NodeOutcome.Permanent(fail.message, ms))
+                batchLost(s, link, tx, fail, failed)
+                  .flatMap(answer => elapsed().map(ms => NodeOutcome.Permanent(answer, ms)))
               case Left(fail) =>
                 linkFailed(s, link, reused, fail, elapsed, clientCommit = tx.mayCommit)
               case Right(resp) =>
@@ -761,9 +761,8 @@ final class QuackFrontDoor(
                         IO(failed.set(Some(QuackFrontDoor.BatchFailed.OnNode(open))))
                       )
                     // The client's transaction ended before this send, or within it.
-                    else if reused && tx.present && error.contains("TransactionContext") &&
-                      error.contains(QuackFrontDoor.NoTransaction)
-                    then forgetTx(s, link) *> link.close()
+                    else if reused && tx.present && QuackFrontDoor.saysNoTransaction(error) then
+                      forgetTx(s, link) *> link.close()
                     else IO.unit
                   settle *> dropLink(link, reused) *>
                     elapsed().map(ms => NodeOutcome.Permanent(error, ms))
@@ -791,7 +790,8 @@ final class QuackFrontDoor(
     * ([[abortTx]]). Only one whose session handle failed may go again, on a fresh link (`fenced`,
     * when a ROLLBACK leads it): any other may have run, or was killed. When rows of it may be kept
     * the client reads that the outcome is unknown, and goes on where the send was to leave it:
-    * outside a transaction, or in one that is lost and needs its ROLLBACK.
+    * outside a transaction, or in one that is lost and needs its ROLLBACK. Answers what the client
+    * reads, for the history.
     */
   private def batchLost(
       s: QuackSession,
@@ -799,14 +799,17 @@ final class QuackFrontDoor(
       tx: FlightSqlRouter.TransactionControl,
       fail: LinkFailure,
       failed: AtomicReference[Option[QuackFrontDoor.BatchFailed]]
-  ): IO[Unit] =
+  ): IO[String] =
     val mayBeKept = tx.mayCommit && !LinkFailure.unsent(fail)
-    val answer    = QuackFrontDoor.txEndedMessage(fail, commit = mayBeKept)
+    val answer    =
+      if mayBeKept then QuackFrontDoor.batchOutcomeUnknown(fail.message, tx)
+      else QuackFrontDoor.txEndedMessage(fail, commit = false)
     abortTx(s, link, answer) *> IO {
       if mayBeKept then s.txAborted.set(Option.when(!tx.closes)(QuackFrontDoor.TxAbortedMessage))
       fail match
         case LinkFailure.HandleFailed(_, _) => ()
         case _ => failed.set(Some(QuackFrontDoor.BatchFailed.OnLink(answer)))
+      answer
     }
 
   /** Whether the send that just failed on `link` left a transaction open there, asked with a
@@ -840,10 +843,15 @@ final class QuackFrontDoor(
       )
     })
 
-  /** The client holds no transaction on `link` any more: the session and the router forget it. */
-  private def forgetTx(s: QuackSession, link: QuackNodeLink): IO[Unit] = IO {
-    val held = s.txLink.getAndUpdate(cur => if cur.exists(_._2 eq link) then None else cur)
-    if held.exists(_._2 eq link) then router.sessions.invalidatePin(s.connectionId)
+  /** The client holds no transaction on `link` any more: the session and the router forget it.
+    * Whether the session held one there.
+    */
+  private def forgetTx(s: QuackSession, link: QuackNodeLink): IO[Boolean] = IO {
+    val held = s.txLink
+      .getAndUpdate(cur => if cur.exists(_._2 eq link) then None else cur)
+      .exists(_._2 eq link)
+    if held then router.sessions.invalidatePin(s.connectionId)
+    held
   }
 
   /** The router's [[FlightSqlRouter.NodeSend]] that reads a small result back for the manager
@@ -1251,7 +1259,7 @@ final class QuackFrontDoor(
             val mayBeKept = isFetch && st.tx.batch && st.tx.mayCommit
             IO.pure(
               encodeError(
-                if mayBeKept then QuackFrontDoor.txEndedMessage(fail, commit = true)
+                if mayBeKept then QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
                 else fail.message
               )
             )
@@ -1336,9 +1344,9 @@ final class QuackFrontDoor(
         IO.blocking(st.close()) *>
           // A COMMIT or ROLLBACK that leads the send ran before the PREPARE was answered; one that
           // follows other statements is known to have run only once the answer is read to its end.
-          (if st.detached.get() then st.link.close()
-           else if st.tx.closes && (st.tx.lastLeads || st.drainedAt.get().nonEmpty) then
-             releaseTx(s) *> IO(router.sessions.invalidatePin(s.connectionId))
+          (if st.detached.get() ||
+             (st.tx.closes && (st.tx.lastLeads || st.drainedAt.get().nonEmpty))
+           then closeEnded(s, st)
            else IO.unit) *>
           IO.pure(err)
       }
@@ -1359,9 +1367,15 @@ final class QuackFrontDoor(
   private def detachTx(s: QuackSession, st: QuackStatement): IO[Unit] = IO.defer {
     if s.current.get().exists(_ eq st) && s.txLink.get().exists(_._2 eq st.link) then
       st.detached.set(true)
-      forgetTx(s, st.link)
+      forgetTx(s, st.link).void
     else IO.unit
   }
+
+  /** Closes the link of the transaction that `st` ended, once, whether the session still holds it
+    * or a FETCH let go of it ([[detachTx]]), just now included.
+    */
+  private def closeEnded(s: QuackSession, st: QuackStatement): IO[Unit] =
+    forgetTx(s, st.link).flatMap(held => IO.whenA(held || st.detached.get())(st.link.close()))
 
   private def releaseTx(s: QuackSession): IO[Unit] =
     s.txLink.getAndSet(None) match
@@ -1469,11 +1483,25 @@ object QuackFrontDoor:
   val TxAbortedMessage: String =
     "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
 
-  /** What DuckDB's refusal of a COMMIT or a ROLLBACK outside a transaction holds. The type of the
-    * error (`TransactionContext Error: `) goes before it in the node's answer to a client's
-    * statement, and not in what a link says of one the manager ran.
-    */
+  /** What DuckDB's refusal of a COMMIT or a ROLLBACK outside a transaction holds. */
   private val NoTransaction = "no transaction is active"
+
+  /** Whether `error`, the node's answer to a client's statement, is that refusal: by its type as
+    * well, which comes first, as any other error may quote these words from the client's data.
+    */
+  private def saysNoTransaction(error: String): Boolean =
+    error.startsWith("TransactionContext Error: ") && error.contains(NoTransaction)
+
+  /** What the client reads of a send of several statements lost on the link of its transaction
+    * (`cause`) when rows of it may be kept, and that it must send a ROLLBACK first when the send
+    * was to leave a transaction open.
+    */
+  private def batchOutcomeUnknown(
+      cause: String,
+      tx: FlightSqlRouter.TransactionControl
+  ): String =
+    FlightSqlRouter.outcomeUnknown(cause).reason +
+      (if tx.closes then "" else "; ROLLBACK to continue")
 
   /** How a send of several statements failed, when that decides what becomes of the client's
     * transaction: answered with an error on a link of its own, which it left with a transaction

@@ -2056,6 +2056,10 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     onConnection(fx, conn).last shouldBe Type.Disconnect
     prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
 
+  private def unknownOutcome(cause: String): String =
+    "the statement's outcome is unknown: its node connection failed after it was sent " +
+      s"($cause); it may have run, check the data before retrying"
+
   "a send whose COMMIT follows other statements" should "be answered as of unknown outcome when lost in transport" in:
     List(
       "INSERT INTO t VALUES (2); COMMIT",
@@ -2067,9 +2071,8 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       fx.transport.statementTransportFailures = 1
       val answer = errorText(prepare(fx, connId, sql))
       withClue(s"$sql: ") {
-        answer should include("the transaction's outcome is unknown")
-        answer should include(StatementTransportError)
-        answer should not include "aborted"
+        answer shouldBe unknownOutcome(StatementTransportError)
+        outcomes(fx).last._2 shouldBe Some(answer)
         sentOn(fx, sql) shouldBe List(conn)
         shouldHoldNone(fx, connId)
         prepare(fx, connId, "SELECT 3") shouldBe prepareResp(false)
@@ -2082,6 +2085,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.transport.statementTransportFailures = 1
     errorText(prepare(fx, connId, "INSERT INTO t VALUES (2); ROLLBACK")) shouldBe
       StatementLostAnswer
+    outcomes(fx).last._2 shouldBe Some(StatementLostAnswer)
 
   it should "be answered so though a kill came once it was sent" in:
     val fx             = setup()
@@ -2089,7 +2093,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val sql            = "INSERT INTO t VALUES (2); COMMIT"
     fx.transport.statementTransportFailures = 1
     fx.transport.onPrepare = p => if clientText(p) == sql then killRunning(fx)
-    errorText(prepare(fx, connId, sql)) should include("the transaction's outcome is unknown")
+    errorText(prepare(fx, connId, sql)) shouldBe unknownOutcome(StatementTransportError)
     sentOn(fx, sql) shouldBe List(conn)
     shouldHoldNone(fx, connId)
 
@@ -2122,7 +2126,7 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     val (connId, _) = begun(fx)
     prepareLong(fx, connId, "SELECT * FROM big; COMMIT")
     fx.transport.losesFetchesFrom = 1
-    errorText(fetch(fx, connId)) should include("the transaction's outcome is unknown")
+    errorText(fetch(fx, connId)) shouldBe unknownOutcome(StatementTransportError)
 
   "a send led by a ROLLBACK and lost in transport" should "never be sent again" in:
     for (sql, fenced) <- List(
@@ -2137,7 +2141,9 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
       val (connId, conn) = begun(fx)
       fx.transport.statementTransportFailures = 1
       withClue(s"$sql: ") {
-        errorText(prepare(fx, connId, sql)) should include("outcome is unknown")
+        errorText(prepare(fx, connId, sql)) shouldBe
+          unknownOutcome(StatementTransportError) + (if fenced then "; ROLLBACK to continue"
+                                                     else "")
         sentOn(fx, sql) shouldBe List(conn)
         if fenced then
           errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxAbortedMessage
@@ -2180,6 +2186,17 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         shouldHoldNone(fx, connId)
         onConnection(fx, conn).count(_ == Type.Disconnect) shouldBe 1
       }
+
+  it should "keep its transaction when an error only quotes those words" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    val sql            = "SELECT CAST(m AS INTEGER) FROM log; COMMIT"
+    val quoting        = "Conversion Error: Could not convert string " +
+      s"'$NoTransactionError' to INT32"
+    refusing(fx)(p => Option.when(clientText(p) == sql)(quoting))
+    errorText(prepare(fx, connId, sql)) should include(quoting)
+    refusing(fx)(_ => None)
+    shouldHoldTransaction(fx, connId) shouldBe conn
 
   "a fenced session" should "be outside a transaction once a ROLLBACK that leads a failed send ran" in:
     val fx        = setup()
