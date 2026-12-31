@@ -131,8 +131,8 @@
   transaction, after `INSERT ...; COMMIT`, the session still counted as inside one. The last
   `BEGIN`, `COMMIT` or `ROLLBACK` of the send now decides. When a send opens a transaction without
   ending it and a later statement of it fails, the next ones are refused until your `ROLLBACK`, as
-  in DuckDB. One case still differs: after `BEGIN; ...; COMMIT` with a failing statement in between,
-  DuckDB waits for a `ROLLBACK` and the front door does not.
+  in DuckDB. One difference remains: when a statement fails ahead of a `COMMIT` or `ROLLBACK` of
+  the same send, DuckDB waits for another `ROLLBACK`, and the front door may not.
 - **Several statements sent together are never run twice.** On the native Quack front door, inside a
   transaction, a send that began with `ROLLBACK` was sent again when its answer was lost. An
   `INSERT` after the `ROLLBACK` could then load its rows twice, and the client read a success. The

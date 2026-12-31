@@ -846,19 +846,22 @@ final class QuackFrontDoor(
   /** A FETCH of `st` was lost on the link of the client's transaction, and rows of its send may be
     * kept: nothing tells how far the node went. The transaction ends with its link and the client
     * goes on where the send was to leave it, as when its PREPARE is lost ([[batchLost]]). Under the
-    * session's lock, and only while `st` is live, as in [[settleFailedOpen]].
+    * session's lock, and only while `st` is live, as in [[settleFailedOpen]]: a stop has ended the
+    * transaction already, and a send that was replaced says nothing of the one that goes on.
     */
   private def loseBatch(s: QuackSession, st: QuackStatement, fail: LinkFailure): IO[Array[Byte]] =
-    s.mutex.lock.surround(IO.defer {
-      if st.finished.get() || st.stopped.get() then
-        IO.pure(st.failure.get().getOrElse(encodeError(fail.message)))
-      else
-        val why    = QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
-        val answer = answerFailed(st, QuackError.Permanent(why), encodeError(why))
-        s.txAborted.set(Option.when(!st.tx.closes)(QuackFrontDoor.TxAbortedMessage))
-        (finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.Always) *>
-          closeEnded(s, st)).as(answer)
-    })
+    val why = QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
+    def unlessLive(end: IO[Array[Byte]]): IO[Array[Byte]] = IO.defer {
+      if st.stopped.get() then IO.pure(encodeError(why))
+      else if st.finished.get() then IO.pure(st.failure.get().getOrElse(encodeError(fail.message)))
+      else end
+    }
+    unlessLive(s.mutex.lock.surround(unlessLive(IO.defer {
+      val answer = answerFailed(st, QuackError.Permanent(why), encodeError(why))
+      s.txAborted.set(Option.when(!st.tx.closes)(QuackFrontDoor.TxAbortedMessage))
+      (finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.Always) *>
+        closeEnded(s, st)).as(answer)
+    })))
 
   /** The client holds no transaction on `link` any more: the session and the router forget it.
     * Whether the session held one there.
@@ -1269,7 +1272,11 @@ final class QuackFrontDoor(
             // The rest of the result is lost. Recorded, the statement is out of reach of a kill and
             // of its time limit, so it is stopped here. Not on a client transaction's link, where
             // that would abort the transaction: there it stays registered, within reach of both.
-            val answer = answerFailed(st, errorOf(fail), encodeError(fail.message))
+            val told =
+              if st.tx.batch && st.tx.mayCommit then
+                QuackFrontDoor.batchOutcomeUnknown(fail.message, st.tx)
+              else fail.message
+            val answer = answerFailed(st, errorOf(fail), encodeError(told))
             finishStatement(s, st, commit = false, QuackFrontDoor.StopRunning.OutsideTransaction)
               .as(answer)
           case Left(fail) if isFetch && st.tx.batch && st.tx.mayCommit => loseBatch(s, st, fail)

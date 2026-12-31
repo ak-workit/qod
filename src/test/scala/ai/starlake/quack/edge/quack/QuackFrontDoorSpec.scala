@@ -2156,6 +2156,37 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     errorText(fetch(fx, connId)) shouldBe StatementTransportError
     shouldHoldTransaction(fx, connId) shouldBe conn
 
+  it should "not wait for the statement that replaced it when its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    val next = "INSERT INTO t VALUES (2)"
+    fx.transport.holdWhen = clientText(_) == next
+    @volatile var running = Option.empty[cats.effect.FiberIO[Array[Byte]]]
+    fx.transport.duringFetch = Some { () =>
+      running = Some(IO(prepare(fx, connId, next)).start.unsafeRunSync())
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while fx.transport.held == 0 && System.nanoTime() < until do Thread.sleep(10)
+      fx.transport.losesFetches = true
+    }
+    try
+      val lost = fx.door.handle(encodeFetchRequest(connId, 3L, Hugeint(0L, 5L), 1L))
+      errorText(lost.timeout(5.seconds).unsafeRunSync()) shouldBe StatementTransportError
+      fx.transport.held shouldBe 1
+    finally fx.transport.letGo(prepareResp(false))
+    running.get.joinWithNever.timeout(5.seconds).unsafeRunSync() shouldBe prepareResp(false)
+
+  it should "be answered so when a kill stops it while its FETCH is lost" in:
+    val fx          = setup()
+    val (connId, _) = begun(fx)
+    prepareLong(fx, connId, "INSERT INTO t VALUES (2); COMMIT; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      killRunning(fx)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe unknownOutcome(StatementTransportError)
+    errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxKilledMessage
+
   "a send led by a ROLLBACK and lost in transport" should "never be sent again" in:
     for (sql, fenced) <- List(
         "ROLLBACK; INSERT INTO t VALUES (5)"                       -> false,
