@@ -125,13 +125,14 @@
 
 ### Fixed
 
-- **On the native Quack front door, several statements sent together leave your transaction where
-  DuckDB leaves it.** The front door read only the first word of such a send. After
+- **On the native Quack front door, your transaction now follows every statement you send
+  together.** The front door read only the first word of such a send. After
   `ROLLBACK; BEGIN` or `INSERT ...; BEGIN` the next statements committed one by one, and inside a
   transaction, after `INSERT ...; COMMIT`, the session still counted as inside one. The last
   `BEGIN`, `COMMIT` or `ROLLBACK` of the send now decides. When a send opens a transaction without
   ending it and a later statement of it fails, the next ones are refused until your `ROLLBACK`, as
-  in DuckDB.
+  in DuckDB. One case still differs: after `BEGIN; ...; COMMIT` with a failing statement in between,
+  DuckDB waits for a `ROLLBACK` and the front door does not.
 - **Several statements sent together are never run twice.** On the native Quack front door, inside a
   transaction, a send that began with `ROLLBACK` was sent again when its answer was lost. An
   `INSERT` after the `ROLLBACK` could then load its rows twice, and the client read a success. The
@@ -139,8 +140,9 @@
 - **A DuckLake write sent together with `BEGIN`, `COMMIT` or `ROLLBACK` no longer fails because of
   the commit author.** On FlightSQL, REST and MCP, `INSERT ...; BEGIN; ...; COMMIT` failed with
   "cannot start a transaction within a transaction". On the native Quack front door,
-  `INSERT ...; COMMIT` outside a transaction answered "commit failed" while the row was kept: you
-  now read DuckDB's own error. Such a write does not carry its author in DuckLake's history.
+  `INSERT ...; COMMIT` outside a transaction answered "commit failed" while the row was kept. You
+  now read DuckDB's own error, "no transaction is active". The row is still kept, as in DuckDB, so
+  do not send it again. Such a write does not carry its author in DuckLake's history.
 - **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
   parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
   they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part

@@ -2121,12 +2121,40 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
         onConnection(fx, conn).last shouldBe Type.Disconnect
       }
 
-  it should "be answered so when a FETCH of it is lost" in:
-    val fx          = setup()
-    val (connId, _) = begun(fx)
-    prepareLong(fx, connId, "SELECT * FROM big; COMMIT")
-    fx.transport.losesFetchesFrom = 1
-    errorText(fetch(fx, connId)) shouldBe unknownOutcome(StatementTransportError)
+  it should "be answered so when a FETCH of it is lost, and leave the session where the send was to" in:
+    for (sql, fenced) <- List(
+        "SELECT * FROM big; COMMIT"        -> false,
+        "COMMIT; SELECT * FROM big; BEGIN" -> true
+      )
+    do
+      val fx             = setup()
+      val (connId, conn) = begun(fx)
+      prepareLong(fx, connId, sql)
+      fx.transport.losesFetches = true
+      withClue(s"$sql: ") {
+        val answer = errorText(fetch(fx, connId))
+        answer shouldBe
+          unknownOutcome(StatementTransportError) + (if fenced then "; ROLLBACK to continue"
+                                                     else "")
+        outcomes(fx).last shouldBe ("permanent" -> Some(answer))
+        onConnection(fx, conn).takeRight(2) shouldBe List(Type.CancelRequest, Type.Disconnect)
+        fx.router.registry.list() shouldBe empty
+        if fenced then
+          errorText(prepare(fx, connId, "SELECT 1")) shouldBe QuackFrontDoor.TxAbortedMessage
+          prepare(fx, connId, "ROLLBACK") shouldBe prepareResp(false)
+        shouldHoldNone(fx, connId)
+      }
+
+  it should "leave the client's transaction alone when it was replaced before its FETCH is lost" in:
+    val fx             = setup()
+    val (connId, conn) = begun(fx)
+    prepareLong(fx, connId, "COMMIT; BEGIN; SELECT * FROM big")
+    fx.transport.duringFetch = Some { () =>
+      prepare(fx, connId, "INSERT INTO t VALUES (2)") shouldBe prepareResp(false)
+      fx.transport.losesFetches = true
+    }
+    errorText(fetch(fx, connId)) shouldBe StatementTransportError
+    shouldHoldTransaction(fx, connId) shouldBe conn
 
   "a send led by a ROLLBACK and lost in transport" should "never be sent again" in:
     for (sql, fenced) <- List(
