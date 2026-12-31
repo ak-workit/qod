@@ -142,9 +142,16 @@ again too. While a stop is under way on a node connection, `QuackNodeLink` neith
 a PREPARE on it (`stopsAnswered`, 2 s at most, then the PREPARE fails as `HandleFailed`): the next
 cancels would find no connection, or another statement's uuid. A node that does not confirm within 2 s is logged at ERROR, once per connection. On the
 native front door, the kill handle interrupts a live
-statement, in a client transaction too, before it disconnects, and so do a client DISCONNECT, an
-expired session, `closeAll` and a statement that supersedes one outside a transaction
-(`QuackFrontDoor.StopRunning`). A PREPARE holds the session's lock while its node works on it, so
+statement, in a client transaction too, before it disconnects, and so does whatever else ends one
+that still produces (`finishStatement`'s `stop`): a client DISCONNECT, an expired session, `closeAll`,
+a FETCH the node answered with an error, and the client's next statement, in a transaction too, which
+the node would abort all the same and which the new statement may never reach. Once ended there, a
+statement is out of reach of a kill and of its time limit, so `stop` is false only for one that is over
+(served in full, its COMMIT refused after that, a stamped write to commit now). A FETCH that names
+another statement or no batch, or that cannot be read, is answered by the door and leaves the
+statement as it is (`askedOf`): a node answers it with an error while the statement runs on. The
+others are written again for the node, which reads their fields in one order only. A PREPARE holds
+the session's lock while its node works on it, so
 the sweep of a client whose lease lapsed, and `closeAll`, first complete `QuackSession.left`, which
 cancels a lone read that runs; a write runs to its end, and so does a read whose session is past its
 TTL alone. The sweep ends each session on a fiber of its own and leaves one still busy to that fiber

@@ -172,13 +172,12 @@ final class QuackNodeLink(
       logger.error(NodeInterrupt.notStopped(node.nodeId, nodeConnectionId, within))
   }
 
-  /** The node's answer to a FETCH of batch `batch` (1-based) of the running statement's result. */
+  /** The node's answer to `asked`, a FETCH of the running statement's result. */
   def fetch(
-      uuid: QuackWire.Hugeint,
-      clientQueryId: Long,
-      batch: Long
+      asked: QuackWire.FetchRequest,
+      clientQueryId: Long
   ): IO[Either[LinkFailure, Array[Byte]]] =
-    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch))
+    relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, asked))
 
   /** Relay `req` as this connection's next PREPARE, after a fresh session handle; the node's
     * response bytes as they are. A failed handle ([[LinkFailure.HandleFailed]]) means `req` was not
@@ -449,7 +448,7 @@ final class QuackNodeLink(
     if batch > QuackNodeLink.MaxDrainRounds then
       IO.pure(Left(LinkFailure.Permanent("result did not terminate while draining")))
     else
-      fetch(uuid, clientQueryId, batch).flatMap {
+      relay(QuackWire.encodeFetchRequest(nodeConnectionId, clientQueryId, uuid, batch)).flatMap {
         case Left(f)     => IO.pure(Left(f))
         case Right(resp) =>
           if QuackWire.messageType(resp) == QuackWire.Type.ErrorResponse then
