@@ -125,6 +125,12 @@
 
 ### Fixed
 
+- **On the native Quack front door, several statements sent together leave your transaction where
+  DuckDB leaves it.** The front door read only the first word of such a send. After
+  `ROLLBACK; BEGIN` or `INSERT ...; BEGIN` the next statements committed one by one, and after
+  `INSERT ...; COMMIT` the session still counted as inside a transaction. The last `BEGIN`,
+  `COMMIT` or `ROLLBACK` of the send now decides. On DuckLake, `INSERT ...; COMMIT` outside a
+  transaction no longer answers "commit failed" while the row is kept: you read DuckDB's own error.
 - **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
   parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
   they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part
