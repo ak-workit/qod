@@ -3556,6 +3556,10 @@ keeps its node when a manager refuses its heartbeat.
        sudo systemctl restart qod-fleet-join
        qod fleet servers            # on the manager: <name> reachable, qodVersion = the manager's
 
+   After a protocol change the manager starts the server's node again at its next reconcile (every
+   30 s by default, `QOD_RECONCILE_INTERVAL_SEC`), on this server or on another free one. Before you go
+   on to the next server, check that `qod fleet servers` shows it running (`nodeState`).
+
    Pin the version (`uv tool install qod==X.Y.Z`) rather than taking the latest when the manager is not
    on the latest release. A `uvx qod fleet join ...` unit resolves its version at each start: pin it
    there too (`uvx qod@X.Y.Z fleet join ...`). macOS: `sudo launchctl kickstart -k

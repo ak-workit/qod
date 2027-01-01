@@ -2170,8 +2170,10 @@ source: the supervisor and the Kubernetes backend read it from the store. `other
 `otherReleaseServing`, `goneReleaseNodes` and `listQuarantinedNodeIds` (ids only) are the reads that
 reach other releases' rows. A fleet heartbeat from a server of another protocol that holds a claim is
 answered `409 other_release` (claim kept, heartbeat recorded); a claim made for another protocol than
-the server now reports is released. A withheld claim is always a refusal, never an answer with no
-assignment, so a manager that names a node protocol in the reply answers "no assignment" to a server
+the server now reports is released. So is one that names no protocol (0.20.0 or earlier made it) once
+its server reports this manager's: nodes may have been started in place of its own, and handed back it
+would come on top of them (`FleetInPlaceUpgradeSpec`). A withheld claim is always a refusal, never an
+answer with no assignment, so a manager that names a node protocol in the reply answers "no assignment" to a server
 of another protocol only when the store holds no claim for it: the join process acts on that answer
 from any manager that names one, and ignores it from one that names none (0.20.0 or earlier, which
 also withholds an assignment it holds), keeping its node and retrying after 0.2 to 2 s. A server left

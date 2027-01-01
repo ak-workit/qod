@@ -215,9 +215,9 @@ final class FleetHandlers(
       // become a bodyless 500: answer 502 backend_error; the server retries.
       storeErrorTo502(s"heartbeat of '${req.name}'")(_ => ())(record)
 
-  /** The server row a recorded heartbeat is answered from. A claim made for another protocol than
-    * the server now reports is released: its binaries changed under it. That is judged against the
-    * row read here, not against the request, which may be older than a claim made since.
+  /** The server row a recorded heartbeat is answered from. A claim made for another release than
+    * the server now runs is released: its binaries changed under it. That is judged against the row
+    * read here, not against the request, which may be older than a claim made since.
     */
   private def rowToAnswer(
       name: String,
@@ -225,14 +225,23 @@ final class FleetHandlers(
   ): Either[FleetErrors.Err, Option[FleetServerRow]] =
     val row = store.get(name)
     row.flatMap(r => FleetClaim.of(r).zip(r.assignment).map((r, _, _))) match
-      case Some((r, claim, a)) if a.nodeProtocol.exists(p => !r.nodeProtocol.contains(p)) =>
+      case Some((r, claim, a)) if madeForAnotherRelease(a, r) =>
         if store.releaseClaim(claim) then
           logger.warn(
             s"fleet: server '$name' reports node protocol ${r.nodeProtocol.fold("none")(_.toString)}; " +
-              s"released its claim of ${claim.nodeId}, made for another one"
+              s"released its claim of ${claim.nodeId}, made for another release"
           )
         judged(name, reported, store.get(name))
       case _ => judged(name, reported, row)
+
+  /** A claim that names no protocol was made by 0.20.0 or earlier. Its node was not counted as this
+    * release's, so others may have been started in its place: handed back once the server runs this
+    * release, it would come on top of them.
+    */
+  private def madeForAnotherRelease(a: FleetAssignment, r: FleetServerRow): Boolean =
+    a.nodeProtocol match
+      case Some(p) => !r.nodeProtocol.contains(p)
+      case None    => r.nodeProtocol.contains(FleetServerStore.RequiredNodeProtocol)
 
   /** A claim withheld from this caller is a refusal, never an answer with no assignment: the join
     * process stops its node on that. It is withheld from a caller of another protocol than this

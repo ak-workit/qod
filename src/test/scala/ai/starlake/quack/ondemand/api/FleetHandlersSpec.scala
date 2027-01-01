@@ -142,7 +142,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgHost" -> "h"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -159,7 +160,9 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
     val (store, h) = fixture()
     h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
     // A claim an earlier release made records no protocol.
-    store.claim(assignment("n1"), 30, None).map(_.name) shouldBe Right("srv-1")
+    store
+      .claim(assignment("n1").copy(nodeProtocol = None), 30, None)
+      .map(_.name) shouldBe Right("srv-1")
     for reported <- List(Some(current - 1), None) do
       val r = h
         .heartbeat(req().copy(nodeProtocol = reported), Some("secret"), loopback, None)
@@ -169,10 +172,21 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       // The claim is kept and the heartbeat recorded.
       store.get("srv-1").flatMap(_.assignedNodeId) shouldBe Some("n1")
       store.get("srv-1").flatMap(_.nodeProtocol) shouldBe reported
-    // Upgraded, it gets its assignment back.
-    h.heartbeat(req(), Some("secret"), loopback, None)
-      .unsafeRunSync()
-      .map(_.assignment.map(_.nodeId)) shouldBe Right(Some("n1"))
+  }
+
+  it should "release a claim an earlier release made once its server runs this one" in {
+    val (store, h) = fixture()
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync()
+    // Such a claim names no protocol.
+    store
+      .claim(assignment("n1").copy(nodeProtocol = None), 30, None)
+      .map(_.name) shouldBe Right("srv-1")
+    val epoch = store.get("srv-1").map(_.assignmentEpoch)
+    h.heartbeat(req(), Some("secret"), loopback, None).unsafeRunSync() shouldBe Right(
+      FleetHeartbeatResponse(7, None, "approved", Some(current))
+    )
+    store.get("srv-1").flatMap(_.assignedNodeId) shouldBe None
+    store.get("srv-1").map(_.assignmentEpoch) shouldBe epoch.map(_ + 1)
   }
 
   it should "keep the claim of another release whose server still reports that release" in {
@@ -236,7 +250,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           Map("pgHost" -> "h"),
           "",
           "",
-          ""
+          "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -300,7 +315,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           Map("pgHost" -> "h"),
           "",
           "",
-          ""
+          "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -327,7 +343,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
           kind = "memory",
           env = Map("pgHost" -> "h"),
           objectStoreSql = "",
-          extraSetupSql = ""
+          extraSetupSql = "",
+          nodeProtocol = Some(current)
         ),
         30,
         None
@@ -609,7 +626,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       )
     )
     h.heartbeat(req(), Some("secret"), addr("192.168.1.5"), None).unsafeRunSync() shouldBe
@@ -630,7 +648,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -672,7 +691,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map("pgPassword" -> "p"),
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -769,7 +789,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
       Map.empty,
       "",
       "",
-      ""
+      "",
+      nodeProtocol = Some(current)
     )
   private val superuser: SessionScope.Resolver   = _ => SessionScope.Superuser
   private val tenantAdmin: SessionScope.Resolver =
@@ -1239,7 +1260,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         Map.empty,
         "",
         "",
-        ""
+        "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
@@ -1276,7 +1298,8 @@ class FleetHandlersSpec extends AnyFlatSpec with Matchers:
         "ducklake",
         Map.empty,
         objectStoreSql = "CREATE SECRET qod_db_store (TYPE s3);",
-        extraSetupSql = ""
+        extraSetupSql = "",
+        nodeProtocol = Some(current)
       ),
       30,
       None
