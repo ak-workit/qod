@@ -1454,3 +1454,77 @@ class QuackHttpClientSpec extends AnyFunSpec with Matchers:
         transport.count(MessageType.DisconnectMessage) shouldBe 1
       finally allocator.close()
     }
+
+    /** A node whose statement answers a first chunk with more to fetch, and whose FETCH waits until
+      * the first CANCEL_REQUEST, which fails it at once, as qod-node's result buffer does. The
+      * statement stops only at cancel `lost + 1`: the ones before it were lost, as an interrupt
+      * DuckDB drops after a COMMIT. The first cancel is answered once the statement stopped, the
+      * others at once. `steps` lists each cancel, the stop and the DISCONNECT, in order.
+      */
+    final class CommitShieldedNode(lost: Int) extends QuackTransport:
+      private val released  = cats.effect.Deferred.unsafe[IO, Unit]
+      private val stopped   = cats.effect.Deferred.unsafe[IO, Unit]
+      private val cancels   = AtomicInteger(0)
+      val steps             = ConcurrentLinkedQueue[String]()
+      private val stopsOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+      private val cancel    = ai.starlake.quack.edge.quack.QuackWire.Type.CancelRequest
+      def post(uri: URI, body: Array[Byte]): IO[Array[Byte]] = IO.defer {
+        val t = QuackNativeBridge.parseMessageType(body)
+        if t == MessageType.PrepareRequest.wireOrdinal && isPrelude(body) then IO(preludeOk)
+        else if t == MessageType.PrepareRequest.wireOrdinal then
+          IO(QuackTestFixtures.serializeSamplePrepareResponse(java.math.BigInteger.ONE, true, true))
+        else if t == MessageType.FetchRequest.wireOrdinal then
+          released.get.as(
+            QuackTestFixtures.serializeSampleErrorResponse("INTERRUPT Error: Interrupted!")
+          )
+        else if t == cancel then
+          IO { steps.add("cancel"); cancels.incrementAndGet() }.flatMap { n =>
+            released.complete(()) *>
+              (if n > lost then
+                 // Recorded first: the answer to the first cancel ends the re-asks, this one's fiber.
+                 IO(if stopsOnce.compareAndSet(false, true) then steps.add("stopped")) *>
+                   stopped.complete(()).void
+               else IO.whenA(n == 1)(stopped.get))
+          } *> IO.pure(ai.starlake.quack.edge.quack.QuackWire.encodeSuccess())
+        else if t == MessageType.DisconnectMessage.wireOrdinal then
+          IO(steps.add("disconnect"))
+            .as(QuackTestFixtures.serializeSampleConnectionResponse(connId))
+        else IO(QuackTestFixtures.serializeSampleConnectionResponse(connId))
+      }
+
+    // A stop of an answer being read: its first cancel releases the FETCH the reading thread waits
+    // on, and that thread closes the result at once. The close must not end the stop's re-asks.
+    it(
+      "waits, as the result is closed, for the stop under way until the node stopped the statement"
+    ) {
+      val transport = CommitShieldedNode(lost = 2)
+      val allocator = new RootAllocator()
+      try
+        val client = clientWith(allocator, alloc => new QuackProtocol(transport, alloc))
+        client.query(endpoint, token, "SELECT 42", None, authorize).unsafeRunSync() match
+          case ok: QuackResponse.Ok =>
+            val reading = IO
+              .blocking {
+                try
+                  ok.rows.loadNextBatch() shouldBe true
+                  ok.rows.loadNextBatch()
+                  fail("the FETCH answered rows")
+                catch case _: QuackWireError => ()
+                finally ok.close()
+              }
+              .start
+              .unsafeRunSync()
+            Thread.sleep(100)
+            ok.rows match
+              case i: InterruptsNode => i.interruptNode()
+              case other             => fail(s"the reader cannot interrupt its node: $other")
+            reading.joinWithNever.timeout(5.seconds).unsafeRunSync()
+          case other => unexpected(other, "Ok")
+        withClue(s"every step: ${transport.steps.asScala.toList}: ") {
+          transport.steps.asScala.toList.filter(_ != "cancel") shouldBe List(
+            "stopped",
+            "disconnect"
+          )
+        }
+      finally allocator.close()
+    }

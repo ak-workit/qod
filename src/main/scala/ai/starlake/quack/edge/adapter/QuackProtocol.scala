@@ -1,7 +1,7 @@
 package ai.starlake.quack.edge.adapter
 
 import ai.starlake.quack.edge.quack.{QuackNodeLink, QuackWire}
-import cats.effect.{FiberIO, IO}
+import cats.effect.{Deferred, FiberIO, IO}
 import cats.effect.unsafe.IORuntime
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.arrow.memory.BufferAllocator
@@ -457,6 +457,11 @@ final class Connection private[adapter] (
   private val closing: AtomicBoolean                        = AtomicBoolean(false)
   private val unconfirmed: AtomicBoolean                    = AtomicBoolean(false)
 
+  /** Completes once the stop under way on this connection ended ([[interrupt]]); none when no stop
+    * is under way.
+    */
+  private val stopping: AtomicReference[Option[Deferred[IO, Unit]]] = AtomicReference(None)
+
   /** Renews the node lease until [[close]]. A failed beat is ignored: a dead node already fails the
     * in-flight request, and the next beat retries. The bytes are built inside the beat's IO, so a
     * native failure fails (and logs) that beat instead of the open that already holds a session.
@@ -600,8 +605,28 @@ final class Connection private[adapter] (
     * while the statement's request waits (decision 10); the statement's request then ends with
     * DuckDB's interrupt. Asked again until the statement stopped ([[NodeInterrupt.untilStopped]]).
     * Through `send`, so `within` bounds it; best effort, never fails.
+    *
+    * An interrupt asked while another is under way waits for that one, within `within`, and sends
+    * nothing of its own: the node answers at once a cancel that follows the first, which would read
+    * as the statement stopped while the first still waits for it. The reader's own close asks one
+    * as a stop's first cancel releases the FETCH it waits on ([[ChainedQuackArrowReader]]).
     */
   def interrupt(within: FiniteDuration): IO[Unit] =
+    Deferred[IO, Unit].flatMap { mine =>
+      IO(stopping.compareAndExchange(None, Some(mine))).flatMap {
+        case None =>
+          stop(within).guarantee(IO(stopping.set(None)) *> mine.complete(()).void)
+        case Some(underWay) => underWay.get.timeoutTo(within, IO.unit)
+      }
+    }
+
+  /** The end of the stop under way, if any, waited for at most [[NodeInterrupt.Within]]. */
+  private def stopEnded: IO[Unit] = IO(stopping.get()).flatMap {
+    case Some(underWay) => underWay.get.timeoutTo(NodeInterrupt.Within, IO.unit)
+    case None           => IO.unit
+  }
+
+  private def stop(within: FiniteDuration): IO[Unit] =
     NodeInterrupt
       .untilStopped(transport.send(url, QuackWire.encodeCancel(connectionId)).void)
       .timeoutTo(
@@ -616,13 +641,14 @@ final class Connection private[adapter] (
         ()
       }
 
-  /** Stops the heartbeats (without waiting for an in-flight one), then sends a best-effort
-    * DISCONNECT_MESSAGE. A half-dead node must not crash the caller's `IO`, so we swallow any
-    * transport exception. Do not count on the node to reap a connection that is never closed: it
-    * checks a lease only when a message for that connection arrives, so an abandoned connection
-    * keeps its node session until DISCONNECT or node shutdown.
+  /** Waits for a stop under way ([[interrupt]], 2 s at most): once the connection is gone, the next
+    * cancels find nothing to interrupt. Then stops the heartbeats (without waiting for an in-flight
+    * one) and sends a best-effort DISCONNECT_MESSAGE. A half-dead node must not crash the caller's
+    * `IO`, so we swallow any transport exception. Do not count on the node to reap a connection
+    * that is never closed: it checks a lease only when a message for that connection arrives, so an
+    * abandoned connection keeps its node session until DISCONNECT or node shutdown.
     */
-  def close(): IO[Unit] = stopHeartbeats *> transport
+  def close(): IO[Unit] = stopEnded *> stopHeartbeats *> transport
     .post(url, QuackNativeBridge.serializeDisconnect(connectionId))
     .void
     .handleError { e =>
