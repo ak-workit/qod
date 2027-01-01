@@ -275,6 +275,13 @@
   superuser run any job that does. A write that fires a trigger whose body calls one of these
   functions is refused too: rewrite the trigger.
 
+### Security
+
+- **Large comments on a table can no longer stop the manager.** MCP and the catalog pages cut a
+  comment to 4096 characters, but the manager loaded it whole first: a user who could alter a table
+  could give its columns comments of several megabytes each, and one read of the table then took all
+  of the manager's memory (GHSA-mgf9-6v6f-46p9). The catalog query now cuts the comment.
+
 ## 0.20.0
 
 ### Added
