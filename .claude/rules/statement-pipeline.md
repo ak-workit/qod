@@ -29,8 +29,13 @@ so a stop asks again every 200 ms, for at most 2 s, until the node answers the f
 (`NodeInterrupt.untilStopped`): a node answers a connection's first CANCEL_REQUEST once the statement
 stopped and the next ones at once. A client's own CANCEL_REQUEST on the native front door is asked
 again too. While a stop is under way on a node connection, `QuackNodeLink` neither closes it nor sends
-a PREPARE on it (`stopsAnswered`, 2 s at most, then the PREPARE fails as `HandleFailed`): the next
-cancels would find no connection, or another statement's uuid. A node that does not confirm within 2 s is logged at ERROR, once per connection. On the
+a PREPARE on it (`stopsAnswered`, 2 s at most): the next cancels would find no connection, or another
+statement's uuid. Once a stop went unconfirmed, the link sends no PREPARE at all (`HandleFailed`,
+`StillStopping`), so a client transaction on it ends. The same holds for a connection of
+`QuackHttpClient`: an interrupt asked while one is under way waits for it and sends nothing (the
+reader's own close asks one as soon as a stop's first cancel ends the FETCH it waits on), and its
+close waits for it before the DISCONNECT (`Connection.interrupt`). A node that does not confirm within
+2 s is logged at ERROR, once per connection. On the
 native front door, the kill handle interrupts a live
 statement, in a client transaction too, before it disconnects, and so does whatever else ends one
 that still produces (`finishStatement`'s `stop`): a client DISCONNECT, an expired session, `closeAll`,

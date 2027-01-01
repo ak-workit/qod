@@ -1785,6 +1785,16 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     fx.transport.typesSinceHandshake.drop(before) shouldBe
       List.fill(3)(Type.CancelRequest) :+ Type.PrepareRequest
 
+  it should "end the client transaction when the node never confirms it stopped the one it replaces" in:
+    val (fx, connId) = runningInTransaction()
+    val before       = fx.transport.typesSinceHandshake.size
+    fx.transport.losesCancels = Int.MaxValue
+    fx.transport.prepareNeedsMore = false
+    val answer = prepare(fx, connId, "SELECT 2")
+    messageType(answer) shouldBe Type.ErrorResponse
+    fx.transport.typesSinceHandshake.drop(before) should not contain Type.PrepareRequest
+    fx.sessions.get(connId).get.txAborted.get() should not be empty
+
   it should "have the one it replaces stopped, though it never reaches the node itself" in:
     val (fx, connId) = runningInTransaction()
     val before       = fx.transport.typesSinceHandshake.size

@@ -162,12 +162,14 @@ final class QuackNodeLink(
   /** Whether the node answered every stop under way on this connection, waited for at most
     * [[NodeInterrupt.Within]], and once. Until then the statement may still run, and the next
     * cancels reach it only while the connection is open and has no other statement: a DISCONNECT or
-    * a PREPARE would leave it running.
+    * a PREPARE would leave it running. Never once a stop went unanswered, whether it is still under
+    * way (a client's) or gave up ([[cancel]], [[interrupt]]): the statement may run on, and a
+    * statement sent after it would wait for it, then take the interrupts still on their way to it.
     */
   private def stopsAnswered: IO[Boolean] = IO.defer {
     val pending = stops.get().toList
-    if pending.isEmpty then IO.pure(true)
-    else if unconfirmed.get() then IO.pure(false)
+    if unconfirmed.get() then IO.pure(false)
+    else if pending.isEmpty then IO.pure(true)
     else
       pending
         .traverse_(_.get)

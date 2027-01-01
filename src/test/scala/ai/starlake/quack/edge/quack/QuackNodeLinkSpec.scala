@@ -770,6 +770,17 @@ class QuackNodeLinkSpec extends AnyFlatSpec with Matchers:
     out shouldBe Left(LinkFailure.HandleFailed(refused = false, QuackNodeLink.StillStopping))
     t.prepared shouldBe empty
 
+  it should "send nothing after a stop of the manager's that the node never confirmed" in:
+    def next(stop: QuackNodeLink => IO[Unit], open: QuackTransport => QuackNodeLink) =
+      val t    = new InterruptingNode(Int.MaxValue)
+      val link = open(t)
+      stop(link).timeout(5.seconds).unsafeRunSync()
+      val out = link.prepare(statement, 8L).timeout(5.seconds).guarantee(t.stop).unsafeRunSync()
+      (out, t.prepared.toArray.toList)
+    val refused = Left(LinkFailure.HandleFailed(refused = false, QuackNodeLink.StillStopping))
+    next(_.interrupt(300.millis), plainOn) shouldBe ((refused, Nil))
+    next(_.cancel(300.millis), opened) shouldBe ((refused, Nil))
+
   // GHSA-5px6-7m8w-p99q: a computed location's or SUMMARIZE's read-back stops like a statement.
   "collect with an interrupt" should "have the node interrupt the statement once the interrupt completes" in:
     val t       = new InterruptingNode

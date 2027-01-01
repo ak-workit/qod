@@ -278,7 +278,9 @@
   ...` was sent as one request, a kill or the time limit gave the client its error, but the SELECT
   kept a core of the node busy. The node now takes interrupts again after each COMMIT, and the
   manager asks again until the node says that the statement stopped. If a node does not confirm that
-  within 2 seconds, the manager logs an ERROR that names the node.
+  within 2 seconds, the manager logs an ERROR that names the node. On the native Quack front door, a
+  client transaction whose statement was stopped that way then ends, as the statement may still run
+  on its connection.
 - **On the native Quack front door, a client can no longer take its own statement out of reach of a
   kill and of its time limit.** A FETCH that named another statement, or that the node could not
   read, removed the running statement from the list of active ones while the node went on with it. So
