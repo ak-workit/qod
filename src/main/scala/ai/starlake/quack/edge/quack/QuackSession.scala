@@ -1,6 +1,6 @@
 package ai.starlake.quack.edge.quack
 
-import ai.starlake.quack.edge.{HandshakeBound, RouterFailure}
+import ai.starlake.quack.edge.{FlightSqlRouter, HandshakeBound, RouterFailure}
 import ai.starlake.quack.edge.adapter.{CommitOnClose, QuackError}
 import ai.starlake.quack.model.StatementKind
 import cats.effect.{Deferred, IO}
@@ -69,7 +69,8 @@ final case class QuackStatement(
     excerptWithheld: Boolean,
     commit: OwedCommit,
     retire: () => Unit = () => (),
-    failed: QuackError => Option[RouterFailure] = _ => None
+    failed: QuackError => Option[RouterFailure] = _ => None,
+    tx: FlightSqlRouter.TransactionControl = FlightSqlRouter.TransactionControl(false, None)
 ):
   val finished: AtomicBoolean                     = new AtomicBoolean(false)
   val drainedAt: AtomicReference[Option[Instant]] = new AtomicReference(None)
@@ -88,6 +89,11 @@ final case class QuackStatement(
     * client reads the one row of the result, the count, and asks for nothing after it.
     */
   val fedByClient: AtomicBoolean = new AtomicBoolean(false)
+
+  /** Set once the session's transaction ended with this answer read to its end: the link is then
+    * the statement's alone, to disconnect when it is finished.
+    */
+  val detached: AtomicBoolean = new AtomicBoolean(false)
 
   /** The node's end of the result, when the manager read it ahead of the client: what every later
     * FETCH is answered, as the COMMIT closed the result on the node.
