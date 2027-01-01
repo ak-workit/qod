@@ -159,6 +159,24 @@
 
 ### Fixed
 
+- **The native Quack front door follows your transaction through every statement of a batch.** When
+  you sent several statements at once, it read only the first word. After `ROLLBACK; BEGIN` or
+  `COMMIT; BEGIN` the next statements committed one by one, and inside a transaction, after
+  `INSERT ...; COMMIT`, the session still counted as inside one. The last `BEGIN`, `COMMIT` or
+  `ROLLBACK` of the batch now decides. When a batch opens a transaction without ending it and a
+  later statement of it fails, the next ones are refused until your `ROLLBACK`, as in DuckDB. One
+  difference remains: when a statement fails inside a transaction, ahead of a `COMMIT` or `ROLLBACK`
+  of the same batch, DuckDB waits for another `ROLLBACK`, and the front door may not.
+- **The native Quack front door never runs a batch twice.** Inside a transaction, a batch that began
+  with `ROLLBACK` was sent again when its answer was lost. An `INSERT` after the `ROLLBACK` could
+  then load its rows twice, and the client read a success. The client now reads that the outcome is
+  unknown, and the transaction ends there.
+- **A DuckLake write sent together with `BEGIN`, `COMMIT` or `ROLLBACK` no longer fails because of
+  the commit author.** On FlightSQL, REST and MCP, `INSERT ...; BEGIN; ...; COMMIT` failed with
+  "cannot start a transaction within a transaction". On the native Quack front door,
+  `INSERT ...; COMMIT` outside a transaction answered "commit failed" while the row was kept. You
+  now read DuckDB's own error, "no transaction is active". The row is still kept, as in DuckDB, so
+  do not send it again. Such a write does not carry its author in DuckLake's history.
 - **A distributed query no longer answers -0.0 for 0.0 from another part of the query.** When two
   parts of one query grouped the same table by a `DOUBLE` or `FLOAT` column under different filters,
   they could share one read. DuckDB treats 0.0 and -0.0 as equal and keeps one of them, so a part
