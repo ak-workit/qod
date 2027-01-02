@@ -162,6 +162,7 @@ final class QuackStop(session: QuackSession, opensTx: Boolean, unpin: () => Unit
 
   /** The link the statement runs on. */
   def runsOn(l: QuackNodeLink): Unit =
+    unsent = false
     if !link.exists(_._1 eq l) then link = Some(l -> new AtomicBoolean(false))
     if opensTx then opened = Some(l)
 

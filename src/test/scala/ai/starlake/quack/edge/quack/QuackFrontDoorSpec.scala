@@ -3497,6 +3497,28 @@ class QuackFrontDoorSpec extends AnyFlatSpec with Matchers:
     s"${stop.name} of `$batch` in $state, ${moment.words}," should "leave an unknown outcome" in
       readsUnknownOutcome(stop, moment, opened, batch)
 
+  "a batch retried on another node" should "leave an unknown outcome once it is stopped there" in {
+    for stop <- List(ByKill, ByTimeLimit) do
+      withClue(s"${stop.name}: ") {
+        val fx     = limited()
+        val connId = fencedByAnError(fx)
+        val batch  = s"ROLLBACK; $Insert; SELECT 2"
+        var ports  = List.empty[Int]
+        fx.transport.onPrepare = p =>
+          // The first node refuses the batch's own handle, so the batch goes to the other one.
+          if p.sql == "BEGIN" && ports.isEmpty then
+            ports = List(p.uri.getPort)
+            fx.transport.preludeError = Some("Permission Error: refused")
+            fx.transport.preludeRefusals = 1
+          if p.sql.contains(Insert) then
+            ports = ports :+ p.uri.getPort
+            stop.run(fx).foreach(_())
+        errorText(prepare(fx, connId, batch)) shouldBe QuackStop.OutcomeUnknownMessage
+        ports.distinct should have size 2
+        errorText(prepare(fx, connId, "SELECT 3")) shouldBe QuackStop.OutcomeUnknownMessage
+      }
+  }
+
   "a stopped batch that only quotes or names a COMMIT" should "end the transaction as aborted" in {
     for batch <- List(
         "SELECT '; COMMIT; '; SELECT 2",

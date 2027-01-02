@@ -215,8 +215,8 @@
   left a gap in which the client's next statements still ran in the transaction and could be
   committed. The session is now fenced before the statement is recorded `killed` or `timeout`. A
   client's `COMMIT` on its way to the node is left to finish: it is not recorded, and a kill
-  answers `already-completed`. One case is left as it was: a statement stopped while the node still
-  works out a computed file location leaves the transaction open, and its `COMMIT` goes through.
+  answers `already-completed`. One case is left as it was: a statement stopped just as the node has
+  worked out a computed file location can leave the transaction open, and its `COMMIT` goes through.
   A batch that holds a `COMMIT` or a `ROLLBACK` (`COMMIT; SELECT ...`) and is stopped inside a
   transaction may have been kept in part. The client now reads that the outcome is unknown, and
   every later statement is refused until it sends a `ROLLBACK`.
